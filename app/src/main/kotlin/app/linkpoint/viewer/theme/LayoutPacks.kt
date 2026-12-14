@@ -1,0 +1,363 @@
+package app.linkpoint.viewer.theme
+
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Structural navigation chrome for each of Linkpoint's orthogonal layout packs
+ * (docs/NEW-VERSION-DESIGN.md §7: Geometry ⊥ colour).
+ */
+enum class NavChrome {
+    /** Floating rounded glass/pill bottom dock (swaps to side rail on wide screens). */
+    BOTTOM_DOCK,
+
+    /** 1dp wireframe monospace terminal command bar (swaps to wireframe rail on wide screens). */
+    BOTTOM_TERMINAL,
+
+    /** Authentic LCARS split-frame elbow spine on a pure-black void. */
+    LCARS_SPLIT_FRAME,
+
+    /** Bold oversized flat header + horizontally scrollable Metro top pivot bar. */
+    TOP_PIVOT,
+
+    /** Persistent architectural left rail with crisp hairline vertical/horizontal rules. */
+    LEFT_RAIL,
+
+    /** Serif masthead top bar with editorial rules + ruled bottom index strip. */
+    BOTTOM_EDITORIAL,
+
+    /** Floating translucent canopy + glowing capsule dock tailored for 3D cockpit immersion. */
+    ORBITAL_HUD,
+
+    /** Ultra-slim spatial dock/rail with compact spacing to maximize 3D viewport space. */
+    COMPACT_DOCK,
+
+    /** Retro-futuristic Pip-Boy CRT wrist console with notched top tabs, monospace telemetry, and optional scanlines. */
+    PIP_BOY,
+
+    /** Stargate Command chevron console with 7-chevron telemetry strip and angular tactical framing. */
+    STARGATE_COMMAND,
+
+    /** Translucent floating Liquid Glass capsule dock with AGSL refractive shaders and frosted panels. */
+    LIQUID_GLASS,
+
+    /** Bold Material Design 3 Expressive geometry with high-contrast pill indicators and expressive typography. */
+    M3_EXPRESSIVE,
+
+    /** Classic Winamp beveled gunmetal player with sunken LED readout, live spectrum EQ, and transport dock. */
+    WINAMP_CLASSIC,
+
+    /** Authentic Windows 95/98 chiseled 3D beveled desktop chrome with titlebars and bottom Start taskbar. */
+    WIN95_CLASSIC,
+
+    /** Late-2000s Frutiger Aero glossy wet-glass panels, 48% specular horizon reflection, and glowing orb taskbar. */
+    FRUTIGER_AERO,
+
+    /** PlayStation PSP XMB minimalist cross-media bar floating over animated undulating silk wave ribbons. */
+    PSP_XMB,
+
+    /** Classic Mac OS X Aqua brushed pinstripe chrome, left traffic-light gel controls, and floating glass dock. */
+    MAC_AQUA,
+
+    /** International Typographic Style strict column grid on a left rail with hairline rules and 0dp corners. */
+    SWISS_GRID,
+
+    /** Raw web brutalism with hard 1dp sharp boxes, 0dp corners, and exposed monospace headers. */
+    BRUTALIST,
+
+    /** Pre-flat tactile mobile chrome with soft rounded panels and filled segmented controls. */
+    SKEUOMORPH,
+
+    /** High-tech cyberpunk HUD with chamfered cuts, wireframe borders, and left telemetry rail. */
+    CYBERPUNK,
+}
+
+/** True when this layout pack utilizes frosted backdrop blur, refractive AGSL shaders, or animated glass atmosphere. */
+fun NavChrome.supportsGlassEffects(): Boolean = this in setOf(
+    NavChrome.LIQUID_GLASS,
+    NavChrome.FRUTIGER_AERO,
+    NavChrome.MAC_AQUA,
+    NavChrome.ORBITAL_HUD,
+    NavChrome.BOTTOM_DOCK,
+    NavChrome.PSP_XMB,
+)
+
+/**
+ * Semantic header layout style from linkpoint-design `layouts.js`.
+ */
+enum class HeadStyle {
+    STACK,
+    SWEEP,
+    PIVOT,
+    RULE,
+    EDITORIAL,
+}
+
+/**
+ * Semantic card & panel treatment from linkpoint-design `layouts.js` / `look.js`.
+ */
+enum class CardStyle {
+    BOX,
+    FLAT,
+    SOFT,
+    BEVEL,
+    GLOSS,
+    FROSTED,
+    RULE,
+    QUIET,
+    CAP,
+    TONAL,
+    CHAMFER,
+}
+
+/**
+ * Semantic segmented control / tab strip treatment from linkpoint-design `layouts.js` / `look.js`.
+ */
+enum class SegStyle {
+    FILL,
+    PIVOT,
+    TEXT,
+}
+
+/**
+ * Composable semantic look tokens attached to every [LayoutPack], matching `layouts.js`.
+ * Drives card chrome, headers, segmented controls, chips, spacing, and reading measure
+ * without duplicating per-screen `when (navChrome)` switches.
+ */
+@Immutable
+data class LayoutLook(
+    val head: HeadStyle,
+    val card: CardStyle,
+    val seg: SegStyle,
+    val chips: Boolean,
+    val gap: Dp,
+    val measure: Dp? = null,
+)
+
+/**
+ * Immutable structural geometry & typography contract for a layout pack.
+ * Every layout pack pairs orthogonally with every Ktheme palette.
+ */
+@Immutable
+data class LayoutPack(
+    val key: String,
+    val name: String,
+    val subtitle: String,
+    val navChrome: NavChrome,
+    val cornerSmall: Dp,
+    val cornerMedium: Dp,
+    val cornerLarge: Dp,
+    val borderWidth: Dp,
+    val useVoidBackground: Boolean,
+    val uppercaseHeaders: Boolean,
+    val displayFontFamily: FontFamily,
+    val bodyFontFamily: FontFamily,
+    val spacingUnit: Dp,
+    val headerLetterSpacing: Float,
+    val look: LayoutLook,
+) {
+    /** True when this layout pack defines a strictly sharp 0dp corner profile (e.g. Metro, Windows 95). */
+    val isSharpCorners: Boolean
+        get() = cornerSmall == 0.dp && cornerMedium == 0.dp && cornerLarge == 0.dp
+
+    /** Bottom-anchored or inspector sheet shape; collapses all four corners to 0dp on sharp packs. */
+    fun topSheetShape(): RoundedCornerShape = if (isSharpCorners) {
+        RoundedCornerShape(0.dp)
+    } else {
+        RoundedCornerShape(
+            topStart = cornerLarge,
+            topEnd = cornerLarge,
+            bottomStart = cornerSmall,
+            bottomEnd = cornerSmall,
+        )
+    }
+
+    /** End-aligned slide-over drawer with rounded start edge; collapses to 0dp on sharp packs. */
+    fun startDockedDrawerShape(): RoundedCornerShape = if (isSharpCorners) {
+        RoundedCornerShape(0.dp)
+    } else {
+        RoundedCornerShape(
+            topStart = cornerMedium,
+            topEnd = 0.dp,
+            bottomStart = cornerMedium,
+            bottomEnd = 0.dp,
+        )
+    }
+
+    /** Sheet drag handle shape: flat square bar on sharp 0dp packs, capsule pill otherwise. */
+    fun dragHandleShape(): RoundedCornerShape = if (isSharpCorners) {
+        RoundedCornerShape(0.dp)
+    } else {
+        RoundedCornerShape(999.dp)
+    }
+}
+
+object LayoutPacks {
+    // Hand-maintained Android-only layout packs (7)
+    val POLISHED: LayoutPack = AndroidExtensionLayoutPacks.POLISHED
+    val ORBITAL: LayoutPack = AndroidExtensionLayoutPacks.ORBITAL
+    val COMPACT: LayoutPack = AndroidExtensionLayoutPacks.COMPACT
+    val STARGATE: LayoutPack = AndroidExtensionLayoutPacks.STARGATE
+    val WINAMP: LayoutPack = AndroidExtensionLayoutPacks.WINAMP
+    val PSP_XMB: LayoutPack = AndroidExtensionLayoutPacks.PSP_XMB
+    val MAC_AQUA: LayoutPack = AndroidExtensionLayoutPacks.MAC_AQUA
+
+    // Build-time generated canonical layout packs from linkpoint-design (14)
+    val TERMINAL: LayoutPack = CanonicalLayoutPacks.TERMINAL
+    val PIP_BOY: LayoutPack = CanonicalLayoutPacks.PIP_BOY
+    val SWISS: LayoutPack = CanonicalLayoutPacks.SWISS
+    val BRUTALIST: LayoutPack = CanonicalLayoutPacks.BRUTALIST
+    val SKEUOMORPH: LayoutPack = CanonicalLayoutPacks.SKEUOMORPH
+    val LCARS: LayoutPack = CanonicalLayoutPacks.LCARS
+    val METRO: LayoutPack = CanonicalLayoutPacks.METRO
+    val FRUTIGER_AERO: LayoutPack = CanonicalLayoutPacks.FRUTIGER_AERO
+    val RULE_RAIL: LayoutPack = CanonicalLayoutPacks.RULE_RAIL
+    val PRESS: LayoutPack = CanonicalLayoutPacks.PRESS
+    val LIQUID_GLASS: LayoutPack = CanonicalLayoutPacks.LIQUID_GLASS
+    val M3_EXPRESSIVE: LayoutPack = CanonicalLayoutPacks.M3_EXPRESSIVE
+    val CYBERPUNK: LayoutPack = CanonicalLayoutPacks.CYBERPUNK
+    val WIN95: LayoutPack = CanonicalLayoutPacks.WIN95
+    val RETRO_OS: LayoutPack = CanonicalLayoutPacks.WIN95
+
+    /** All 21 layout packs: 14 canonical packs from linkpoint-design + 7 Android extras. */
+    val ALL: List<LayoutPack> = listOf(
+        POLISHED, TERMINAL, LCARS, METRO, RULE_RAIL, PRESS, ORBITAL, COMPACT,
+        PIP_BOY, STARGATE, LIQUID_GLASS, M3_EXPRESSIVE,
+        WINAMP, WIN95, FRUTIGER_AERO, PSP_XMB, MAC_AQUA,
+        SWISS, BRUTALIST, SKEUOMORPH, CYBERPUNK,
+    )
+    val DEFAULT: LayoutPack = POLISHED
+
+    /** Canonical layout keys sourced from linkpoint-design. */
+    val CANONICAL_KEYS: Set<String> = CanonicalLayoutPacks.CANONICAL_KEYS
+
+    /** Canonical key aliases (e.g. `art_deco` -> `rule_rail`, `modern_glass` -> `liquid_glass`, `material3` -> `m3_expressive`). */
+    val ALIASES: Map<String, String> = CanonicalLayoutPacks.ALIASES
+
+    private val byKeyMap: Map<String, LayoutPack> = ALL.associateBy { it.key }
+
+    fun isCanonical(key: String?): Boolean {
+        val resolved = resolveKey(key) ?: return false
+        return resolved in CANONICAL_KEYS
+    }
+
+    /** Resolves a layout key or canonical alias to a registered Android layout key, or null if unknown. */
+    fun resolveKey(key: String?): String? {
+        val raw = key?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val mapped = ALIASES[raw] ?: raw
+        return mapped.takeIf { byKeyMap.containsKey(it) }
+    }
+
+    /** Curated signature combinations from linkpoint-design and classic app skins for one-tap selection. */
+    val FEATURED_COMBOS: List<FeaturedDesignCombo> = listOf(
+        FeaturedDesignCombo("cyberpunk_vaporwave", "Cyberpunk", CYBERPUNK.key, "vaporwave"),
+        FeaturedDesignCombo("liquid_glass_light", "Liquid Glass", LIQUID_GLASS.key, "liquid_glass"),
+        FeaturedDesignCombo("pipboy_3000", "Pip-Boy 3000", PIP_BOY.key, "pipboy_green"),
+        FeaturedDesignCombo("mojave_amber", "Mojave Amber", PIP_BOY.key, "pipboy_amber"),
+        FeaturedDesignCombo("metro_zune_hd", "Zune Metro", METRO.key, "metro_zune"),
+        FeaturedDesignCombo("winamp_classic_combo", "Winamp 2.x", WINAMP.key, "winamp_classic"),
+        FeaturedDesignCombo("win95_desktop", "Windows 95", WIN95.key, "win95_classic"),
+        FeaturedDesignCombo("frutiger_aero_glass", "Frutiger Aero", FRUTIGER_AERO.key, "aero_aurora"),
+        FeaturedDesignCombo("psp_xmb_wave", "PSP XMB", PSP_XMB.key, "xmb_wave"),
+        FeaturedDesignCombo("mac_aqua_gel", "Mac OS Aqua", MAC_AQUA.key, "aqua_pinstripe"),
+        FeaturedDesignCombo("stargate_atlantis", "Stargate Atlantis", STARGATE.key, "stargate_atlantis"),
+        FeaturedDesignCombo("m3_expressive_dark", "M3 Expressive", M3_EXPRESSIVE.key, "material_design_dark"),
+        FeaturedDesignCombo("lcars_tng", "LCARS TNG", LCARS.key, "lcars_tng"),
+    )
+
+    fun byKey(key: String?): LayoutPack {
+        val resolved = resolveKey(key)
+        return (if (resolved != null) byKeyMap[resolved] else null) ?: DEFAULT
+    }
+
+    fun shapesFor(pack: LayoutPack): Shapes = Shapes(
+        extraSmall = RoundedCornerShape(pack.cornerSmall),
+        small = RoundedCornerShape(pack.cornerSmall),
+        medium = RoundedCornerShape(pack.cornerMedium),
+        large = RoundedCornerShape(pack.cornerLarge),
+        extraLarge = RoundedCornerShape(pack.cornerLarge),
+    )
+
+    fun typographyFor(pack: LayoutPack): Typography {
+        val base = Typography()
+        val df = pack.displayFontFamily
+        val bf = pack.bodyFontFamily
+        val tracking = pack.headerLetterSpacing.sp
+        val headlineWeight = when (pack.navChrome) {
+            NavChrome.TOP_PIVOT, NavChrome.PSP_XMB -> FontWeight.Light
+
+            NavChrome.LCARS_SPLIT_FRAME,
+            NavChrome.BOTTOM_TERMINAL,
+            NavChrome.ORBITAL_HUD,
+            NavChrome.PIP_BOY,
+            NavChrome.STARGATE_COMMAND,
+            NavChrome.M3_EXPRESSIVE,
+            NavChrome.WINAMP_CLASSIC,
+            NavChrome.WIN95_CLASSIC,
+            NavChrome.BRUTALIST,
+            NavChrome.CYBERPUNK,
+            -> FontWeight.Bold
+
+            NavChrome.BOTTOM_EDITORIAL,
+            NavChrome.LIQUID_GLASS,
+            NavChrome.FRUTIGER_AERO,
+            NavChrome.MAC_AQUA,
+            NavChrome.SWISS_GRID,
+            NavChrome.SKEUOMORPH,
+            -> FontWeight.SemiBold
+
+            else -> FontWeight.SemiBold
+        }
+        return Typography(
+            displayLarge = base.displayLarge.copy(fontFamily = df, fontWeight = headlineWeight),
+            displayMedium = base.displayMedium.copy(fontFamily = df, fontWeight = headlineWeight),
+            displaySmall = base.displaySmall.copy(fontFamily = df, fontWeight = headlineWeight),
+            headlineLarge = base.headlineLarge.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
+            headlineMedium = base.headlineMedium.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
+            headlineSmall = base.headlineSmall.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
+            titleLarge = base.titleLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
+            titleMedium = base.titleMedium.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
+            titleSmall = base.titleSmall.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
+            bodyLarge = base.bodyLarge.copy(fontFamily = bf),
+            bodyMedium = base.bodyMedium.copy(fontFamily = bf),
+            bodySmall = base.bodySmall.copy(fontFamily = bf),
+            labelLarge = base.labelLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold),
+            labelMedium = base.labelMedium.copy(fontFamily = bf, fontWeight = FontWeight.Medium),
+            labelSmall = base.labelSmall.copy(fontFamily = bf),
+        )
+    }
+}
+
+/** Palette families per docs/NEW-VERSION-DESIGN.md §7. */
+enum class PaletteFamily(val label: String) {
+    ALL("All"),
+    TERMINAL_NEON("Terminal & Neon"),
+    CONSOLE_AMBER("Console & Amber"),
+    METAL_JEWEL("Metal & Jewel"),
+    DAYLIGHT("Daylight"),
+}
+
+/** Curated layout × palette pairing featured in Appearance Studio. */
+@Immutable
+data class FeaturedDesignCombo(
+    val id: String,
+    val label: String,
+    val layoutKey: String,
+    val paletteKey: String,
+)
+
+/**
+ * Palette families per docs/NEW-VERSION-DESIGN.md §7, following the design
+ * repo's explicit FAMILIES table (palettes.js) for all 45 canonical palettes
+ * plus Android's 19 extension palettes (TERMINAL 21 / CONSOLE 15 / METAL 13 / DAYLIGHT 15 = 64).
+ */
+fun PaletteDef.family(): PaletteFamily = CanonicalPalettes.FAMILIES[key]
+    ?: AndroidExtensionPalettes.FAMILIES[key]
+    ?: if (light) PaletteFamily.DAYLIGHT else PaletteFamily.METAL_JEWEL

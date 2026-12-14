@@ -1,4 +1,0 @@
-{
-  "name": "scalar_string_long",
-  "description": "10 kB string (binary length-prefix sanity)"
-}

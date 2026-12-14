@@ -1,0 +1,110 @@
+package app.linkpoint.viewer.world
+
+import android.os.Build
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class DevicePowerDisplayMonitorTest {
+
+    @Test
+    fun `ThermalHeadroomPoller polls with 10s forecast and enforces 10-second rate limit on API 30+`() {
+        var nowMs = 1_000L
+        val forecastArgs = mutableListOf<Int>()
+        val readings = ArrayDeque(listOf(0.5f, 0.8f, 0.95f))
+
+        val poller = ThermalHeadroomPoller(
+            sdkInt = Build.VERSION_CODES.R,
+            clockMs = { nowMs },
+            headroomProvider = { forecastSeconds ->
+                forecastArgs += forecastSeconds
+                readings.removeFirst()
+            },
+        )
+
+        // First poll invokes provider with forecastSeconds = 10.
+        assertEquals(0.5f, poller.poll()!!, 0.0001f)
+        assertEquals(listOf(10), forecastArgs)
+
+        // Repeated calls within 10s return cached reading without invoking provider.
+        nowMs += 5_000L
+        assertEquals(0.5f, poller.poll()!!, 0.0001f)
+        nowMs += 4_999L
+        assertEquals(0.5f, poller.poll()!!, 0.0001f)
+        assertEquals(1, forecastArgs.size)
+
+        // At >= 10s elapsed, provider is polled again and returns 0.8f.
+        nowMs += 1L
+        assertEquals(0.8f, poller.poll()!!, 0.0001f)
+        assertEquals(listOf(10, 10), forecastArgs)
+
+        // Another 10s later -> returns 0.95f.
+        nowMs += 10_000L
+        assertEquals(0.95f, poller.poll()!!, 0.0001f)
+        assertEquals(listOf(10, 10, 10), forecastArgs)
+    }
+
+    @Test
+    fun `ThermalHeadroomPoller ignores NaN, negative, infinite, and throwing provider results`() {
+        var nowMs = 0L
+        var nextResult: Float? = Float.NaN
+        var shouldThrow = false
+
+        val poller = ThermalHeadroomPoller(
+            sdkInt = Build.VERSION_CODES.R,
+            clockMs = { nowMs },
+            headroomProvider = {
+                if (shouldThrow) error("thermal HAL unavailable")
+                nextResult
+            },
+        )
+
+        // Initial NaN is ignored -> null.
+        assertNull(poller.poll())
+
+        // Negative result is ignored -> remains null.
+        nowMs += 10_000L
+        nextResult = -0.25f
+        assertNull(poller.poll())
+
+        // Infinite result is ignored -> remains null.
+        nowMs += 10_000L
+        nextResult = Float.POSITIVE_INFINITY
+        assertNull(poller.poll())
+
+        // Valid reading 0.8f is accepted.
+        nowMs += 10_000L
+        nextResult = 0.8f
+        assertEquals(0.8f, poller.poll()!!, 0.0001f)
+
+        // Subsequent NaN or negative or exception is ignored without corrupting the last valid reading.
+        nowMs += 10_000L
+        nextResult = Float.NaN
+        assertEquals(0.8f, poller.poll()!!, 0.0001f)
+
+        nowMs += 10_000L
+        nextResult = -1.0f
+        assertEquals(0.8f, poller.poll()!!, 0.0001f)
+
+        nowMs += 10_000L
+        shouldThrow = true
+        assertEquals(0.8f, poller.poll()!!, 0.0001f)
+    }
+
+    @Test
+    fun `ThermalHeadroomPoller is a no-op on API 26 to 29`() {
+        var providerCalls = 0
+        for (api in 26..29) {
+            val poller = ThermalHeadroomPoller(
+                sdkInt = api,
+                clockMs = { 0L },
+                headroomProvider = {
+                    providerCalls++
+                    0.85f
+                },
+            )
+            assertNull(poller.poll())
+        }
+        assertEquals(0, providerCalls)
+    }
+}

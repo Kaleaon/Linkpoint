@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Pre-push guardrail for Linkpoint-Android.
+# Blocks direct pushes targeting refs/heads/main so changes go through pull requests.
+# Enable once per clone with:
+#   ./gradlew installGitHooks   (or: git config core.hooksPath .githooks)
+
+set -euo pipefail
+
+remote_name="${1:-origin}"
+
+while read -r _local_ref _local_sha remote_ref _remote_sha || [ -n "${remote_ref:-}" ]; do
+    [ -z "${remote_ref:-}" ] && continue
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        echo "pre-push error: direct pushes to 'refs/heads/main' on '$remote_name' are blocked." >&2
+        echo "Push your changes to a feature branch and open a pull request instead." >&2
+        exit 1
+    fi
+done
+
+exit 0

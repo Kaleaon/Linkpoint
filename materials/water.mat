@@ -1,0 +1,444 @@
+// Animated four-wave water surface at the region water level, reflecting the same atmosphere
+// the sky dome shows. Port of WATER_VERTEX_SHADER / WATER_FRAGMENT_SHADER in src/linkpoint/sky.ts.
+//
+// Draw the createWaterPlane quad (z = 0 in the mesh) with an identity transform; the vertex stage
+// moves it to uWaterHeight. Wave tables come from WATER_WAVES: uFrequency, uPhase and uAmplitude
+// are the four entries packed in a float4, uDirection01 / uDirection23 hold the (x, y) pairs of
+// waves 0,1 and 2,3. Camera position and time are material parameters, as in the old shader.
+material {
+    name : water,
+    shadingModel : unlit,
+    blending : transparent,
+    culling : none,
+    depthWrite : false,
+    depthCulling : true,
+    variables : [
+        world
+    ],
+    parameters : [
+        { type : float3, name : uBlueHorizon },
+        { type : float3, name : uBlueDensity },
+        { type : float3, name : uAmbient },
+        { type : float3, name : uSunlight },
+        { type : float3, name : uGlow },
+        { type : float3, name : uLightNorm },
+        { type : float,  name : uHazeHorizon },
+        { type : float,  name : uHazeDensity },
+        { type : float,  name : uDensityMultiplier },
+        { type : float,  name : uMaxY },
+        { type : float,  name : uCloudShadow },
+        { type : float,  name : uSunUp },
+        { type : float,  name : uSunMoonGlow },
+        { type : float3, name : uCameraPos },
+        { type : float3, name : uFogColor },
+        { type : float,  name : uFogDensity },
+        { type : float,  name : uFresnelScale },
+        { type : float,  name : uFresnelOffset },
+        { type : float3, name : uLightDir },
+        { type : float3, name : uLightColor },
+        { type : float3, name : uSurfaceAmbient },
+        { type : float,  name : uTime },
+        { type : float,  name : uPixelAngle },
+        { type : float,  name : uNormalScale },
+        { type : float,  name : uWaterHeight },
+        { type : float4, name : uFrequency },
+        { type : float4, name : uPhase },
+        { type : float4, name : uAmplitude },
+        { type : float4, name : uDirection01 },
+        { type : float4, name : uDirection23 },
+        // Viewer normal-map path (design §6, water normal maps): the EEP
+        // normal map sampled per the waterV/waterF scroll recipe. Bound
+        // white until the fetch lands (next chunk); uUseNormalMap stays 0
+        // until then and the analytic waves below remain the fallback.
+        { type : sampler2d, name : uNormalMap },
+        { type : sampler2d, name : uNormalMap2 },
+        { type : float,  name : uWaterBlend },
+        { type : float,  name : uUseNormalMap },
+        { type : float2, name : uWaveDir1 },
+        { type : float2, name : uWaveDir2 },
+        { type : float3, name : uNormalScaleMap },
+        // Water reflection env (design §6, W-3, session 209): the class2
+        // probes-disabled form — class2/deferred/reflectionProbeF.glsl:30,42-44
+        // at cf58687 samples a single samplerCube environmentMap with
+        // env_vec = env_mat * reflect(pos, norm). The trunk's cubemap is the
+        // reflections texture the DynamicCubemap feeds (same texture the
+        // skybox samples); env_mat is the identity here because reflectDir is
+        // already world-space, where the viewer's reflect is eye-space. The
+        // viewer decodes sRGB on the sample (:44) because ITS env map is
+        // sRGB-encoded; the trunk cubemap is LINEAR (DynamicCubemapTest), so
+        // the sample is tone-mapped like the analytic path, with no decode.
+        // uUseEnvironmentMap stays 0 until the first bind lands and the
+        // analytic atmosphereColor remains the fallback — the viewer has no
+        // shader-side fallback (the sample is unconditional), so the flag is
+        // a trunk addition, not a viewer behaviour.
+        { type : samplerCubemap, name : uEnvironmentMap },
+        { type : float,  name : uUseEnvironmentMap },
+        // PBR glint (design §6, water bullet; session 249): the effective
+        // perceptual roughness (2x the blurMultiplier setting, the C++
+        // bind), the probe mip level (roughness * (levels - 1)), and the
+        // WATER_SPECULAR colour (the scaled light colour) — see
+        // WaterGlint.kt for the CPU side.
+        { type : float,  name : uRoughness },
+        { type : float,  name : uReflectionLod },
+        { type : float3, name : uSpecular },
+        // Displacer cuts (Killer Frost water prims, spec §3 d/x/k; Phase 5
+        // track, step (c)+(d)): up to 4 displacer footprints, packed by the
+        // renderer from WaterPrimRender.cutsForLevel — world XY AABB as
+        // (minX, minY, maxX, maxY) plus the wake strength k (0..10). The
+        // Z-range straddle test is CPU-side (a displacer counts only when
+        // its Z range contains the water level), so the shader tests XY
+        // only. Unused slots keep their defaults and are never read:
+        // uDisplacerCount gates every slot.
+        { type : float,  name : uDisplacerCount },
+        { type : float4, name : uDisplacerRect0 },
+        { type : float4, name : uDisplacerRect1 },
+        { type : float4, name : uDisplacerRect2 },
+        { type : float4, name : uDisplacerRect3 },
+        { type : float,  name : uDisplacerWake0 },
+        { type : float,  name : uDisplacerWake1 },
+        { type : float,  name : uDisplacerWake2 },
+        { type : float,  name : uDisplacerWake3 },
+        // Turbulence (Killer Frost water prims, spec §3 `T`, 0-1; Phase 5
+        // track, step (c)+(d)): see the fragment below. Default 0 — a prim
+        // without the key, and the region water (which has no description),
+        // render exactly as before.
+        { type : float,  name : uTurbulence },
+        // Dynamic waves (Killer Frost water prims, spec §3 `Y`, 0/1; Phase
+        // 5 track, step (c)+(d)): see the fragment below. Default 1 — a
+        // prim without the key, and the region water (which has no
+        // description), render exactly as before, animated.
+        { type : float,  name : uDynamicWaves, default : 1.0 },
+        // Caustics (Killer Frost water prims, spec §3 `C`, 0-10; Phase 5
+        // track, step (c)+(d)): see the fragment below. Default 0 — a prim
+        // without the key, and the region water (which has no description),
+        // render exactly as before.
+        { type : float,  name : uCaustics, default : 0.0 },
+        // Screen-space refraction (Killer Frost water prims, spec §3 R/D/P;
+        // Phase 5 track, step (c)+(d)): see the fragment below. The
+        // RefractionPass texture (the scene behind the water, water
+        // entities excluded) is sampled with the resolved R/D/P offset.
+        // uUseRefraction stays 0 until the first bind lands and the
+        // analytic fog tint below remains the refracted colour — the
+        // region water and a prim without a bind render exactly as before.
+        { type : sampler2d, name : uRefractionMap },
+        { type : float,  name : uUseRefraction, default : 0.0 },
+        { type : float,  name : uRefractionOffset, default : 0.0 },
+        { type : float,  name : uRefractionEta, default : 0.0 },
+        { type : float,  name : uRefractionDispersion, default : 0.0 },
+        { type : float,  name : uRefractionDepth, default : 1.0 }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.worldPosition = vec4(getPosition().xy, materialParams.uWaterHeight, 1.0);
+        material.world = vec4(material.worldPosition.xyz, 0.0);
+    }
+}
+
+fragment {
+//!include atmosphere.glsl
+
+    // One displacer cut (spec §3 d/x/k): true when the fragment lies inside
+    // the displacer's world-XY footprint — the water surface is cut there
+    // (the displacer prim's own faces stay drawn). Outside, within a 1 m
+    // band of the edge, the wake strength k (0..10) ripples the surface
+    // normal: the spec gives no wake formula, so the band and the slope
+    // (up to 0.15 at k = 10, fading to nothing at the band's outer edge)
+    // are a trunk choice, not a viewer behaviour.
+    bool displacerCut(vec2 p, vec4 rect, float wake, float time, inout vec2 wakeSlope) {
+        vec2 toEdge = p - clamp(p, rect.xy, rect.zw);
+        float sd = length(toEdge);
+        if (sd <= 0.0) return true;
+        if (wake > 0.0 && sd < 1.0) {
+            float falloff = 1.0 - sd;
+            vec2 dir = toEdge / max(sd, 1e-4);
+            wakeSlope += dir * (wake / 10.0) * 0.15 * falloff * sin(sd * 6.0 - time * 3.0);
+        }
+        return false;
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec3 vWorld = variable_world.xyz;
+        vec3 toCamera = materialParams.uCameraPos - vWorld;
+        float distanceToCamera = length(toCamera);
+        vec3 viewDir = toCamera / max(distanceToCamera, 0.0001);
+
+        // Displacer cuts (see displacerCut above): the count gates every
+        // slot, so unused slots are never read. The cut discards before the
+        // normal fetch, so cut fragments skip the texture work; the wake
+        // slope perturbs the normal after it is computed, below.
+        vec2 wakeSlope = vec2(0.0);
+        if (materialParams.uDisplacerCount > 0.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect0, materialParams.uDisplacerWake0, materialParams.uTime, wakeSlope)) discard;
+        if (materialParams.uDisplacerCount > 1.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect1, materialParams.uDisplacerWake1, materialParams.uTime, wakeSlope)) discard;
+        if (materialParams.uDisplacerCount > 2.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect2, materialParams.uDisplacerWake2, materialParams.uTime, wakeSlope)) discard;
+        if (materialParams.uDisplacerCount > 3.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect3, materialParams.uDisplacerWake3, materialParams.uTime, wakeSlope)) discard;
+
+        vec3 normal;
+        vec3 normalIbl;
+        float reflectance;
+        float radianceScale;
+        if (materialParams.uUseNormalMap > 0.5) {
+            // Viewer normal-map path (waterV.glsl:101-104, waterF.glsl:142-160,
+            // 208): three scrolling coordinate sets per map, six fetches, each
+            // layer mixed current/next by uWaterBlend, combined
+            // (wave1 + wave2*0.4 + wave3*0.6)*0.5. Time is the draw pool's
+            // phase time, elapsed * 0.5. Coords are computed here from world
+            // XY: the viewer computes them in the vertex stage on an 8x8 grid
+            // while ours is a single quad, and the horizon sweep
+            // (waterV:90-91) is not part of the normal field. The tangent
+            // basis is the identity (tangent +X, bitangent +Y, normal +Z),
+            // so the sampled field is already world-space.
+            // Dynamic waves (Killer Frost water prims, spec §3 `Y`, 0/1;
+            // Phase 5 track, step (c)+(d)): a trunk choice — the spec
+            // gives the key but no formula. Y = 0 freezes the wave field:
+            // the wave time below is gated by uDynamicWaves, so the
+            // surface holds a static snapshot of the wave pattern (the
+            // spatial terms still vary across the surface, only the phase
+            // stops). Y = 1 (or absent) is today's animated surface. The
+            // displacer wake is NOT gated — it reads raw uTime, so a wake
+            // keeps rippling against a frozen surface — and S still scales
+            // uTime itself, so S = 0 freezes everything including the
+            // wake while Y = 0 freezes only the waves. Rejected: dropping
+            // the waves entirely at Y = 0 (a flat normal) — the key reads
+            // as a motion toggle, and a frozen pattern still reads as
+            // water; and gating the glint/fresnel — they derive from the
+            // same normal, so they freeze with it for free.
+            float t = materialParams.uTime * 0.5 * materialParams.uDynamicWaves;
+            vec2 bigWave = vWorld.xy * vec2(0.04, 0.04) + materialParams.uWaveDir1 * t * 0.055;
+            vec2 littleA = vWorld.xy * vec2(0.45, 0.9) + materialParams.uWaveDir2 * t * 0.13;
+            vec2 littleB = vWorld.xy * vec2(0.1, 0.2) + materialParams.uWaveDir1 * t * 0.1;
+            vec3 wave1 = mix(texture(materialParams_uNormalMap, bigWave).rgb * 2.0 - 1.0,
+                              texture(materialParams_uNormalMap2, bigWave).rgb * 2.0 - 1.0,
+                              materialParams.uWaterBlend);
+            vec3 wave2 = mix(texture(materialParams_uNormalMap, littleA).rgb * 2.0 - 1.0,
+                              texture(materialParams_uNormalMap2, littleA).rgb * 2.0 - 1.0,
+                              materialParams.uWaterBlend);
+            vec3 wave3 = mix(texture(materialParams_uNormalMap, littleB).rgb * 2.0 - 1.0,
+                              texture(materialParams_uNormalMap2, littleB).rgb * 2.0 - 1.0,
+                              materialParams.uWaterBlend);
+            // Turbulence (Killer Frost water prims, spec §3 `T`, 0-1; Phase 5
+            // track, step (c)+(d)): a trunk choice — the spec gives the key
+            // and range but no formula. A uniform scale of wavef would be
+            // normalised away by the normalize() below, so T boosts the
+            // small-wave layers (littleA/littleB, the high-frequency chop)
+            // relative to the big wave: at T = 0 the weights are today's
+            // 0.4/0.6 exactly; at T = 1 the small waves count double. The
+            // surface normal and the IBL normal both move (they derive from
+            // wavef); the per-layer fresnel uses the raw layers, so it does
+            // not move with T. The analytic fallback scales its slope by
+            // the same factor, below. Rejected: scaling uNormalScaleMap
+            // (the `n` key) — that only touches the IBL reflection normal,
+            // duplicates `n`'s job, and never moves the surface or the
+            // glint; and scroll jitter on the fetch coordinates — chaotic
+            // phase, harder to pin at source level, risks aliasing.
+            vec3 wavef = (wave1 + wave2 * 0.4 * (1.0 + materialParams.uTurbulence) + wave3 * 0.6 * (1.0 + materialParams.uTurbulence)) * 0.5;
+            // The main surface normal is the unscaled field (waterF:230);
+            // normScale touches only the reflection normal (waterF:226-228).
+            normal = normalize(wavef);
+            vec3 waveIbl = wavef * materialParams.uNormalScaleMap;
+            waveIbl.z *= 2.0;
+            normalIbl = normalize(waveIbl);
+            // Per-layer fresnel (waterF calculateFresnelFactors:162-179).
+            // The viewer's view vector points eye->surface, so with our
+            // surface->camera viewDir each dot flips sign: max(0,
+            // fresnelOffset - fresnelScale * dot(viewDir, wave)), then
+            // squared. df2.x is the reflection mix weight, df2.y (unsquared)
+            // scales the reflection radiance (waterF:324, 327).
+            float fs = materialParams.uFresnelScale;
+            float fo = materialParams.uFresnelOffset;
+            vec3 df3 = vec3(
+                max(0.0, fo - fs * dot(viewDir, wave1)),
+                max(0.0, fo - fs * dot(viewDir, (wave2 + wave3) * 0.5)),
+                max(0.0, fo - fs * dot(viewDir, wave3)));
+            df3 *= df3;
+            reflectance = min(1.0, df3.x + df3.y + df3.z);
+            radianceScale = max(0.0, fo - fs * dot(viewDir, normalize(wavef)));
+        } else {
+            // Analytic four-wave fallback (web renderer port) until the
+            // normal map is fetched and bound.
+            vec4 frequency = materialParams.uFrequency;
+            vec4 phase = materialParams.uPhase;
+            vec4 amplitude = materialParams.uAmplitude;
+            vec2 direction[4];
+            direction[0] = materialParams.uDirection01.xy;
+            direction[1] = materialParams.uDirection01.zw;
+            direction[2] = materialParams.uDirection23.xy;
+            direction[3] = materialParams.uDirection23.zw;
+
+            // Ground footprint of one pixel, stretched at grazing angles. A wave whose
+            // wavelength is shorter than two footprints would alias into speckle, so
+            // each wave fades out once it drops below that limit.
+            float footprint = distanceToCamera * materialParams.uPixelAngle / max(viewDir.z, 0.1);
+            vec2 slope = vec2(0.0);
+            for (int i = 0; i < 4; i++) {
+                float weight = clamp(1.0 - footprint * frequency[i] / 3.14159, 0.0, 1.0);
+                // Dynamic waves (see the normal-mapped path above): the
+                // phase is gated by uDynamicWaves, so Y = 0 freezes the
+                // analytic wave field at its t = 0 shape.
+                float arg = dot(direction[i], vWorld.xy) * frequency[i] + materialParams.uTime * materialParams.uDynamicWaves * phase[i];
+                slope += direction[i] * amplitude[i] * frequency[i] * cos(arg) * weight;
+            }
+            // Turbulence (see the normal-mapped path above): the analytic
+            // slope scales by the same (1 + T) factor — scaling the slope
+            // changes the normal's direction (slope vs the fixed 1.0 z),
+            // so it survives the normalize(), unlike a uniform scale of
+            // the final normal. T = 0 leaves today's slope untouched.
+            slope *= 1.0 + materialParams.uTurbulence;
+            normal = normalize(vec3(-slope * materialParams.uNormalScale, 1.0));
+            normalIbl = normal;
+            // Fresnel from the water settings: more reflective at grazing angles.
+            float cosV = max(dot(normal, viewDir), 0.0);
+            float f1 = clamp(materialParams.uFresnelOffset - materialParams.uFresnelScale * cosV, 0.0, 1.0);
+            reflectance = clamp(f1 * f1 * 4.0, 0.0, 1.0);
+            radianceScale = 1.0;
+        }
+        // Wake ripple from nearby displacers (see displacerCut above):
+        // the accumulated slope perturbs both the surface normal and the
+        // IBL reflection normal.
+        if (wakeSlope.x != 0.0 || wakeSlope.y != 0.0) {
+            normal = normalize(vec3(normal.xy + wakeSlope, normal.z));
+            normalIbl = normalize(vec3(normalIbl.xy + wakeSlope, normalIbl.z));
+        }
+        // reflect the actual sky (the same atmosphere the dome shows), along
+        // the IBL reflection normal (waterF:226-228, 299/301). With the
+        // reflections cubemap bound (W-3), the reflection is the cubemap
+        // sample — class2/deferred/reflectionProbeF.glsl:42-44, env_vec =
+        // env_mat * reflect(pos, norm), env_mat the identity here — and the
+        // mix shape is the viewer's waterF:327 (radiance *= df2.y, then
+        // mix(fb, radiance, min(1, df2.x)) + punctual). Without it, the
+        // analytic atmosphereColor below is the fallback.
+        vec3 reflectDir = reflect(-viewDir, normalIbl);
+        reflectDir.z = abs(reflectDir.z);
+        vec3 skyReflection;
+        if (materialParams.uUseEnvironmentMap > 0.5) {
+            // Class3 probe-mip rule (reflectionProbeF.glsl:749): lod =
+            // (1-gloss)*reflection_lods, bound as uReflectionLod. The
+            // class2 form has no lod; the trunk applies the class3 formula
+            // to its single roughness-mipped cubemap (see WaterGlint.kt).
+            skyReflection = textureLod(materialParams_uEnvironmentMap, reflectDir, materialParams.uReflectionLod).rgb;
+        } else {
+            skyReflection = atmosphereColor(reflectDir);
+        }
+        // refracted colour: the water's linearised fog tint, lit by what reaches the surface
+        vec3 fogLinear = pow(materialParams.uFogColor, vec3(2.2));
+        vec3 refracted = clamp(fogLinear
+            * (materialParams.uSurfaceAmbient + materialParams.uLightColor * 0.6) * 1.6, 0.0, 1.0);
+        // Screen-space refraction (Killer Frost water prims, spec §3 R/D/P;
+        // Phase 5 track, step (c)+(d)): a trunk choice — the spec gives the
+        // keys and ranges but no formulas, and the resolved plan comes from
+        // WaterPrimRefraction (R = mode, a/b = offset scale by eye side,
+        // D = assumed water depth, P = dispersion). The fragment's screen
+        // UV is where this water fragment lands on screen
+        // (`getNormalizedViewportCoord().xy` — the builtin returns a vec3
+        // in this Filament version), so the sample is the scene behind
+        // the surface at that point, offset by the
+        // wave normal: SIMPLE mode offsets by normal.xy * the resolved
+        // scale; IOR mode refracts the view ray by Snell's law (eta from
+        // the plan — 1/1.33 above the surface, 1.33 below) and offsets by
+        // the refracted ray's xy, falling back to the wave normal on
+        // total internal reflection (refract returns the zero vector).
+        // Dispersion samples the three channels at the resolver's spread
+        // (1 + P, 1, 1 - P), so P = 0 samples all channels together and
+        // P = 1 spreads red and blue around green. The sample is the
+        // scene WITHOUT water fog, so it is fogged toward the analytic
+        // tint above by the refracted ray's path through the water column:
+        // 1 - exp(-fogDensity * 0.6 * D), the same exponential shape and
+        // the same 0.6 fog-path constant as the opacity term below, with
+        // the resolved depth D in place of the view-path length — murky
+        // water (or a deep D) keeps the analytic tint, clear shallow
+        // water shows the scene. The caustics modulation below still
+        // applies to the sampled colour, and the fresnel mix with the sky
+        // reflection, the glint and the opacity alpha are unchanged.
+        // Known unverified points (no device run yet): the refraction
+        // texture is sampled raw — the refraction View runs
+        // post-processing OFF (RefractionPass), so the sample carries no
+        // ACES_LEGACY grade or FXAA and matches the directly-visible
+        // scene, which the main view never tone-maps either; and the
+        // transparent blend still composites the live framebuffer behind
+        // the surface under the sampled colour, so a faint un-offset
+        // ghost remains at low opacity. The stereoscopic
+        // preview renders its own per-eye refraction pass and binds that
+        // eye's texture before each eye's main render, so each half
+        // samples the scene from its own eye.
+        bool refractionActive = false;
+        if (materialParams.uUseRefraction > 0.5) {
+            refractionActive = true;
+            vec2 refractUv = getNormalizedViewportCoord().xy;
+            vec2 offsetDir = normal.xy;
+            if (materialParams.uRefractionEta > 0.001) {
+                vec3 refr = refract(-viewDir, normal, materialParams.uRefractionEta);
+                if (dot(refr, refr) > 0.0001) offsetDir = refr.xy;
+            }
+            float refractOff = materialParams.uRefractionOffset;
+            float refractDisp = materialParams.uRefractionDispersion;
+            vec2 uvR = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 + refractDisp), vec2(0.002), vec2(0.998)));
+            vec2 uvG = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff, vec2(0.002), vec2(0.998)));
+            vec2 uvB = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 - refractDisp), vec2(0.002), vec2(0.998)));
+            vec3 sampled;
+            sampled.r = texture(materialParams_uRefractionMap, uvR).r;
+            sampled.g = texture(materialParams_uRefractionMap, uvG).g;
+            sampled.b = texture(materialParams_uRefractionMap, uvB).b;
+            float refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * max(materialParams.uRefractionDepth, 0.01));
+            refracted = mix(sampled, refracted, refractFog);
+        }
+        // Caustics (Killer Frost water prims, spec §3 `C`, 0-10; Phase 5
+        // track, step (c)+(d)): a trunk choice — the spec gives the key
+        // and range but no formula, and the floor-projection form (light
+        // focused onto the floor below the surface) needs a
+        // light-projection pass the trunk does not have. This surface form
+        // brightens the refracted colour where the wave field tilts the
+        // surface normal: caustic = ((1 - normal.z) * 4)^2, so flat water
+        // (normal.z = 1) is untouched and the tilted facets shimmer as the
+        // waves move. The strength scales with C/10, so C = 0 is today's
+        // colour exactly and C = 10 doubles the refracted colour at full
+        // tilt. The wake tilt moves it too (normal is post-wake, above);
+        // only the refracted colour is modulated — the sky reflection and
+        // the glint are not. Underwater.mat and the finite-box walls have
+        // no wave terms and do not consume C.
+        float caustic = pow(clamp((1.0 - normal.z) * 4.0, 0.0, 1.0), 2.0);
+        refracted *= 1.0 + materialParams.uCaustics * 0.1 * caustic;
+        // Sun / moon glint — GGX pbrPunctual (waterF.glsl:321, 323;
+        // class1/deferred/deferredUtil.glsl:457-517), NOT a Blinn-Phong
+        // exponent: with metallic 1.0 the diffuse is zero and the term is
+        // purely specular. specularColor is the linearised WATER_SPECULAR
+        // (uSpecular, the scaled light colour); the 2.2-gamma pair is the
+        // trunk's unlit linearisation (s247 precedent), not the viewer's
+        // sRGB EOTF. The normal is the distance-flattened wave normal
+        // (waterF:321): vdu is 1 overhead (no flattening) and 0 at grazing
+        // (full flattening, growing with distance). punctual is clamped to
+        // 10 like the viewer (:323); shadow/atten are 1.0 (no shadows yet,
+        // no attenuation) and uLightColor plays the sunlit_linear role.
+        float rough = max(materialParams.uRoughness, 8.0 / 255.0);
+        float alphaRough = rough * rough;
+        vec3 specColor = pow(materialParams.uSpecular, vec3(2.2));
+        float vdu = clamp(2.0 * viewDir.z, 0.0, 1.0);
+        vec3 puncN = normalize(normal + vec3(0.0, 0.0, 1.0) * (max(distanceToCamera, 32.0) / 32.0 * (1.0 - vdu)));
+        vec3 lightDirN = normalize(materialParams.uLightDir);
+        vec3 h = normalize(lightDirN + viewDir);
+        float nDotL = clamp(dot(puncN, lightDirN), 0.001, 1.0);
+        float nDotV = clamp(abs(dot(puncN, viewDir)), 0.001, 1.0);
+        float nDotH = clamp(dot(puncN, h), 0.0, 1.0);
+        float vDotH = clamp(dot(viewDir, h), 0.0, 1.0);
+        float refl90 = clamp(max(max(specColor.r, specColor.g), specColor.b) * 25.0, 0.0, 1.0);
+        vec3 fresnel = specColor + (vec3(refl90) - specColor) * pow(clamp(1.0 - vDotH, 0.0, 1.0), 5.0);
+        float attL = 2.0 * nDotL / (nDotL + sqrt(alphaRough * alphaRough + (1.0 - alphaRough * alphaRough) * (nDotL * nDotL)));
+        float attV = 2.0 * nDotV / (nDotV + sqrt(alphaRough * alphaRough + (1.0 - alphaRough * alphaRough) * (nDotV * nDotV)));
+        float roughSq = alphaRough * alphaRough;
+        float fDen = (nDotH * roughSq - nDotH) * nDotH + 1.0;
+        float distr = roughSq / (3.14159265 * fDen * fDen);
+        vec3 specTerm = fresnel * (attL * attV) * distr / (4.0 * nDotL * nDotV);
+        vec3 punctual = clamp(nDotL * specTerm, vec3(0.0), vec3(10.0)) * materialParams.uLightColor;
+        vec3 color = mix(refracted, skyReflection * radianceScale, reflectance) + punctual;
+        // opacity from the fog density along the view path; reflections stay opaque.
+        // When screen-space refraction is active, refracted already holds the behind-water
+        // scene colour, so unit alpha overwrites the live framebuffer completely under
+        // Filament's premultiplied (ONE, ONE_MINUS_SRC_ALPHA) blend mode with zero ghosting.
+        float facing = max(viewDir.z, 0.12);
+        float opacity = clamp(1.0 - exp(-materialParams.uFogDensity * 0.6 / facing), 0.45, 0.97);
+        float alpha = refractionActive ? 1.0 : clamp(max(opacity, reflectance), 0.0, 1.0);
+        // Premultiply RGB by alpha for Filament's transparent (ONE, ONE_MINUS_SRC_ALPHA) blend mode.
+        material.baseColor = vec4(color * alpha, alpha);
+    }
+}

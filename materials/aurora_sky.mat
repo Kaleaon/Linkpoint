@@ -1,0 +1,54 @@
+// Night and twilight sky aurora curtains drawn over the atmospheric sky dome.
+material {
+    name : aurora_sky,
+    shadingModel : unlit,
+    blending : add,
+    culling : none,
+    depthWrite : false,
+    depthCulling : true,
+    vertexDomain : world,
+    variables : [
+        direction
+    ],
+    parameters : [
+        { type : float,  name : uAuroraStrength },
+        { type : float,  name : uAuroraPhase },
+        { type : float,  name : uTime },
+        { type : float3, name : uAuroraPrimary },
+        { type : float3, name : uAuroraSecondary }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec3 p = getPosition().xyz;
+        material.direction = vec4(p, 0.0);
+        // Camera-centered world-space dome at 1050m (< CAMERA_FAR = 1100m, inside sky dome 1060m)
+        // so Filament's native projection and reversed-Z depth buffer occlude aurora cleanly.
+        material.worldPosition = vec4(getWorldCameraPosition() + p * 1050.0, 1.0);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec3 d = normalize(variable_direction.xyz);
+        float elev = clamp(d.z, 0.0, 1.0);
+        if (elev <= 0.05 || materialParams.uAuroraStrength <= 0.005) {
+            discard;
+        }
+        vec2 auv = d.xy / (elev + 0.32);
+        float phase = materialParams.uAuroraPhase;
+        float t = materialParams.uTime;
+        float wave1 = sin(auv.x * 2.4 + phase + sin(auv.y * 1.8 - phase * 0.6));
+        float wave2 = cos(auv.y * 3.1 - phase * 0.85 + sin(auv.x * 2.1 + phase * 0.4));
+        float curtainA = exp(-abs(auv.y * 1.15 - 0.35 * wave1 - 0.18 * wave2) * 3.4);
+        float curtainB = exp(-abs(auv.x * 0.95 + 0.42 * wave2 - 0.25 * wave1) * 3.8);
+        float shimmer = 0.68 + 0.32 * sin(auv.x * 11.0 + auv.y * 7.0 + t * 0.9);
+        float bandMask = smoothstep(0.06, 0.28, elev) * (1.0 - smoothstep(0.55, 0.96, elev));
+        float auroraAmt = clamp((curtainA * 0.72 + curtainB * 0.55) * shimmer * bandMask, 0.0, 1.0);
+        vec3 auroraCol = mix(materialParams.uAuroraPrimary, materialParams.uAuroraSecondary, smoothstep(0.14, 0.62, elev));
+        float alpha = clamp(auroraAmt * materialParams.uAuroraStrength * 0.82, 0.0, 1.0);
+        material.baseColor = vec4(auroraCol * alpha, alpha);
+    }
+}

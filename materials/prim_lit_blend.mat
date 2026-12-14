@@ -1,0 +1,55 @@
+// Second Life prim, mesh, and GPU-skinned avatar faces, LIT BLEND
+// (Filament metallic-roughness, transparent blending, depthWrite : false).
+// Default vertexDomain : object without variantFilter so matc compiles GPU
+// skinning variants automatically. Renders translucent PBR faces (glass,
+// tinted windows, translucent hair) with IBL reflections, normal maps,
+// metallic-roughness maps, TE uGlow, spot-light projector, analytic amblit,
+// and underwater fog using premultiplied alpha.
+material {
+    name : prim_lit_blend,
+    shadingModel : lit,
+    blending : transparent,
+    depthWrite : false,
+    transparency : default,
+    postLightingBlending : add,
+    parameters : [
+//!include pbr_water_fog_params.glsl
+//!include pbr_lit_params.glsl
+    ],
+    requires : [ uv0, tangents ]
+}
+
+fragment {
+//!include pbr_lit_helpers.glsl
+//!include pbr_water_fog_helpers.glsl
+
+    void material(inout MaterialInputs material) {
+//!include pbr_lit_base_sample.glsl
+        // Premultiply diffuse RGB by alpha for Filament transparent blending while
+        // preserving Fresnel specular / IBL reflections on translucent surfaces.
+        material.baseColor = vec4(c.rgb * c.a, c.a);
+//!include pbr_lit_channels.glsl
+        emissive += c.rgb * c.a * materialParams.uGlow;
+        if (materialParams.uEmissiveMask > 0.5) {
+            emissive += c.rgb * tex.a;
+        }
+        material.emissive = vec4(emissive, 0.0);
+        // Water fog for translucent PBR: scale diffuse baseColor, emissive,
+        // and dielectric reflectance by transmittance D before lighting so
+        // translucent alpha stays intact, then add premultiplied fog in-scatter
+        // via postLightingColor (alpha 0.0 under postLightingBlending : add).
+        vec3 waterFogAdd = vec3(0.0);
+        vec3 fragPos = getWorldPosition();
+        if (fragPos.z > materialParams.uWaterHeight) {
+            // Above water: no underwater attenuation or in-scatter.
+        } else {
+//!include pbr_water_fog.glsl
+            material.baseColor.rgb *= D;
+            material.emissive.rgb *= D;
+            material.reflectance = 0.5 * sqrt(D);
+            waterFogAdd = srgbToLinear(materialParams.uWaterFogColor) * L * c.a;
+        }
+//!include pbr_lit_normal_and_post.glsl
+        material.postLightingColor = vec4(postAdd + waterFogAdd, 0.0);
+    }
+}

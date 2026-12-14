@@ -1,0 +1,406 @@
+package app.linkpoint.core
+
+import app.linkpoint.core.inventory.AisHttpException
+import app.linkpoint.core.inventory.AisLinkRequest
+import app.linkpoint.core.inventory.InventoryRepository
+import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.net.Messages
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
+import java.util.logging.Logger
+
+/**
+ * Serialized Current Outfit Folder (COF) sync coordinator owned by [ViewerSession].
+ *
+ * All COF reads and link mutations acquire [mutex], fetch an unloaded COF before
+ * reading or mutating entries, propagate server errors from [InventoryRepository.createLink]
+ * and [InventoryRepository.deleteItem], never fabricate random link UUIDs on failure,
+ * and mark COF stale for re-fetch when any server write fails.
+ */
+internal class CofSyncCoordinator(
+    private val mutex: Mutex? = null,
+    private val currentCofId: () -> UUID?,
+    private val inventoryFlow: MutableStateFlow<InventoryState>,
+    private val fetchFolder: suspend (UUID) -> Unit,
+    private val repositoryProvider: () -> InventoryRepository,
+    private val onSyncFailure: (message: String, cause: Throwable?) -> Unit,
+    private val onUpdatedCategoryVersions: (Map<String, Int>) -> Unit = {},
+    private val canFetchCof: () -> Boolean = { false },
+    private val onLocalInventoryIdsCreated: (Collection<UUID>) -> Unit = {},
+    private val updateInventory: (((InventoryState) -> InventoryState) -> Unit) = { transform ->
+        inventoryFlow.update(transform)
+    },
+    private val onItemsAddedToFolder: (folderId: UUID, itemIds: Collection<UUID>) -> Unit = { _, _ -> },
+    private val onItemsRemovedFromFolder: (folderId: UUID, itemIds: Collection<UUID>) -> Unit = { _, _ -> },
+) {
+    private suspend inline fun <T> withOptionalLock(block: suspend () -> T): T = if (mutex != null) mutex.withLock { block() } else block()
+
+    /** Ensure [cofId] is loaded in [inventoryFlow]. */
+    suspend fun ensureCofLoaded(cofId: UUID): Boolean = withOptionalLock {
+        ensureCofLoadedLocked(cofId)
+    }
+
+    /**
+     * Remove specific COF link item IDs in a serialized transaction.
+     * Fetches COF first if unloaded. Leaves local entries untouched if server deletion
+     * returns `false` or throws, marking COF stale and notifying [onSyncFailure].
+     */
+    suspend fun removeLinksByIds(
+        cofId: UUID,
+        linkItemIds: List<UUID>,
+    ): Boolean = withOptionalLock {
+        if (linkItemIds.isEmpty()) return@withOptionalLock true
+        if (!ensureCofLoadedLocked(cofId, notifyOnFailure = true)) return@withOptionalLock false
+        removeLinksByIdsLocked(cofId, linkItemIds)
+    }
+
+    /**
+     * Remove COF entries matching any ID in [targetOrLinkIds] (by entry `id` or `AT_LINK.assetId`).
+     * Fetches COF first if unloaded before scanning COF entries.
+     */
+    suspend fun removeLinksMatching(
+        cofId: UUID,
+        targetOrLinkIds: Set<UUID>,
+    ): Boolean = withOptionalLock {
+        if (targetOrLinkIds.isEmpty()) return@withOptionalLock true
+        if (!ensureCofLoadedLocked(cofId, notifyOnFailure = true)) return@withOptionalLock false
+        val matchingIds =
+            inventoryFlow.value.items[cofId]
+                .orEmpty()
+                .filter { entry ->
+                    entry.id in targetOrLinkIds ||
+                        (entry.assetType == ViewerSession.AT_LINK && entry.assetId in targetOrLinkIds)
+                }.map { it.id }
+        removeLinksByIdsLocked(cofId, matchingIds)
+    }
+
+    /**
+     * Remove COF `AT_LINK_FOLDER` base-outfit entries targeting any folder ID in [deletedFolderIds].
+     * Fetches COF first if unloaded before scanning COF entries.
+     */
+    suspend fun removeFolderLinksMatching(
+        deletedFolderIds: Set<UUID>,
+    ): Boolean = withOptionalLock {
+        if (deletedFolderIds.isEmpty()) return@withOptionalLock true
+        val cofId = currentCofId() ?: return@withOptionalLock true
+        if (!ensureCofLoadedLocked(cofId, notifyOnFailure = true)) return@withOptionalLock false
+        val matchingIds =
+            inventoryFlow.value.items[cofId]
+                .orEmpty()
+                .filter { entry ->
+                    entry.assetType == ViewerSession.AT_LINK_FOLDER &&
+                        entry.assetId != null &&
+                        entry.assetId in deletedFolderIds
+                }.map { it.id }
+        if (matchingIds.isEmpty()) return@withOptionalLock true
+        removeLinksByIdsLocked(cofId, matchingIds)
+    }
+
+    /**
+     * Atomically load an unloaded COF, delete links for [replacedItemIds],
+     * create new `AT_LINK` entries for [itemsToLink], and optionally replace the
+     * `AT_LINK_FOLDER` base-outfit marker.
+     *
+     * Never fabricates a random UUID on `createLink` failure and never removes local entries
+     * when `deleteItem` fails. Marks COF stale and reports errors via [onSyncFailure].
+     */
+    suspend fun syncAddItems(
+        itemsToLink: List<InventoryItem>,
+        replacedItemIds: Set<UUID> = emptySet(),
+        baseOutfitFolder: InventoryFolder? = null,
+    ): Boolean = withOptionalLock {
+        val cofId = currentCofId() ?: return@withOptionalLock false
+        if (!ensureCofLoadedLocked(cofId, notifyOnFailure = true)) return@withOptionalLock false
+
+        var allSucceeded = true
+        val inv = inventoryFlow.value
+        val effectiveBaseOutfitFolder = baseOutfitFolder?.takeUnless { it.id == cofId || inv.isCurrentOutfitFolder(it.id) }
+        val existingCof = inv.items[cofId].orEmpty()
+        val staleLinks = buildList {
+            if (replacedItemIds.isNotEmpty()) {
+                for (cofEntry in existingCof) {
+                    if (cofEntry.id in replacedItemIds ||
+                        (cofEntry.assetType == ViewerSession.AT_LINK && cofEntry.assetId in replacedItemIds)
+                    ) {
+                        add(cofEntry.id)
+                    }
+                }
+            }
+            if (effectiveBaseOutfitFolder != null) {
+                for (cofEntry in existingCof) {
+                    if (cofEntry.assetType == ViewerSession.AT_LINK_FOLDER) {
+                        add(cofEntry.id)
+                    }
+                }
+            }
+        }.distinct()
+        if (staleLinks.isNotEmpty()) {
+            if (!removeLinksByIdsLocked(cofId, staleLinks)) {
+                allSucceeded = false
+            }
+        }
+
+        val currentCof = inventoryFlow.value.items[cofId].orEmpty()
+        val existingTargetIds = HashSet<UUID>()
+        for (entry in currentCof) {
+            existingTargetIds += entry.id
+            if (entry.assetType == ViewerSession.AT_LINK && entry.assetId != null) {
+                existingTargetIds += entry.assetId
+            }
+        }
+        val pendingLinks = mutableListOf<PendingCofLink>()
+        for (rawItem in itemsToLink) {
+            val resolved = inv.resolveItem(rawItem)
+            val targetId = inv.linkTargetId(rawItem)
+            if (!existingTargetIds.add(targetId)) continue
+            val effType = inv.effectiveAssetType(rawItem)
+            val linkInvType = if (effType == 5 || effType == 13) 18 else resolved.invType
+            pendingLinks += PendingCofLink(
+                request = AisLinkRequest(
+                    targetId = targetId.toString(),
+                    assetType = ViewerSession.AT_LINK,
+                    invType = linkInvType,
+                    name = resolved.name,
+                    description = resolved.description,
+                ),
+                targetId = targetId,
+                flags = resolved.flags,
+            )
+        }
+        if (effectiveBaseOutfitFolder != null) {
+            pendingLinks += PendingCofLink(
+                request = AisLinkRequest(
+                    targetId = effectiveBaseOutfitFolder.id.toString(),
+                    assetType = ViewerSession.AT_LINK_FOLDER,
+                    invType = 8,
+                    name = effectiveBaseOutfitFolder.name,
+                    description = "",
+                ),
+                targetId = effectiveBaseOutfitFolder.id,
+                flags = 0,
+            )
+        }
+
+        val repo = repositoryProvider()
+        val addedEntries = mutableListOf<InventoryItem>()
+        var firstCreateError: Throwable? = null
+        var anyCreateFailed = false
+        var needsCofRefresh = false
+
+        if (pendingLinks.isNotEmpty()) {
+            val batchResult =
+                try {
+                    repo.createLinksWithVersions(cofId.toString(), pendingLinks.map { it.request })
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: AisHttpException) {
+                    if (e.statusCode in 200..299) {
+                        needsCofRefresh = true
+                    } else {
+                        if (firstCreateError == null) firstCreateError = e
+                        anyCreateFailed = true
+                    }
+                    null
+                } catch (e: Exception) {
+                    if (firstCreateError == null) firstCreateError = e
+                    anyCreateFailed = true
+                    null
+                }
+            if (batchResult != null) {
+                onUpdatedCategoryVersions(batchResult.updatedCategoryVersions)
+                for ((index, pending) in pendingLinks.withIndex()) {
+                    val trimmed = batchResult.value.getOrNull(index)?.trim().orEmpty()
+                    if (trimmed.isEmpty()) {
+                        needsCofRefresh = true
+                        continue
+                    }
+                    val parsed =
+                        try {
+                            UUID.fromString(trimmed)
+                        } catch (e: IllegalArgumentException) {
+                            val err = IllegalStateException("Inventory service returned invalid COF link UUID: '$trimmed'", e)
+                            if (firstCreateError == null) firstCreateError = err
+                            anyCreateFailed = true
+                            continue
+                        }
+                    if (parsed == Messages.NULL_UUID || parsed == pending.targetId || parsed == cofId) {
+                        needsCofRefresh = true
+                        continue
+                    }
+                    addedEntries +=
+                        InventoryItem(
+                            id = parsed,
+                            parentId = cofId,
+                            name = pending.request.name,
+                            assetType = pending.request.assetType,
+                            invType = pending.request.invType,
+                            description = pending.request.description,
+                            assetId = pending.targetId,
+                            flags = pending.flags,
+                        )
+                }
+            }
+        }
+
+        if (addedEntries.isNotEmpty()) {
+            onLocalInventoryIdsCreated(addedEntries.map { it.id })
+            updateInventory { st ->
+                val cur = st.items[cofId].orEmpty()
+                val existingIds = cur.map { it.id }.toSet()
+                val missing = addedEntries.filterNot { it.id in existingIds }
+                if (missing.isEmpty()) {
+                    st
+                } else {
+                    onItemsAddedToFolder(cofId, missing.map { it.id })
+                    st.copy(items = st.items + (cofId to (cur + missing)))
+                }
+            }
+        }
+
+        var refreshFailed = false
+        var refreshError: Throwable? = null
+        if (needsCofRefresh) {
+            if (canFetchCof()) {
+                try {
+                    fetchFolder(cofId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    refreshFailed = true
+                    refreshError = e
+                }
+            } else {
+                refreshFailed = true
+            }
+        }
+
+        if (anyCreateFailed || refreshFailed) {
+            markCofStale(cofId)
+            allSucceeded = false
+            if (anyCreateFailed) {
+                val msg = "Failed to save Current Outfit Folder link on server"
+                logger.warning("$msg: ${firstCreateError?.message ?: "unknown error"}")
+                if (refreshFailed) {
+                    logger.warning(
+                        "Failed to refresh Current Outfit Folder ($cofId) after link creation: " +
+                            (refreshError?.message ?: "FetchInventoryDescendents2 unavailable"),
+                    )
+                }
+                onSyncFailure(msg, firstCreateError)
+            } else {
+                val msg = "Failed to refresh Current Outfit Folder after link creation"
+                logger.warning("$msg ($cofId): ${refreshError?.message ?: "FetchInventoryDescendents2 unavailable"}")
+                onSyncFailure(msg, refreshError)
+            }
+        }
+
+        allSucceeded
+    }
+
+    private suspend fun ensureCofLoadedLocked(
+        cofId: UUID,
+        notifyOnFailure: Boolean = false,
+    ): Boolean {
+        if (cofId in inventoryFlow.value.loaded) return true
+        var loadError: Exception? = null
+        val loaded = try {
+            fetchFolder(cofId)
+            cofId in inventoryFlow.value.loaded
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            loadError = e
+            logger.warning("Failed to fetch unloaded Current Outfit Folder ($cofId): ${e.message}")
+            false
+        }
+        if (!loaded && notifyOnFailure) {
+            val msg = "Failed to load Current Outfit Folder before updating outfit"
+            if (loadError == null) {
+                logger.warning("$msg ($cofId): folder remained unloaded after fetch")
+            }
+            onSyncFailure(msg, loadError)
+        }
+        return loaded
+    }
+
+    private data class PendingCofLink(
+        val request: AisLinkRequest,
+        val targetId: UUID,
+        val flags: Int,
+    )
+
+    private suspend fun removeLinksByIdsLocked(
+        cofId: UUID,
+        linkItemIds: List<UUID>,
+    ): Boolean {
+        if (linkItemIds.isEmpty()) return true
+        val uniqueIds = LinkedHashSet(linkItemIds)
+        val cofById = inventoryFlow.value.items[cofId].orEmpty().associateBy { it.id }
+        val deletableIds =
+            uniqueIds.filter { linkId ->
+                val entry = cofById[linkId] ?: return@filter false
+                entry.isLink && entry.id != entry.assetId
+            }
+        val nonLinkLocalRemoveIds = uniqueIds - deletableIds.toSet()
+        val deletedIds = HashSet<UUID>(deletableIds.size)
+        var firstError: Throwable? = null
+        var anyFailed = false
+
+        if (deletableIds.isNotEmpty()) {
+            val repo = repositoryProvider()
+            try {
+                val result = repo.deleteItemsWithVersions(
+                    deletableIds.map { it.toString() },
+                    parentFolderId = cofId.toString(),
+                )
+                onUpdatedCategoryVersions(result.updatedCategoryVersions)
+                for ((index, linkId) in deletableIds.withIndex()) {
+                    if (result.value.getOrNull(index) == true) {
+                        deletedIds += linkId
+                    } else {
+                        anyFailed = true
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (firstError == null) firstError = e
+                anyFailed = true
+            }
+        }
+
+        val removeFromLocal = deletedIds + nonLinkLocalRemoveIds
+        if (removeFromLocal.isNotEmpty()) {
+            updateInventory { st ->
+                val current = st.items[cofId].orEmpty()
+                onItemsRemovedFromFolder(cofId, removeFromLocal)
+                st.copy(items = st.items + (cofId to current.filterNot { it.id in removeFromLocal }))
+            }
+        }
+
+        if (anyFailed) {
+            markCofStale(cofId)
+            val msg = "Failed to delete Current Outfit Folder link on server"
+            logger.warning("$msg: ${firstError?.message ?: "server returned false"}")
+            onSyncFailure(msg, firstError)
+        }
+
+        return !anyFailed
+    }
+
+    private fun markCofStale(cofId: UUID) {
+        updateInventory { st ->
+            if (cofId in st.loaded) st.copy(loaded = st.loaded - cofId) else st
+        }
+    }
+
+    companion object {
+        private val logger: Logger = Logger.getLogger("CofSyncCoordinator")
+    }
+}

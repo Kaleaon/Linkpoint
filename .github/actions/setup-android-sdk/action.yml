@@ -1,0 +1,87 @@
+name: Set up Android SDK 37
+description: >-
+  Prepares a user-owned cache directory ($HOME/.cache/android-sdk-37), caches
+  Android SDK platform 37.0 and build-tools 37.0.0 under key
+  android-sdk-linux-37.0-37.0.0-v2, installs missing packages via sdkmanager,
+  symlinks them into ANDROID_HOME, and exposes the Android SDK root directory.
+
+outputs:
+  dir:
+    description: 'Path to the Android SDK root directory (ANDROID_HOME)'
+    value: ${{ steps.locate-android-sdk.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Locate Android SDK
+      id: locate-android-sdk
+      shell: bash
+      run: |
+        set -euo pipefail
+        SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+        CACHE_DIR="${HOME}/.cache/android-sdk-37"
+        if command -v sudo >/dev/null 2>&1; then
+          sudo mkdir -p \
+            "$SDK_DIR/platforms" \
+            "$SDK_DIR/build-tools" \
+            "$SDK_DIR/licenses" 2>/dev/null || true
+          sudo chown "$(id -u):$(id -g)" \
+            "$SDK_DIR" \
+            "$SDK_DIR/platforms" \
+            "$SDK_DIR/build-tools" 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" \
+            "$SDK_DIR/licenses" 2>/dev/null || true
+        fi
+        mkdir -p "$CACHE_DIR"
+        echo "dir=$SDK_DIR" >> "$GITHUB_OUTPUT"
+        echo "cache_dir=$CACHE_DIR" >> "$GITHUB_OUTPUT"
+
+    # No setup-android action: GitHub's ubuntu runners ship the Android
+    # SDK preinstalled (ANDROID_HOME=/usr/local/lib/android/sdk), and
+    # android-actions/setup-android@v3 breaks on current runners — it
+    # asks sdkmanager for the long-removed legacy "tools" package.
+    # Cache the SDK 37 platform and build-tools packages in a user-owned
+    # directory and symlink them into ANDROID_HOME so actions/cache
+    # restores cleanly.
+    - name: Cache Android SDK platform 37.0 and build-tools 37.0.0
+      id: cache-android-sdk
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.locate-android-sdk.outputs.cache_dir }}/platforms/android-37.0
+          ${{ steps.locate-android-sdk.outputs.cache_dir }}/build-tools/37.0.0
+        key: android-sdk-linux-37.0-37.0.0-v2
+
+    - name: Accept Android SDK licenses and install SDK 37 packages
+      shell: bash
+      env:
+        SDK_CACHE_HIT: ${{ steps.cache-android-sdk.outputs.cache-hit }}
+        SDK_DIR: ${{ steps.locate-android-sdk.outputs.dir }}
+        SDK_CACHE_DIR: ${{ steps.locate-android-sdk.outputs.cache_dir }}
+      run: |
+        set -euo pipefail
+        SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)
+        echo "sdkmanager: $SDKMANAGER"
+        test -n "$SDKMANAGER"
+        yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+        if [ "$SDK_CACHE_HIT" != "true" ] || [ ! -f "$SDK_CACHE_DIR/platforms/android-37.0/android.jar" ] || [ ! -f "$SDK_CACHE_DIR/build-tools/37.0.0/aapt2" ]; then
+          if command -v sudo >/dev/null 2>&1; then
+            sudo rm -rf "$SDK_DIR/platforms/android-37.0" "$SDK_DIR/build-tools/37.0.0" 2>/dev/null || true
+          else
+            rm -rf "$SDK_DIR/platforms/android-37.0" "$SDK_DIR/build-tools/37.0.0" 2>/dev/null || true
+          fi
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0"
+          rm -rf "$SDK_CACHE_DIR/platforms/android-37.0" "$SDK_CACHE_DIR/build-tools/37.0.0"
+          mkdir -p "$SDK_CACHE_DIR/platforms" "$SDK_CACHE_DIR/build-tools"
+          mv "$SDK_DIR/platforms/android-37.0" "$SDK_CACHE_DIR/platforms/android-37.0"
+          mv "$SDK_DIR/build-tools/37.0.0" "$SDK_CACHE_DIR/build-tools/37.0.0"
+        else
+          echo "Using cached Android SDK platform 37.0 and build-tools 37.0.0"
+        fi
+        if command -v sudo >/dev/null 2>&1; then
+          sudo rm -rf "$SDK_DIR/platforms/android-37.0" "$SDK_DIR/build-tools/37.0.0" 2>/dev/null || true
+        else
+          rm -rf "$SDK_DIR/platforms/android-37.0" "$SDK_DIR/build-tools/37.0.0" 2>/dev/null || true
+        fi
+        ln -s "$SDK_CACHE_DIR/platforms/android-37.0" "$SDK_DIR/platforms/android-37.0"
+        ln -s "$SDK_CACHE_DIR/build-tools/37.0.0" "$SDK_DIR/build-tools/37.0.0"

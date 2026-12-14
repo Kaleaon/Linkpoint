@@ -1,0 +1,31 @@
+// Particle billboards: per-vertex colour (RGBA) times an optional texture. Vertex positions are
+// already in world space, so the entity uses an identity transform.
+material {
+    name : particle_add,
+    shadingModel : unlit,
+    blending : add,
+    culling : none,
+    depthWrite : false,
+    parameters : [
+        { type : float,  name : uUseTexture },
+        { type : sampler2d, name : uTexture }
+    ],
+    requires : [ color, uv0 ]
+}
+
+fragment {
+    vec3 srgbToLinear(vec3 c) {
+        vec3 low = c / vec3(12.92);
+        vec3 high = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(c, vec3(0.04045)));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 tex = texture(materialParams_uTexture, getUV0());
+        vec4 base = materialParams.uUseTexture > 0.5 ? vec4(srgbToLinear(tex.rgb), tex.a) : vec4(1.0);
+        vec4 vcol = getColor();
+        vec4 c = base * vec4(srgbToLinear(vcol.rgb), vcol.a);
+        material.baseColor = vec4(c.rgb * c.a, c.a);
+    }
+}

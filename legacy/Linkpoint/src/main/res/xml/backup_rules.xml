@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<full-backup-content>
-    <!-- Allowlist only non-sensitive user settings/preferences.
-         Everything not listed here is automatically excluded from backup. -->
-    <include domain="sharedpref" path="com.linkpoint_preferences.xml"/>
-    <include domain="sharedpref" path="theme_manager.xml"/>
-    <include domain="sharedpref" path="cache_settings.xml"/>
-    <include domain="sharedpref" path="destination_guide.xml"/>
-</full-backup-content>

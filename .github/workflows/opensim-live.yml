@@ -1,0 +1,250 @@
+name: OpenSim Live Tests
+
+# Dedicated path-aware OpenSim 0.9.3.0 live protocol verification workflow.
+#
+# - Pull requests and merge queue runs (`merge_group`) run the two-region
+#   OpenSim suite when changes touch core/, mockgrid/, tools/opensim/, Gradle
+#   build configs, or this workflow file. UI-only (app/) and docs-only PRs skip
+#   simulator boot while still reporting a passing status via the always-running
+#   gate job (`OpenSim Live Gate`), which is enforced on `main` via branch
+#   protection.
+# - Nightly schedules and manual dispatches with big_oar=true also run
+#   tools/opensim/live.py --big against the cached 770 MB real-world OAR.
+# - SecondLifeLiveTest is intentionally excluded so untrusted forks can never
+#   access Second Life credentials.
+
+on:
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      big_oar:
+        description: 'Run --big against the cached 770 MB real-world OAR (Furniture Vault)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opensim-live-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+
+jobs:
+  changes:
+    name: Detect OpenSim-Relevant Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_opensim: ${{ steps.filter.outputs.run_opensim }}
+      big_oar: ${{ steps.filter.outputs.big_oar }}
+    steps:
+      - name: Check out repository for change detection
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate triggers and changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BIG_OAR: ${{ inputs.big_oar }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            echo "Scheduled nightly run: enabling OpenSim live tests with --big."
+            echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+            echo "big_oar=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual dispatch: enabling OpenSim live tests (big_oar=${INPUT_BIG_OAR:-false})."
+            echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+            if [ "${INPUT_BIG_OAR}" = "true" ]; then
+              echo "big_oar=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "big_oar=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          echo "big_oar=false" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              echo "Merge parent HEAD^2 unavailable; defaulting to run OpenSim live tests."
+              echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED_FILES="$(git diff --name-only --no-renames HEAD^1 HEAD || true)"
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            BASE_SHA="$MERGE_GROUP_BASE_SHA"
+            if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "Base commit '${BASE_SHA}' unavailable; defaulting to run OpenSim live tests."
+              echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED_FILES="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
+          else
+            echo "Unexpected event '${EVENT_NAME}'; defaulting to run OpenSim live tests."
+            echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "Changed file list is empty; defaulting to run OpenSim live tests."
+            echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED_FILES"
+
+          if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(core/|mockgrid/|tools/opensim/|gradle/|gradlew$|build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|gradle\.properties$|\.github/workflows/opensim-live\.yml$)'; then
+            echo "Relevant paths changed; enabling OpenSim live tests."
+            echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No OpenSim-relevant paths changed; skipping simulator boot."
+            echo "run_opensim=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  opensim-live:
+    name: OpenSim 0.9.3.0 Live Protocol Tests
+    needs: changes
+    if: needs.changes.outputs.run_opensim == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ needs.changes.outputs.big_oar == 'true' && 120 || 60 }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Verify executable permissions on gradlew
+        run: test -x gradlew
+
+      # Matches ci.yml / publish.yml: Gradle and JVM unit tests run on JDK 21+
+      # while compiled :core and :mockgrid bytecode targets Java 17.
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install libgdiplus for OpenSim
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgdiplus
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Cache OpenSim 0.9.3.0 distribution
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/linkpoint-opensim/opensim-0.9.3.0.zip
+          key: opensim-dist-0.9.3.0-r04ca1d9-e224f9bb
+
+      - name: Run OpenSim helper unit tests
+        run: python3 -m unittest discover -s tools/opensim
+
+      - name: Restore big real-world OAR archive and index from cache
+        id: restore-big-oar
+        if: needs.changes.outputs.big_oar == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/linkpoint-opensim/OAR-Furniture_Vault(1X1).tgz
+            ~/.cache/linkpoint-opensim/OAR-Furniture_Vault(1X1).tgz.ids
+          key: opensim-big-oar-furniture-vault-497ff7cb-with-ids
+          restore-keys: |
+            opensim-big-oar-furniture-vault-497ff7cb
+
+      - name: Prepare big real-world OAR archive
+        if: needs.changes.outputs.big_oar == 'true' && steps.restore-big-oar.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: python3 tools/opensim/live.py --prepare-big-oar
+
+      - name: Save big real-world OAR archive and index to cache
+        if: needs.changes.outputs.big_oar == 'true' && steps.restore-big-oar.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/linkpoint-opensim/OAR-Furniture_Vault(1X1).tgz
+            ~/.cache/linkpoint-opensim/OAR-Furniture_Vault(1X1).tgz.ids
+          key: opensim-big-oar-furniture-vault-497ff7cb-with-ids
+
+      - name: Run OpenSim live test suite
+        id: run-opensim-live
+        timeout-minutes: ${{ needs.changes.outputs.big_oar == 'true' && 105 || 50 }}
+        env:
+          BIG_OAR: ${{ needs.changes.outputs.big_oar }}
+        run: |
+          if [ "$BIG_OAR" = "true" ]; then
+            python3 tools/opensim/live.py --big
+          else
+            python3 tools/opensim/live.py
+          fi
+
+      - name: Publish JUnit test summary and failure annotations
+        if: always()
+        env:
+          STEP_OUTCOME: ${{ steps.run-opensim-live.outcome }}
+        run: |
+          python3 tools/opensim/report_junit.py \
+            --results-dir core/build/test-results/liveTest \
+            --opensim-log /tmp/linkpoint-opensim/opensim.log \
+            --step-outcome "$STEP_OUTCOME"
+
+      - name: Upload OpenSim console log and JUnit reports on failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: opensim-live-failure-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            /tmp/linkpoint-opensim/opensim.log
+            core/build/test-results/liveTest/**/*.xml
+            core/build/reports/tests/liveTest/**
+          if-no-files-found: ignore
+
+  opensim-live-gate:
+    name: OpenSim Live Gate
+    needs: [changes, opensim-live]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify OpenSim live workflow outcome
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_OPENSIM: ${{ needs.changes.outputs.run_opensim }}
+          OPENSIM_RESULT: ${{ needs.opensim-live.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT} run_opensim=${RUN_OPENSIM} opensim-live=${OPENSIM_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
+            exit 1
+          fi
+          if [ "$RUN_OPENSIM" = "true" ]; then
+            if [ "$OPENSIM_RESULT" = "success" ]; then
+              echo "OpenSim live tests passed."
+              exit 0
+            fi
+            echo "OpenSim live tests did not succeed (${OPENSIM_RESULT})." >&2
+            exit 1
+          fi
+          if [ "$OPENSIM_RESULT" = "skipped" ]; then
+            echo "OpenSim live tests skipped for non-protocol/simulator changes."
+            exit 0
+          fi
+          echo "Unexpected OpenSim live job result: ${OPENSIM_RESULT}." >&2
+          exit 1

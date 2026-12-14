@@ -1,0 +1,83 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      # Major action bumps open in standalone PRs for isolated review
+      # alongside ./tools/ci/check_pinned_actions.sh.
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      # Risk-tiered grouping with NO wildcard "*" catch-all group so new
+      # high-risk dependencies cannot silently bundle into routine updates.
+      #
+      # Dedicated lockstep groups keep tightly coupled multi-artifact ecosystems
+      # version-aligned in their own isolated PRs, separate from AGP, Gradle
+      # wrapper, Spotless, KSP, OkHttp, and routine application libraries:
+      kotlin-plugins:
+        patterns:
+          - "org.jetbrains.kotlin.*"
+          - "org.jetbrains.kotlin:*"
+
+      # Isolate Filament AAR updates so maintainers can review them together
+      # alongside the pinned matc binary in .github/workflows/ci.yml and publish.yml.
+      filament-runtime:
+        patterns:
+          - "com.google.android.filament:*"
+
+      # Routine minor/patch library groups; any major version bump opens in an
+      # isolated PR. Core build toolchain & networking packages (com.android.*
+      # AGP, gradle-wrapper, com.diffplug.spotless, com.google.devtools.ksp,
+      # com.squareup.okhttp3:*) are intentionally ungrouped so they always open
+      # in standalone PRs.
+      androidx:
+        patterns:
+          - "androidx.*"
+        update-types:
+          - "minor"
+          - "patch"
+
+      kotlinx:
+        patterns:
+          - "org.jetbrains.kotlinx:*"
+        update-types:
+          - "minor"
+          - "patch"
+
+      app-libraries:
+        patterns:
+          - "io.coil-kt.coil3:*"
+          - "io.getstream:*"
+          - "junit:*"
+          - "org.json:*"
+        update-types:
+          - "minor"
+          - "patch"
+
+    # Compose BOM 2026.12.00 and Coil 3.7.0 require compileSdk 37.1; the
+    # project compiles against android-37.0, so those bumps fail every
+    # Android workflow at checkDebugAarMetadata. Filament upgrades also
+    # require updating tools/ci/filament_matc.sha256 for the matching matc
+    # binary and recompiling .filamat shaders with ./tools/compile_materials.sh.
+    # Keep these rules in sync with the `# dependabot-hold:` annotations in
+    # gradle/libs.versions.toml (enforced by tools/ci/check_repo_guardrails.sh).
+    ignore:
+      - dependency-name: "androidx.compose:compose-bom"
+        versions: [">2025.06.01"]
+      - dependency-name: "io.coil-kt.coil3:*"
+        versions: [">3.2.0"]
+      - dependency-name: "com.google.android.filament:*"
+        versions: [">1.81.1"]

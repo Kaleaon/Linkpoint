@@ -1,0 +1,33 @@
+// Second Life prim, mesh, and GPU-skinned avatar faces, LIT OPAQUE
+// (Filament metallic-roughness). Default vertexDomain : object without
+// variantFilter so matc compiles GPU skinning variants automatically.
+// Shared PBR channel sampling, KHR_texture_transform, spot-light projector,
+// and analytic amblit live in materials/include/ and are shared identically
+// with prim_lit_mask.mat and prim_lit_blend.mat.
+material {
+    name : prim_lit,
+    shadingModel : lit,
+    blending : opaque,
+    postLightingBlending : add,
+    parameters : [
+//!include pbr_lit_params.glsl
+    ],
+    requires : [ uv0, tangents ]
+}
+
+fragment {
+//!include pbr_lit_helpers.glsl
+
+    void material(inout MaterialInputs material) {
+//!include pbr_lit_base_sample.glsl
+        material.baseColor = vec4(c.rgb, c.a);
+//!include pbr_lit_channels.glsl
+        emissive += c.rgb * materialParams.uGlow;
+        if (materialParams.uEmissiveMask > 0.5) {
+            emissive += c.rgb * tex.a;
+        }
+        material.emissive = vec4(emissive, 0.0);
+//!include pbr_lit_normal_and_post.glsl
+        material.postLightingColor = vec4(postAdd, 0.0);
+    }
+}

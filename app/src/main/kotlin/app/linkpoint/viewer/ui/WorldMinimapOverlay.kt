@@ -1,0 +1,1010 @@
+package app.linkpoint.viewer.ui
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import app.linkpoint.core.model.AutoPilotState
+import app.linkpoint.core.model.NearbyAvatar
+import app.linkpoint.core.model.RegionInfo
+import app.linkpoint.core.scene.AltitudeRelation
+import app.linkpoint.core.scene.MiniMapAvatarPip
+import app.linkpoint.core.scene.MiniMapNavigation
+import app.linkpoint.core.scene.MiniMapRelationshipKind
+import app.linkpoint.core.scene.MiniMapState
+import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.WaypointTarget
+import app.linkpoint.core.terrain.Heightmap
+import app.linkpoint.core.tools.MapTiles
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.ui.components.AutoPilotAnnouncementHelper
+import app.linkpoint.viewer.ui.components.AutoPilotAnnouncementTracker
+import app.linkpoint.viewer.ui.components.NonModalPanelFocusEffect
+import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedHudSurface
+import app.linkpoint.viewer.ui.components.TransitionPoliteAnnouncer
+import app.linkpoint.viewer.ui.components.linkpointFocusable
+import app.linkpoint.viewer.ui.components.linkpointFocusableHeader
+import coil3.compose.AsyncImage
+import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+internal object MinimapAccessibility {
+    const val REGION_CENTER_COORD = 128f
+    const val MASKED_RESIDENT_NAME = "A resident"
+
+    fun displayNameForPip(pip: MiniMapAvatarPip, rlvaCanShowNames: Boolean): String = if (!rlvaCanShowNames) {
+        MASKED_RESIDENT_NAME
+    } else {
+        pip.name.takeIf { it.isNotBlank() } ?: "Resident"
+    }
+
+    fun relationshipLabel(relationship: MiniMapRelationshipKind): String = when (relationship) {
+        MiniMapRelationshipKind.FRIEND -> "Friend"
+        MiniMapRelationshipKind.BLOCKED -> "Blocked"
+        MiniMapRelationshipKind.RESIDENT -> "Resident"
+    }
+
+    fun formatContentDescription(
+        selfPos: Vec3,
+        rlvaCanShowLocation: Boolean,
+        pipCount: Int,
+        zoomLabel: String,
+        friendCount: Int = 0,
+        blockedCount: Int = 0,
+    ): String {
+        val avatarLabel = when (pipCount) {
+            0 -> "0 nearby avatars"
+            1 -> "1 nearby avatar"
+            else -> "$pipCount nearby avatars"
+        }
+        val roleBreakdown = buildList {
+            if (friendCount > 0) {
+                add(if (friendCount == 1) "1 friend" else "$friendCount friends")
+            }
+            if (blockedCount > 0) {
+                add("$blockedCount blocked")
+            }
+        }.joinToString(", ")
+        val roleSuffix = if (roleBreakdown.isNotEmpty()) ", $roleBreakdown" else ""
+        return if (rlvaCanShowLocation) {
+            "Mini-Map at ${selfPos.x.roundToInt()}, ${selfPos.y.roundToInt()}, zoom $zoomLabel, $avatarLabel$roleSuffix"
+        } else {
+            "Mini-Map, zoom $zoomLabel, $avatarLabel$roleSuffix"
+        }
+    }
+
+    fun formatStateDescription(
+        rotateWithCamera: Boolean,
+        activeWaypoint: WaypointTarget?,
+        rlvaCanShowLocation: Boolean,
+    ): String {
+        val orientation = if (rotateWithCamera) "Camera-up" else "North-up"
+        val waypointText = activeWaypoint?.let { wp ->
+            if (rlvaCanShowLocation) {
+                val target = wp.label?.takeIf { it.isNotBlank() } ?: "${wp.x.roundToInt()}, ${wp.y.roundToInt()}"
+                ", waypoint $target"
+            } else {
+                ", waypoint active"
+            }
+        } ?: ""
+        return "$orientation$waypointText"
+    }
+
+    fun findNearestPip(pips: List<MiniMapAvatarPip>, selfPos: Vec3): MiniMapAvatarPip? = pips.minByOrNull { pip ->
+        hypot((pip.x - selfPos.x).toDouble(), (pip.y - selfPos.y).toDouble())
+    }
+
+    fun buildMinimapCanvasSemantics(
+        description: String,
+        state: String,
+        nearestPip: MiniMapAvatarPip?,
+        onWalkToCenter: () -> Unit,
+        onTeleportToCenter: () -> Unit,
+        onWalkToNearest: ((MiniMapAvatarPip) -> Unit)? = null,
+        onTeleportToNearest: ((MiniMapAvatarPip) -> Unit)? = null,
+        rlvaCanShowNames: Boolean = true,
+        onSelectNearest: ((MiniMapAvatarPip) -> Unit)? = null,
+    ): SemanticsPropertyReceiver.() -> Unit = {
+        contentDescription = description
+        stateDescription = state
+        customActions = buildList {
+            add(
+                CustomAccessibilityAction("Walk to region center") {
+                    onWalkToCenter()
+                    true
+                },
+            )
+            add(
+                CustomAccessibilityAction("Teleport to region center") {
+                    onTeleportToCenter()
+                    true
+                },
+            )
+            if (nearestPip != null) {
+                val targetName = if (!rlvaCanShowNames) {
+                    MASKED_RESIDENT_NAME
+                } else {
+                    nearestPip.name.takeIf { it.isNotBlank() } ?: "nearest avatar"
+                }
+                if (onSelectNearest != null) {
+                    add(
+                        CustomAccessibilityAction("Inspect $targetName") {
+                            onSelectNearest(nearestPip)
+                            true
+                        },
+                    )
+                }
+                if (onWalkToNearest != null) {
+                    add(
+                        CustomAccessibilityAction("Walk to $targetName") {
+                            onWalkToNearest(nearestPip)
+                            true
+                        },
+                    )
+                }
+                if (onTeleportToNearest != null) {
+                    add(
+                        CustomAccessibilityAction("Teleport to $targetName") {
+                            onTeleportToNearest(nearestPip)
+                            true
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun handleMinimapKeyEvent(
+        key: Key,
+        type: KeyEventType,
+        isShiftPressed: Boolean,
+        onWalk: () -> Unit,
+        onTeleport: () -> Unit,
+    ): Boolean {
+        if (type != KeyEventType.KeyDown) return false
+        return when (key) {
+            Key.Enter, Key.Spacebar, Key.DirectionCenter -> {
+                if (isShiftPressed) onTeleport() else onWalk()
+                true
+            }
+
+            else -> false
+        }
+    }
+}
+
+/**
+ * Floating 3D Mini-Map HUD overlay modeled on Firestorm & Lumiya:
+ * - Translucent radar canvas with aligned region map tile or procedural terrain backdrop, camera FOV cone, and rotating/North-up modes
+ * - Relationship- and altitude-coded avatar pips (friend diamond, blocked crossed square, resident `▲`/`●`/`▼`)
+ * - Tap an avatar pip to inspect with Walk/TP callout pill; tap empty terrain to walk via autopilot; long-press to local teleport
+ * - Respects RLVa `@showminimap=n`, `@showloc=n`, and `@shownames=n`
+ */
+@Composable
+fun WorldMinimapOverlay(
+    state: MiniMapState,
+    selfPos: Vec3,
+    selfId: UUID?,
+    cameraYawRad: Float,
+    nearbyAvatars: List<NearbyAvatar>,
+    rlvaCanShowMinimap: Boolean,
+    rlvaCanShowLocation: Boolean,
+    onTapWalk: (x: Float, y: Float) -> Unit,
+    onLongPressTeleport: (x: Float, y: Float) -> Unit,
+    onCycleZoom: () -> Unit,
+    onToggleRotate: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    canvasSizeOverride: Dp? = null,
+    collapsedToPill: Boolean = false,
+    restoreFocusRequester: FocusRequester? = null,
+    rlvaCanShowNames: Boolean = true,
+    region: RegionInfo? = null,
+    mapServerUrl: String? = null,
+    heightmap: Heightmap? = null,
+    terrainVersion: Int = 0,
+    friendIds: Set<UUID> = emptySet(),
+    mutedIds: Set<UUID> = emptySet(),
+) {
+    if (!state.visible || !rlvaCanShowMinimap) return
+    val cs = MaterialTheme.colorScheme
+    val lp = LocalLinkpoint.current
+    val look = LocalLinkpointLook.current
+    val headerFocusRequester = remember { FocusRequester() }
+    NonModalPanelFocusEffect(
+        panelFocusRequester = headerFocusRequester,
+        restoreFocusRequester = restoreFocusRequester,
+        focusKey = state.visible,
+    )
+    val currentSelfPos by rememberUpdatedState(selfPos)
+    val currentCameraYawRad by rememberUpdatedState(cameraYawRad)
+    val currentZoom by rememberUpdatedState(state.zoom)
+    val currentRotateWithCamera by rememberUpdatedState(state.rotateWithCamera)
+    val currentOnTapWalk by rememberUpdatedState(onTapWalk)
+    val currentOnLongPressTeleport by rememberUpdatedState(onLongPressTeleport)
+    val pips = remember(nearbyAvatars, selfId, selfPos.z, friendIds, mutedIds) {
+        MiniMapNavigation.buildAvatarPips(
+            nearby = nearbyAvatars,
+            selfId = selfId,
+            selfZ = selfPos.z,
+            friendIds = friendIds,
+            mutedIds = mutedIds,
+        )
+    }
+    val currentPips by rememberUpdatedState(pips)
+    val hitRadiusPx = with(LocalDensity.current) { 24.dp.toPx() }
+    val currentHitRadiusPx by rememberUpdatedState(hitRadiusPx)
+    var selectedPipId by remember { mutableStateOf<UUID?>(null) }
+    val selectedPip = remember(pips, selectedPipId) {
+        selectedPipId?.let { id -> pips.firstOrNull { it.id == id } }
+    }
+    val friendCount = remember(pips) { pips.count { it.relationship == MiniMapRelationshipKind.FRIEND } }
+    val blockedCount = remember(pips) { pips.count { it.relationship == MiniMapRelationshipKind.BLOCKED } }
+
+    val backdropUrl = remember(region?.handle, region?.gridX, region?.gridY, mapServerUrl) {
+        if (region != null && region.handle != 0L) {
+            MapTiles.tileUrl(region.gridX, region.gridY, mapServerUrl)
+        } else {
+            null
+        }
+    }
+    val terrainBitmap = remember(region?.handle, terrainVersion, region?.waterHeight) {
+        if (region != null && region.handle != 0L && heightmap != null && heightmap.patchCount > 0) {
+            val tileSize = 128
+            val pixels = MapTiles.renderTerrainTileArgb(
+                heights = heightmap.heights,
+                waterHeight = region.waterHeight ?: 20f,
+                size = tileSize,
+            )
+            Bitmap.createBitmap(pixels, tileSize, tileSize, Bitmap.Config.ARGB_8888).asImageBitmap()
+        } else {
+            null
+        }
+    }
+
+    val widthModifier = if (compact) Modifier.width(168.dp) else Modifier.width(196.dp)
+    val radarCanvasSize = canvasSizeOverride ?: if (compact) HUD_MINIMAP_COMPACT_CANVAS else HUD_MINIMAP_STANDARD_CANVAS
+
+    if (collapsedToPill) {
+        ThemedHudSurface(
+            modifier = modifier
+                .then(widthModifier)
+                .defaultMinSize(minHeight = 48.dp)
+                .semantics { paneTitle = "Mini-Map" }
+                .testTag("world_minimap_overlay"),
+            accentColor = cs.primary,
+            showTopStrip = true,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (rlvaCanShowLocation) {
+                        "${selfPos.x.roundToInt()}, ${selfPos.y.roundToInt()}"
+                    } else {
+                        "Mini-Map"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .linkpointFocusableHeader(headerFocusRequester),
+                )
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("minimap_close_button"),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close Mini-Map", modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        return
+    }
+
+    ThemedHudSurface(
+        modifier = modifier
+            .then(widthModifier)
+            .semantics { paneTitle = "Mini-Map" }
+            .testTag("world_minimap_overlay"),
+        accentColor = cs.primary,
+        showTopStrip = true,
+    ) {
+        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (rlvaCanShowLocation) {
+                        "${selfPos.x.roundToInt()}, ${selfPos.y.roundToInt()}"
+                    } else {
+                        "Mini-Map"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface,
+                    modifier = Modifier.linkpointFocusableHeader(headerFocusRequester),
+                )
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("minimap_close_button"),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close Mini-Map", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            val nearestPip = remember(pips, selfPos) {
+                MinimapAccessibility.findNearestPip(pips, selfPos)
+            }
+            val minimapDescription = remember(selfPos, rlvaCanShowLocation, pips.size, state.zoom.label, friendCount, blockedCount) {
+                MinimapAccessibility.formatContentDescription(
+                    selfPos = selfPos,
+                    rlvaCanShowLocation = rlvaCanShowLocation,
+                    pipCount = pips.size,
+                    zoomLabel = state.zoom.label,
+                    friendCount = friendCount,
+                    blockedCount = blockedCount,
+                )
+            }
+            val minimapState = remember(state.rotateWithCamera, state.activeWaypoint, rlvaCanShowLocation) {
+                MinimapAccessibility.formatStateDescription(
+                    rotateWithCamera = state.rotateWithCamera,
+                    activeWaypoint = state.activeWaypoint,
+                    rlvaCanShowLocation = rlvaCanShowLocation,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(radarCanvasSize)
+                    .align(Alignment.CenterHorizontally)
+                    .clip(look.tileShape)
+                    .background(Color(MapTiles.WATER_COLOR))
+                    .linkpointFocusable(shape = look.tileShape)
+                    .onKeyEvent { event ->
+                        MinimapAccessibility.handleMinimapKeyEvent(
+                            key = event.key,
+                            type = event.type,
+                            isShiftPressed = event.isShiftPressed,
+                            onWalk = {
+                                val target = nearestPip
+                                if (target != null) {
+                                    onTapWalk(target.x, target.y)
+                                } else {
+                                    onTapWalk(
+                                        MinimapAccessibility.REGION_CENTER_COORD,
+                                        MinimapAccessibility.REGION_CENTER_COORD,
+                                    )
+                                }
+                            },
+                            onTeleport = {
+                                val target = nearestPip
+                                if (target != null) {
+                                    onLongPressTeleport(target.x, target.y)
+                                } else {
+                                    onLongPressTeleport(
+                                        MinimapAccessibility.REGION_CENTER_COORD,
+                                        MinimapAccessibility.REGION_CENTER_COORD,
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    .semantics(
+                        properties = MinimapAccessibility.buildMinimapCanvasSemantics(
+                            description = minimapDescription,
+                            state = minimapState,
+                            nearestPip = nearestPip,
+                            onWalkToCenter = {
+                                onTapWalk(
+                                    MinimapAccessibility.REGION_CENTER_COORD,
+                                    MinimapAccessibility.REGION_CENTER_COORD,
+                                )
+                            },
+                            onTeleportToCenter = {
+                                onLongPressTeleport(
+                                    MinimapAccessibility.REGION_CENTER_COORD,
+                                    MinimapAccessibility.REGION_CENTER_COORD,
+                                )
+                            },
+                            onWalkToNearest = { pip -> onTapWalk(pip.x, pip.y) },
+                            onTeleportToNearest = { pip -> onLongPressTeleport(pip.x, pip.y) },
+                            rlvaCanShowNames = rlvaCanShowNames,
+                            onSelectNearest = { pip -> selectedPipId = pip.id },
+                        ),
+                    )
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { offset ->
+                                val hit = MiniMapNavigation.hitTestPip(
+                                    pips = currentPips,
+                                    tapX = offset.x,
+                                    tapY = offset.y,
+                                    canvasWidth = size.width.toFloat(),
+                                    canvasHeight = size.height.toFloat(),
+                                    centerX = currentSelfPos.x,
+                                    centerY = currentSelfPos.y,
+                                    zoom = currentZoom,
+                                    rotateWithCamera = currentRotateWithCamera,
+                                    cameraYawRad = currentCameraYawRad,
+                                    hitRadiusPx = currentHitRadiusPx,
+                                )
+                                if (hit != null) {
+                                    selectedPipId = hit.id
+                                } else {
+                                    selectedPipId = null
+                                    val u = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    val v = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                    val (rx, ry) = MiniMapNavigation.normalizedTapToRegionCoord(
+                                        u = u,
+                                        v = v,
+                                        centerX = currentSelfPos.x,
+                                        centerY = currentSelfPos.y,
+                                        zoom = currentZoom,
+                                        rotateWithCamera = currentRotateWithCamera,
+                                        cameraYawRad = currentCameraYawRad,
+                                    )
+                                    currentOnTapWalk(rx, ry)
+                                }
+                            },
+                            onLongPress = { offset ->
+                                selectedPipId = null
+                                val u = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                val v = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                val (rx, ry) = MiniMapNavigation.normalizedTapToRegionCoord(
+                                    u = u,
+                                    v = v,
+                                    centerX = currentSelfPos.x,
+                                    centerY = currentSelfPos.y,
+                                    zoom = currentZoom,
+                                    rotateWithCamera = currentRotateWithCamera,
+                                    cameraYawRad = currentCameraYawRad,
+                                )
+                                currentOnLongPressTeleport(rx, ry)
+                            },
+                        )
+                    }
+                    .testTag("minimap_canvas"),
+            ) {
+                val backdropTransform = MiniMapNavigation.computeBackdropTransform(
+                    centerX = selfPos.x,
+                    centerY = selfPos.y,
+                    zoom = state.zoom,
+                    rotateWithCamera = state.rotateWithCamera,
+                    cameraYawRad = cameraYawRad,
+                )
+                val backdropModifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin.Center
+                        scaleX = backdropTransform.scale
+                        scaleY = backdropTransform.scale
+                        rotationZ = backdropTransform.rotationDeg
+                        translationX = backdropTransform.translationFractionX * size.width
+                        translationY = backdropTransform.translationFractionY * size.height
+                    }
+                if (terrainBitmap != null) {
+                    Image(
+                        bitmap = terrainBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = backdropModifier,
+                    )
+                }
+                if (backdropUrl != null) {
+                    AsyncImage(
+                        model = backdropUrl,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = backdropModifier,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(lp.overlayScrim.copy(alpha = 0.42f)),
+                )
+
+                val haloColor = cs.background
+                val friendColor = lp.ok
+                val blockedColor = cs.outlineVariant
+                val residentColor = cs.secondary
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val center = Offset(w * 0.5f, h * 0.5f)
+
+                    // Clamped >= 3.0:1 radar grid rings and crosshairs
+                    drawCircle(color = lp.trackOutline, radius = w * 0.25f, center = center, style = Stroke(1f))
+                    drawCircle(color = lp.trackOutline, radius = w * 0.48f, center = center, style = Stroke(1f))
+                    drawLine(lp.trackOutline, Offset(0f, h * 0.5f), Offset(w, h * 0.5f), strokeWidth = 1f)
+                    drawLine(lp.trackOutline, Offset(w * 0.5f, 0f), Offset(w * 0.5f, h), strokeWidth = 1f)
+
+                    // Camera FOV cone
+                    val coneAngle = if (state.rotateWithCamera) {
+                        -PI.toFloat() * 0.5f
+                    } else {
+                        -cameraYawRad
+                    }
+                    val coneLen = w * 0.34f
+                    val halfFov = 0.42f
+                    val conePath = Path().apply {
+                        moveTo(center.x, center.y)
+                        lineTo(center.x + cos(coneAngle - halfFov) * coneLen, center.y + sin(coneAngle - halfFov) * coneLen)
+                        lineTo(center.x + cos(coneAngle + halfFov) * coneLen, center.y + sin(coneAngle + halfFov) * coneLen)
+                        close()
+                    }
+                    drawPath(conePath, color = cs.primary.copy(alpha = 0.22f))
+
+                    // Active Waypoint Beacon
+                    state.activeWaypoint?.let { wp ->
+                        val (wu, wv) = MiniMapNavigation.projectToNormalized(
+                            worldX = wp.x,
+                            worldY = wp.y,
+                            centerX = selfPos.x,
+                            centerY = selfPos.y,
+                            zoom = state.zoom,
+                            rotateWithCamera = state.rotateWithCamera,
+                            cameraYawRad = cameraYawRad,
+                        )
+                        val wpPt = Offset(wu.coerceIn(0.05f, 0.95f) * w, wv.coerceIn(0.05f, 0.95f) * h)
+                        drawLine(cs.tertiary.copy(alpha = 0.65f), center, wpPt, strokeWidth = 2f)
+                        drawCircle(cs.tertiary, radius = 5f, center = wpPt)
+                    }
+
+                    // Relationship- and altitude-coded nearby avatar pips
+                    for (pip in pips) {
+                        val (u, v) = MiniMapNavigation.projectToNormalized(
+                            worldX = pip.x,
+                            worldY = pip.y,
+                            centerX = selfPos.x,
+                            centerY = selfPos.y,
+                            zoom = state.zoom,
+                            rotateWithCamera = state.rotateWithCamera,
+                            cameraYawRad = cameraYawRad,
+                        )
+                        if (u !in 0.04f..0.96f || v !in 0.04f..0.96f) continue
+                        val pt = Offset(u * w, v * h)
+                        val isSelected = selectedPip?.id == pip.id
+                        if (isSelected) {
+                            val ringColor = when (pip.relationship) {
+                                MiniMapRelationshipKind.FRIEND -> friendColor
+                                MiniMapRelationshipKind.BLOCKED -> blockedColor
+                                MiniMapRelationshipKind.RESIDENT -> residentColor
+                            }
+                            drawCircle(color = haloColor.copy(alpha = 0.72f), radius = 11f, center = pt)
+                            drawCircle(color = ringColor, radius = 11f, center = pt, style = Stroke(width = 2.2f))
+                        }
+
+                        when (pip.relationship) {
+                            MiniMapRelationshipKind.FRIEND -> {
+                                val haloPath = Path().apply {
+                                    moveTo(pt.x, pt.y - 7.5f)
+                                    lineTo(pt.x + 7.5f, pt.y)
+                                    lineTo(pt.x, pt.y + 7.5f)
+                                    lineTo(pt.x - 7.5f, pt.y)
+                                    close()
+                                }
+                                val diamondPath = Path().apply {
+                                    moveTo(pt.x, pt.y - 5.5f)
+                                    lineTo(pt.x + 5.5f, pt.y)
+                                    lineTo(pt.x, pt.y + 5.5f)
+                                    lineTo(pt.x - 5.5f, pt.y)
+                                    close()
+                                }
+                                drawPath(haloPath, color = haloColor)
+                                drawPath(diamondPath, color = friendColor)
+                                drawPath(diamondPath, color = haloColor, style = Stroke(width = 1f))
+                                drawPipAltitudeCaret(pt = pt, altitude = pip.altitude, color = friendColor, offsetPx = 8.5f)
+                            }
+
+                            MiniMapRelationshipKind.BLOCKED -> {
+                                val haloHalf = 6.5f
+                                val half = 5f
+                                drawRect(
+                                    color = haloColor,
+                                    topLeft = Offset(pt.x - haloHalf, pt.y - haloHalf),
+                                    size = Size(haloHalf * 2f, haloHalf * 2f),
+                                )
+                                drawRect(
+                                    color = blockedColor,
+                                    topLeft = Offset(pt.x - half, pt.y - half),
+                                    size = Size(half * 2f, half * 2f),
+                                    style = Stroke(width = 1.75f),
+                                )
+                                val cross = 3.2f
+                                drawLine(
+                                    color = blockedColor,
+                                    start = Offset(pt.x - cross, pt.y - cross),
+                                    end = Offset(pt.x + cross, pt.y + cross),
+                                    strokeWidth = 1.75f,
+                                )
+                                drawLine(
+                                    color = blockedColor,
+                                    start = Offset(pt.x + cross, pt.y - cross),
+                                    end = Offset(pt.x - cross, pt.y + cross),
+                                    strokeWidth = 1.75f,
+                                )
+                                drawPipAltitudeCaret(pt = pt, altitude = pip.altitude, color = blockedColor, offsetPx = 8f)
+                            }
+
+                            MiniMapRelationshipKind.RESIDENT -> {
+                                when (pip.altitude) {
+                                    AltitudeRelation.LEVEL -> {
+                                        drawCircle(haloColor, radius = 5.5f, center = pt)
+                                        drawCircle(residentColor, radius = 4f, center = pt)
+                                    }
+
+                                    AltitudeRelation.ABOVE -> {
+                                        val haloTri = Path().apply {
+                                            moveTo(pt.x, pt.y - 6.8f)
+                                            lineTo(pt.x - 6f, pt.y + 5.2f)
+                                            lineTo(pt.x + 6f, pt.y + 5.2f)
+                                            close()
+                                        }
+                                        val tri = Path().apply {
+                                            moveTo(pt.x, pt.y - 5f)
+                                            lineTo(pt.x - 4.5f, pt.y + 4f)
+                                            lineTo(pt.x + 4.5f, pt.y + 4f)
+                                            close()
+                                        }
+                                        drawPath(haloTri, color = haloColor)
+                                        drawPath(tri, color = residentColor)
+                                    }
+
+                                    AltitudeRelation.BELOW -> {
+                                        val haloTri = Path().apply {
+                                            moveTo(pt.x, pt.y + 6.8f)
+                                            lineTo(pt.x - 6f, pt.y - 5.2f)
+                                            lineTo(pt.x + 6f, pt.y - 5.2f)
+                                            close()
+                                        }
+                                        val tri = Path().apply {
+                                            moveTo(pt.x, pt.y + 5f)
+                                            lineTo(pt.x - 4.5f, pt.y - 4f)
+                                            lineTo(pt.x + 4.5f, pt.y - 4f)
+                                            close()
+                                        }
+                                        drawPath(haloTri, color = haloColor)
+                                        drawPath(tri, color = residentColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Self dot
+                    drawCircle(haloColor, radius = 6.5f, center = center)
+                    drawCircle(cs.primary, radius = 5f, center = center)
+                    drawCircle(cs.onPrimary, radius = 2f, center = center)
+                }
+            }
+
+            if (selectedPip != null) {
+                val distMeters = hypot(
+                    (selectedPip.x - selfPos.x).toDouble(),
+                    (selectedPip.y - selfPos.y).toDouble(),
+                ).roundToInt()
+                MinimapResidentCalloutPill(
+                    pip = selectedPip,
+                    distanceMeters = distMeters,
+                    rlvaCanShowNames = rlvaCanShowNames,
+                    onWalk = {
+                        onTapWalk(selectedPip.x, selectedPip.y)
+                        selectedPipId = null
+                    },
+                    onTeleport = {
+                        onLongPressTeleport(selectedPip.x, selectedPip.y)
+                        selectedPipId = null
+                    },
+                    onDismiss = { selectedPipId = null },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ThemedHudChip(
+                    label = state.zoom.label,
+                    onClick = onCycleZoom,
+                    accent = cs.primary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("minimap_zoom_button"),
+                )
+                ThemedHudChip(
+                    label = if (state.rotateWithCamera) "Cam" else "N↑",
+                    icon = Icons.Filled.Explore,
+                    checked = !state.rotateWithCamera,
+                    stateDescription = if (state.rotateWithCamera) "Rotate with camera" else "North up",
+                    accent = cs.primary,
+                    onClick = onToggleRotate,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("minimap_rotate_button"),
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.world_world_minimap_tap_walk_hold_tp),
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+            )
+        }
+    }
+}
+
+private fun DrawScope.drawPipAltitudeCaret(
+    pt: Offset,
+    altitude: AltitudeRelation,
+    color: Color,
+    offsetPx: Float,
+) {
+    when (altitude) {
+        AltitudeRelation.LEVEL -> Unit
+
+        AltitudeRelation.ABOVE -> {
+            val yTip = pt.y - offsetPx - 3f
+            val yBase = pt.y - offsetPx
+            drawLine(color, Offset(pt.x - 3f, yBase), Offset(pt.x, yTip), strokeWidth = 1.5f)
+            drawLine(color, Offset(pt.x, yTip), Offset(pt.x + 3f, yBase), strokeWidth = 1.5f)
+        }
+
+        AltitudeRelation.BELOW -> {
+            val yTip = pt.y + offsetPx + 3f
+            val yBase = pt.y + offsetPx
+            drawLine(color, Offset(pt.x - 3f, yBase), Offset(pt.x, yTip), strokeWidth = 1.5f)
+            drawLine(color, Offset(pt.x, yTip), Offset(pt.x + 3f, yBase), strokeWidth = 1.5f)
+        }
+    }
+}
+
+@Composable
+private fun MinimapResidentCalloutPill(
+    pip: MiniMapAvatarPip,
+    distanceMeters: Int,
+    rlvaCanShowNames: Boolean,
+    onWalk: () -> Unit,
+    onTeleport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val lp = LocalLinkpoint.current
+    val look = LocalLinkpointLook.current
+    val displayName = MinimapAccessibility.displayNameForPip(pip, rlvaCanShowNames)
+    val badgeLabel = MinimapAccessibility.relationshipLabel(pip.relationship)
+    val badgeColor = when (pip.relationship) {
+        MiniMapRelationshipKind.FRIEND -> lp.ok
+        MiniMapRelationshipKind.BLOCKED -> cs.onSurfaceVariant
+        MiniMapRelationshipKind.RESIDENT -> cs.onSurfaceVariant
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("minimap_resident_callout"),
+        shape = look.tileShape,
+        color = cs.surfaceContainerHigh.copy(alpha = 0.90f),
+        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.45f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${distanceMeters}m · $badgeLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("minimap_callout_dismiss_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss resident callout",
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ThemedHudChip(
+                    label = "Walk",
+                    onClick = onWalk,
+                    accent = cs.secondary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("minimap_callout_walk_button"),
+                )
+                ThemedHudChip(
+                    label = "TP",
+                    onClick = onTeleport,
+                    accent = cs.primary,
+                    checked = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("minimap_callout_tp_button"),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact **Compass & Waypoint Autopilot Strip** displayed while walking to a Mini-Map or MCP target.
+ */
+@Composable
+fun WaypointAutopilotStrip(
+    selfPos: Vec3,
+    waypoint: WaypointTarget?,
+    autoPilotState: AutoPilotState,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tracker = remember { AutoPilotAnnouncementTracker() }
+    var liveAnnouncement by remember { mutableStateOf("") }
+    val snapshot = AutoPilotAnnouncementHelper.snapshotForWaypoint(waypoint, autoPilotState)
+    LaunchedEffect(snapshot.key) {
+        tracker.onTransition(snapshot)?.let { liveAnnouncement = it }
+    }
+    TransitionPoliteAnnouncer(
+        announcement = liveAnnouncement,
+        modifier = Modifier.testTag("waypoint_autopilot_live_status"),
+    )
+    if (autoPilotState is AutoPilotState.Idle && waypoint == null) return
+    val cs = MaterialTheme.colorScheme
+    val step = waypoint?.let { MiniMapNavigation.solveAutopilotStep(selfPos, it) }
+    val statusText = when {
+        step != null -> "${step.distanceMeters.roundToInt()}m ${step.cardinal} · ${waypoint.label ?: "(${waypoint.x.roundToInt()}, ${waypoint.y.roundToInt()})"}"
+        else -> "Autopilot Active"
+    }
+
+    ThemedHudSurface(
+        modifier = modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("world_autopilot_strip"),
+        accentColor = cs.tertiary,
+        containerColorOverride = cs.tertiaryContainer,
+        contentColorOverride = cs.onTertiaryContainer,
+        borderOverride = BorderStroke(1.dp, cs.tertiary),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(Icons.Filled.Navigation, contentDescription = "Autopilot Waypoint", modifier = Modifier.size(16.dp))
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            IconButton(
+                onClick = onStop,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("autopilot_stop_button"),
+            ) {
+                Icon(Icons.Filled.Stop, contentDescription = "Stop Autopilot", modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}

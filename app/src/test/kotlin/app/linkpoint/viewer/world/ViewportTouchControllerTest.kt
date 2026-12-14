@@ -1,0 +1,349 @@
+package app.linkpoint.viewer.world
+
+import android.view.View
+import app.linkpoint.core.scene.CameraMode
+import app.linkpoint.core.scene.CameraRig
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class ViewportTouchControllerTest {
+
+    private class RecordingView : View(null) {
+        var performClickCount = 0
+
+        override fun performClick(): Boolean {
+            performClickCount++
+            return true
+        }
+    }
+
+    private fun readAppSource(relPath: String): String {
+        val candidates = listOf(File(relPath), File("app", relPath))
+        val file = candidates.firstOrNull { it.exists() }
+            ?: error("Could not locate $relPath from ${File(".").absolutePath}")
+        return file.readText()
+    }
+
+    @Test
+    fun pinchZoomRoutesThroughCameraRigZoomAndClampsToMinAndMaxDistance() {
+        val rig = CameraRig().apply { distance = 50f }
+        val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
+
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 400f, eventTimeMs = 1_000L)
+        controller.handlePointerDown(pointerId = 1, x = 400f, y = 400f, eventTimeMs = 1_010L)
+
+        // Pinch together (spread 200 -> 100, ratio 0.5): would push to 100m, must clamp to MAX_DISTANCE (64f).
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 250f to 400f
+                1 -> 350f to 400f
+                else -> null
+            }
+        }
+        assertEquals(CameraRig.MAX_DISTANCE, rig.distance, 1e-4f)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+
+        // Spread fingers wide (spread 100 -> 600, ratio 6.0) repeatedly to enter Mouselook via CameraRig.zoom.
+        rig.distance = 2.0f
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 100f to 400f
+                1 -> 500f to 400f
+                else -> null
+            }
+        }
+        assertEquals(CameraRig.MIN_DISTANCE, rig.distance, 1e-4f)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+
+        // Smooth multi-frame pinch-out while in Mouselook exits back to ORBIT through CameraRig.zoom.
+        var spread = 400f
+        repeat(8) {
+            spread *= 0.94f
+            controller.handlePointersMove { pid ->
+                when (pid) {
+                    0 -> 300f - spread / 2f to 400f
+                    1 -> 300f + spread / 2f to 400f
+                    else -> null
+                }
+            }
+        }
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertTrue(rig.distance >= CameraRig.MIN_DISTANCE)
+    }
+
+    @Test
+    fun hudEditModeScalesAndPansHudWithoutMutatingCameraRig() {
+        val rig = CameraRig().apply {
+            distance = 8.0f
+            yaw = 0.5f
+        }
+        var hudScale = 1.0f
+        var hudOffsetX = 0f
+        var hudOffsetY = 0f
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            isHudEditActive = { true },
+            onHudPinch = { ratio -> hudScale = (hudScale * ratio).coerceIn(0.4f, 1.9f) },
+            onHudPan = { dx, dy, h ->
+                val unit = h / 2f
+                hudOffsetX = (hudOffsetX - dx / unit).coerceIn(-1.5f, 1.5f)
+                hudOffsetY = (hudOffsetY - dy / unit).coerceIn(-1.5f, 1.5f)
+            },
+        )
+
+        // Single-finger HUD pan leaves camera yaw unchanged.
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_000L)
+        controller.handlePointersMove(viewHeight = 1000) { if (it == 0) 225f to 200f else null }
+        controller.handlePointersMove(viewHeight = 1000) { if (it == 0) 275f to 250f else null }
+        assertEquals(0.5f, rig.yaw, 1e-5f)
+        assertTrue(hudOffsetX < 0f)
+        assertTrue(hudOffsetY < 0f)
+
+        // Two-finger HUD pinch scales HUD within bounds and leaves camera distance unchanged.
+        controller.handlePointerDown(pointerId = 1, x = 375f, y = 250f, eventTimeMs = 1_050L)
+        controller.handlePointersMove(viewHeight = 1000) { pid ->
+            when (pid) {
+                0 -> 275f to 250f
+
+                1 -> 575f to 250f
+
+                // spread 100 -> 300 (ratio 3.0 -> clamped to 1.9)
+                else -> null
+            }
+        }
+        assertEquals(1.9f, hudScale, 1e-5f)
+        assertEquals(8.0f, rig.distance, 1e-5f)
+    }
+
+    @Test
+    fun performClickIsCalledOnTapAndNotOnDragOrPinchGestures() {
+        val rig = CameraRig()
+        var fallbackTapCount = 0
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            tapMaxDurationMs = 300L,
+            onFallbackTap = { _, _, _ -> fallbackTapCount++ },
+        )
+        val view = RecordingView()
+
+        // 1. Short single-finger tap within touch slop invokes performClick().
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 300f, eventTimeMs = 1_000L)
+        controller.handlePointersMove { pid -> if (pid == 0) 204f to 303f else null }
+        val tapped = controller.finishPointerUp(view, pointerId = 0, x = 204f, y = 303f, eventTimeMs = 1_120L)
+        assertTrue("Short single-finger tap must be recognized", tapped)
+        assertEquals("performClick() must be called once on tap", 1, view.performClickCount)
+        assertEquals("Fallback tap callback must run for non-WorldSurfaceView", 1, fallbackTapCount)
+
+        // 2. Single-finger drag exceeding touch slop must NOT invoke performClick().
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 300f, eventTimeMs = 2_000L)
+        controller.handlePointersMove { pid -> if (pid == 0) 240f to 300f else null }
+        val dragTapped = controller.finishPointerUp(view, pointerId = 0, x = 240f, y = 300f, eventTimeMs = 2_100L)
+        assertFalse("Drag gesture must not be recognized as tap", dragTapped)
+        assertEquals("performClick() must not be called on drag", 1, view.performClickCount)
+        assertEquals(1, fallbackTapCount)
+
+        // 3. Two-finger pinch gesture must NOT invoke performClick() on either pointer lift.
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 300f, eventTimeMs = 3_000L)
+        controller.handlePointerDown(pointerId = 1, x = 400f, y = 300f, eventTimeMs = 3_020L)
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 150f to 300f
+                1 -> 450f to 300f
+                else -> null
+            }
+        }
+        val firstLiftTapped = controller.finishPointerUp(view, pointerId = 1, x = 450f, y = 300f, eventTimeMs = 3_080L)
+        val secondLiftTapped = controller.finishPointerUp(view, pointerId = 0, x = 150f, y = 300f, eventTimeMs = 3_120L)
+        assertFalse("Secondary pinch lift must not trigger tap", firstLiftTapped)
+        assertFalse("Final pinch lift must not trigger tap", secondLiftTapped)
+        assertEquals("performClick() must not be called on pinch", 1, view.performClickCount)
+        assertEquals(1, fallbackTapCount)
+    }
+
+    @Test
+    fun bothRenderersUseSharedViewportTouchControllerWithoutDirectDistanceMutation() {
+        val filament = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt")
+        val gles = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
+        val surface = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/WorldSurfaceView.kt")
+
+        assertTrue("WorldRenderer must use shared ViewportTouchController", filament.contains("ViewportTouchController("))
+        assertTrue("GlesWorldRenderer must use shared ViewportTouchController", gles.contains("ViewportTouchController("))
+        assertFalse("WorldRenderer must not bypass CameraRig.zoom with 1.5f..80f", filament.contains(".coerceIn(1.5f, 80f)"))
+        assertFalse("GlesWorldRenderer must not bypass CameraRig.zoom with 1.5f..80f", gles.contains(".coerceIn(1.5f, 80f)"))
+        assertTrue(
+            "WorldSurfaceView must override performClick() calling super.performClick()",
+            surface.contains("override fun performClick(): Boolean") && surface.contains("super.performClick()"),
+        )
+    }
+
+    @Test
+    fun twoFingerParallelDragEntersFreePanAndUpdatesFreeOffsetWithoutTurningYaw() {
+        val rig = CameraRig().apply {
+            mode = CameraMode.ORBIT
+            distance = 10f
+            yaw = 0.4f
+        }
+        val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
+
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 300f, eventTimeMs = 1_000L)
+        controller.handlePointerDown(pointerId = 1, x = 400f, y = 300f, eventTimeMs = 1_010L)
+
+        // Small parallel drift inside deadzone does not switch out of ORBIT.
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 206f to 304f
+                1 -> 406f to 304f
+                else -> null
+            }
+        }
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(0f, rig.freeOffset.x, 1e-5f)
+        assertEquals(0f, rig.freeOffset.y, 1e-5f)
+        assertEquals(0f, rig.freeOffset.z, 1e-5f)
+
+        // Crossing deadzone engages two-finger pan into FREE_PAN and moves freeOffset.
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 246f to 334f
+                1 -> 446f to 334f
+                else -> null
+            }
+        }
+        assertEquals(CameraMode.FREE_PAN, rig.mode)
+        assertEquals(0.4f, rig.yaw, 1e-5f)
+        assertTrue(
+            "Two-finger horizontal drag must move lateral freeOffset",
+            kotlin.math.abs(rig.freeOffset.x) > 1e-3f || kotlin.math.abs(rig.freeOffset.y) > 1e-3f,
+        )
+        assertTrue("Two-finger vertical drag must move vertical freeOffset", rig.freeOffset.z > 1e-3f)
+    }
+
+    @Test
+    fun pinchZoomWithSmallMidpointDriftPreservesOrbitAndEntersMouselook() {
+        val rig = CameraRig().apply {
+            mode = CameraMode.ORBIT
+            distance = 2.0f
+        }
+        val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
+
+        // Initial midpoint (300, 400), spread 200.
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 400f, eventTimeMs = 1_000L)
+        controller.handlePointerDown(pointerId = 1, x = 400f, y = 400f, eventTimeMs = 1_010L)
+
+        // Spread wide with 5px accidental midpoint drift (inside TWO_FINGER_PAN_DEADZONE_PX).
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 105f to 403f
+                1 -> 505f to 403f
+                else -> null
+            }
+        }
+        assertEquals(CameraRig.MIN_DISTANCE, rig.distance, 1e-4f)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(0f, rig.freeOffset.x, 1e-5f)
+        assertEquals(0f, rig.freeOffset.y, 1e-5f)
+        assertEquals(0f, rig.freeOffset.z, 1e-5f)
+    }
+
+    @Test
+    fun twoFingerPanInMouselookNeverEntersFreePan() {
+        val rig = CameraRig().apply {
+            mode = CameraMode.MOUSELOOK
+            distance = CameraRig.MIN_DISTANCE
+        }
+        val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
+
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 300f, eventTimeMs = 1_000L)
+        controller.handlePointerDown(pointerId = 1, x = 400f, y = 300f, eventTimeMs = 1_010L)
+
+        // Large parallel two-finger pan while in MOUSELOOK must stay in MOUSELOOK.
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 320f to 380f
+                1 -> 520f to 380f
+                else -> null
+            }
+        }
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(0f, rig.freeOffset.x, 1e-5f)
+        assertEquals(0f, rig.freeOffset.y, 1e-5f)
+        assertEquals(0f, rig.freeOffset.z, 1e-5f)
+    }
+
+    @Test
+    fun hudEditModeIsolatesTwoFingerPanFromCameraRig() {
+        val rig = CameraRig().apply {
+            mode = CameraMode.ORBIT
+            distance = 8.0f
+        }
+        var pinchCalls = 0
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            isHudEditActive = { true },
+            onHudPinch = { pinchCalls++ },
+        )
+
+        controller.handlePointerDown(pointerId = 0, x = 200f, y = 300f, eventTimeMs = 1_000L)
+        controller.handlePointerDown(pointerId = 1, x = 400f, y = 300f, eventTimeMs = 1_010L)
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 300f to 380f
+                1 -> 550f to 380f
+                else -> null
+            }
+        }
+
+        assertEquals(1, pinchCalls)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(8.0f, rig.distance, 1e-5f)
+        assertEquals(0f, rig.freeOffset.x, 1e-5f)
+        assertEquals(0f, rig.freeOffset.y, 1e-5f)
+        assertEquals(0f, rig.freeOffset.z, 1e-5f)
+    }
+
+    @Test
+    fun thirdPointerHandoffDoesNotJumpCameraFreeOffset() {
+        val rig = CameraRig().apply {
+            mode = CameraMode.ORBIT
+            distance = 10f
+            yaw = 0f
+        }
+        val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
+
+        controller.handlePointerDown(pointerId = 0, x = 100f, y = 200f, eventTimeMs = 1_000L)
+        controller.handlePointerDown(pointerId = 1, x = 300f, y = 200f, eventTimeMs = 1_010L)
+
+        // Engage pan with pointers (0, 1).
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                0 -> 140f to 220f
+                1 -> 340f to 220f
+                else -> null
+            }
+        }
+        assertEquals(CameraMode.FREE_PAN, rig.mode)
+        val offsetBeforeThird = rig.freeOffset
+
+        // Add pointer 2 far away and lift pointer 0: midpoint re-anchors to (1, 2) with no jump.
+        controller.handlePointerDown(pointerId = 2, x = 900f, y = 900f, eventTimeMs = 1_020L)
+        controller.handlePointerUp(pointerId = 0, x = 140f, y = 220f, eventTimeMs = 1_030L)
+
+        // Zero-movement frame after handoff leaves freeOffset identical.
+        controller.handlePointersMove { pid ->
+            when (pid) {
+                1 -> 340f to 220f
+                2 -> 900f to 900f
+                else -> null
+            }
+        }
+        assertEquals(offsetBeforeThird.x, rig.freeOffset.x, 1e-5f)
+        assertEquals(offsetBeforeThird.y, rig.freeOffset.y, 1e-5f)
+        assertEquals(offsetBeforeThird.z, rig.freeOffset.z, 1e-5f)
+    }
+}

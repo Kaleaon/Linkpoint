@@ -1,0 +1,14 @@
+<resources>
+    <style name="Theme.Linkpoint" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+
+    <!-- Starting theme: shows the Linkpoint mark's static frame (the spec's
+         splash export form) on the default Ink Terminal background until the
+         Compose UI takes over. The API 31+ splash attributes live in
+         values-v31/themes.xml; MainActivity switches to Theme.Linkpoint in
+         onCreate. -->
+    <style name="Theme.Linkpoint.Splash" parent="Theme.Linkpoint">
+        <item name="android:windowBackground">@color/ic_launcher_background</item>
+    </style>
+</resources>

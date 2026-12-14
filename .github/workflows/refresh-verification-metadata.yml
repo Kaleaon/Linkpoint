@@ -1,0 +1,238 @@
+name: Refresh Gradle Verification Metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open Dependabot Gradle pull request number in this repository'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-verification-${{ inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  refresh-verification:
+    name: Refresh Gradle Verification Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Validate maintainer authorization and Dependabot Gradle PR
+        id: validate
+        env:
+          GH_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          # Verify the triggering actor has write/maintain/admin permission on this repository.
+          ACTOR_PERM="$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo 'none')"
+          case "$ACTOR_PERM" in
+            admin|maintain|write)
+              echo "Authorized actor '${ACTOR}' (permission: ${ACTOR_PERM})."
+              ;;
+            *)
+              echo "Refusing to run: actor '${ACTOR}' has permission '${ACTOR_PERM}' (requires write, maintain, or admin)." >&2
+              exit 1
+              ;;
+          esac
+
+          PR_NUMBER="$INPUT_PR_NUMBER"
+
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Invalid pull request number: '${PR_NUMBER}'." >&2
+            exit 1
+          fi
+
+          PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          PR_STATE="$(printf '%s' "$PR_JSON" | jq -r '.state')"
+          PR_AUTHOR="$(printf '%s' "$PR_JSON" | jq -r '.user.login')"
+          HEAD_REPO="$(printf '%s' "$PR_JSON" | jq -r '.head.repo.full_name // ""')"
+          HEAD_REF="$(printf '%s' "$PR_JSON" | jq -r '.head.ref')"
+          HEAD_SHA="$(printf '%s' "$PR_JSON" | jq -r '.head.sha')"
+
+          if [ "$PR_STATE" != "open" ]; then
+            echo "Refusing to run: PR #${PR_NUMBER} is not open (state=${PR_STATE})." >&2
+            exit 1
+          fi
+          if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
+            echo "Refusing to run: PR #${PR_NUMBER} author is '${PR_AUTHOR}' (expected 'dependabot[bot]')." >&2
+            exit 1
+          fi
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "Refusing to run: PR #${PR_NUMBER} head repo '${HEAD_REPO}' is not '${REPO}' (forks are forbidden)." >&2
+            exit 1
+          fi
+          if [[ "$HEAD_REF" != dependabot/gradle/* ]]; then
+            echo "Refusing to run: PR #${PR_NUMBER} branch '${HEAD_REF}' is not a Dependabot Gradle branch." >&2
+            exit 1
+          fi
+
+          {
+            echo "pr_number=${PR_NUMBER}"
+            echo "head_ref=${HEAD_REF}"
+            echo "head_sha=${HEAD_SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Validated Dependabot Gradle PR #${PR_NUMBER} (${HEAD_REF} @ ${HEAD_SHA})."
+
+      - name: Check out trusted default branch to stage diff summarizer
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: trusted-base
+          sparse-checkout: |
+            tools/ci/summarize_verification_diff.py
+          sparse-checkout-cone-mode: false
+
+      - name: Stage trusted diff summarizer script
+        run: |
+          cp trusted-base/tools/ci/summarize_verification_diff.py "$RUNNER_TEMP/summarize_verification_diff.py"
+          chmod +x "$RUNNER_TEMP/summarize_verification_diff.py"
+          rm -rf trusted-base
+
+      - name: Check out Dependabot PR commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ steps.validate.outputs.head_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: false
+
+      - name: Refresh gradle/verification-metadata.xml across JVM and Android configurations
+        run: |
+          set -euo pipefail
+          cp gradle/verification-metadata.xml "$RUNNER_TEMP/verification-metadata.before.xml"
+
+          # Resolve JVM-only configurations (Spotless/ktlint, :core, :mockgrid) with offline key-server rules intact.
+          ./gradlew \
+            spotlessCheck \
+            -PspotlessRatchetFrom=HEAD \
+            :core:compileTestKotlin \
+            :mockgrid:compileTestKotlin \
+            -Plinkpoint.jvmOnly=true \
+            --write-verification-metadata pgp,sha256 \
+            --no-daemon \
+            --stacktrace
+
+          # Resolve all Android configurations (debug/release, unit tests, AAR metadata, lint, APKs, instrumentation APKs).
+          ./gradlew \
+            :app:verifyDesignTokensParity \
+            :app:testDebugUnitTest \
+            :app:checkDebugAarMetadata \
+            :app:checkReleaseAarMetadata \
+            :app:lintDebug \
+            :app:assembleDebug \
+            :app:assembleRelease \
+            :app:assembleDebugAndroidTest \
+            --write-verification-metadata pgp,sha256 \
+            --no-daemon \
+            --stacktrace
+
+          # Never commit the binary keyring cache.
+          rm -f gradle/verification-keyring.gpg
+
+      - name: Validate strict invariants and generate diff summary
+        id: summary
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/summarize_verification_diff.py" \
+            "$RUNNER_TEMP/verification-metadata.before.xml" \
+            gradle/verification-metadata.xml \
+            > "$RUNNER_TEMP/verification-summary.md"
+          cat "$RUNNER_TEMP/verification-summary.md"
+
+          if git diff --quiet -- gradle/verification-metadata.xml gradle/verification-keyring.keys; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Re-verify strict dependency verification
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            spotlessCheck \
+            -PspotlessRatchetFrom=HEAD \
+            -Plinkpoint.jvmOnly=true \
+            --dependency-verification=strict \
+            --no-configuration-cache \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+          ./gradlew \
+            :core:compileTestKotlin \
+            :mockgrid:compileTestKotlin \
+            -Plinkpoint.jvmOnly=true \
+            --dependency-verification=strict \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+          ./gradlew \
+            :app:verifyDesignTokensParity \
+            :app:testDebugUnitTest \
+            :app:checkDebugAarMetadata \
+            :app:checkReleaseAarMetadata \
+            :app:lintDebug \
+            :app:assembleDebug \
+            :app:assembleRelease \
+            :app:assembleDebugAndroidTest \
+            --dependency-verification=strict \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+
+      - name: Commit and push refreshed verification metadata
+        if: steps.summary.outputs.changed == 'true'
+        env:
+          HEAD_REF: ${{ steps.validate.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add gradle/verification-metadata.xml
+          if [ -f gradle/verification-keyring.keys ] && ! git diff --quiet -- gradle/verification-keyring.keys; then
+            git add gradle/verification-keyring.keys
+          fi
+          git commit -m "chore(deps): refresh gradle/verification-metadata.xml"
+          git push "--force-with-lease=refs/heads/${HEAD_REF}:${HEAD_SHA}" origin "HEAD:refs/heads/${HEAD_REF}"
+
+      - name: Post PR diff summary comment
+        if: always() && steps.validate.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.validate.outputs.pr_number }}
+          CHANGED: ${{ steps.summary.outputs.changed }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/verification-summary.md" ]; then
+            BODY_FILE="$RUNNER_TEMP/pr-comment.md"
+            cp "$RUNNER_TEMP/verification-summary.md" "$BODY_FILE"
+            if [ "$CHANGED" = "true" ] && [ "$HAS_CUSTOM_TOKEN" != "true" ]; then
+              printf '\n_Note: pushed with `GITHUB_TOKEN`; if GitHub Actions did not auto-trigger CI on the new commit, re-run checks or close/reopen the PR (or configure `VERIFICATION_REFRESH_TOKEN`)._\n' >> "$BODY_FILE"
+            fi
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$BODY_FILE"
+          fi

@@ -1,0 +1,26 @@
+material {
+    name : beacon,
+    shadingModel : unlit,
+    blending : add,
+    depthWrite : false,
+    doubleSided : true,
+    requires : [
+        uv0
+    ],
+    parameters : [
+        { type : float4, name : beamColor },
+        { type : float,  name : timeSeconds }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = getUV0();
+        float pulse = 0.65 + 0.35 * sin(materialParams.timeSeconds * 3.5 - uv.y * 12.0);
+        float verticalFade = smoothstep(0.0, 0.12, uv.y) * (1.0 - smoothstep(0.65, 1.0, uv.y));
+        float edgeGlow = 1.0 - abs(uv.x * 2.0 - 1.0);
+        float alpha = clamp(verticalFade * pulse * (0.35 + 0.65 * edgeGlow) * materialParams.beamColor.a, 0.0, 1.0);
+        material.baseColor = vec4(materialParams.beamColor.rgb * alpha, alpha);
+    }
+}

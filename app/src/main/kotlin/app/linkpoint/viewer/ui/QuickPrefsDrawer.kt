@@ -1,0 +1,534 @@
+package app.linkpoint.viewer.ui
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import app.linkpoint.core.env.Env
+import app.linkpoint.core.env.Sky
+import app.linkpoint.core.tools.PresenceStatus
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.audio.UiSoundCategory
+import app.linkpoint.viewer.data.JoystickHorizontalMode
+import app.linkpoint.viewer.data.ThumbstickPlacement
+import app.linkpoint.viewer.ui.components.SliderValueUnit
+import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
+import app.linkpoint.viewer.ui.components.ThemedSectionTitle
+import app.linkpoint.viewer.ui.components.ThemedSwitchRow
+import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.world.FrameRateCap
+import kotlin.math.roundToInt
+
+/**
+ * Compact, theme-adapted in-world **Quick-Prefs** sheet (inspired by Firestorm Quick Preferences),
+ * directly accessible from the World HUD cockpit bar without duplicating movement, flight, hover,
+ * or camera controls owned by the thumb-zone HUD and Cam bottom sheet.
+ */
+@Composable
+fun QuickPrefsDrawer(
+    host: ViewerHost,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    embeddedInSheet: Boolean = false,
+    collapsedOverride: Boolean? = null,
+    onToggleCollapsedOverride: (() -> Unit)? = null,
+    hasGyroSensor: Boolean = true,
+    stereoEnabled: Boolean = false,
+    onRecenterGyro: () -> Unit = {},
+) {
+    val cs = MaterialTheme.colorScheme
+    val thumbstickPlacement by host.thumbstickPlacement.collectAsState()
+    val joystickHorizontalMode by host.joystickHorizontalMode.collectAsState()
+    val hudOverlayLayout by host.hudOverlayLayoutSettings.collectAsState()
+    val handheldGyroEnabled by host.handheldGyroEnabled.collectAsState()
+    val drawDistance by host.drawDistanceMeters.collectAsState()
+    val maxComplexity by host.maxAvatarComplexity.collectAsState()
+    val glowOn by host.glowOn.collectAsState()
+    val batterySaver by host.batterySaverEnabled.collectAsState()
+    val frameRateCap by host.frameRateCap.collectAsState()
+    val showHoverText by host.showHoverText.collectAsState()
+    val showAvatarNameplates by host.showAvatarNameplates.collectAsState()
+    val presenceCfg by host.session.presenceConfig.collectAsState()
+    val phototoolsSky by host.phototoolsSkyState.collectAsState()
+    val rlvaEnabled by host.rlvaEnabled.collectAsState()
+    val rlvaRestrictions by host.session.rlvaRestrictions.collectAsState()
+    val envLockedByRlva = remember(rlvaEnabled, rlvaRestrictions) {
+        rlvaEnabled && !host.session.rlva.canSetEnvironment()
+    }
+    var showMyEnvironments by remember { mutableStateOf(false) }
+    val audioCfg by host.audioSettings.collectAsState()
+    var localCollapsed by rememberSaveable { mutableStateOf(false) }
+    val collapsed = collapsedOverride ?: localCollapsed
+    val toggleCollapsed: () -> Unit = {
+        if (onToggleCollapsedOverride != null) {
+            onToggleCollapsedOverride()
+        } else {
+            localCollapsed = !localCollapsed
+        }
+    }
+
+    ThemedToolPanel(
+        title = "Quick-Prefs",
+        subtitle = stringResource(R.string.world_quick_prefs_subtitle),
+        accentColor = cs.primary,
+        onClose = onClose,
+        showBody = !collapsed,
+        headerActions = {
+            IconButton(
+                onClick = toggleCollapsed,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("quick_prefs_collapse_toggle"),
+            ) {
+                Icon(
+                    imageVector = if (collapsed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    contentDescription = stringResource(
+                        if (collapsed) {
+                            R.string.world_tool_dock_expand
+                        } else {
+                            R.string.world_tool_dock_collapse
+                        },
+                    ),
+                )
+            }
+        },
+        scrollableBody = true,
+        embeddedInSheet = embeddedInSheet,
+        modifier = modifier.testTag("world_quick_prefs_drawer"),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Curated on-device Quick Routines strip
+            QuickRoutinesSection(host = host)
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Global HUD Overlays Scaling & Viewport Edge Padding
+            ThemedSectionTitle(stringResource(R.string.hud_layout_section_title))
+            HudOverlayLayoutControls(
+                settings = hudOverlayLayout,
+                onGlobalScaleChange = host::setGlobalHudScale,
+                onHorizontalPaddingChange = host::setHudHorizontalPadding,
+                onTopPaddingChange = host::setHudTopPadding,
+                onBottomPaddingChange = host::setHudBottomPadding,
+                onSelectPreset = host::applyHudPaddingPreset,
+                onReset = host::resetHudOverlayLayoutSettings,
+                tagPrefix = "quick_prefs_hud_layout",
+            )
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Presence quick bar
+            ThemedSectionTitle("Presence")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (status in PresenceStatus.entries) {
+                    ThemedChip(
+                        selected = presenceCfg.status == status,
+                        onClick = { host.setPresenceStatus(status) },
+                        label = { Text(status.shortLabel) },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("quick_prefs_presence_${status.name.lowercase()}"),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Camera Motion (Handheld Gyroscope Look + Recenter)
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_camera_motion_section))
+            val gyroSummary = when {
+                !hasGyroSensor -> stringResource(R.string.world_quick_prefs_gyro_unavailable)
+                stereoEnabled -> stringResource(R.string.world_quick_prefs_gyro_paused_stereo)
+                else -> stringResource(R.string.world_quick_prefs_gyro_look_summary)
+            }
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_quick_prefs_gyro_look_title),
+                summary = gyroSummary,
+                checked = handheldGyroEnabled && hasGyroSensor,
+                enabled = hasGyroSensor,
+                onCheckedChange = host::setHandheldGyroEnabled,
+                modifier = Modifier.testTag("quick_prefs_gyro_look"),
+            )
+            if (hasGyroSensor) {
+                ThemedChip(
+                    onClick = onRecenterGyro,
+                    enabled = handheldGyroEnabled && !stereoEnabled,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.MyLocation,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    label = { Text(stringResource(R.string.world_gyro_recenter_chip)) },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("quick_prefs_gyro_recenter"),
+                )
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Audio & Chimes quick mute controls
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_audio_section))
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_quick_prefs_audio_master_mute),
+                checked = audioCfg.masterMuted,
+                onCheckedChange = { muted -> host.setAudio { it.copy(masterMuted = muted) } },
+                modifier = Modifier.testTag("quick_prefs_audio_master_mute"),
+            )
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_quick_prefs_audio_ui_chimes),
+                checked = audioCfg.uiSoundsOn,
+                onCheckedChange = { enabled -> host.setAudio { it.copy(uiSoundsOn = enabled) } },
+                modifier = Modifier.testTag("quick_prefs_audio_ui_chimes"),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val quickAudioCategories = listOf(
+                    Triple(UiSoundCategory.CHAT, R.string.world_quick_prefs_audio_chat, "chat"),
+                    Triple(UiSoundCategory.IM_AND_GROUPS, R.string.world_quick_prefs_audio_im_groups, "im_groups"),
+                    Triple(UiSoundCategory.INVENTORY_AND_COMMERCE, R.string.world_quick_prefs_audio_offers, "inventory_commerce"),
+                    Triple(UiSoundCategory.WORLD_EVENTS, R.string.world_quick_prefs_audio_world, "world_events"),
+                    Triple(UiSoundCategory.CAMERA_AND_UI, R.string.world_quick_prefs_audio_camera, "camera_ui"),
+                )
+                for ((category, labelRes, tagSuffix) in quickAudioCategories) {
+                    val enabled = audioCfg.isCategoryEnabled(category)
+                    ThemedChip(
+                        selected = enabled && audioCfg.uiSoundsOn,
+                        onClick = { host.setAudio { it.withCategoryEnabled(category, !enabled) } },
+                        label = { Text(stringResource(labelRes)) },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("quick_prefs_audio_$tagSuffix"),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Thumbstick Placement (Left / Right / Auto-Hide)
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_thumbstick_section))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (placement in ThumbstickPlacement.entries) {
+                    ThemedChip(
+                        selected = thumbstickPlacement == placement,
+                        onClick = { host.setThumbstickPlacement(placement) },
+                        label = { Text(placement.label) },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("quick_prefs_thumbstick_${placement.name.lowercase()}"),
+                    )
+                }
+            }
+
+            // Joystick Horizontal Mode (Turn / Strafe)
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_joystick_horizontal_section))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (mode in JoystickHorizontalMode.entries) {
+                    ThemedChip(
+                        selected = joystickHorizontalMode == mode,
+                        onClick = { host.setJoystickHorizontalMode(mode) },
+                        label = {
+                            Text(
+                                stringResource(
+                                    if (mode == JoystickHorizontalMode.STRAFE) {
+                                        R.string.world_joystick_mode_strafe
+                                    } else {
+                                        R.string.world_joystick_mode_turn
+                                    },
+                                ),
+                            )
+                        },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("quick_prefs_joystick_horizontal_${mode.name.lowercase()}"),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // EEP Sky Quick Presets
+            ThemedSectionTitle("Sky & Lighting")
+            if (envLockedByRlva) {
+                Text(
+                    text = stringResource(R.string.world_phototools_sky_env_locked_rlva),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.tertiary,
+                    modifier = Modifier.testTag("quick_prefs_rlva_env_locked"),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ThemedChip(
+                    selected = phototoolsSky.activeAssetId != null,
+                    enabled = !envLockedByRlva,
+                    onClick = { if (!envLockedByRlva) showMyEnvironments = true },
+                    label = {
+                        Text(
+                            if (phototoolsSky.activeAssetId != null) {
+                                phototoolsSky.activePreset
+                            } else {
+                                stringResource(R.string.phototools_action_my_environments)
+                            },
+                        )
+                    },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("quick_prefs_my_environments"),
+                )
+                for (preset in listOf("Region", "Midday", "Golden Hour", "Portrait", "Sunset", "Midnight")) {
+                    ThemedChip(
+                        selected = phototoolsSky.activeAssetId == null && phototoolsSky.activePreset == preset,
+                        enabled = !envLockedByRlva,
+                        onClick = {
+                            if (!envLockedByRlva) applyQuickSkyPreset(host, preset)
+                        },
+                        label = { Text(preset) },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("quick_prefs_sky_${preset.lowercase().replace(' ', '_')}"),
+                    )
+                }
+            }
+            if (showMyEnvironments) {
+                MyEnvironmentsPickerSheet(
+                    host = host,
+                    onDismiss = { showMyEnvironments = false },
+                )
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Graphics & Performance Sliders
+            ThemedSectionTitle("Graphics & Performance")
+            ThemedLabeledSlider(
+                label = "Draw Distance",
+                value = drawDistance,
+                onValueChange = { host.setDrawDistanceMeters(it) },
+                valueRange = 64f..256f,
+                unit = SliderValueUnit.METERS,
+                valueFormatter = { "${it.roundToInt()} m" },
+                sliderModifier = Modifier.testTag("quick_prefs_draw_distance"),
+            )
+            ThemedLabeledSlider(
+                label = "Max Avatar Complexity",
+                value = maxComplexity.toFloat(),
+                onValueChange = { host.setMaxAvatarComplexity((it / 5_000f).roundToInt() * 5_000) },
+                valueRange = 20_000f..350_000f,
+                unit = SliderValueUnit.INTEGER,
+                valueFormatter = { "${(it / 1_000f).roundToInt()}k ARC" },
+                sliderModifier = Modifier.testTag("quick_prefs_max_complexity"),
+            )
+            ThemedSwitchRow(
+                title = "Glow / Bloom",
+                checked = glowOn,
+                onCheckedChange = host::setGlowOn,
+                modifier = Modifier.testTag("quick_prefs_glow"),
+            )
+            ThemedSwitchRow(
+                title = "Battery Saver (30 FPS)",
+                checked = batterySaver,
+                onCheckedChange = host::setBatterySaverEnabled,
+                modifier = Modifier.testTag("quick_prefs_battery_saver"),
+            )
+            ThemedSectionTitle(stringResource(R.string.frame_rate_cap_title))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (cap in FrameRateCap.entries) {
+                    ThemedHudChip(
+                        label = stringResource(cap.labelRes()),
+                        selected = frameRateCap == cap,
+                        accent = cs.primary,
+                        role = Role.RadioButton,
+                        onClick = { host.setFrameRateCap(cap) },
+                        modifier = Modifier.testTag("quick_prefs_frame_rate_cap_${cap.key}"),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_labels_section))
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_quick_prefs_hover_text),
+                checked = showHoverText,
+                onCheckedChange = host::setShowHoverText,
+                modifier = Modifier.testTag("quick_prefs_hover_text"),
+            )
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_quick_prefs_avatar_nameplates),
+                checked = showAvatarNameplates,
+                onCheckedChange = host::setShowAvatarNameplates,
+                modifier = Modifier.testTag("quick_prefs_avatar_nameplates"),
+            )
+        }
+    }
+}
+
+private fun applyQuickSkyPreset(host: ViewerHost, preset: String) {
+    when (preset) {
+        "Region" -> {
+            host.setPhototoolsSkyPreset("Region")
+            host.session.clearFixedEnvironment()
+        }
+
+        "Midday" -> {
+            host.setPhototoolsSkyPreset("Midday", azimuthDeg = 20f, elevationDeg = 76f)
+            host.session.setFixedEnvironment(
+                buildPhototoolsSky(
+                    base = Env.DEFAULT_SKY,
+                    azimuthDeg = 20.0,
+                    elevationDeg = 76.0,
+                    sunlight = doubleArrayOf(0.95, 0.96, 1.0),
+                    ambient = doubleArrayOf(0.32, 0.34, 0.38),
+                    blueHorizon = doubleArrayOf(0.45, 0.56, 0.78),
+                    blueDensity = doubleArrayOf(0.22, 0.48, 0.84),
+                    hazeHorizon = 0.14,
+                    starBrightness = 0.0,
+                ),
+                Env.DEFAULT_WATER,
+            )
+        }
+
+        "Golden Hour" -> {
+            host.setPhototoolsSkyPreset("Golden Hour", azimuthDeg = 245f, elevationDeg = 18f)
+            host.session.setFixedEnvironment(
+                buildPhototoolsSky(
+                    base = Env.DEFAULT_SKY,
+                    azimuthDeg = 245.0,
+                    elevationDeg = 18.0,
+                    sunlight = doubleArrayOf(1.0, 0.72, 0.42),
+                    ambient = doubleArrayOf(0.28, 0.22, 0.20),
+                    blueHorizon = doubleArrayOf(0.88, 0.55, 0.34),
+                    blueDensity = doubleArrayOf(0.32, 0.42, 0.64),
+                    hazeHorizon = 0.34,
+                    starBrightness = 20.0,
+                ),
+                Env.DEFAULT_WATER,
+            )
+        }
+
+        "Portrait" -> {
+            host.setPhototoolsSkyPreset("Portrait", azimuthDeg = 42f, elevationDeg = 52f)
+            host.session.setFixedEnvironment(
+                buildPortraitCalWlSky(),
+                Env.DEFAULT_WATER,
+            )
+        }
+
+        "Sunset" -> {
+            host.setPhototoolsSkyPreset("Sunset", azimuthDeg = 265f, elevationDeg = 6f)
+            host.session.setFixedEnvironment(
+                buildPhototoolsSky(
+                    base = Env.DEFAULT_SKY,
+                    azimuthDeg = 265.0,
+                    elevationDeg = 6.0,
+                    sunlight = doubleArrayOf(0.98, 0.44, 0.24),
+                    ambient = doubleArrayOf(0.22, 0.16, 0.22),
+                    blueHorizon = doubleArrayOf(0.84, 0.34, 0.28),
+                    blueDensity = doubleArrayOf(0.22, 0.24, 0.48),
+                    hazeHorizon = 0.46,
+                    starBrightness = 120.0,
+                ),
+                Env.DEFAULT_WATER,
+            )
+        }
+
+        "Midnight" -> {
+            host.setPhototoolsSkyPreset("Midnight", azimuthDeg = 180f, elevationDeg = -28f)
+            host.session.setFixedEnvironment(
+                buildPhototoolsSky(
+                    base = Env.DEFAULT_SKY,
+                    azimuthDeg = 180.0,
+                    elevationDeg = -28.0,
+                    sunlight = doubleArrayOf(0.08, 0.10, 0.16),
+                    ambient = doubleArrayOf(0.08, 0.10, 0.16),
+                    blueHorizon = doubleArrayOf(0.06, 0.09, 0.18),
+                    blueDensity = doubleArrayOf(0.04, 0.07, 0.16),
+                    hazeHorizon = 0.20,
+                    starBrightness = 500.0,
+                ),
+                Env.DEFAULT_WATER,
+            )
+        }
+    }
+}
+
+/** Soft, even, shadow-flattering avatar portrait lighting (CalWL-inspired). */
+private fun buildPortraitCalWlSky(): Sky = buildPhototoolsSky(
+    base = Env.DEFAULT_SKY,
+    azimuthDeg = 42.0,
+    elevationDeg = 52.0,
+    sunlight = doubleArrayOf(0.92, 0.91, 0.90),
+    ambient = doubleArrayOf(0.56, 0.56, 0.58),
+    blueHorizon = doubleArrayOf(0.62, 0.72, 0.86),
+    blueDensity = doubleArrayOf(0.28, 0.46, 0.72),
+    hazeHorizon = 0.12,
+    starBrightness = 0.0,
+)

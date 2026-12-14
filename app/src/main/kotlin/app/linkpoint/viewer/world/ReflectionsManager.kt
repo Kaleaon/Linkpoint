@@ -1,0 +1,436 @@
+package app.linkpoint.viewer.world
+
+import app.linkpoint.core.env.DynamicCubemap
+import app.linkpoint.core.env.DynamicSH
+import app.linkpoint.core.env.EnvSample
+import app.linkpoint.core.env.Sky
+import app.linkpoint.core.env.SkyState
+import com.google.android.filament.Engine
+import com.google.android.filament.Scene
+import com.google.android.filament.Skybox
+import com.google.android.filament.Texture
+import java.nio.ByteBuffer
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Dynamic-sky IBL, step 3 — the reflections cubemap and the skybox, regenerated from the
+ * resolved sky asynchronously on a background worker thread.
+ *
+ * Owns the scene's cubemap Texture and the Skybox built from it. [update] dispatches
+ * [DynamicCubemap.generate] (GGX importance-sampled roughness prefiltered cubemap) onto a
+ * dedicated single-thread background executor whenever [DynamicSH.fingerprint] moves,
+ * returning without blocking the Filament render thread. On the worker thread, all 7 mip
+ * levels are packed contiguously (6 faces per level) into pooled native-order direct
+ * [ByteBuffer] slabs from [NativeBufferPool]. Once the worker finishes, [pollAndInstall]
+ * (called on the render thread) submits one contiguous 6-face upload per mip level (7 total)
+ * with Filament upload completion callbacks returning each slab to [NativeBufferPool], and
+ * swaps the Texture + Skybox atomically.
+ *
+ * Stale worker results (superseded by a newer sky fingerprint, [uninstall], or [destroy])
+ * are dropped cleanly via monotonic generation gating and immediately return their pooled
+ * slabs. All Filament Engine/Texture/Skybox calls remain strictly on the Filament render thread.
+ */
+class ReflectionsManager(
+    initialSkybox: Skybox?,
+    private val stagingPool: NativeBufferPool = NativeBufferPool(
+        minSlabBytes = NativeBufferPool.DEFAULT_MIN_SLAB_BYTES,
+        maxRetainedSlabBytes = DEFAULT_MAX_RETAINED_SLAB_BYTES,
+        maxTotalRetainedBytes = 512L * 1024L,
+    ),
+    workerExecutor: ExecutorService? = null,
+) {
+    /** Environment snapshot paired with a newly installed cubemap for atomic IndirectLight sync. */
+    data class InstalledReflections(
+        val sample: EnvSample,
+        val ambient: FloatArray,
+    )
+
+    private val scheduler = AsyncCubemapScheduler(
+        executor = workerExecutor ?: Executors.newSingleThreadExecutor { r ->
+            Thread(r, "linkpoint-ibl-cubemap").apply { isDaemon = true }
+        },
+        stagingPool = stagingPool,
+        ownsExecutor = workerExecutor == null,
+    )
+    private var texture: Texture? = null
+    private var retiredTexture: Texture? = null
+    private var retiredSkybox: Skybox? = null
+    private var skybox: Skybox? = initialSkybox
+    private var lastFingerprint: Long? = null
+    private var formatChecked = false
+    private var formatSupported = false
+
+    /** The live world skybox currently owned by this manager (flat-colour or cubemap), or null after [destroy]. */
+    val activeSkybox: Skybox? get() = skybox
+
+    /** The cubemap texture feeding IndirectLight.reflections, or null while unavailable. */
+    val reflections: Texture? get() = texture
+
+    /** True once a cubemap skybox has replaced the initial flat-colour skybox. */
+    val installed: Boolean get() = texture != null
+
+    /** Cubemap rebuilds since creation (surfaced as WorldStats.reflectionsRebuilds). */
+    var rebuilds: Int = 0
+        private set
+
+    /**
+     * Dispatches asynchronous cubemap generation when the sky fingerprint changes and installs
+     * any ready background cubemap on the render thread. Returns true only when a new cubemap
+     * and skybox were installed during this call; never blocks the render thread on
+     * [DynamicCubemap.generate].
+     */
+    fun update(
+        engine: Engine,
+        scene: Scene,
+        sample: EnvSample,
+        ambient: FloatArray,
+        attachToScene: Boolean = true,
+    ): Boolean {
+        val fp = DynamicSH.fingerprint(
+            sample.shIrradiance,
+            DynamicSH.iblIntensity(ambient, sample.sky.reflectionProbeAmbiance),
+        )
+        if (!formatChecked) {
+            formatSupported = Texture.isTextureFormatSupported(engine, Texture.InternalFormat.R11F_G11F_B10F)
+            formatChecked = true
+        }
+        if (!formatSupported) return false
+        if (fp != lastFingerprint) {
+            val _ = scheduler.request(fp, sample, ambient)
+        }
+        return pollAndInstall(engine, scene, attachToScene = attachToScene) != null
+    }
+
+    /**
+     * Polls for a completed background cubemap matching the latest requested generation and
+     * installs it atomically on the Filament render thread. Returns [InstalledReflections]
+     * when a new Texture + Skybox was installed so the caller can update water bindings and
+     * [IndirectLightManager] on the same frame before calling [destroyRetired]. When
+     * [attachToScene] is false (e.g. while a studio backdrop overrides the world sky),
+     * `scene.skybox` is left untouched while [activeSkybox] still tracks the live world skybox.
+     */
+    fun pollAndInstall(
+        engine: Engine,
+        scene: Scene,
+        attachToScene: Boolean = true,
+    ): InstalledReflections? {
+        val ready = scheduler.takeReady() ?: return null
+        val newTexture = buildTexture(engine, ready)
+        if (newTexture == null) {
+            scheduler.clearRequestedOnFailure(ready.fingerprint)
+            return null
+        }
+        val newSkybox = try {
+            Skybox.Builder().environment(newTexture).showSun(false).build(engine)
+        } catch (_: Exception) {
+            engine.destroyTexture(newTexture)
+            scheduler.clearRequestedOnFailure(ready.fingerprint)
+            return null
+        }
+        // Install: point the scene at the new skybox first (when not overridden by
+        // Studio Backdrop), then retire the old skybox + texture pair. Destruction
+        // is deferred until consumers (water, IndirectLight) have switched to the
+        // new texture and the caller runs destroyRetired(engine); a further
+        // install flushes the previously retired pair first (mirror cycle 575,
+        // Apple D93.2 retired-skybox contract).
+        val oldSkybox = skybox
+        val oldTexture = texture
+        skybox = newSkybox
+        texture = newTexture
+        if (attachToScene) scene.skybox = newSkybox
+        retiredSkybox?.let { engine.destroySkybox(it) }
+        retiredTexture?.let { engine.destroyTexture(it) }
+        retiredSkybox = oldSkybox
+        retiredTexture = oldTexture
+        lastFingerprint = ready.fingerprint
+        scheduler.markInstalled(ready.fingerprint)
+        rebuilds++
+        return InstalledReflections(ready.sample, ready.ambient)
+    }
+
+    /** Destroys a replaced reflections skybox + cubemap once all consumers have rebound. */
+    fun destroyRetired(engine: Engine) {
+        retiredSkybox?.let { engine.destroySkybox(it) }
+        retiredSkybox = null
+        retiredTexture?.let { engine.destroyTexture(it) }
+        retiredTexture = null
+    }
+
+    /**
+     * Flag-off path (design §6 "Dynamic sky lighting"): invalidates any in-flight background
+     * cubemap build, tears the cubemap skybox and its texture down, and installs a fresh
+     * flat-colour skybox from [sky] (Lighting.sky), exposed via [activeSkybox] so the caller
+     * can keep calling setColor on it while the flag is off. Resets the fingerprint, so the
+     * next [update] after the flag comes back on rebuilds from scratch. The manager keeps
+     * owning the flat skybox: a later [update] retires it when the first cubemap skybox
+     * installs, exactly as it did the WorldRenderer's original flat skybox. When
+     * [attachToScene] is false (e.g. while a studio backdrop overrides the world sky),
+     * `scene.skybox` is left untouched.
+     */
+    fun uninstall(engine: Engine, scene: Scene, sky: FloatArray, attachToScene: Boolean = true) {
+        scheduler.invalidate()
+        val flat = Skybox.Builder().color(sky[0], sky[1], sky[2], 1f).build(engine)
+        val oldSkybox = skybox
+        val oldTexture = texture
+        skybox = flat
+        texture = null
+        if (attachToScene) scene.skybox = flat
+        oldSkybox?.let { engine.destroySkybox(it) }
+        oldTexture?.let { engine.destroyTexture(it) }
+        destroyRetired(engine)
+        lastFingerprint = null
+    }
+
+    /**
+     * Uploads one worker-packed cubemap as a mip-mapped SAMPLER_CUBEMAP texture, submitting
+     * one contiguous 6-face direct [ByteBuffer] slab per mip level (`zOffset = 0`, `depth = 6`)
+     * and releasing each slab through Filament's upload completion callback. Returns null on
+     * any failure, releasing unsubmitted slabs and destroying any half-built texture; never throws.
+     */
+    private fun buildTexture(engine: Engine, ready: AsyncCubemapScheduler.ReadyCubemap): Texture? {
+        val texture = try {
+            Texture.Builder()
+                .width(ready.size).height(ready.size).levels(ready.levels)
+                .sampler(Texture.Sampler.SAMPLER_CUBEMAP)
+                .format(Texture.InternalFormat.R11F_G11F_B10F)
+                .usage(Texture.Usage.DEFAULT)
+                .build(engine)
+        } catch (_: Exception) {
+            ready.releaseBuffers(stagingPool)
+            return null
+        }
+        try {
+            uploadCubemapLevels(ready.size, ready.levels, ready.levelBuffers, stagingPool) { level, levelSize, buf, onComplete ->
+                texture.uploadImage(
+                    engine, level, 0, 0, 0, levelSize, levelSize, DynamicCubemap.FACE_COUNT,
+                    buf,
+                    Texture.Format.RGB, Texture.Type.UINT_10F_11F_11F_REV,
+                    callbackExecutor = DIRECT_CALLBACK_EXECUTOR,
+                    callback = onComplete,
+                )
+            }
+        } catch (_: Exception) {
+            engine.destroyTexture(texture)
+            return null
+        }
+        return texture
+    }
+
+    fun destroy(engine: Engine, scene: Scene) {
+        scheduler.shutdown()
+        scene.skybox = null
+        skybox?.let { engine.destroySkybox(it) }
+        skybox = null
+        texture?.let { engine.destroyTexture(it) }
+        texture = null
+        destroyRetired(engine)
+        lastFingerprint = null
+    }
+
+    companion object {
+        internal const val DEFAULT_MAX_RETAINED_SLAB_BYTES = 128 * 1024
+        private val DIRECT_CALLBACK_EXECUTOR = Executor { runnable -> runnable.run() }
+
+        /**
+         * Submits pre-packed per-level contiguous 6-face slabs to [uploadLevel], releasing each
+         * slab back to [stagingPool] when its completion callback fires (or immediately in
+         * `finally` for any slabs not yet handed off if [uploadLevel] throws). Pure JVM helper
+         * so unit tests can verify 7-upload batching and zero-allocation slab reuse after warmup.
+         */
+        internal fun uploadCubemapLevels(
+            size: Int,
+            levels: Int,
+            levelBuffers: Array<ByteBuffer>,
+            stagingPool: NativeBufferPool,
+            uploadLevel: (level: Int, levelSize: Int, buffer: ByteBuffer, onComplete: Runnable) -> Unit,
+        ) {
+            var uploadedCount = 0
+            try {
+                for (level in 0 until levels) {
+                    val levelSize = size shr level
+                    val buf = levelBuffers[level]
+                    val releaseCallback = Runnable { stagingPool.release(buf) }
+                    uploadLevel(level, levelSize, buf, releaseCallback)
+                    uploadedCount = level + 1
+                }
+            } finally {
+                for (level in uploadedCount until levels) {
+                    stagingPool.release(levelBuffers[level])
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Generation-gated background scheduler for [DynamicCubemap.generate] and contiguous per-level
+ * R11F_G11F_B10F packing, separated from Filament handles so JVM unit tests can verify
+ * non-blocking dispatch, worker-thread packing, pooled slab reuse, and stale-result dropping.
+ */
+internal class AsyncCubemapScheduler(
+    private val executor: ExecutorService,
+    private val stagingPool: NativeBufferPool = NativeBufferPool(
+        minSlabBytes = NativeBufferPool.DEFAULT_MIN_SLAB_BYTES,
+        maxRetainedSlabBytes = ReflectionsManager.DEFAULT_MAX_RETAINED_SLAB_BYTES,
+        maxTotalRetainedBytes = 512L * 1024L,
+    ),
+    private val ownsExecutor: Boolean = false,
+    private val generator: (Sky, SkyState) -> DynamicCubemap.Cubemap = defaultGenerator(),
+) {
+    internal class ReadyCubemap(
+        val generation: Long,
+        val fingerprint: Long,
+        val size: Int,
+        val levels: Int,
+        val levelBuffers: Array<ByteBuffer>,
+        val sample: EnvSample,
+        val ambient: FloatArray,
+    ) {
+        private val released = AtomicBoolean(false)
+
+        fun releaseBuffers(pool: NativeBufferPool) {
+            if (released.compareAndSet(false, true)) {
+                for (buf in levelBuffers) {
+                    pool.release(buf)
+                }
+            }
+        }
+    }
+
+    private val generation = AtomicLong(0L)
+    private val pendingResult = AtomicReference<ReadyCubemap?>(null)
+
+    @Volatile private var requestedFingerprint: Long? = null
+
+    @Volatile private var installedFingerprint: Long? = null
+
+    /**
+     * Submits a background cubemap build + per-level pack for [fingerprint] unless it is already
+     * installed or in flight. Returns true when a new worker job was enqueued.
+     */
+    fun request(fingerprint: Long, sample: EnvSample, ambient: FloatArray): Boolean {
+        if (fingerprint == installedFingerprint || fingerprint == requestedFingerprint) return false
+        val gen = generation.incrementAndGet()
+        requestedFingerprint = fingerprint
+        pendingResult.getAndSet(null)?.releaseBuffers(stagingPool)
+        val ambientCopy = ambient.copyOf()
+        try {
+            executor.execute {
+                if (generation.get() != gen) return@execute
+                val cubemap = try {
+                    generator(sample.sky, sample.state)
+                } catch (_: Exception) {
+                    if (generation.get() == gen && requestedFingerprint == fingerprint) {
+                        requestedFingerprint = null
+                    }
+                    return@execute
+                }
+                if (generation.get() != gen) return@execute
+                val packedBuffers = arrayOfNulls<ByteBuffer>(cubemap.levels)
+                var packedCount = 0
+                try {
+                    for (level in 0 until cubemap.levels) {
+                        if (generation.get() != gen) {
+                            releasePartial(packedBuffers, packedCount)
+                            return@execute
+                        }
+                        val buf = stagingPool.acquire(cubemap.levelBytes(level))
+                        packedBuffers[level] = buf
+                        packedCount++
+                        val _ = cubemap.packLevelInto(level, buf)
+                    }
+                } catch (e: Throwable) {
+                    releasePartial(packedBuffers, packedCount)
+                    if (e is Exception) {
+                        if (generation.get() == gen && requestedFingerprint == fingerprint) {
+                            requestedFingerprint = null
+                        }
+                        return@execute
+                    }
+                    throw e
+                }
+                val ready = ReadyCubemap(
+                    generation = gen,
+                    fingerprint = fingerprint,
+                    size = cubemap.size,
+                    levels = cubemap.levels,
+                    levelBuffers = Array(cubemap.levels) { packedBuffers[it]!! },
+                    sample = sample,
+                    ambient = ambientCopy,
+                )
+                if (generation.get() != gen) {
+                    ready.releaseBuffers(stagingPool)
+                    return@execute
+                }
+                val previous = pendingResult.getAndSet(ready)
+                previous?.releaseBuffers(stagingPool)
+                if (generation.get() != gen && pendingResult.compareAndSet(ready, null)) {
+                    ready.releaseBuffers(stagingPool)
+                }
+            }
+        } catch (_: Exception) {
+            if (requestedFingerprint == fingerprint) requestedFingerprint = null
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Atomically consumes a completed worker result if and only if its generation and
+     * fingerprint still match the latest request; stale results release their pooled slabs
+     * and are dropped cleanly.
+     */
+    fun takeReady(): ReadyCubemap? {
+        val ready = pendingResult.getAndSet(null) ?: return null
+        if (ready.generation != generation.get() || ready.fingerprint != requestedFingerprint) {
+            ready.releaseBuffers(stagingPool)
+            return null
+        }
+        return ready
+    }
+
+    fun markInstalled(fingerprint: Long) {
+        installedFingerprint = fingerprint
+    }
+
+    fun clearRequestedOnFailure(fingerprint: Long) {
+        if (requestedFingerprint == fingerprint) {
+            requestedFingerprint = null
+        }
+    }
+
+    fun invalidate() {
+        val _ = generation.incrementAndGet()
+        pendingResult.getAndSet(null)?.releaseBuffers(stagingPool)
+        requestedFingerprint = null
+        installedFingerprint = null
+    }
+
+    fun shutdown() {
+        invalidate()
+        if (ownsExecutor) {
+            val _ = executor.shutdownNow()
+        }
+    }
+
+    private fun releasePartial(buffers: Array<ByteBuffer?>, count: Int) {
+        for (i in 0 until count) {
+            stagingPool.release(buffers[i])
+        }
+    }
+
+    companion object {
+        private fun defaultGenerator(): (Sky, SkyState) -> DynamicCubemap.Cubemap {
+            var scratch: DynamicCubemap.Scratch? = null
+            return { sky, state ->
+                val s = scratch ?: DynamicCubemap.Scratch(DynamicCubemap.BASE_SIZE).also { scratch = it }
+                DynamicCubemap.generate(sky, state, s)
+            }
+        }
+    }
+}

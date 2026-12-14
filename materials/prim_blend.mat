@@ -1,0 +1,117 @@
+// Second Life prim and mesh faces. Unlit transparent shading in linear scene-referred space
+// (with optional sRGB OETF via uOutputLinear = 0.0 for the post-processing-off HUD view).
+// The face colour and optional texture come from the object's TextureEntry.
+material {
+    name : prim_blend,
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    variables : [
+        worldNrm
+    ],
+    parameters : [
+        { type : float4, name : uColor },
+        { type : float3, name : uLightDir },
+        { type : float3, name : uLightColor },
+        { type : float3, name : uAmbientColor },
+        { type : float,  name : uGlow },
+        { type : float,  name : uUseTexture },
+        { type : float,  name : uFullbright },
+        { type : float4, name : uUvXform },
+        { type : float,  name : uRotation },
+        { type : float,  name : uOutputLinear, default : 1.0 },
+        { type : sampler2d, name : uTexture },
+        // Water fog (design §6, underwater bullet; session 247, E-4; pinned
+        // waterFogF.glsl at cf58687): the viewer fogs objects in the alpha
+        // passes only (fullbrightF IS_ALPHA, materialF BLEND, alphaF,
+        // pbralphaF, pbrmetallicroughnessF ALPHA_BLEND) — this transparent
+        // unlit material is that path. The fog colour is the parsed sRGB fog
+        // colour (linearised in-shader, as the viewer does); the density is
+        // already modified for the underwater state by the renderer; KS is
+        // 1 / max(lightDir.z, 0.3).
+        { type : float3, name : uWaterFogColor },
+        { type : float,  name : uWaterFogDensity },
+        { type : float,  name : uWaterFogKS },
+        { type : float,  name : uWaterHeight }
+    ],
+    requires : [ uv0, tangents ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.worldNrm = vec4(normalize(material.worldNormal), 0.0);
+    }
+}
+
+fragment {
+    // sRGB→linear EOTF (design §6, sRGB bullet; pinned srgbF.glsl:26-42) —
+    // the fog colour is linearised with it, exactly as the viewer does
+    // (waterFogF.glsl:73, srgb_to_linear(kc.rgb)).
+    vec3 srgbToLinear(vec3 c) {
+        vec3 low = c / vec3(12.92);
+        vec3 high = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(c, vec3(0.04045)));
+    }
+
+    vec3 linearToSrgb(vec3 c) {
+        vec3 clamped = max(c, vec3(0.0));
+        vec3 low = clamped * vec3(12.92);
+        vec3 high = vec3(1.055) * pow(clamped, vec3(1.0 / 2.4)) - vec3(0.055);
+        return mix(high, low, lessThanEqual(clamped, vec3(0.0031308)));
+    }
+
+    // Water fog (design §6, underwater bullet; session 247, E-4):
+    // getWaterFogViewNoClip + applyWaterFogViewLinear (waterFogF.glsl:40-73,
+    // :103-110), ported to world space — the eye→fragment ray replaces the
+    // eye-space pos, the plane is z = uWaterHeight. A fragment above the
+    // plane is returned unchanged (the viewer would run atmosFragLighting
+    // there; the trunk has no such term — E-2 CLOSED). Below the plane the
+    // colour is multiplied by D and the linear fog colour × L is added.
+    // The colour here is display-encoded (the hand-rolled model
+    // gamma-encodes with pow 1/2.2), so the fog runs on the 2.2-linearised
+    // colour and re-encodes — the same gamma pair the material already uses,
+    // not the viewer's exact sRGB EOTF (a trunk adaptation).
+    vec3 waterFog(vec3 color, vec3 fragPos) {
+        if (fragPos.z > materialParams.uWaterHeight) return color;
+        vec3 eyePos = getWorldCameraPosition();
+        vec3 view = normalize(fragPos - eyePos);
+        float es = -view.z;
+        float e0 = max(materialParams.uWaterHeight - eyePos.z, 0.0);
+        // Ray–plane entry: the intersection when the eye is above, the eye
+        // itself when below (waterFogF.glsl:91). The denominator is clamped
+        // so the below-eye branch — where t is discarded by the mix — can
+        // never divide by zero.
+        float t = (materialParams.uWaterHeight - eyePos.z) / min(view.z, -1e-6);
+        vec3 int_v = mix(eyePos + view * t, eyePos, step(eyePos.z, materialParams.uWaterHeight));
+        float depth = length(fragPos - int_v);
+        float l = max(depth, 0.1);
+        float kd = materialParams.uWaterFogDensity;
+        float ks = materialParams.uWaterFogKS;
+        float t1 = -kd * pow(0.98, ks * e0);
+        float t2 = max(kd + ks * es, 1e-4);
+        float t3 = pow(0.98, t2 * l) - 1.0;
+        float L = pow(clamp(t1 / t2 * t3, 0.0, 1.0), 1.0 / 1.7);
+        float D = pow(0.98, l * kd);
+        return color * D + srgbToLinear(materialParams.uWaterFogColor) * L;
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        // Texture-entry transform: rotate about the face centre, repeat, then offset.
+        vec2 uv = getUV0() - vec2(0.5);
+        float cs = cos(materialParams.uRotation);
+        float sn = sin(materialParams.uRotation);
+        uv = vec2(uv.x * cs - uv.y * sn, uv.x * sn + uv.y * cs) * materialParams.uUvXform.xy + vec2(0.5) + materialParams.uUvXform.zw;
+        vec4 tex = texture(materialParams_uTexture, uv);
+        vec4 base = materialParams.uUseTexture > 0.5 ? vec4(srgbToLinear(tex.rgb), tex.a) : vec4(1.0);
+        vec4 c = base * vec4(srgbToLinear(materialParams.uColor.rgb), materialParams.uColor.a);
+        vec3 n = normalize(variable_worldNrm.xyz);
+        float diff = max(dot(n, normalize(materialParams.uLightDir)), 0.0);
+        vec3 light = min(materialParams.uAmbientColor + diff * materialParams.uLightColor, vec3(1.0));
+        light = mix(light, vec3(1.0), materialParams.uFullbright);
+        vec3 finalColor = c.rgb * light + c.rgb * materialParams.uGlow;
+        vec3 fogged = waterFog(finalColor, getWorldPosition());
+        vec3 outColor = materialParams.uOutputLinear > 0.5 ? fogged : linearToSrgb(fogged);
+        material.baseColor = vec4(outColor * c.a, c.a);
+    }
+}

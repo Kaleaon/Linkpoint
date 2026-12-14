@@ -1,51 +1,138 @@
 #!/usr/bin/env bash
+# Pre-commit guardrail for Linkpoint-Android.
+# Enable once per clone with:
+#   ./gradlew installGitHooks   (or: git config core.hooksPath .githooks)
+
 set -euo pipefail
 
-# Find repository root directory
-ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-cd "$ROOT_DIR"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
 
-# Check if Android SDK environment is present and complete
-has_android_env() {
-  local sdk_path="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-  if [ -z "$sdk_path" ] || [ ! -d "$sdk_path/platforms/android-35" ]; then
-    return 1
-  fi
-  if ! java -version 2>&1 | grep -q '17\.\|version "17'; then
-    return 1
-  fi
-  return 0
-}
+# 1. Verify required executable permissions, Git index modes, Gradle wrapper SHA-256 checksums, SHA-pinned GitHub Actions workflows, Dependabot config, and branch ruleset guardrails.
+if ! test -x tools/ci/check_repo_guardrails.sh; then
+    echo "pre-commit error: 'tools/ci/check_repo_guardrails.sh' is missing or not executable on disk." >&2
+    echo "Fix with: chmod +x tools/ci/check_repo_guardrails.sh && git update-index --chmod=+x tools/ci/check_repo_guardrails.sh" >&2
+    exit 1
+fi
+./tools/ci/check_repo_guardrails.sh
 
-# Check if Python pre-commit binary is available
-if command -v pre-commit >/dev/null 2>&1; then
-  if ! has_android_env; then
-    echo "[git-hooks] Android environment missing or incomplete. Bypassing gradle-lint check."
-    export SKIP="${SKIP:+$SKIP,}gradle-lint"
-  fi
-  exec pre-commit run "$@"
-else
-  echo "[git-hooks] Running native fallback pre-commit checks..."
+# 2. Guard against UTF-8 replacement-character (EF BF BD) corruption in staged J2K PNM fixtures.
+STAGED_PNM_FILES="$(git diff --cached --name-only --diff-filter=ACMR -- 'core/src/test/resources/j2k/*.pgm' 'core/src/test/resources/j2k/*.ppm' || true)"
+if [ -n "$STAGED_PNM_FILES" ]; then
+    while IFS= read -r pnm_file; do
+        [ -z "$pnm_file" ] && continue
+        if grep -qUaP '\xef\xbf\xbd\xef\xbf\xbd' "$pnm_file"; then
+            echo "pre-commit error: '$pnm_file' appears corrupted by UTF-8 U+FFFD replacement bytes." >&2
+            exit 1
+        fi
+    done <<< "$STAGED_PNM_FILES"
+fi
 
-  echo "[git-hooks] Checking JSON and YAML syntax..."
-  PYTHON_CMD="python3"
-  if ! command -v python3 >/dev/null 2>&1; then
-    if command -v python >/dev/null 2>&1; then
-      PYTHON_CMD="python"
+# 3. Skip Gradle build/test gates only when staged changes exist and are exclusively Markdown/docs.
+ALL_STAGED="$(git diff --cached --name-only --diff-filter=ACMRD || true)"
+if [ -n "$ALL_STAGED" ]; then
+    NON_DOC_STAGED="$(printf '%s\n' "$ALL_STAGED" | grep -vE '(\.md$|^docs/)' || true)"
+    if [ -z "$NON_DOC_STAGED" ]; then
+        echo "[pre-commit] Docs-only changes staged; skipping Gradle checks."
+        exit 0
     fi
-  fi
-  "$PYTHON_CMD" scripts/check_native_syntax_fallback.py "$@"
+fi
 
-  echo "[git-hooks] Checking viewer contract..."
-  npm run check:contract
+# 4. Verify Filament .filamat shader freshness when shader sources, compiled bundles, or the Filament version entry are staged.
+if [ -n "$ALL_STAGED" ]; then
+    SHADER_STAGED="$(printf '%s\n' "$ALL_STAGED" | grep -E '^(materials/|app/src/main/assets/materials/)' || true)"
+    FILAMENT_VERSION_STAGED=false
+    if printf '%s\n' "$ALL_STAGED" | grep -qx 'gradle/libs.versions.toml'; then
+        HEAD_FILAMENT_LINE="$({ git show HEAD:gradle/libs.versions.toml 2>/dev/null || true; } | grep -E '^[[:space:]]*filament[[:space:]]*=' || true)"
+        STAGED_FILAMENT_LINE="$({ git show :gradle/libs.versions.toml 2>/dev/null || true; } | grep -E '^[[:space:]]*filament[[:space:]]*=' || true)"
+        if [ "$HEAD_FILAMENT_LINE" != "$STAGED_FILAMENT_LINE" ]; then
+            FILAMENT_VERSION_STAGED=true
+        fi
+    fi
+    if [ -n "$SHADER_STAGED" ] || [ "$FILAMENT_VERSION_STAGED" = true ]; then
+        MATC_BIN=""
+        if [ -n "${MATC:-}" ]; then
+            if [ -x "$MATC" ]; then
+                MATC_BIN="$MATC"
+            else
+                echo "pre-commit error: MATC='$MATC' is not executable." >&2
+                exit 1
+            fi
+        elif command -v matc >/dev/null 2>&1; then
+            MATC_BIN="$(command -v matc)"
+        elif [ -x tools/ci/setup_filament_matc.sh ]; then
+            FILAMENT_RESOLVED_DIR="$(GITHUB_OUTPUT="" ./tools/ci/setup_filament_matc.sh --resolve 2>/dev/null | sed -n 's/^dir=//p' | tail -n 1 || true)"
+            if [ -n "$FILAMENT_RESOLVED_DIR" ] && [ -x "$FILAMENT_RESOLVED_DIR/filament/bin/matc" ]; then
+                MATC_BIN="$FILAMENT_RESOLVED_DIR/filament/bin/matc"
+            fi
+        fi
 
-  echo "[git-hooks] Checking TypeScript types..."
-  npm run typecheck
+        if [ -z "$MATC_BIN" ]; then
+            echo "pre-commit error: Filament 'matc' binary not found for staged shader/version changes." >&2
+            echo "Install matc on Linux via: ./tools/ci/setup_filament_matc.sh" >&2
+            echo "Or on macOS/Linux install Filament tools matching gradle/libs.versions.toml and set MATC=/path/to/filament/bin/matc." >&2
+            exit 1
+        fi
 
-  if command -v cargo >/dev/null 2>&1; then
-    echo "[git-hooks] Checking Rust formatting..."
-    cargo fmt --all -- --check
-  fi
+        echo "[pre-commit] Compiling Filament materials and verifying .filamat freshness..."
+        MATC="$MATC_BIN" ./tools/compile_materials.sh
+        if ! git diff --exit-code -- app/src/main/assets/materials; then
+            echo "pre-commit error: Stale .filamat bundles detected in app/src/main/assets/materials after matc compilation." >&2
+            echo "Stage the updated files with: git add app/src/main/assets/materials" >&2
+            exit 1
+        fi
+        UNSTAGED_OR_UNTRACKED_MATERIALS="$(git status --porcelain -- app/src/main/assets/materials | grep -E '^(\?\?|.[^ ])' || true)"
+        if [ -n "$UNSTAGED_OR_UNTRACKED_MATERIALS" ]; then
+            echo "pre-commit error: Untracked or unstaged files detected in app/src/main/assets/materials after matc compilation." >&2
+            git status --short -- app/src/main/assets/materials >&2
+            echo "Stage or clean the files under app/src/main/assets/materials before committing." >&2
+            exit 1
+        fi
+    fi
+fi
 
-  echo "[git-hooks] All pre-commit checks passed successfully."
+# 5. Auto-discover Android SDK when ANDROID_HOME / local.properties is not explicitly set.
+has_local_sdk_dir=false
+if [ -f "local.properties" ] && grep -Eq '^[[:space:]]*sdk\.dir[[:space:]]*=' "local.properties"; then
+    has_local_sdk_dir=true
+fi
+
+if [ "$has_local_sdk_dir" = false ] && [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+    for candidate in "/opt/android-sdk" "$HOME/Android/Sdk" "$HOME/Library/Android/sdk" "/usr/local/lib/android/sdk"; do
+        if [ -d "$candidate" ]; then
+            export ANDROID_HOME="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ "$has_local_sdk_dir" = false ] && [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+    echo "pre-commit error: Android SDK not found (set ANDROID_HOME or sdk.dir in local.properties)." >&2
+    echo "Install SDK 37.0 via: sdkmanager \"platforms;android-37.0\" \"build-tools;37.0.0\"" >&2
+    exit 1
+fi
+
+echo "[pre-commit] Running Kotlin style check (Spotless), design token parity, unit tests, AAR metadata, and Android Lint guardrails..."
+if ! ./gradlew \
+    spotlessCheck \
+    :core:test \
+    :mockgrid:test \
+    :app:verifyDesignTokensParity \
+    :app:testDebugUnitTest \
+    :app:checkDebugAarMetadata \
+    :app:checkReleaseAarMetadata \
+    :app:lintDebug \
+    --dependency-verification=strict \
+    --build-cache; then
+    echo "[pre-commit] Checks failed. If Spotless reported formatting violations, run './gradlew spotlessApply' and re-stage your changes." >&2
+    exit 1
+fi
+
+PRECOMMIT_OAR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/linkpoint-precommit-oar.XXXXXX")"
+trap 'rm -rf "${PRECOMMIT_OAR_DIR:-}"' EXIT
+PRECOMMIT_OAR_OUT="${PRECOMMIT_OAR_DIR}/linkpoint-test.oar"
+echo "[pre-commit] Verifying MockGrid OAR archive generation..."
+if ! ./gradlew :mockgrid:runOar "--args=${PRECOMMIT_OAR_OUT}" -Plinkpoint.jvmOnly=true --dependency-verification=strict --build-cache || ! test -s "$PRECOMMIT_OAR_OUT"; then
+    echo "[pre-commit] MockGrid OAR generation check failed." >&2
+    exit 1
 fi

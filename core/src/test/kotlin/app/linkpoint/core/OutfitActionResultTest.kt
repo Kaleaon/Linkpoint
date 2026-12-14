@@ -1,0 +1,206 @@
+package app.linkpoint.core
+
+import app.linkpoint.core.login.LoginResult
+import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.OutfitActionResult
+import app.linkpoint.core.model.WearableType
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.net.Http
+import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.WireReader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.UUID
+
+class OutfitActionResultTest {
+
+    private val rootId = UUID.fromString("00000000-0000-4000-8000-000000000010")
+    private val cofId = UUID.fromString("00000000-0000-4000-8000-000000000046")
+    private val outfitsId = UUID.fromString("00000000-0000-4000-8000-000000000048")
+    private val objectsId = UUID.fromString("00000000-0000-4000-8000-000000000006")
+
+    private fun noopHttp(): Http = object : Http {
+        override suspend fun get(
+            url: String,
+            headers: Map<String, String>,
+            timeoutMs: Int,
+            maxResponseBytes: Int,
+        ): HttpResponse = HttpResponse(404, ByteArray(0))
+
+        override suspend fun post(
+            url: String,
+            body: ByteArray,
+            contentType: String,
+            headers: Map<String, String>,
+            timeoutMs: Int,
+            maxResponseBytes: Int,
+        ): HttpResponse = HttpResponse(500, ByteArray(0))
+    }
+
+    private fun buildLogin(sim: FakeSim): LoginResult = LoginResult(
+        agentId = sim.agent.toString(),
+        sessionId = UUID.randomUUID().toString(),
+        secureSessionId = "",
+        circuitCode = 101,
+        simIp = "127.0.0.1",
+        simPort = sim.socket.localPort,
+        seedCapability = "http://sim.test/seed",
+        firstName = "Outfit",
+        lastName = "Tester",
+        regionX = 256000,
+        regionY = 256256,
+        message = "",
+        buddies = emptyList(),
+        inventoryRootId = rootId.toString(),
+        inventorySkeleton = listOf(
+            InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            InventoryFolder(cofId, rootId, "Current Outfit", 46, 1),
+            InventoryFolder(outfitsId, rootId, "My Outfits", 48, 1),
+            InventoryFolder(objectsId, rootId, "Objects", 6, 1),
+        ),
+        mfaHash = null,
+        raw = emptyMap(),
+    )
+
+    @Test
+    fun disconnectedSessionReturnsNotConnectedWithoutThrowing() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val session = ViewerSession(noopHttp(), scope)
+            val meshItem = InventoryItem(
+                id = UUID.randomUUID(),
+                parentId = objectsId,
+                name = "Mesh Jacket",
+                assetType = 49,
+                invType = 22,
+                description = "",
+                assetId = UUID.randomUUID(),
+            )
+            val folderId = UUID.randomUUID()
+
+            assertEquals(OutfitActionResult.NotConnected, session.wearItemResult(meshItem))
+            assertEquals(OutfitActionResult.NotConnected, session.takeOffWearableResult(WearableType.SHIRT))
+            assertEquals(OutfitActionResult.NotConnected, session.takeOffWearableItemResult(meshItem.id))
+            assertEquals(OutfitActionResult.NotConnected, session.takeOffOrDetachItemResult(meshItem))
+            assertEquals(OutfitActionResult.NotConnected, session.wearOutfitFolderResult(folderId, replace = true))
+            assertEquals(OutfitActionResult.NotConnected, session.attachInventoryItemResult(meshItem, 5 or 0x80))
+            assertEquals(OutfitActionResult.NotConnected, session.detachInventoryItemResult(meshItem.id))
+            assertEquals(OutfitActionResult.NotConnected, session.detachWornObjectResult(777L, "Top Right"))
+            assertEquals(OutfitActionResult.NotConnected, session.rezInventoryItemResult(meshItem))
+            assertEquals(OutfitActionResult.NotConnected, session.renameInventoryFolderResult(folderId, "New Name"))
+            assertEquals(OutfitActionResult.NotConnected, session.deleteInventoryFolderResult(folderId))
+
+            // Boolean compatibility delegates also return false without throwing when disconnected.
+            assertFalse(session.wearItem(meshItem))
+            assertFalse(session.takeOffWearable(WearableType.SHIRT))
+            assertFalse(session.attachInventoryItem(meshItem, 5))
+            assertFalse(session.detachInventoryItem(meshItem.id))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun connectedSessionDistinguishesMandatoryBodyPartUnsupportedNotWornRlvaAndAddFlag() = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val session = ViewerSession(noopHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(buildLogin(sim))
+                val _ = sim.awaitPacket(Msg.CompleteAgentMovement)
+
+                val notecard = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "Readme",
+                    assetType = 7,
+                    invType = 7,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                )
+                val meshItem = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = objectsId,
+                    name = "Cyber Visor",
+                    assetType = 49,
+                    invType = 22,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                )
+
+                // Mandatory body part -> MandatoryBodyPart (not RLVa)
+                val shapeRes = session.takeOffWearableResult(WearableType.SHAPE)
+                assertTrue(shapeRes is OutfitActionResult.MandatoryBodyPart)
+                assertEquals(WearableType.SHAPE, (shapeRes as OutfitActionResult.MandatoryBodyPart).wearableType)
+
+                // Non-worn clothing layer -> NotWorn (not RLVa)
+                val notWornRes = session.takeOffWearableResult(WearableType.SHIRT)
+                assertTrue(notWornRes is OutfitActionResult.NotWorn)
+
+                // Unsupported item -> UnsupportedItem (not RLVa)
+                val unsupportedWear = session.wearItemResult(notecard)
+                assertTrue(unsupportedWear is OutfitActionResult.UnsupportedItem)
+                val unsupportedAttach = session.attachInventoryItemResult(notecard, 1)
+                assertTrue(unsupportedAttach is OutfitActionResult.UnsupportedItem)
+                val unsupportedRez = session.rezInventoryItemResult(notecard)
+                assertTrue(unsupportedRez is OutfitActionResult.UnsupportedItem)
+
+                // Mesh attach with Add flag (0x80) sends ptId | 0x80 on the wire
+                val addPt = 2 or 0x80
+                val attachRes = session.attachInventoryItemResult(meshItem, addPt)
+                assertTrue(attachRes is OutfitActionResult.Success)
+
+                val addPacketBody = sim.awaitPacket(Msg.RezSingleAttachmentFromInv)
+                val reader = WireReader(addPacketBody)
+                reader.uuid() // agentId
+                reader.uuid() // sessionId
+                val sentItemId = reader.uuid()
+                reader.uuid() // ownerId
+                val sentAttachPt = reader.u8()
+                assertEquals(meshItem.id, sentItemId)
+                assertEquals(addPt, sentAttachPt)
+
+                // Mesh attach with Replace mode sends plain ptId (no 0x80 bit)
+                val replacePt = 2
+                val replaceRes = session.attachInventoryItemResult(meshItem, replacePt)
+                assertTrue(replaceRes is OutfitActionResult.Success)
+                val replacePacketBody = sim.awaitState(what = "2nd RezSingleAttachmentFromInv") { s ->
+                    s.packets.filter { it.first == Msg.RezSingleAttachmentFromInv }.getOrNull(1)?.second
+                }
+                val replaceReader = WireReader(replacePacketBody)
+                replaceReader.uuid() // agentId
+                replaceReader.uuid() // sessionId
+                assertEquals(meshItem.id, replaceReader.uuid())
+                replaceReader.uuid() // ownerId
+                assertEquals(replacePt, replaceReader.u8())
+
+                // Connected detachWornObjectResult succeeds before RLVa @detach=n
+                val detachOk = session.detachWornObjectResult(777L, "Top Right")
+                assertTrue(detachOk is OutfitActionResult.Success)
+                val _ = sim.awaitPacket(Msg.ObjectDetach)
+
+                // RLVa restriction -> BlockedByRlva
+                session.rlva.enabled = true
+                val rlvRelayId = UUID.randomUUID()
+                session.rlva.processCommand(rlvRelayId, "RLV Relay", "@addoutfit=n")
+                val rlvaBlocked = session.attachInventoryItemResult(meshItem, 2)
+                assertTrue(rlvaBlocked is OutfitActionResult.BlockedByRlva)
+
+                session.rlva.processCommand(rlvRelayId, "RLV Relay", "@detach=n")
+                val detachBlocked = session.detachWornObjectResult(778L, "Top Left")
+                assertTrue(detachBlocked is OutfitActionResult.BlockedByRlva)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+}

@@ -1,0 +1,398 @@
+package app.linkpoint.viewer.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checkroom
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.WearableType
+import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.ui.components.ThemedBottomSheet
+import app.linkpoint.viewer.ui.components.ThemedButton
+import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import app.linkpoint.viewer.ui.crystal.CrystalLoader
+import app.linkpoint.viewer.ui.crystal.CrystalLoaderVariant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * Filterable modal sheet allowing the resident to browse inventory wearables, BoM layers, and
+ * mesh attachments and either stack them cleanly (`wearLayer`) or replace the active slot.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WardrobeLayerPickerSheet(
+    host: ViewerHost,
+    initialSlot: WearableType?,
+    initialCategory: LayerManagerCategory,
+    wornWearableIds: Set<UUID>,
+    attachedIds: Set<UUID>,
+    onWearItem: (InventoryItem, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val inv by host.session.inventory.collectAsState()
+    val scope = rememberCoroutineScope()
+    val cs = MaterialTheme.colorScheme
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var selectedSlot by remember(initialSlot) { mutableStateOf(initialSlot) }
+    var selectedCategory by remember(initialSlot, initialCategory) {
+        mutableStateOf(
+            if (initialSlot != null) LayerManagerCategory.ALL else initialCategory,
+        )
+    }
+    var searchQuery by remember { mutableStateOf("") }
+    var fetchingFolders by remember { mutableStateOf(false) }
+    var fetchMessage by remember { mutableStateOf<String?>(null) }
+
+    val unloadedFolders = remember(inv) {
+        BomLayerManagerLogic.unloadedWardrobeFolderIds(inv)
+    }
+
+    val candidates = remember(inv, wornWearableIds, attachedIds, selectedSlot, selectedCategory, searchQuery) {
+        BomLayerManagerLogic.collectWardrobeCandidates(
+            inv = inv,
+            wornWearableIds = wornWearableIds,
+            attachedIds = attachedIds,
+            filterSlot = selectedSlot,
+            category = selectedCategory,
+            query = searchQuery,
+        )
+    }
+
+    ThemedBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        paneTitleText = "Wardrobe Layer Picker",
+        modifier = Modifier.testTag("bom_wardrobe_picker_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.86f)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (selectedSlot != null) {
+                            "Add ${selectedSlot!!.label}"
+                        } else {
+                            "Wardrobe & BoM Picker"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${candidates.size} compatible items across loaded folders",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).testTag("bom_wardrobe_close"),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close wardrobe picker")
+                }
+            }
+
+            ThemedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Search name, slot, or folder") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { searchQuery = "" },
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .worldTextInputFocus(host.worldInput)
+                    .testTag("bom_wardrobe_search"),
+            )
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
+            ) {
+                item(key = "slot_all") {
+                    ThemedHudChip(
+                        label = "All Slots",
+                        selected = selectedSlot == null,
+                        onClick = { selectedSlot = null },
+                        modifier = Modifier.testTag("bom_wardrobe_slot_all"),
+                    )
+                }
+                items(BomLayerManagerLogic.displaySlotOrder(), key = { "slot_${it.name}" }) { slot ->
+                    ThemedHudChip(
+                        label = slot.label,
+                        selected = selectedSlot == slot,
+                        onClick = {
+                            selectedSlot = if (selectedSlot == slot) null else slot
+                        },
+                        modifier = Modifier.testTag("bom_wardrobe_slot_${slot.rlvaName}"),
+                    )
+                }
+            }
+
+            if (unloadedFolders.isNotEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = cs.secondaryContainer.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.45f)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = cs.secondary)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${unloadedFolders.size} wardrobe folder(s) not yet loaded",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Fetch Clothing, Body Parts & Objects to browse everything",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                        if (fetchingFolders) {
+                            CrystalLoader(modifier = Modifier.size(20.dp), variant = CrystalLoaderVariant.Inline)
+                        } else {
+                            ThemedButton(
+                                variant = ThemedButtonVariant.OUTLINED,
+                                onClick = {
+                                    scope.launch {
+                                        fetchingFolders = true
+                                        fetchMessage = null
+                                        try {
+                                            var firstErr: String? = null
+                                            for (folderId in unloadedFolders) {
+                                                val err = executeInventoryFolderFetch("Could not load wardrobe folder.") {
+                                                    host.session.fetchInventoryFolder(folderId)
+                                                }
+                                                if (firstErr == null && err != null) firstErr = err
+                                            }
+                                            fetchMessage = firstErr ?: "Synced wardrobe folders"
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } finally {
+                                            fetchingFolders = false
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_fetch_wardrobe_folders"),
+                            ) {
+                                Text("Fetch")
+                            }
+                        }
+                    }
+                }
+            }
+
+            fetchMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.primary,
+                    modifier = Modifier.linkpointPoliteStatus(),
+                )
+            }
+
+            if (candidates.isEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = cs.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                ) {
+                    Text(
+                        text = if (unloadedFolders.isNotEmpty()) {
+                            "No matching items in loaded folders yet. Tap Fetch above or open the Inventory screen to browse deeper subfolders."
+                        } else {
+                            "No matching wearables or attachments found."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(candidates, key = { "pick_${it.item.id}" }) { candidate ->
+                        WardrobeCandidateRow(
+                            candidate = candidate,
+                            onAddLayer = { onWearItem(candidate.item, false) },
+                            onReplaceSlot = { onWearItem(candidate.item, true) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WardrobeCandidateRow(
+    candidate: InventoryWardrobeCandidate,
+    onAddLayer: () -> Unit,
+    onReplaceSlot: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val canStack = candidate.wearableType?.allowsMultipleLayers == true
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (candidate.isAlreadyWorn) cs.primaryContainer.copy(alpha = 0.25f) else cs.surfaceContainerLow,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (candidate.isAlreadyWorn) cs.primary.copy(alpha = 0.55f) else cs.outlineVariant.copy(alpha = 0.45f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = candidate.resolvedName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${candidate.typeBadgeLabel} · ${candidate.folderBreadcrumb}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (candidate.isAlreadyWorn) {
+                    Surface(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = cs.primaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(12.dp), tint = cs.onPrimaryContainer)
+                            Text("Worn", style = MaterialTheme.typography.labelSmall, color = cs.onPrimaryContainer)
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (canStack) {
+                    ThemedButton(
+                        variant = ThemedButtonVariant.OUTLINED,
+                        onClick = onReplaceSlot,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_pick_replace_${candidate.item.id}"),
+                    ) {
+                        Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("Replace Slot")
+                    }
+                    ThemedButton(
+                        onClick = onAddLayer,
+                        enabled = !candidate.isAlreadyWorn,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_pick_add_${candidate.item.id}"),
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text(if (candidate.isAlreadyWorn) "Layer Worn" else "Add Layer")
+                    }
+                } else {
+                    ThemedButton(
+                        onClick = if (candidate.isAttachableObject) onAddLayer else onReplaceSlot,
+                        enabled = !candidate.isAlreadyWorn,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_pick_wear_${candidate.item.id}"),
+                    ) {
+                        Icon(Icons.Filled.Checkroom, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text(
+                            when {
+                                candidate.isAlreadyWorn -> "Active"
+                                candidate.isAttachableObject -> "Attach Mesh"
+                                else -> "Wear"
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

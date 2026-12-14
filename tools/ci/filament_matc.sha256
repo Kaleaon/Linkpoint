@@ -1,0 +1,7 @@
+# Verified SHA-256 checksums for official Linux Filament release archives
+# (https://github.com/google/filament/releases).
+#
+# When updating `filament` in gradle/libs.versions.toml, add the verified
+# SHA-256 digest for `filament-v<version>-linux.tgz` below and recompile
+# app/src/main/assets/materials/*.filamat with ./tools/compile_materials.sh.
+1ef1d493f43a992d7d3540dbc1974f50df8d17359850f12393e96d1ad4cefc1e  filament-v1.81.1-linux.tgz

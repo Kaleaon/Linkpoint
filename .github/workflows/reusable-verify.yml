@@ -1,0 +1,485 @@
+name: Reusable Verify
+
+on:
+  workflow_call:
+    inputs:
+      assemble_apks:
+        description: 'Run :app:checkReleaseAarMetadata and :app:assembleRelease'
+        type: boolean
+        default: true
+      verify_mockgrid_oar:
+        description: 'Verify MockGrid OAR archive generation via :mockgrid:runOar'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight & Repo Guardrails
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      spotless: ${{ steps.changes.outputs.spotless }}
+      core: ${{ steps.changes.outputs.core }}
+      mockgrid: ${{ steps.changes.outputs.mockgrid }}
+      jvm_gradle: ${{ steps.changes.outputs.jvm_gradle }}
+      jvm_tests: ${{ steps.changes.outputs.jvm_tests }}
+      app: ${{ steps.changes.outputs.app }}
+      filament_matc: ${{ steps.changes.outputs.filament_matc }}
+      app_build: ${{ steps.changes.outputs.app_build }}
+      app_instrumentation: ${{ steps.changes.outputs.app_instrumentation }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed files
+        id: changes
+        run: python3 tools/ci/detect_ci_changes.py --event "${{ github.event_name }}"
+
+      - name: Verify repository guardrails
+        run: |
+          test -x tools/ci/check_repo_guardrails.sh
+          ./tools/ci/check_repo_guardrails.sh
+
+  core-and-mockgrid:
+    name: Core & MockGrid JVM Tests
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Skip JVM checks on docs-only pull request
+        if: needs.preflight.outputs.code != 'true'
+        run: echo "Docs-only pull request detected in preflight; skipping JVM Gradle checks."
+
+      - name: Check out repository
+        if: needs.preflight.outputs.code == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      - name: Run CI helper unit tests
+        if: needs.preflight.outputs.code == 'true'
+        run: python3 -m unittest discover -s tools/ci
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and JVM unit tests must run on JDK 21+ (compiled bytecode still targets Java 17).
+      - name: Set up JDK 21
+        if: needs.preflight.outputs.jvm_gradle == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        if: needs.preflight.outputs.jvm_gradle == 'true'
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Cache shared Gradle build cache (core)
+        if: needs.preflight.outputs.jvm_gradle == 'true' && github.event_name != 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-core
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Restore shared Gradle build cache (core, read-only)
+        if: needs.preflight.outputs.jvm_gradle == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-core
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Run Spotless check
+        if: needs.preflight.outputs.spotless == 'true'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_HEAD_SHA}" ] && [ "$(git rev-parse --verify HEAD^2 2>/dev/null || true)" = "${PR_HEAD_SHA}" ]; then
+            RATCHET_FROM="$(git rev-parse HEAD^1)"
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${PR_BASE_SHA}"
+            fi
+            RATCHET_FROM="${PR_BASE_SHA}"
+          elif [ "${GITHUB_EVENT_NAME}" = "merge_group" ] && [ -n "${MERGE_GROUP_BASE_SHA}" ]; then
+            if ! git cat-file -e "${MERGE_GROUP_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${MERGE_GROUP_BASE_SHA}"
+            fi
+            RATCHET_FROM="${MERGE_GROUP_BASE_SHA}"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${PUSH_BEFORE}" || true
+            fi
+            if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              RATCHET_FROM="${PUSH_BEFORE}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              RATCHET_FROM="$(git rev-parse HEAD~1)"
+            else
+              if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+                git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+              fi
+              RATCHET_FROM="origin/main"
+            fi
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RATCHET_FROM="$(git rev-parse HEAD~1)"
+          else
+            if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+              git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+            fi
+            RATCHET_FROM="origin/main"
+          fi
+          echo "Running Spotless (ratcheted from ${RATCHET_FROM})"
+          ./gradlew spotlessCheck \
+            "-PspotlessRatchetFrom=${RATCHET_FROM}" \
+            -Plinkpoint.jvmOnly=true \
+            --dependency-verification=strict \
+            --no-configuration-cache \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+
+      - name: Run core & mockgrid tests and optional OAR check
+        id: core-mockgrid-tests
+        if: needs.preflight.outputs.jvm_tests == 'true'
+        env:
+          VERIFY_MOCKGRID_OAR: ${{ inputs.verify_mockgrid_oar }}
+          RUN_CORE: ${{ needs.preflight.outputs.core }}
+          RUN_MOCKGRID: ${{ needs.preflight.outputs.mockgrid }}
+        run: |
+          GRADLE_ARGS=()
+          if [ "${RUN_CORE}" = "true" ]; then
+            GRADLE_ARGS+=(:core:test)
+          fi
+          OAR_OUT="${RUNNER_TEMP:-/tmp}/linkpoint-test.oar"
+          if [ "${RUN_MOCKGRID}" = "true" ]; then
+            GRADLE_ARGS+=(:mockgrid:test)
+            if [ "${VERIFY_MOCKGRID_OAR}" = "true" ]; then
+              rm -f "$OAR_OUT"
+              GRADLE_ARGS+=(:mockgrid:runOar "--args=${OAR_OUT}")
+            fi
+          fi
+          echo "Running Gradle tasks: ${GRADLE_ARGS[*]}"
+          ./gradlew "${GRADLE_ARGS[@]}" \
+            -Plinkpoint.jvmOnly=true \
+            --dependency-verification=strict \
+            --continue \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+          if [ "${RUN_MOCKGRID}" = "true" ] && [ "${VERIFY_MOCKGRID_OAR}" = "true" ]; then
+            test -s "$OAR_OUT"
+            ls -lh "$OAR_OUT"
+          fi
+
+      - name: Publish core & mockgrid JUnit test report
+        if: always() && needs.preflight.outputs.jvm_tests == 'true' && steps.core-mockgrid-tests.outcome != 'skipped'
+        env:
+          STEP_OUTCOME: ${{ steps.core-mockgrid-tests.outcome }}
+        run: |
+          python3 tools/ci/report_junit.py \
+            --title "Core & MockGrid JVM Tests" \
+            --results-dir core/build/test-results/test \
+            --results-dir mockgrid/build/test-results/test \
+            --step-outcome "$STEP_OUTCOME"
+
+      - name: Upload core and mockgrid JUnit XML test reports
+        if: failure() && needs.preflight.outputs.jvm_tests == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: core-junit-reports-${{ github.run_attempt }}
+          path: |
+            core/build/test-results/test/**/*.xml
+            core/build/reports/tests/test/**
+            mockgrid/build/test-results/test/**/*.xml
+            mockgrid/build/reports/tests/test/**
+          if-no-files-found: ignore
+
+  app-test-and-lint:
+    name: Android App Unit Tests & Lint
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Skip Android unit tests and lint when no app or material changes detected
+        if: needs.preflight.outputs.app != 'true' && needs.preflight.outputs.filament_matc != 'true'
+        run: echo "No app, core main, or material changes detected in preflight; skipping Android SDK, Filament matc, and Gradle checks."
+
+      - name: Check out repository
+        if: needs.preflight.outputs.app == 'true' || needs.preflight.outputs.filament_matc == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and JVM unit tests must run on JDK 21+ (compiled bytecode still targets Java 17).
+      - name: Set up JDK 21
+        if: needs.preflight.outputs.app == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        if: needs.preflight.outputs.app == 'true'
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc and verify .filamat freshness
+        if: needs.preflight.outputs.filament_matc == 'true'
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        if: needs.preflight.outputs.app == 'true'
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Cache shared Gradle build cache (app)
+        if: needs.preflight.outputs.app == 'true' && github.event_name != 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-app
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Restore shared Gradle build cache (app, read-only)
+        if: needs.preflight.outputs.app == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-app
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Run design token parity check, app unit tests, debug AAR metadata check, and Android Lint
+        id: app-tests
+        if: needs.preflight.outputs.app == 'true'
+        run: >-
+          ./gradlew
+          :app:verifyDesignTokensParity
+          :app:testDebugUnitTest
+          :app:checkDebugAarMetadata
+          :app:lintDebug
+          --dependency-verification=strict
+          --continue
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Publish app JUnit test report
+        if: always() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped'
+        env:
+          STEP_OUTCOME: ${{ steps.app-tests.outcome }}
+        run: |
+          python3 tools/ci/report_junit.py \
+            --title "Android App Unit Tests" \
+            --results-dir app/build/test-results/testDebugUnitTest \
+            --step-outcome "$STEP_OUTCOME"
+
+      - name: Upload app JUnit XML and Android Lint reports
+        if: failure() && needs.preflight.outputs.app == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: app-test-and-lint-reports-${{ github.run_attempt }}
+          path: |
+            app/build/test-results/testDebugUnitTest/**/*.xml
+            app/build/reports/tests/testDebugUnitTest/**
+            app/build/reports/lint-results-*.*
+          if-no-files-found: ignore
+
+  app-build:
+    name: Android App Debug & Release APKs
+    needs: [preflight]
+    if: ${{ inputs.assemble_apks }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Skip APK build when no production app or build changes detected
+        if: needs.preflight.outputs.app_build != 'true'
+        run: echo "No production app, core main, material, or build changes detected in preflight; skipping Android SDK and release APK build."
+
+      - name: Check out repository
+        if: needs.preflight.outputs.app_build == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and JVM unit tests must run on JDK 21+ (compiled bytecode still targets Java 17).
+      - name: Set up JDK 21
+        if: needs.preflight.outputs.app_build == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        if: needs.preflight.outputs.app_build == 'true'
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Gradle
+        if: needs.preflight.outputs.app_build == 'true'
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Cache shared Gradle build cache (app-build)
+        if: needs.preflight.outputs.app_build == 'true' && github.event_name != 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-app-build
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Restore shared Gradle build cache (app-build, read-only)
+        if: needs.preflight.outputs.app_build == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-app-build
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Run release AAR metadata check and assemble release APK
+        if: needs.preflight.outputs.app_build == 'true'
+        run: >-
+          ./gradlew
+          :app:checkReleaseAarMetadata
+          :app:assembleRelease
+          --dependency-verification=strict
+          --continue
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Upload R8 configuration and release lint reports
+        if: failure() && needs.preflight.outputs.app_build == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: app-build-reports-${{ github.run_attempt }}
+          path: |
+            app/build/outputs/mapping/release/configuration.txt
+            app/build/reports/lint-results-*.*
+          if-no-files-found: ignore
+
+  app-instrumentation:
+    name: Android App Instrumentation & JNI Tests
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Skip Android instrumentation tests when no instrumentation-relevant changes detected
+        if: needs.preflight.outputs.app_instrumentation != 'true'
+        run: echo "No app runtime, instrumentation test, core main, material, or build changes detected in preflight; skipping Android Managed Device instrumentation tests."
+
+      - name: Check out repository
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      - name: Enable KVM access when available
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and instrumentation builds must run on JDK 21+.
+      - name: Set up JDK 21
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Android GMD API 34 ATD system image
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        uses: ./.github/actions/setup-android-gmd
+
+      - name: Set up Gradle
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Cache shared Gradle build cache (app-instrumentation)
+        if: needs.preflight.outputs.app_instrumentation == 'true' && github.event_name != 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-app-instrumentation
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Restore shared Gradle build cache (app-instrumentation, read-only)
+        if: needs.preflight.outputs.app_instrumentation == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-app-instrumentation
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-${{ github.sha }}-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Run Gradle Managed Device instrumentation and JNI tests
+        id: app-instrumentation-tests
+        if: needs.preflight.outputs.app_instrumentation == 'true'
+        run: >-
+          ./gradlew
+          :app:pixel6Api34AtdDebugAndroidTest
+          -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+          --dependency-verification=strict
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Publish instrumentation JUnit test report
+        if: always() && needs.preflight.outputs.app_instrumentation == 'true' && steps.app-instrumentation-tests.outcome != 'skipped'
+        env:
+          STEP_OUTCOME: ${{ steps.app-instrumentation-tests.outcome }}
+        run: |
+          python3 tools/ci/report_junit.py \
+            --title "Android App Instrumentation & JNI Tests" \
+            --results-dir app/build/outputs/androidTest-results/managedDevice/debug/pixel6Api34Atd \
+            --step-outcome "$STEP_OUTCOME"
+
+      - name: Upload instrumentation JUnit XML and HTML failure reports
+        if: failure() && needs.preflight.outputs.app_instrumentation == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: app-instrumentation-reports-${{ github.run_attempt }}
+          path: |
+            app/build/outputs/androidTest-results/managedDevice/debug/pixel6Api34Atd/**/*.xml
+            app/build/reports/androidTests/managedDevice/debug/pixel6Api34Atd/**
+          if-no-files-found: ignore
