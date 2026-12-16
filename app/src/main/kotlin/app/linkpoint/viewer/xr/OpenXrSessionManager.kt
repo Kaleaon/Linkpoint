@@ -7,13 +7,12 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.hardware.display.DisplayManager
-import android.view.Display
 import android.view.Surface
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.getPackageInfoCompat
 import app.linkpoint.viewer.queryIntentServicesCompat
+import app.linkpoint.viewer.resolveActiveDisplayRotation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.asin
@@ -106,18 +105,14 @@ class OpenXrSessionManager internal constructor(
     private val onStartSensor: (((Quat) -> Unit) -> Boolean)? = null,
     private val onStopSensor: (() -> Unit)? = null,
 ) {
-    constructor(context: Context) : this(
-        context = context,
-        sensorStream = RotationVectorSensorStream(context),
-    )
-
-    private constructor(
+    constructor(
         context: Context,
-        sensorStream: RotationVectorSensorStream,
+        sensorStream: RotationVectorSensorStream = RotationVectorSensorStream(context),
+        displayRotationProvider: () -> Int = { resolveActiveDisplayRotation(context) },
     ) : this(
         initialStatus = probeRuntime(context, sensorStream.hasRotationSensor),
         hasRotationSensor = sensorStream.hasRotationSensor,
-        displayRotationProvider = { resolveDisplayRotation(context) },
+        displayRotationProvider = displayRotationProvider,
         onStartSensor = { cb -> sensorStream.start(SensorManager.SENSOR_DELAY_GAME, cb) },
         onStopSensor = { sensorStream.stop() },
     )
@@ -212,11 +207,6 @@ class OpenXrSessionManager internal constructor(
             val pitchRad = asin(fwd.z.coerceIn(-1f, 1f))
             return Math.toDegrees(yawRad.toDouble()).toFloat() to
                 Math.toDegrees(pitchRad.toDouble()).toFloat()
-        }
-
-        private fun resolveDisplayRotation(context: Context): Int {
-            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            return dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         }
 
         private fun probeRuntime(context: Context, hasRotationSensor: Boolean): XrRuntimeStatus {

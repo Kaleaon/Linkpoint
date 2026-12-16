@@ -20,7 +20,10 @@ enum class Usage : int32_t {
     kTangentNormal = 2,
 };
 
-/** Exact byte size of a single mip level of dimensions [width] x [height] in [format]. */
+/**
+ * Exact byte size of a single mip level of dimensions [width] x [height] in [format],
+ * or 0 if dimensions are non-positive or the byte count overflows size_t.
+ */
 size_t compressed_level_bytes(int32_t width, int32_t height, Format format);
 
 /** Number of mip levels in a full pyramid down to 1x1. */

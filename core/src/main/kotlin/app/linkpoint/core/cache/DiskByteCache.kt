@@ -149,6 +149,11 @@ data class ExternalStorageContributor(
     val perGridBytesProvider: () -> Map<String, Long> = { emptyMap() },
 )
 
+data class CacheLocationChangeResult(
+    val changed: Boolean,
+    val cleanupWarnings: List<String> = emptyList(),
+)
+
 data class CacheOverview(
     val totalBytesUsed: Long,
     val totalLimitBytes: Long,
@@ -688,6 +693,7 @@ class AssetCacheManager(
     eagerScan: Boolean = true,
     private val externalStorageContributors: List<ExternalStorageContributor> = emptyList(),
     private val onStreamingDirDeleted: (File) -> Unit = {},
+    initialExternalLocation: Boolean = false,
 ) {
     private data class InactiveGridSummary(
         val bytesUsed: Long,
@@ -750,7 +756,7 @@ class AssetCacheManager(
     } else {
         gridDirectoryLocked(activeGridKey)
     }
-    private var externalLocation: Boolean = false
+    private var externalLocation: Boolean = initialExternalLocation
     private var totalLimitBytes: Long = initialTotalLimitBytes.coerceIn(0L, MAX_TOTAL_CACHE_BYTES)
     private var policy: DiskSpacePolicy = initialPolicy
     private val bucketEnabled = CacheBucket.entries.associateWith { bucket ->
@@ -944,37 +950,54 @@ class AssetCacheManager(
         applyBucketLimits(limits)
     }
 
-    fun configureLocation(newRootDir: File, isExternal: Boolean, clearOldLocation: Boolean = true) {
+    fun configureLocation(
+        newRootDir: File,
+        isExternal: Boolean,
+        clearOldLocation: Boolean = true,
+        onTargetPrepared: () -> Unit = {},
+    ): CacheLocationChangeResult {
         synchronized(mutationLock) {
-            val samePath = synchronized(lock) {
-                externalLocation = isExternal
-                baseRootDir.absolutePath == newRootDir.absolutePath
-            }
-            if (samePath) return
-            if (!newRootDir.exists() && !newRootDir.mkdirs() && !newRootDir.isDirectory) {
-                throw IOException("Could not create cache directory: ${newRootDir.absolutePath}")
-            }
-            val (oldBaseRoot, nextGridRoot) = synchronized(lock) {
-                val previousBase = baseRootDir
-                baseRootDir = newRootDir
-                val nextRoot = gridDirectoryLocked(activeGridKey)
-                rootDir = nextRoot
-                invalidateInactiveGridSummaryLocked()
-                previousBase to nextRoot
-            }
-            nextGridRoot.mkdirs()
-            val errors = mutableListOf<String>()
-            for ((bucket, cache) in allDiskCaches()) {
-                try {
-                    cache.switchDirectory(File(nextGridRoot, bucket.dirName), clearPreviousDir = clearOldLocation)
-                } catch (e: IOException) {
-                    errors += e.message ?: "Failed to relocate ${bucket.label}"
+            val (samePath, activeKeySnapshot) = synchronized(lock) {
+                if (baseRootDir.absolutePath == newRootDir.absolutePath) {
+                    externalLocation = isExternal
+                    true to activeGridKey
+                } else {
+                    false to activeGridKey
                 }
             }
+            if (samePath) {
+                return CacheLocationChangeResult(changed = false)
+            }
+
+            // Phase 1: Validate and prepare target directories before mutating any root state.
+            ensureWritableDirectory(newRootDir, "cache directory")
+            val nextGridRoot = File(File(newRootDir, GRIDS_DIR_NAME), activeKeySnapshot)
+            ensureWritableDirectory(nextGridRoot, "grid cache directory")
+            for ((bucket, _) in allDiskCaches()) {
+                ensureWritableDirectory(File(nextGridRoot, bucket.dirName), "${bucket.label} cache directory")
+            }
+
+            onTargetPrepared()
+
+            // Phase 2: Commit new root state and switch all five buckets atomically without old-dir deletion.
+            val oldBaseRoot = synchronized(lock) {
+                val previousBase = baseRootDir
+                baseRootDir = newRootDir
+                rootDir = nextGridRoot
+                externalLocation = isExternal
+                invalidateInactiveGridSummaryLocked()
+                previousBase
+            }
+            for ((bucket, cache) in allDiskCaches()) {
+                cache.switchDirectory(File(nextGridRoot, bucket.dirName), clearPreviousDir = false)
+            }
+
+            // Phase 3: Best-effort cleanup of old root after cutover.
+            val cleanupWarnings = mutableListOf<String>()
             if (clearOldLocation && oldBaseRoot.exists()) {
                 notifyStreamingDirsUnderBaseRoot(oldBaseRoot)
                 if (!deleteTreeChecked(oldBaseRoot)) {
-                    errors += "Failed to remove previous cache directory (${oldBaseRoot.name})"
+                    cleanupWarnings += "Failed to remove previous cache directory (${oldBaseRoot.name})"
                 }
             }
             val limits = synchronized(lock) {
@@ -982,9 +1005,23 @@ class AssetCacheManager(
                 computeBucketLimitsLocked()
             }
             applyBucketLimits(limits)
-            if (errors.isNotEmpty()) {
-                throw IOException("Cache relocation completed with ${errors.size} error(s): ${errors.first()}")
+            return CacheLocationChangeResult(
+                changed = true,
+                cleanupWarnings = cleanupWarnings,
+            )
+        }
+    }
+
+    private fun ensureWritableDirectory(dir: File, description: String) {
+        if (dir.exists()) {
+            if (!dir.isDirectory) {
+                throw IOException("Could not create $description: ${dir.absolutePath}")
             }
+        } else if (!dir.mkdirs() && !dir.isDirectory) {
+            throw IOException("Could not create $description: ${dir.absolutePath}")
+        }
+        if (!dir.canWrite()) {
+            throw IOException("Cache directory is not writable: ${dir.absolutePath}")
         }
     }
 

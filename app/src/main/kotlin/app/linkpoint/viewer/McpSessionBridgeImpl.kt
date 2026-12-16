@@ -574,6 +574,10 @@ class McpSessionBridgeImpl(
             host.setLocalHoverHeight(z, syncImmediately = true)
             applied += "localHoverHeight=${host.localHoverHeight.value}"
         }
+        arguments["privacyShieldEnabled"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+            host.setPrivacyShieldManualEnabled(v)
+            applied += "privacyShieldEnabled=$v"
+        }
 
         if (applied.isEmpty()) {
             return McpExecutionResult(isError = true, text = "No recognized setting fields were supplied.")

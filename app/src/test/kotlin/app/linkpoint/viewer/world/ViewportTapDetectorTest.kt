@@ -280,4 +280,102 @@ class ViewportTapDetectorTest {
         assertEquals(8f, freshMove.panDx, 1e-5f)
         assertEquals(4f, freshMove.panDy, 1e-5f)
     }
+
+    @Test
+    fun doubleTapFiresWithinTimeoutAndSpatialSlopAndResetsOnThirdTap() {
+        val detector = ViewportTapDetector(
+            touchSlopPx = 20f,
+            tapMaxDurationMs = 300L,
+            doubleTapTimeoutMs = 300L,
+            doubleTapSlopPx = 60f,
+        )
+
+        // Tap 1: short single tap at (300, 400).
+        assertEquals(1, detector.onPointerDown(pointerId = 0, x = 300f, y = 400f, eventTimeMs = 1_000L))
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 302f, y = 401f, eventTimeMs = 1_080L),
+        )
+
+        // Tap 2: lands 180ms later (<= 300ms) and 35px away (<= 60px) -> DOUBLE_TAP.
+        assertEquals(1, detector.onPointerDown(pointerId = 0, x = 330f, y = 420f, eventTimeMs = 1_260L))
+        assertEquals(
+            ViewportTapDetector.TapOutcome.DOUBLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 330f, y = 420f, eventTimeMs = 1_320L),
+        )
+
+        // Tap 3: immediate 3rd tap starts fresh as SINGLE_TAP (not a second DOUBLE_TAP).
+        assertEquals(1, detector.onPointerDown(pointerId = 0, x = 330f, y = 420f, eventTimeMs = 1_400L))
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 330f, y = 420f, eventTimeMs = 1_450L),
+        )
+    }
+
+    @Test
+    fun doubleTapDoesNotFireOutsideTimeoutOrSpatialSlop() {
+        val detector = ViewportTapDetector(
+            touchSlopPx = 20f,
+            tapMaxDurationMs = 300L,
+            doubleTapTimeoutMs = 250L,
+            doubleTapSlopPx = 50f,
+        )
+
+        // Tap 1 at (200, 200).
+        detector.onPointerDown(pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_000L)
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_060L),
+        )
+
+        // Tap 2 lands 300ms after Tap 1 lifted (> 250ms timeout) -> SINGLE_TAP.
+        detector.onPointerDown(pointerId = 0, x = 205f, y = 205f, eventTimeMs = 1_360L)
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 205f, y = 205f, eventTimeMs = 1_410L),
+        )
+
+        // Tap 3 lands within timeout (100ms) but 90px away (> 50px slop) -> SINGLE_TAP.
+        detector.onPointerDown(pointerId = 0, x = 295f, y = 205f, eventTimeMs = 1_510L)
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 295f, y = 205f, eventTimeMs = 1_560L),
+        )
+    }
+
+    @Test
+    fun dragPinchLongPressAndCancelClearDoubleTapHistory() {
+        val detector = ViewportTapDetector(
+            touchSlopPx = 20f,
+            tapMaxDurationMs = 300L,
+            doubleTapTimeoutMs = 300L,
+            doubleTapSlopPx = 80f,
+        )
+
+        // Tap 1 -> Drag -> Tap 2 must NOT produce DOUBLE_TAP.
+        detector.onPointerDown(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_000L)
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_050L),
+        )
+        detector.onPointerDown(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_100L)
+        detector.onPointersMove { if (it == 0) 140f to 100f else null }
+        assertEquals(
+            ViewportTapDetector.TapOutcome.NONE,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 140f, y = 100f, eventTimeMs = 1_160L),
+        )
+        detector.onPointerDown(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_200L)
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_240L),
+        )
+
+        // Cancel clears prior tap history.
+        detector.onCancel()
+        detector.onPointerDown(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_300L)
+        assertEquals(
+            ViewportTapDetector.TapOutcome.SINGLE_TAP,
+            detector.onPointerUpWithOutcome(pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_340L),
+        )
+    }
 }

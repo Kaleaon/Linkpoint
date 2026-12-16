@@ -43,7 +43,7 @@
     <string name="commerce_grid_search_host_profile">主机配置文件</string>
     <string name="commerce_grid_search_invite_only">只邀请</string>
     <string name="commerce_grid_search_joining_group">正在加入…</string>
-    <string name="commerce_grid_search_joining_has_a_membership_fee">加入%1$s的会员费为L$%2$s. Tap Virtuary Jong to go.</string>
+    <string name="commerce_grid_search_joining_has_a_membership_fee">加入 %1$s 需要 L$%2$s 的会员费。点击“确认加入”继续。</string>
     <string name="commerce_grid_search_loading">加载中</string>
     <string name="commerce_grid_search_maturity_a_short">A</string>
     <string name="commerce_grid_search_maturity_adult">成人 (A)</string>
@@ -165,7 +165,11 @@
     <string name="transactions_daily_budget_title">每日 L$ 预算</string>
     <string name="transactions_export_csv">导出 CSV</string>
     <string name="transactions_export_csv_failed">CSV 导出失败：%1$s</string>
-    <string name="transactions_export_csv_success">已将 %1$d 条交易导出为 CSV。</string>
+    <string name="transactions_export_csv_open_error">无法打开 CSV 目标位置</string>
+    <plurals name="transactions_export_csv_success">
+        <item quantity="other">已将 %1$d 条交易导出为 CSV。</item>
+    </plurals>
+    <string name="transactions_export_csv_unknown_error">未知错误</string>
     <string name="transactions_guardrails_button">消费护栏</string>
     <string name="transactions_guardrails_daily_cap_label">每日消费上限（L$，0 = 关闭）</string>
     <string name="transactions_guardrails_duplicate_window_label">重复付款提醒窗口（秒，0 = 关闭）</string>

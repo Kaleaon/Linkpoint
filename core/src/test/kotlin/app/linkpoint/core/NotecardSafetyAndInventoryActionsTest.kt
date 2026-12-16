@@ -1,10 +1,13 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.inventory.NotecardEmbeddedItem
+import app.linkpoint.core.inventory.NotecardParser
 import app.linkpoint.core.llsd.Llsd
+import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryPermissions
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
@@ -815,6 +818,389 @@ class NotecardSafetyAndInventoryActionsTest {
                 "Copied object should be visible in Objects folder after fallback refresh",
                 session.inventory.value.items[objectsId].orEmpty().any { it.id == copiedItemId },
             )
+        } finally {
+            session.logout()
+            sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun fetchNotecardResolvesLoadedLinksAndFailsCleanlyOnUnresolvedLinks() = runBlocking {
+        val sim = FakeSim()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val targetItemId = UUID.randomUUID()
+        val targetAssetId = UUID.randomUUID()
+        val resolvedLinkId = UUID.randomUUID()
+        val unresolvedLinkId = UUID.randomUUID()
+        val missingTargetId = UUID.randomUUID()
+        val assetRequests = ArrayList<String>()
+        val encodedBody = NotecardParser.encodeLindenNotecard("Hello from linked target!")
+
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when {
+                url == "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(
+                        mapOf(
+                            "FetchInventoryDescendents2" to "http://sim.test/inv",
+                            "ViewerAsset" to "http://sim.test/asset",
+                        ),
+                    ).toByteArray(),
+                )
+
+                url == "http://sim.test/inv" -> {
+                    val resp = mapOf(
+                        "folders" to listOf(
+                            mapOf(
+                                "folder_id" to notecardsId,
+                                "owner_id" to sim.agent,
+                                "version" to 1,
+                                "descendents" to 3,
+                                "categories" to emptyList<Any>(),
+                                "items" to listOf(
+                                    mapOf(
+                                        "item_id" to targetItemId,
+                                        "parent_id" to notecardsId,
+                                        "asset_id" to targetAssetId,
+                                        "name" to "Target Note",
+                                        "desc" to "",
+                                        "type" to 7,
+                                        "inv_type" to 7,
+                                        "flags" to 0,
+                                        "created_at" to 1700000001,
+                                    ),
+                                    mapOf(
+                                        "item_id" to resolvedLinkId,
+                                        "parent_id" to notecardsId,
+                                        "asset_id" to targetItemId,
+                                        "name" to "Resolved Link",
+                                        "desc" to "",
+                                        "type" to 24,
+                                        "inv_type" to 7,
+                                        "flags" to 0,
+                                        "created_at" to 1700000002,
+                                    ),
+                                    mapOf(
+                                        "item_id" to unresolvedLinkId,
+                                        "parent_id" to notecardsId,
+                                        "asset_id" to missingTargetId,
+                                        "name" to "Unresolved Link",
+                                        "desc" to "",
+                                        "type" to 24,
+                                        "inv_type" to 7,
+                                        "flags" to 0,
+                                        "created_at" to 1700000003,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    HttpResponse(200, Llsd.toXml(resp).toByteArray())
+                }
+
+                url.startsWith("http://sim.test/asset?notecard_id=") -> {
+                    val _ = assetRequests.add(url)
+                    if (url.endsWith(targetAssetId.toString())) {
+                        HttpResponse(200, encodedBody)
+                    } else {
+                        HttpResponse(404, ByteArray(0))
+                    }
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+        val session = createTestViewerSession(http = http, scope = scope)
+        try {
+            session.connect(buildLogin(sim, "http://sim.test/seed"))
+            val _ = session.capabilities.awaitState(what = "ViewerAsset cap") {
+                "ViewerAsset" in it && "FetchInventoryDescendents2" in it
+            }
+            session.fetchInventoryFolder(notecardsId)
+            val items = session.inventory.value.items[notecardsId].orEmpty()
+            val resolvedLink = items.first { it.id == resolvedLinkId }
+            val unresolvedLink = items.first { it.id == unresolvedLinkId }
+
+            val parsed = session.fetchNotecard(resolvedLink)
+            assertEquals("Hello from linked target!", parsed.bodyText)
+            assertEquals(listOf("http://sim.test/asset?notecard_id=$targetAssetId"), assetRequests)
+
+            try {
+                val _ = session.fetchNotecard(unresolvedLink)
+                fail("Expected IOException for unresolved notecard link")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("not loaded"))
+            }
+            assertEquals(
+                "Unresolved link must fail before querying ViewerAsset",
+                1,
+                assetRequests.size,
+            )
+        } finally {
+            session.logout()
+            sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun saveNotecardTextAndSaveAgentScriptEnforcePermissionsTrashLibraryAndLinkResolution() = runBlocking {
+        val sim = FakeSim()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val trashId = UUID.fromString("00000000-0000-4000-8000-00000000000e")
+        val scriptsId = UUID.fromString("00000000-0000-4000-8000-00000000000a")
+        val libraryRootId = UUID.fromString("00000000-0000-4000-8000-0000000000f0")
+        val libraryOwnerId = UUID.fromString("00000000-0000-4000-8000-0000000000ff")
+
+        val modNotecardId = UUID.randomUUID()
+        val modNotecardAssetId = UUID.randomUUID()
+        val noModNotecardId = UUID.randomUUID()
+        val trashedNotecardId = UUID.randomUUID()
+        val libraryNotecardId = UUID.randomUUID()
+        val resolvedNotecardLinkId = UUID.randomUUID()
+        val unresolvedNotecardLinkId = UUID.randomUUID()
+
+        val modScriptId = UUID.randomUUID()
+        val noModScriptId = UUID.randomUUID()
+        val trashedScriptId = UUID.randomUUID()
+        val libraryScriptId = UUID.randomUUID()
+        val resolvedScriptLinkId = UUID.randomUUID()
+        val unresolvedScriptLinkId = UUID.randomUUID()
+
+        val newNotecardAssetId = UUID.randomUUID()
+        val newScriptAssetId = UUID.randomUUID()
+        val notecardUpdateItemIds = ArrayList<UUID>()
+        val scriptUpdateItemIds = ArrayList<UUID>()
+        val assetRequests = ArrayList<String>()
+
+        fun invItemMap(
+            itemId: UUID,
+            parentId: UUID,
+            assetId: UUID,
+            name: String,
+            type: Int,
+            invType: Int,
+            ownerMask: Long = 0x7FFFFFFFL,
+            ownerId: UUID = sim.agent,
+        ): Map<String, Any> = mapOf(
+            "item_id" to itemId,
+            "parent_id" to parentId,
+            "asset_id" to assetId,
+            "name" to name,
+            "desc" to "",
+            "type" to type,
+            "inv_type" to invType,
+            "flags" to 0,
+            "created_at" to 1700000001,
+            "permissions" to mapOf(
+                "creator_id" to ownerId,
+                "owner_id" to ownerId,
+                "base_mask" to ownerMask.toInt(),
+                "owner_mask" to ownerMask.toInt(),
+                "group_mask" to 0,
+                "everyone_mask" to 0,
+                "next_owner_mask" to ownerMask.toInt(),
+            ),
+        )
+
+        val folderItems = mapOf(
+            notecardsId to listOf(
+                invItemMap(modNotecardId, notecardsId, modNotecardAssetId, "Mod Note", 7, 7),
+                invItemMap(
+                    noModNotecardId,
+                    notecardsId,
+                    UUID.randomUUID(),
+                    "NoMod Note",
+                    7,
+                    7,
+                    ownerMask = InventoryPermissions.PERM_COPY or InventoryPermissions.PERM_TRANSFER,
+                ),
+                invItemMap(resolvedNotecardLinkId, notecardsId, modNotecardId, "Resolved Note Link", 24, 7),
+                invItemMap(unresolvedNotecardLinkId, notecardsId, UUID.randomUUID(), "Unresolved Note Link", 24, 7),
+            ),
+            scriptsId to listOf(
+                invItemMap(modScriptId, scriptsId, UUID.randomUUID(), "Mod Script", 10, 10),
+                invItemMap(
+                    noModScriptId,
+                    scriptsId,
+                    UUID.randomUUID(),
+                    "NoMod Script",
+                    10,
+                    10,
+                    ownerMask = InventoryPermissions.PERM_COPY or InventoryPermissions.PERM_TRANSFER,
+                ),
+                invItemMap(resolvedScriptLinkId, scriptsId, modScriptId, "Resolved Script Link", 24, 10),
+                invItemMap(unresolvedScriptLinkId, scriptsId, UUID.randomUUID(), "Unresolved Script Link", 24, 10),
+            ),
+            trashId to listOf(
+                invItemMap(trashedNotecardId, trashId, UUID.randomUUID(), "Trashed Note", 7, 7),
+                invItemMap(trashedScriptId, trashId, UUID.randomUUID(), "Trashed Script", 10, 10),
+            ),
+            libraryRootId to listOf(
+                invItemMap(libraryNotecardId, libraryRootId, UUID.randomUUID(), "Library Note", 7, 7, ownerId = libraryOwnerId),
+                invItemMap(libraryScriptId, libraryRootId, UUID.randomUUID(), "Library Script", 10, 10, ownerId = libraryOwnerId),
+            ),
+        )
+
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when {
+                url == "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(
+                        mapOf(
+                            "FetchInventoryDescendents2" to "http://sim.test/inv",
+                            "ViewerAsset" to "http://sim.test/asset",
+                            "UpdateNotecardAgentInventory" to "http://sim.test/update_notecard",
+                            "UpdateScriptAgent" to "http://sim.test/update_script",
+                        ),
+                    ).toByteArray(),
+                )
+
+                url == "http://sim.test/inv" -> {
+                    val reqMap = Llsd.parseXml(body ?: ByteArray(0)).asLlsdMap().orEmpty()
+                    val requestedFolders = (reqMap["folders"] as? List<*>).orEmpty()
+                    val responses = requestedFolders.mapNotNull { entry ->
+                        val fid = (entry as? Map<*, *>)?.get("folder_id") as? UUID ?: return@mapNotNull null
+                        val items = folderItems[fid].orEmpty()
+                        mapOf(
+                            "folder_id" to fid,
+                            "owner_id" to if (fid == libraryRootId) libraryOwnerId else sim.agent,
+                            "version" to 1,
+                            "descendents" to items.size,
+                            "categories" to emptyList<Any>(),
+                            "items" to items,
+                        )
+                    }
+                    HttpResponse(200, Llsd.toXml(mapOf("folders" to responses)).toByteArray())
+                }
+
+                url.startsWith("http://sim.test/asset?notecard_id=") -> {
+                    val _ = assetRequests.add(url)
+                    HttpResponse(200, NotecardParser.encodeLindenNotecard("Original target body"))
+                }
+
+                url == "http://sim.test/update_notecard" -> {
+                    val req = Llsd.parseXml(body ?: ByteArray(0)).asLlsdMap().orEmpty()
+                    val itemId = req["item_id"] as? UUID
+                    if (itemId != null) {
+                        val _ = notecardUpdateItemIds.add(itemId)
+                    }
+                    HttpResponse(200, Llsd.toXml(mapOf("uploader" to "http://sim.test/upload_notecard")).toByteArray())
+                }
+
+                url == "http://sim.test/upload_notecard" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("state" to "complete", "new_asset" to newNotecardAssetId)).toByteArray(),
+                )
+
+                url == "http://sim.test/update_script" -> {
+                    val req = Llsd.parseXml(body ?: ByteArray(0)).asLlsdMap().orEmpty()
+                    val itemId = req["item_id"] as? UUID
+                    if (itemId != null) {
+                        val _ = scriptUpdateItemIds.add(itemId)
+                    }
+                    HttpResponse(200, Llsd.toXml(mapOf("uploader" to "http://sim.test/upload_script")).toByteArray())
+                }
+
+                url == "http://sim.test/upload_script" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("state" to "complete", "compiled" to true, "new_asset" to newScriptAssetId)).toByteArray(),
+                )
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val login = buildLogin(sim, "http://sim.test/seed").copy(
+            inventorySkeleton = listOf(
+                InventoryFolder(rootId, UUID(0, 0), "My Inventory", 8, 1),
+                InventoryFolder(notecardsId, rootId, "Notecards", 7, 1),
+                InventoryFolder(scriptsId, rootId, "Scripts", 10, 1),
+                InventoryFolder(trashId, rootId, "Trash", 14, 1),
+            ),
+            libraryRootId = libraryRootId.toString(),
+            libraryOwnerId = libraryOwnerId.toString(),
+            librarySkeleton = listOf(
+                InventoryFolder(libraryRootId, UUID(0, 0), "Library", 8, 1),
+            ),
+        )
+
+        val session = createTestViewerSession(http = http, scope = scope)
+        try {
+            session.connect(login)
+            val _ = session.capabilities.awaitState(what = "editor caps") {
+                "UpdateNotecardAgentInventory" in it && "UpdateScriptAgent" in it && "ViewerAsset" in it
+            }
+            session.fetchInventoryFolder(notecardsId)
+            session.fetchInventoryFolder(scriptsId)
+            session.fetchInventoryFolder(trashId)
+            session.fetchInventoryFolder(libraryRootId)
+
+            val inv = session.inventory.value
+            val noModNote = inv.findItem(noModNotecardId)!!
+            val trashedNote = inv.findItem(trashedNotecardId)!!
+            val libraryNote = inv.findItem(libraryNotecardId)!!
+            val resolvedNoteLink = inv.findItem(resolvedNotecardLinkId)!!
+            val unresolvedNoteLink = inv.findItem(unresolvedNotecardLinkId)!!
+
+            for (blocked in listOf(noModNote, trashedNote, libraryNote, unresolvedNoteLink)) {
+                try {
+                    val _ = session.saveNotecardText(blocked, "Blocked edit")
+                    fail("Expected IllegalArgumentException for ${blocked.name}")
+                } catch (_: IllegalArgumentException) {
+                    // expected
+                }
+            }
+            assertTrue("Blocked notecard saves must not hit UpdateNotecardAgentInventory", notecardUpdateItemIds.isEmpty())
+
+            // Saving a resolved modifiable link fetches the target asset and uploads against resolved.id.
+            val savedNoteAsset = session.saveNotecardText(resolvedNoteLink, "Saved through link")
+            assertEquals(newNotecardAssetId, savedNoteAsset)
+            assertEquals(listOf("http://sim.test/asset?notecard_id=$modNotecardAssetId"), assetRequests)
+            assertEquals(listOf(modNotecardId), notecardUpdateItemIds)
+            assertEquals(newNotecardAssetId, session.inventory.value.findItem(modNotecardId)?.assetId)
+
+            for (blockedScriptId in listOf(noModScriptId, trashedScriptId, libraryScriptId, unresolvedScriptLinkId)) {
+                try {
+                    val _ = session.saveAgentScript(blockedScriptId, "default { state_entry() {} }")
+                    fail("Expected IllegalArgumentException for script $blockedScriptId")
+                } catch (_: IllegalArgumentException) {
+                    // expected
+                }
+            }
+            assertTrue("Blocked script saves must not hit UpdateScriptAgent", scriptUpdateItemIds.isEmpty())
+
+            // Saving a resolved modifiable script link uploads against resolved.id and updates target assetId.
+            val compileResult = session.saveAgentScript(resolvedScriptLinkId, "default { state_entry() {} }")
+            assertTrue(compileResult.compiled)
+            assertEquals(newScriptAssetId, compileResult.newAssetId)
+            assertEquals(listOf(modScriptId), scriptUpdateItemIds)
+            assertEquals(newScriptAssetId, session.inventory.value.findItem(modScriptId)?.assetId)
         } finally {
             session.logout()
             sim.close()

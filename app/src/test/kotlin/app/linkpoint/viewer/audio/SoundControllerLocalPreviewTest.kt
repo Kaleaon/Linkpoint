@@ -309,13 +309,17 @@ class SoundControllerLocalPreviewTest {
         assertEquals(1, focusBridge.tonePreviewAbandonCount)
         assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
 
-        // Re-enable sound and test AUDIOFOCUS_LOSS_TRANSIENT -> stops & restores parcel media.
+        // Re-enable sound and test AUDIOFOCUS_LOSS_TRANSIENT -> stops preview, keeps parcel media PAUSED
+        // until AUDIOFOCUS_GAIN arrives, then abandons parked token and restores parcel media.
         settings.value = settings.value.copy(soundOn = true)
         runCurrent()
         assertTrue(controller.play(soundId))
         focusBridge.dispatchTonePreviewFocusLoss(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         assertNull(controller.playingSoundId.value)
         assertFalse(coordinator.isTonePreviewFocusActive)
+        assertEquals(1, focusBridge.tonePreviewAbandonCount)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        focusBridge.dispatchTonePreviewFocusLoss(AudioManager.AUDIOFOCUS_GAIN)
         assertEquals(2, focusBridge.tonePreviewAbandonCount)
         assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
 

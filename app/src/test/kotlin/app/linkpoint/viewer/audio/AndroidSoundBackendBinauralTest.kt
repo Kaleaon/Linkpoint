@@ -2,6 +2,7 @@ package app.linkpoint.viewer.audio
 
 import app.linkpoint.core.TestSignal
 import app.linkpoint.core.audio.BinauralHrtfMixer
+import app.linkpoint.core.audio.ChannelSpatialState
 import app.linkpoint.core.audio.Listener
 import app.linkpoint.core.audio.SoundFetcher
 import app.linkpoint.core.audio.SpatialAudio
@@ -12,6 +13,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -617,9 +621,108 @@ class AndroidSoundBackendBinauralTest {
         }
     }
 
+    @Test
+    fun `non-spatial HUD channels bypass active Android 13 Spatializer and stay centered under head-tracking rotation`() {
+        val activeMonitor = object : SpatializerMonitor {
+            private val _status = MutableStateFlow(
+                SpatializerStatus(
+                    supportedByOs = true,
+                    isAvailable = true,
+                    isEnabled = true,
+                    isHeadTrackerAvailable = true,
+                    canSpatializeMultichannel = true,
+                    userPreferenceEnabled = true,
+                ),
+            )
+            override val status: StateFlow<SpatializerStatus> = _status.asStateFlow()
+            override fun setUserPreferenceEnabled(enabled: Boolean) = Unit
+            override fun setOnActiveChanged(listener: (Boolean) -> Unit) = Unit
+            override fun release() = Unit
+        }
+        val startedSpatialChannels = CopyOnWriteArrayList<Int>()
+        val fakeSpatialEngine = object : SpatialAudioEngine {
+            override val maxVoices: Int = 4
+            override fun setOnVoiceFinished(listener: (Int) -> Unit) = Unit
+            override fun startVoice(
+                channel: Int,
+                soundId: UUID,
+                oggFile: File,
+                loop: Boolean,
+                initialSpatial: ChannelSpatialState,
+            ): Boolean {
+                startedSpatialChannels += channel
+                return true
+            }
+
+            override fun updateSpatial(channel: Int, spatial: ChannelSpatialState) = Unit
+            override fun stopVoice(channel: Int) = Unit
+            override fun stopAllVoices() = Unit
+            override fun clearCache() = Unit
+            override fun trimMemory(aggressive: Boolean) = Unit
+            override fun release() = Unit
+        }
+
+        val harness = BinauralHarness(
+            spatializerMonitor = activeMonitor,
+            spatialAudioEngine = fakeSpatialEngine,
+        )
+        try {
+            val hudSoundId = UUID.randomUUID()
+            val worldSoundId = UUID.randomUUID()
+            val tone = FloatArray(4096) { i ->
+                (0.7 * sin(2.0 * PI * 2_200.0 * i / BinauralHrtfMixer.SAMPLE_RATE_HZ)).toFloat()
+            }
+            harness.seedSound(hudSoundId, fakeOggVorbis(), tone)
+            harness.seedSound(worldSoundId, fakeOggVorbis(), tone)
+
+            val listener = Listener(Vec3.ZERO, Vec3(1f, 0f, 0f), Vec3(0f, 0f, 1f))
+            harness.backend.setListenerPose(listener)
+
+            // Play a non-spatial HUD channel while Android 13+ Spatializer is active.
+            harness.backend.play(
+                channel = 1,
+                soundId = hudSoundId,
+                loop = true,
+                left = 0.8f,
+                right = 0.8f,
+                nonSpatial = true,
+            )
+            // Rotate head tracker 90 degrees right: HUD channel must remain centered.
+            val halfAngle = (-PI / 4.0).toFloat()
+            harness.headTracker.emitDelta(0f, 0f, sin(halfAngle), cos(halfAngle))
+
+            harness.awaitBlocks(minBlocks = 6, what = "non-spatial HUD binaural bypass blocks")
+            assertTrue(
+                "Non-spatial HUD channel must not be routed to AndroidSpatialAudioEngine",
+                startedSpatialChannels.isEmpty(),
+            )
+            val (rmsL, rmsR) = harness.sink.latestChannelRms(blocks = 4)
+            assertTrue("Expected audible HUD output (L=$rmsL, R=$rmsR)", rmsL > 0.2f)
+            assertEquals("Expected centered L/R output under head tracking", rmsL, rmsR, 1e-4f)
+
+            // A normal spatial channel must still route to AndroidSpatialAudioEngine.
+            harness.backend.play(
+                channel = 2,
+                soundId = worldSoundId,
+                loop = true,
+                left = 0.4f,
+                right = 0.8f,
+                nonSpatial = false,
+            )
+            val ioDrained = CountDownLatch(1)
+            harness.ioExecutor.execute { ioDrained.countDown() }
+            assertTrue(ioDrained.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf(2), startedSpatialChannels.toList())
+        } finally {
+            harness.close()
+        }
+    }
+
     private class BinauralHarness(
         maxPcmCacheBytes: Long = AndroidSoundBackend.DEFAULT_MAX_PCM_CACHE_BYTES,
         private val beforeDecode: (UUID?) -> Unit = {},
+        spatializerMonitor: SpatializerMonitor = UnsupportedSpatializerMonitor(),
+        spatialAudioEngine: SpatialAudioEngine = NoOpSpatialAudioEngine(),
     ) {
         val dir: File = Files.createTempDirectory("android-sound-binaural-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -691,6 +794,8 @@ class AndroidSoundBackendBinauralTest {
             callbackScheduler = scheduler,
             ioExecutor = ioExecutor,
             shutdownIoExecutorOnRelease = true,
+            spatializerMonitor = spatializerMonitor,
+            spatialAudioEngine = spatialAudioEngine,
             maxPcmCacheBytes = maxPcmCacheBytes,
         ).also { b ->
             b.onFinished = { ch ->

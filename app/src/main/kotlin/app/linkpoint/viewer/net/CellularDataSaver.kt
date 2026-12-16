@@ -52,6 +52,8 @@ enum class CellularDataSaverPreset(
 object CellularDataSaverPolicy {
     const val BYTES_PER_MIB: Long = 1024L * 1024L
     const val MAX_BUDGET_MB: Int = 10_000
+    const val DEFAULT_FOREGROUND_POLL_INTERVAL_MS: Long = 15_000L
+    const val DEFAULT_BACKGROUND_POLL_INTERVAL_MS: Long = 60_000L
 
     /** Quick-pick session budget thresholds in MB (`0` disables budget warnings). */
     val BUDGET_OPTIONS_MB: List<Int> = listOf(0, 100, 250, 500, 1000)
@@ -98,5 +100,23 @@ object CellularDataSaverPolicy {
     ): Boolean {
         if (budgetMb <= 0) return false
         return meteredSessionBytes >= budgetMb.toLong() * BYTES_PER_MIB
+    }
+
+    /**
+     * Resolves the periodic metered traffic polling interval in milliseconds, or `null` when
+     * periodic polling should be suspended (unmetered network, inactive session, or backgrounded
+     * with no cellular data budget).
+     */
+    fun resolveTrafficPollIntervalMs(
+        isMetered: Boolean,
+        isSessionActive: Boolean,
+        isForeground: Boolean,
+        budgetMb: Int,
+        foregroundIntervalMs: Long = DEFAULT_FOREGROUND_POLL_INTERVAL_MS,
+        backgroundIntervalMs: Long = DEFAULT_BACKGROUND_POLL_INTERVAL_MS,
+    ): Long? {
+        if (!isMetered || !isSessionActive) return null
+        if (isForeground) return foregroundIntervalMs
+        return if (budgetMb > 0) backgroundIntervalMs else null
     }
 }

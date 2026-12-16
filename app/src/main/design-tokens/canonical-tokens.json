@@ -90,7 +90,8 @@
       "navrDp": 4,
       "cornerProfile": "SHARP",
       "densityProfile": "STANDARD",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "pipboy",
@@ -120,7 +121,8 @@
       "navrDp": 2,
       "cornerProfile": "SHARP",
       "densityProfile": "STANDARD",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "swiss",
@@ -150,7 +152,8 @@
       "navrDp": 0,
       "cornerProfile": "SHARP",
       "densityProfile": "COMFORTABLE",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "brutalist",
@@ -180,7 +183,8 @@
       "navrDp": 0,
       "cornerProfile": "SHARP",
       "densityProfile": "COMPACT",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "NONE"
     },
     {
       "canonicalId": "skeuomorph",
@@ -210,7 +214,8 @@
       "navrDp": 8,
       "cornerProfile": "ROUNDED",
       "densityProfile": "STANDARD",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "lcars",
@@ -240,7 +245,8 @@
       "navrDp": 999,
       "cornerProfile": "PILLED",
       "densityProfile": "COMPACT",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "NONE"
     },
     {
       "canonicalId": "metro",
@@ -270,7 +276,8 @@
       "navrDp": 0,
       "cornerProfile": "SHARP",
       "densityProfile": "COMPACT",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "NONE"
     },
     {
       "canonicalId": "frutiger_aero",
@@ -300,7 +307,8 @@
       "navrDp": 12,
       "cornerProfile": "ROUNDED",
       "densityProfile": "COMFORTABLE",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "art_deco",
@@ -330,7 +338,8 @@
       "navrDp": 0,
       "cornerProfile": "SHARP",
       "densityProfile": "COMPACT",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "press",
@@ -361,7 +370,8 @@
       "navrDp": 2,
       "cornerProfile": "SHARP",
       "densityProfile": "COMPACT",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "modern_glass",
@@ -391,7 +401,8 @@
       "navrDp": 14,
       "cornerProfile": "ROUNDED",
       "densityProfile": "COMFORTABLE",
-      "motionProfile": "EXPRESSIVE"
+      "motionProfile": "EXPRESSIVE",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "material3",
@@ -421,7 +432,8 @@
       "navrDp": 999,
       "cornerProfile": "ROUNDED",
       "densityProfile": "COMFORTABLE",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "cyberpunk",
@@ -451,7 +463,8 @@
       "navrDp": 0,
       "cornerProfile": "SHARP",
       "densityProfile": "COMPACT",
-      "motionProfile": "EXPRESSIVE"
+      "motionProfile": "EXPRESSIVE",
+      "shadowPolicy": "ELEVATED"
     },
     {
       "canonicalId": "retro_os",
@@ -481,7 +494,8 @@
       "navrDp": 0,
       "cornerProfile": "SHARP",
       "densityProfile": "STANDARD",
-      "motionProfile": "STANDARD"
+      "motionProfile": "STANDARD",
+      "shadowPolicy": "BEVEL"
     }
   ],
   "palettes": [

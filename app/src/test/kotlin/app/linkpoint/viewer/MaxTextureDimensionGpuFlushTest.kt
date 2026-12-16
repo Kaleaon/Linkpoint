@@ -238,6 +238,7 @@ class MaxTextureDimensionGpuFlushTest {
         override var onSpatialPoseUpdated: ((eye: Vec3, center: Vec3, avatarPos: Vec3) -> Unit)? = null
         override var onWorldPick: ((PickHit) -> Unit)? = null
         override var onHudMediaPick: ((PickHit) -> Unit)? = null
+        override var onHudClickAction: ((PickHit, Int) -> Unit)? = null
         override var diagnosticPickMode: Boolean = false
         override var onDiagnosticPick: ((List<DiagnosticPickHit>) -> Unit)? = null
         override var renderDebugFilter: RenderDebugFilter = RenderDebugFilter()

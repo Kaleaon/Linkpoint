@@ -233,4 +233,125 @@ class InventorySharePickerLogicTest {
         assertTrue(searchFolder.isGlobalSearch)
         assertEquals(listOf(notes), searchFolder.folders)
     }
+
+    @Test
+    fun filterEntriesGlobalSearchExcludesLibraryTrashAndCurrentOutfit() {
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libSubId = UUID.randomUUID()
+        val libOwnerId = UUID.randomUUID()
+        val detachedLibParentId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val trashSubId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val cofSubId = UUID.randomUUID()
+
+        val root = testFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8)
+        val gifts = testFolder(id = giftsId, parentId = rootId, name = "Shared Beach Gifts", typeDefault = -1)
+        val libRoot = testFolder(id = libRootId, parentId = null, name = "Library Beach Root", typeDefault = 8)
+        val libSub = testFolder(id = libSubId, parentId = libRootId, name = "Library Beach Sub", typeDefault = -1)
+        val trash = testFolder(id = trashId, parentId = rootId, name = "Trash Beach", typeDefault = 14)
+        val trashSub = testFolder(id = trashSubId, parentId = trashId, name = "Old Beach Box", typeDefault = -1)
+        val cof = testFolder(id = cofId, parentId = rootId, name = "Current Outfit Beach", typeDefault = 46)
+        val cofSub = testFolder(id = cofSubId, parentId = cofId, name = "Worn Beach Layer", typeDefault = -1)
+
+        val personalItem = testItem("Personal Beach Towel", giftsId, description = "Beach gear")
+        val libRootItem = testItem("Library Beach Ball", libRootId, description = "Beach toy")
+        val libSubItem = testItem("Library Beach Chair", libSubId, description = "Beach seat")
+        val detachedLibItem = testItem("Detached Library Beach Mat", detachedLibParentId, description = "Beach mat")
+            .copy(ownerId = libOwnerId)
+        val trashItem = testItem("Trashed Beach Hat", trashId, description = "Beach hat")
+        val trashSubItem = testItem("Nested Trashed Beach Sandals", trashSubId, description = "Beach shoes")
+        val cofItem = testItem("Worn Beach Jacket", cofId, description = "Beach wear")
+        val cofSubItem = testItem("Nested Worn Beach Scarf", cofSubId, description = "Beach scarf")
+
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libRootId,
+            libraryOwnerId = libOwnerId,
+            folders = mapOf(
+                rootId to root,
+                giftsId to gifts,
+                libRootId to libRoot,
+                libSubId to libSub,
+                trashId to trash,
+                trashSubId to trashSub,
+                cofId to cof,
+                cofSubId to cofSub,
+            ),
+            items = mapOf(
+                giftsId to listOf(personalItem),
+                libRootId to listOf(libRootItem),
+                libSubId to listOf(libSubItem),
+                detachedLibParentId to listOf(detachedLibItem),
+                trashId to listOf(trashItem),
+                trashSubId to listOf(trashSubItem),
+                cofId to listOf(cofItem),
+                cofSubId to listOf(cofSubItem),
+            ),
+            loaded = setOf(rootId, giftsId, libRootId, libSubId, trashId, trashSubId, cofId, cofSubId),
+        )
+
+        val results = InventorySharePickerLogic.filterEntries(state, rootId, "beach")
+        assertTrue(results.isGlobalSearch)
+        assertEquals(listOf(gifts), results.folders)
+        assertEquals(listOf(personalItem), results.items)
+
+        // Also verify behavior when libraryRootId is null (e.g. grid without a Library root).
+        val noLibraryState = InventoryState(
+            rootId = rootId,
+            libraryRootId = null,
+            libraryOwnerId = libOwnerId,
+            folders = mapOf(
+                rootId to root,
+                giftsId to gifts,
+                trashId to trash,
+                cofId to cof,
+            ),
+            items = mapOf(
+                giftsId to listOf(personalItem),
+                detachedLibParentId to listOf(detachedLibItem),
+                trashId to listOf(trashItem),
+                cofId to listOf(cofItem),
+            ),
+            loaded = setOf(rootId, giftsId, trashId, cofId),
+        )
+        val noLibraryResults = InventorySharePickerLogic.filterEntries(noLibraryState, rootId, "beach")
+        assertTrue(noLibraryResults.isGlobalSearch)
+        assertEquals(listOf(gifts), noLibraryResults.folders)
+        assertEquals(listOf(personalItem), noLibraryResults.items)
+    }
+
+    @Test
+    fun resolveActiveFolderIdFallsBackToRootForLibraryMissingAndNull() {
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libSubId = UUID.randomUUID()
+        val missingId = UUID.randomUUID()
+
+        val root = testFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8)
+        val gifts = testFolder(id = giftsId, parentId = rootId, name = "Gifts", typeDefault = -1)
+        val libRoot = testFolder(id = libRootId, parentId = null, name = "Library", typeDefault = 8)
+        val libSub = testFolder(id = libSubId, parentId = libRootId, name = "Textures", typeDefault = -1)
+
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libRootId,
+            folders = mapOf(
+                rootId to root,
+                giftsId to gifts,
+                libRootId to libRoot,
+                libSubId to libSub,
+            ),
+            loaded = setOf(rootId, giftsId, libRootId, libSubId),
+        )
+
+        assertEquals(giftsId, InventorySharePickerLogic.resolveActiveFolderId(state, giftsId))
+        assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, null))
+        assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, libRootId))
+        assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, libSubId))
+        assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, missingId))
+    }
 }

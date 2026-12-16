@@ -100,7 +100,7 @@ data class GltfMaterial(
     val textures: Map<TextureSlot, UUID> = emptyMap(),
     val transforms: Map<TextureSlot, TextureTransform> = emptyMap(),
     val normalScale: Float = 1f,
-    val occlusionStrength: Float = 1f,
+    val occlusionStrength: Float = 0f,
     val emissiveStrength: Float = 1f,
 ) {
     /**
@@ -171,9 +171,9 @@ data class GltfMaterial(
                     textureInfo(TextureSlot.NORMAL, "normalTexture") {
                         if (normalScale != 1f) put("scale", JsonPrimitive(normalScale))
                     }
-                    if (occlusionStrength != 1f) {
+                    if (occlusionStrength > 0f) {
                         textureInfo(TextureSlot.METALLIC_ROUGHNESS, "occlusionTexture") {
-                            put("strength", JsonPrimitive(occlusionStrength))
+                            if (occlusionStrength != 1f) put("strength", JsonPrimitive(occlusionStrength))
                         }
                     }
                     textureInfo(TextureSlot.EMISSIVE, "emissiveTexture")
@@ -271,11 +271,15 @@ data class GltfMaterial(
                 ?.floatOrNull
                 ?.takeIf { it.isFinite() }
                 ?: 1f
-            val occlusionStrength = (occlusionInfo?.get("strength") as? JsonPrimitive)
-                ?.floatOrNull
-                ?.takeIf { it.isFinite() }
-                ?.coerceIn(0f, 1f)
-                ?: 1f
+            val occlusionStrength = if (occlusionInfo == null) {
+                0f
+            } else {
+                (occlusionInfo["strength"] as? JsonPrimitive)
+                    ?.floatOrNull
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(0f, 1f)
+                    ?: 1f
+            }
             val emissiveStrength = (emissiveStrengthExt?.get("emissiveStrength") as? JsonPrimitive)
                 ?.floatOrNull
                 ?.takeIf { it.isFinite() }
@@ -520,7 +524,7 @@ data class ResolvedPbr(
     val textures: Map<TextureSlot, UUID>,
     val transforms: Map<TextureSlot, TextureTransform>,
     val normalScale: Float = 1f,
-    val occlusionStrength: Float = 1f,
+    val occlusionStrength: Float = 0f,
     val emissiveStrength: Float = 1f,
     val legacySpecular: LegacySpecularParams? = null,
 ) {
@@ -552,7 +556,7 @@ data class ResolvedPbr(
                 textures = textures,
                 transforms = transforms,
                 normalScale = (base?.normalScale ?: 1f).takeIf { it.isFinite() } ?: 1f,
-                occlusionStrength = (base?.occlusionStrength ?: 1f).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
+                occlusionStrength = (base?.occlusionStrength ?: 0f).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
                 emissiveStrength = (base?.emissiveStrength ?: 1f).takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 1f,
             )
         }

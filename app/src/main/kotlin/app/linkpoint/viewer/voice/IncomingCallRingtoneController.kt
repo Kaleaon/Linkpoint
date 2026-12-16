@@ -94,7 +94,7 @@ class IncomingCallRingtoneController internal constructor(
         val focusResult = audioFocusCoordinator?.requestRingtoneFocus(attemptFocusOwner) { change ->
             when (change) {
                 AudioManager.AUDIOFOCUS_LOSS -> stopIfGeneration(gen, externalLoss = true)
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> stopIfGeneration(gen, externalLoss = false)
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> stopIfGeneration(gen, externalLoss = false, transientExternalLoss = true)
             }
         }
         if (focusResult != null && focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -189,6 +189,7 @@ class IncomingCallRingtoneController internal constructor(
     private fun stopIfGeneration(
         gen: Long,
         externalLoss: Boolean = false,
+        transientExternalLoss: Boolean = false,
     ) {
         val tokenToStop: Long?
         val ownerToAbandon: Any?
@@ -208,7 +209,11 @@ class IncomingCallRingtoneController internal constructor(
             val _ = runCatching { bridge.stop(tokenToStop) }
         }
         if (ownerToAbandon != null) {
-            audioFocusCoordinator?.abandonRingtoneFocus(ownerToAbandon, externalLoss = externalLoss)
+            audioFocusCoordinator?.abandonRingtoneFocus(
+                owner = ownerToAbandon,
+                externalLoss = externalLoss,
+                transientExternalLoss = transientExternalLoss,
+            )
         }
     }
 

@@ -221,9 +221,19 @@ internal fun rememberOutgoingTranslationPreview(
     isLocalChat: Boolean,
 ): OutgoingTranslationPreviewState {
     val activeGestures by host.session.activeGestures.collectAsState()
+    val chatBarCommandLineEnabled by host.chatBarCommandLineEnabled.collectAsState()
+    val sessionEpoch by host.chatTranslationController.sessionEpoch.collectAsState()
     var previewState by remember { mutableStateOf(OutgoingTranslationPreviewState()) }
 
-    LaunchedEffect(enabled, draftText, replyLanguageCode, isLocalChat, activeGestures) {
+    LaunchedEffect(
+        enabled,
+        draftText,
+        replyLanguageCode,
+        isLocalChat,
+        activeGestures,
+        chatBarCommandLineEnabled,
+        sessionEpoch,
+    ) {
         if (!enabled) {
             previewState = OutgoingTranslationPreviewState()
             return@LaunchedEffect
@@ -235,7 +245,12 @@ internal fun rememberOutgoingTranslationPreview(
         }
         val rlvaRestricted = isLocalChat && !host.session.rlva.canSendChat(0)
         val matchesGesture = isLocalChat && GestureEngine.matchChatTrigger(trimmed, activeGestures) != null
+        val isChatBarCommand = isLocalChat && isViewerChatBarCommandInput(
+            raw = trimmed,
+            commandLineEnabled = chatBarCommandLineEnabled,
+        )
         if (
+            isChatBarCommand ||
             TranslationExclusionPolicy.shouldExclude(
                 text = trimmed,
                 isSystemMessage = false,

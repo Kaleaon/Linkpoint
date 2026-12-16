@@ -327,4 +327,76 @@ class ReflectionsManagerAsyncTest {
             val _ = executor.shutdownNow()
         }
     }
+
+    @Test
+    fun `level0Only mode packs a single 96 KiB slab, defers outside render pass, and falls back to 7-level CPU cleanly`() {
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val pool = NativeBufferPool(
+                minSlabBytes = NativeBufferPool.DEFAULT_MIN_SLAB_BYTES,
+                maxRetainedSlabBytes = ReflectionsManager.DEFAULT_MAX_RETAINED_SLAB_BYTES,
+                maxTotalRetainedBytes = 512L * 1024L,
+            )
+            val scheduler = AsyncCubemapScheduler(
+                executor = executor,
+                stagingPool = pool,
+                ownsExecutor = false,
+            )
+            val sample1 = RegionEnvironment.FALLBACK.sample(3600.0)
+            val sample2 = RegionEnvironment.FALLBACK.sample(7200.0)
+            val ambient = floatArrayOf(0.4f, 0.4f, 0.4f)
+
+            // 1. Request level-0-only build -> packs only 1 slab (96 KiB).
+            assertTrue(scheduler.request(501L, sample1, ambient, level0Only = true))
+            executor.submit { }.get(5, TimeUnit.SECONDS)
+
+            // Non-render-pass poll must leave level-0-only result queued without leaking slabs.
+            assertNull(scheduler.takeReady(allowLevel0Only = false))
+
+            val readyL0 = scheduler.takeReady(allowLevel0Only = true)
+            assertNotNull(readyL0)
+            assertTrue(readyL0!!.level0Only)
+            assertEquals(DynamicCubemap.BASE_SIZE, readyL0.size)
+            assertEquals(1, readyL0.levels)
+            assertEquals(1, readyL0.levelBuffers.size)
+            assertEquals(96 * 1024, readyL0.levelBuffers[0].remaining())
+
+            // Upload level 0 and release slab via completion callback.
+            val callbacks = ArrayList<Runnable>(1)
+            ReflectionsManager.uploadCubemapLevels(readyL0.size, 1, readyL0.levelBuffers, pool) { level, levelSize, _, onComplete ->
+                assertEquals(0, level)
+                assertEquals(DynamicCubemap.BASE_SIZE, levelSize)
+                callbacks.add(onComplete)
+            }
+            assertEquals(1, callbacks.size)
+            callbacks[0].run()
+            scheduler.markInstalled(readyL0.fingerprint)
+            assertEquals(1L, pool.missCount)
+            assertEquals(1, pool.pooledCount)
+
+            // 2. Second level-0-only build reuses the single 96 KiB slab with zero new allocations.
+            assertTrue(scheduler.request(502L, sample2, ambient, level0Only = true))
+            executor.submit { }.get(5, TimeUnit.SECONDS)
+            val failedGpuReady = scheduler.takeReady(allowLevel0Only = true)
+            assertNotNull(failedGpuReady)
+            assertEquals(1L, pool.missCount)
+
+            // Simulate GPU prefilter failure: release slab, clear request, and fall back to 7-level CPU.
+            failedGpuReady!!.releaseBuffers(pool)
+            scheduler.clearRequestedOnFailure(failedGpuReady.fingerprint)
+            assertEquals(1, pool.pooledCount)
+
+            assertTrue(scheduler.request(502L, sample2, ambient, level0Only = false))
+            executor.submit { }.get(5, TimeUnit.SECONDS)
+            val cpuFallbackReady = scheduler.takeReady(allowLevel0Only = false)
+            assertNotNull(cpuFallbackReady)
+            assertFalse(cpuFallbackReady!!.level0Only)
+            assertEquals(7, cpuFallbackReady.levels)
+            assertEquals(7, cpuFallbackReady.levelBuffers.size)
+            cpuFallbackReady.releaseBuffers(pool)
+            assertEquals(7, pool.pooledCount)
+        } finally {
+            val _ = executor.shutdownNow()
+        }
+    }
 }

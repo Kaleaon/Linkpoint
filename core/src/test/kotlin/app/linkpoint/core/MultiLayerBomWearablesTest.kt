@@ -1543,4 +1543,142 @@ class MultiLayerBomWearablesTest {
             }
         }
     }
+
+    @Test
+    fun moveWearableLayerReordersCofOnlyStackBeforeAgentWearablesUpdateAndUnwrapsLinkIds(): Unit = runBlocking {
+        LayerFakeSim().use { sim ->
+            val rootId = UUID.randomUUID()
+            val cofId = UUID.randomUUID()
+            val myOutfitsId = UUID.randomUUID()
+            val tat1 = wearableItem(rootId, "Tat Base", WearableType.TATTOO)
+            val tat2 = wearableItem(rootId, "Tat Mid", WearableType.TATTOO)
+            val tat3 = wearableItem(rootId, "Tat Top", WearableType.TATTOO)
+            val shirt = wearableItem(rootId, "Unrelated Shirt", WearableType.SHIRT)
+            val cofLink1 = InventoryItem(UUID.randomUUID(), cofId, tat1.name, ViewerSession.AT_LINK, 18, "@1400", tat1.id, flags = tat1.flags)
+            val cofLink2 = InventoryItem(UUID.randomUUID(), cofId, tat2.name, ViewerSession.AT_LINK, 18, "@1401", tat2.id, flags = tat2.flags)
+            val cofLink3 = InventoryItem(UUID.randomUUID(), cofId, tat3.name, ViewerSession.AT_LINK, 18, "@1402", tat3.id, flags = tat3.flags)
+            val cofShirtLink = InventoryItem(UUID.randomUUID(), cofId, shirt.name, ViewerSession.AT_LINK, 18, "@400", shirt.id, flags = shirt.flags)
+            val cofFolderLink = InventoryItem(UUID.randomUUID(), cofId, "Outfit Link", 25, 8, "", myOutfitsId)
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(noopHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(loginResult(sim, rootId, cofId, myOutfitsId))
+                // Do NOT send AgentWearablesUpdate: wearablesSyncedFromServer remains false and _wornWearables is empty.
+                // Store COF links in unsorted order so WearableLayerOrderCodec.sortBySlotOrder is exercised.
+                setInventoryItems(
+                    session,
+                    mapOf(
+                        rootId to listOf(tat1, tat2, tat3, shirt),
+                        cofId to listOf(cofFolderLink, cofLink3, cofShirtLink, cofLink1, cofLink2),
+                    ),
+                )
+
+                val moveRes = session.moveWearableLayerResult(tat3.id, -2)
+                assertTrue("Expected COF-only move success, got $moveRes", moveRes.isSuccess)
+                assertTrue(
+                    "Live _wornWearables must not be mutated before AgentWearablesUpdate",
+                    session.wornWearables.value.isEmpty(),
+                )
+                assertTrue(
+                    "AgentIsNowWearing must not be sent before AgentWearablesUpdate",
+                    sim.nowWearing.isEmpty(),
+                )
+
+                val updatedInv = session.inventory.awaitState(timeoutMs = 2_000L, what = "COF descriptions updated for COF-only reorder") { inv ->
+                    val byId = inv.items[cofId].orEmpty().associateBy { it.id }
+                    byId[cofLink3.id]?.description == "@1400" &&
+                        byId[cofLink1.id]?.description == "@1401" &&
+                        byId[cofLink2.id]?.description == "@1402"
+                }
+                val firstOrderById = updatedInv.items[cofId].orEmpty().associateBy { it.id }
+                assertEquals("@1400", firstOrderById[cofLink3.id]?.description)
+                assertEquals("@1401", firstOrderById[cofLink1.id]?.description)
+                assertEquals("@1402", firstOrderById[cofLink2.id]?.description)
+                assertEquals("@400", firstOrderById[cofShirtLink.id]?.description)
+
+                // Passing the COF link ID itself (cofLink2.id) unwraps to tat2.id and moves it from index 2 to 1.
+                val moveByLinkId = session.moveWearableLayerResult(cofLink2.id, -1)
+                assertTrue("Expected COF link ID move success, got $moveByLinkId", moveByLinkId.isSuccess)
+                val secondInv = session.inventory.awaitState(timeoutMs = 2_000L, what = "COF descriptions updated after link-ID reorder") { inv ->
+                    val byId = inv.items[cofId].orEmpty().associateBy { it.id }
+                    byId[cofLink3.id]?.description == "@1400" &&
+                        byId[cofLink2.id]?.description == "@1401" &&
+                        byId[cofLink1.id]?.description == "@1402"
+                }
+                val secondOrderById = secondInv.items[cofId].orEmpty().associateBy { it.id }
+                assertEquals("@1400", secondOrderById[cofLink3.id]?.description)
+                assertEquals("@1401", secondOrderById[cofLink2.id]?.description)
+                assertEquals("@1402", secondOrderById[cofLink1.id]?.description)
+                assertTrue(session.wornWearables.value.isEmpty())
+                assertTrue(sim.nowWearing.isEmpty())
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun moveWearableLayerReordersMixedLiveAndCofOnlyStackAndTransmitsWhenSynced(): Unit = runBlocking {
+        LayerFakeSim().use { sim ->
+            val rootId = UUID.randomUUID()
+            val cofId = UUID.randomUUID()
+            val myOutfitsId = UUID.randomUUID()
+            val tat1 = wearableItem(rootId, "Live Tat", WearableType.TATTOO)
+            val tat2 = wearableItem(rootId, "COF-Only Tat", WearableType.TATTOO)
+            val cofLink1 = InventoryItem(UUID.randomUUID(), cofId, tat1.name, ViewerSession.AT_LINK, 18, "@1400", tat1.id, flags = tat1.flags)
+            val cofLink2 = InventoryItem(UUID.randomUUID(), cofId, tat2.name, ViewerSession.AT_LINK, 18, "@1401", tat2.id, flags = tat2.flags)
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(noopHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(loginResult(sim, rootId, cofId, myOutfitsId))
+                setInventoryItems(
+                    session,
+                    mapOf(
+                        rootId to listOf(tat1, tat2),
+                        cofId to listOf(cofLink1, cofLink2),
+                    ),
+                )
+                // Only tat1 is reported in AgentWearablesUpdate; tat2 is COF-only.
+                syncInitialWearables(
+                    sim,
+                    session,
+                    wearables = listOf(WornWearable(WearableType.TATTOO, tat1.id, tat1.assetId!!, tat1.name)),
+                )
+
+                // Reorder the live layer up past its COF-only sibling (index 0 -> 1).
+                val moveLiveUp = session.moveWearableLayerResult(tat1.id, 1)
+                assertTrue("Expected mixed-stack live move success, got $moveLiveUp", moveLiveUp.isSuccess)
+                assertEquals(
+                    listOf(tat2.id, tat1.id),
+                    session.wornWearables.value[WearableType.TATTOO].orEmpty().map { it.itemId },
+                )
+                sim.activitySignal.awaitCondition(timeoutMs = 2_000L, what = "mixed-stack AgentIsNowWearing") {
+                    sim.nowWearing.lastOrNull()?.filter { it.second == WearableType.TATTOO.code }?.map { it.first } ==
+                        listOf(tat2.id, tat1.id)
+                }
+                val _ = session.inventory.awaitState(timeoutMs = 2_000L, what = "mixed-stack COF order persisted") { inv ->
+                    val byId = inv.items[cofId].orEmpty().associateBy { it.id }
+                    byId[cofLink2.id]?.description == "@1400" && byId[cofLink1.id]?.description == "@1401"
+                }
+
+                // Reorder again using the COF link ID of tat1 (now at index 1 -> 0).
+                val moveBackByLinkId = session.moveWearableLayerResult(cofLink1.id, -1)
+                assertTrue("Expected link-ID move success on synced stack, got $moveBackByLinkId", moveBackByLinkId.isSuccess)
+                assertEquals(
+                    listOf(tat1.id, tat2.id),
+                    session.wornWearables.value[WearableType.TATTOO].orEmpty().map { it.itemId },
+                )
+                val _ = session.inventory.awaitState(timeoutMs = 2_000L, what = "link-ID COF order persisted") { inv ->
+                    val byId = inv.items[cofId].orEmpty().associateBy { it.id }
+                    byId[cofLink1.id]?.description == "@1400" && byId[cofLink2.id]?.description == "@1401"
+                }
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
 }

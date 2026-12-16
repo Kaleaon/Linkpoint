@@ -228,6 +228,146 @@ class SharedAvatarPoseCoordinatorThrottlingTest {
     }
 
     @Test
+    fun jellyDolledNonSelfAvatarKeepsPoseRevisionFrozenPast250msAndRefreshesOnRestore() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val otherId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = otherId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        scene.applyAvatarAnimation(otherId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+        coordinator.avatarOverrides = mapOf(otherId to AvatarRenderOverride.ALWAYS_JELLYDOLL)
+
+        // Frame 1: initial bind pose.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertTrue(coordinator.isJellyDolled(20L))
+        val rev1 = coordinator.stateFor(20L)!!.poseRevision
+        assertEquals(1L, rev1)
+
+        // Advance well past 250ms across multiple frames: JellyDolled avatar poseRevision must remain frozen.
+        var now = 1_000_000_000L
+        repeat(5) {
+            now += 300_000_000L
+            coordinator.updatePoses(
+                scene = scene,
+                dt = 0.300f,
+                nowNanos = now,
+                ownAvatarId = selfId,
+                cameraPos = Vec3(128f, 128f, 25f),
+            )
+        }
+        assertEquals("JellyDolled avatar must keep poseRevision frozen past 250ms", rev1, coordinator.stateFor(20L)!!.poseRevision)
+
+        // Restoring from JellyDoll must increment poseRevision immediately on the very next frame.
+        coordinator.avatarOverrides = mapOf(otherId to AvatarRenderOverride.ALWAYS_RENDER)
+        now += 8_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertFalse(coordinator.isJellyDolled(20L))
+        assertEquals("Restored avatar must refresh pose immediately", rev1 + 1L, coordinator.stateFor(20L)!!.poseRevision)
+    }
+
+    @Test
+    fun distantNonSelfAvatarFreezesPoseRevisionBeyondSkinCutoffAndRefreshesOnRangeReentry() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val midId = UUID.randomUUID()
+        val farId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+        val camPos = Vec3(0f, 0f, 25f)
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(120f, 0f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = midId, pcode = PCode.AVATAR, position = Vec3(70f, 0f, 25f)))
+        scene.putForTest(SimObject(localId = 30L, fullId = farId, pcode = PCode.AVATAR, position = Vec3(120f, 0f, 25f)))
+        scene.applyAvatarAnimation(selfId, listOf(animId))
+        scene.applyAvatarAnimation(midId, listOf(animId))
+        scene.applyAvatarAnimation(farId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        // Frame 1 with CPU cutoff (48m): all three receive initial poseRevision == 1L.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals(1L, coordinator.stateFor(10L)!!.poseRevision)
+        assertEquals(1L, coordinator.stateFor(20L)!!.poseRevision)
+        assertEquals(1L, coordinator.stateFor(30L)!!.poseRevision)
+
+        // Advance past cadence: self avatar at 120m still animates, while 70m and 120m non-self avatars stay frozen.
+        var now = 1_000_000_000L
+        repeat(4) {
+            now += 150_000_000L
+            coordinator.updatePoses(
+                scene = scene,
+                dt = 0.150f,
+                nowNanos = now,
+                ownAvatarId = selfId,
+                cameraPos = camPos,
+                maxSkinDistanceMeters = 48f,
+            )
+        }
+        assertTrue("Self avatar beyond skin distance must keep animating", coordinator.stateFor(10L)!!.poseRevision > 1L)
+        assertEquals("Non-self avatar at 70m must stay frozen under 48m cutoff", 1L, coordinator.stateFor(20L)!!.poseRevision)
+        assertEquals("Non-self avatar at 120m must stay frozen under 48m cutoff", 1L, coordinator.stateFor(30L)!!.poseRevision)
+
+        // Move mid avatar inside 48m range: must refresh immediately on first frame even 8ms later.
+        scene.putForTest(SimObject(localId = 20L, fullId = midId, pcode = PCode.AVATAR, position = Vec3(30f, 0f, 25f)))
+        now += 8_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            ownAvatarId = selfId,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals("Avatar re-entering 48m skin range must refresh immediately", 2L, coordinator.stateFor(20L)!!.poseRevision)
+
+        // With GPU cutoff (96m), far avatar at 120m stays frozen, then refreshes immediately when moved to 80m.
+        now += 300_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.300f,
+            nowNanos = now,
+            ownAvatarId = selfId,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 96f,
+        )
+        assertEquals("Non-self avatar at 120m must stay frozen under 96m cutoff", 1L, coordinator.stateFor(30L)!!.poseRevision)
+
+        scene.putForTest(SimObject(localId = 30L, fullId = farId, pcode = PCode.AVATAR, position = Vec3(80f, 0f, 25f)))
+        now += 8_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            ownAvatarId = selfId,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 96f,
+        )
+        assertEquals("Avatar re-entering 96m skin range must refresh immediately", 2L, coordinator.stateFor(30L)!!.poseRevision)
+    }
+
+    @Test
     fun batterySaverAndGovernorTiersThrottleNonSelfAndAnimeshWhileKeepingSelfResponsive() {
         val scene = SceneStore()
         val selfId = UUID.randomUUID()

@@ -167,7 +167,13 @@
     <string name="transactions_daily_budget_title">Presupuesto diario L$</string>
     <string name="transactions_export_csv">Exportar CSV</string>
     <string name="transactions_export_csv_failed">Error al exportar CSV: %1$s</string>
-    <string name="transactions_export_csv_success">Se exportaron %1$d transacciones a CSV.</string>
+    <string name="transactions_export_csv_open_error">No se puede abrir el destino CSV</string>
+    <plurals name="transactions_export_csv_success">
+        <item quantity="one">Se exportó %1$d transacción a CSV.</item>
+        <item quantity="many">Se exportaron %1$d transacciones a CSV.</item>
+        <item quantity="other">Se exportaron %1$d transacciones a CSV.</item>
+    </plurals>
+    <string name="transactions_export_csv_unknown_error">Error desconocido</string>
     <string name="transactions_guardrails_button">Límites de gasto</string>
     <string name="transactions_guardrails_daily_cap_label">Tope diario (L$, 0 = desactivado)</string>
     <string name="transactions_guardrails_duplicate_window_label">Ventana de pago duplicado (segundos, 0 = desactivado)</string>

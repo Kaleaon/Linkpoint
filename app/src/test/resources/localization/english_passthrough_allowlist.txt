@@ -40,6 +40,7 @@ string:settings_settings_theme_style_v
 string:shell_classic_app_linkpoint
 string:shell_classic_app_linkpoint_winamp
 string:shell_design_pack_chevron
+string:shell_design_pack_pip_os
 string:shell_design_pack_sgc
 string:shell_help_android_os
 string:shell_login_128kbps
@@ -78,6 +79,7 @@ string:inventory_properties_sale_original
 string:login_disconnect_chat_tab_local
 string:notecard_asset_type_material
 string:parcel_prim_usage_label
+string:settings_graphics_aa_title
 string:settings_maturity_option_general
 string:settings_outfits_appearance_editable_title
 string:settings_outfits_appearance_shape_cat_torso
@@ -89,7 +91,13 @@ string:social_info_chat
 string:social_info_inventory_sort_alpha
 string:social_profile_extras_web
 string:tab_chat
+string:tab_inventory_rail
 string:world_build_studio_pbr_tex_normal_short
+string:world_build_studio_rot_x
+string:world_build_studio_rot_y
+string:world_build_studio_rot_z
+string:world_phototools_quality_aa_label
+string:world_quick_prefs_joystick_horizontal_section
 string:world_touch_joystick_state_neutral
 string:world_world_objs_fps_mb
 
@@ -106,12 +114,24 @@ string:notif_offer_inventory_item_fallback
 string:parcel_prim_usage_label
 string:presence_widget_status_badge_cd
 string:qr_summary_endpoint
+string:settings_graphics_aa_title
+string:settings_outfits_appearance_shape_cat_torso
 string:settings_parcel_admin_owner_prim_summary
 string:shell_bug_report_lod_face_s_v_t
 string:shell_grid_splash_status
 string:shell_help_grid_label
 string:shell_more_links
+string:shell_root_split_cockpit_label
+string:social_chat_local
+string:social_info_inventory_sort_alpha
 string:social_profile_extras_web
+string:tab_inventory_rail
+string:world_build_studio_pbr_tex_normal_short
+string:world_build_studio_rot_x
+string:world_build_studio_rot_y
+string:world_build_studio_rot_z
+string:world_phototools_quality_aa_label
+string:world_quick_prefs_joystick_horizontal_section
 string:world_shared_media_face_chip
 string:world_world_menu
 string:world_world_objs_fps_mb
@@ -137,6 +157,7 @@ string:hud_layout_padding_preset_compact
 string:inventory_filter_animations
 string:login_disconnect_chat_tab_im
 string:login_disconnect_chat_tab_local
+string:mcp_bridge_scope_remote_public
 string:media_action_pause
 string:more_destinations_label
 string:notecard_asset_type_animation
@@ -144,10 +165,14 @@ string:notecard_asset_type_script
 string:notecard_asset_type_texture
 string:parcel_prim_usage_label
 string:qr_summary_destination
+string:settings_appearance_picker_active
 string:settings_cellular_data_saver_preset_strict
 string:settings_controller_mapping_dia_actions
 string:settings_graphics_game_mode_standard
+string:settings_maturity_subtitle_current_only
 string:settings_outfit_bom_dialogs_wearable_modifiable
+string:settings_parcel_admin_owner_prim_summary
+string:shell_bug_report_circuit
 string:shell_grid_splash_note
 string:shell_login_destination
 string:shell_notification_center_notifications
@@ -159,6 +184,7 @@ string:social_chat_messages
 string:social_info_inventory_sort_alpha
 string:social_people_hub_tab_contacts
 string:social_people_message
+string:tab_inventory_rail
 string:tab_transactions
 string:world_area_search_avatars
 string:world_build_studio_pbr_alpha_opaque
@@ -166,15 +192,21 @@ string:world_build_studio_pbr_tex_normal_short
 string:world_build_studio_position_section
 string:world_build_studio_rotation
 string:world_places_tab_destinations
+string:world_quick_prefs_joystick_horizontal_section
 string:world_tools_photo
+string:world_world_cam
 string:world_world_menu
 string:world_world_objs_fps_mb
 string:world_world_performance_perf_fps
 
 [values-de]
+plurals:world_world_ao_animation_count[one]
+plurals:world_world_ao_slot_count[one]
+plurals:world_world_ao_slot_count[other]
 string:chat_link_clipboard_link_label
 string:commerce_grid_search_region_chip
 string:commerce_grid_search_teleport
+string:commerce_inventory_shopping_too_bytes_utf_8
 string:dest_guide_open_teleport
 string:dest_teleport_go
 string:dest_teleport_title
@@ -195,6 +227,7 @@ string:presence_status_offline
 string:presence_status_online
 string:presence_widget_status_badge_cd
 string:presence_widget_unread_im_badge
+string:radar_band_chat
 string:service_status_region
 string:settings_backup_cat_grids_navigation
 string:settings_graphics_game_mode_standard
@@ -203,7 +236,6 @@ string:settings_lovense_status_online
 string:settings_outfits_appearance_outfits
 string:settings_parcel_admin_owner_prim_summary
 string:shell_bug_report_downloads
-string:shell_design_pack_pip_os
 string:shell_grid_splash_status
 string:shell_help_grid_label
 string:shell_more_block_uuid_optional
@@ -219,11 +251,13 @@ string:social_info_inventory_sort_alpha
 string:social_info_teleport
 string:social_profile_extras_partner
 string:social_profile_extras_web
+string:social_voice_ns_max
 string:social_voice_pill_live_count
 string:sound_audio_profile_neutral
 string:sound_notif_channel_private_im_title
 string:sound_ui_preview_teleport
 string:tab_chat
+string:tab_inventory_rail
 string:tab_outfits
 string:world_area_search_range_region
 string:world_build_studio_name
@@ -231,10 +265,12 @@ string:world_build_studio_pbr_alpha_rendering
 string:world_build_studio_pbr_tex_normal_short
 string:world_build_studio_position_section
 string:world_build_studio_rotation
+string:world_map_canvas_state
 string:world_map_hud_coords
 string:world_map_sim_grid_coords
 string:world_map_sim_status_offline
 string:world_map_sim_status_online
+string:world_quick_prefs_joystick_horizontal_section
 string:world_tools_poser
 string:world_touch_joystick_state_neutral
 string:world_world_objs_fps_mb
@@ -256,6 +292,7 @@ string:presence_status_offline
 string:presence_status_online
 string:presence_widget_unread_im_badge
 string:qr_summary_endpoint
+string:settings_graphics_aa_title
 string:settings_graphics_game_mode_standard
 string:settings_lovense_status_offline
 string:settings_lovense_status_online
@@ -264,7 +301,6 @@ string:shell_bug_report_viewer
 string:shell_classic_app_playlist
 string:shell_classic_start
 string:shell_design_pack_link
-string:shell_design_pack_pip_os
 string:shell_login_crt_off
 string:shell_login_crt_on
 string:shell_login_grid
@@ -282,6 +318,9 @@ string:tab_chat
 string:tab_inventory_rail
 string:world_always_run_state_off
 string:world_always_run_state_on
+string:world_build_studio_rot_x
+string:world_build_studio_rot_y
+string:world_build_studio_rot_z
 string:world_build_studio_tab_texture
 string:world_map_hud_coords
 string:world_map_jump_grid_x
@@ -289,6 +328,7 @@ string:world_map_jump_grid_y
 string:world_map_sim_grid_coords
 string:world_map_sim_status_offline
 string:world_map_sim_status_online
+string:world_phototools_quality_aa_label
 string:world_shared_media_chip_label
 string:world_shared_media_live
 string:world_tools_poser
@@ -298,13 +338,11 @@ string:world_world_menu
 string:world_world_performance_vram_mb_sync_csm_ibl
 
 [values-ru]
-string:shell_design_pack_pip_os
 
 [values-ja]
 string:diagnostics_sim_fps_label
 string:login_disconnect_chat_tab_im
 string:presence_widget_unread_im_badge
-string:shell_design_pack_pip_os
 
 [values-ko]
 string:diagnostics_sim_fps_label

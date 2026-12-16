@@ -27,6 +27,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.COMFORTABLE,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.SOFT,
@@ -55,6 +56,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.PILLED,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.EXPRESSIVE,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.SOFT,
@@ -83,6 +85,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BOX,
@@ -111,6 +114,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.EXPRESSIVE,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.SWEEP,
             card = CardStyle.CHAMFER,
@@ -139,6 +143,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BOX,
@@ -167,6 +172,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.EXPRESSIVE,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.PIVOT,
             card = CardStyle.SOFT,
@@ -195,6 +201,7 @@ object AndroidExtensionLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.SOFT,

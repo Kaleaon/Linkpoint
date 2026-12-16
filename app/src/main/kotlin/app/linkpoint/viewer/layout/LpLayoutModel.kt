@@ -13,9 +13,10 @@
 //   DEFAULT Android path, not an edge case; tablets / foldables unfolded
 //   (>= 720 dp) take the WIDE path.
 // - Pack keys are strings and GEOMETRY is the authority. The model never
-//   imports LayoutPacks (Compose-bound): the 6 bridge packs carry geometry
-//   records; orbital / compact fall back to polished until design supplies
-//   their numbers (C122 §4, O1 D-O1-10/D-O1-11 — do not invent).
+//   imports LayoutPacks (Compose-bound): all 21 registered packs carry
+//   geometry records derived from pure-Kotlin LpLayoutPackDescriptors plus
+//   explicit overrides for fixed bridge/standards contracts; unknown keys
+//   still fail open to polished (O1 D-O1-10/D-O1-11).
 // - chromeRects are Windows-identical (toolbar strip + minimap corner).
 //   The Android bottom-dock rect is OWED (G-A-O5-1): Root.kt's bottomBar
 //   is content-sized + navigationBarsPadding with no fixed dp height, so
@@ -246,65 +247,39 @@ object LpLayoutModel {
     /** Registry lookup by id. */
     fun def(id: String): LpPanelDef? = REGISTRY.firstOrNull { it.id == id }
 
-    // ---- Per-pack geometry (O1 spec §5.2) ----
-    // [S] lcars rail 76 / gap 4 (standards contract); [R] the rest are
-    // reasoned defaults awaiting Joe's eye (O2 visual proof). Values
-    // verbatim from the Windows O1 implementation (linkpoint-pc c755625).
+    // ---- Per-pack geometry (O1 spec §5.2 + 21-pack descriptor derivation) ----
+    // Derived from pure-Kotlin LpLayoutPackDescriptors with explicit overrides
+    // preserving the 6 bridge packs verbatim (including [S] lcars rail 76 /
+    // gap 4 and terminal minMetadataDp 12).
 
-    val GEOMETRY: Map<String, LpPackGeometry> = mapOf(
-        "polished" to LpPackGeometry(
-            packKey = "polished", dockRailWidthDp = 320, dockBarHeightDp = 56,
-            chatBarHeightDp = 120, toolbarHeightDp = 56, minimapSizeDp = 192,
-            panelGapDp = 8, floatingDefaultWidthDp = 480, floatingDefaultHeightDp = 360,
-            sideDockMinWidthDp = 240, sideDockMaxWidthDp = 480, zenHidesChrome = true,
-        ),
-        "terminal" to LpPackGeometry(
-            packKey = "terminal", dockRailWidthDp = 300, dockBarHeightDp = 48,
-            chatBarHeightDp = 140, toolbarHeightDp = 48, minimapSizeDp = 192,
-            panelGapDp = 8, floatingDefaultWidthDp = 480, floatingDefaultHeightDp = 360,
-            sideDockMinWidthDp = 240, sideDockMaxWidthDp = 480, zenHidesChrome = true,
-            minMetadataDp = 12,
-        ),
-        "lcars" to LpPackGeometry(
-            packKey = "lcars", dockRailWidthDp = 76, dockBarHeightDp = 48,
-            chatBarHeightDp = 120, toolbarHeightDp = 48, minimapSizeDp = 192,
-            panelGapDp = 4, floatingDefaultWidthDp = 480, floatingDefaultHeightDp = 360,
-            sideDockMinWidthDp = 240, sideDockMaxWidthDp = 480, zenHidesChrome = true,
-        ),
-        "metro" to LpPackGeometry(
-            packKey = "metro", dockRailWidthDp = 320, dockBarHeightDp = 64,
-            chatBarHeightDp = 120, toolbarHeightDp = 64, minimapSizeDp = 192,
-            panelGapDp = 8, floatingDefaultWidthDp = 480, floatingDefaultHeightDp = 360,
-            sideDockMinWidthDp = 240, sideDockMaxWidthDp = 480, zenHidesChrome = true,
-        ),
-        "rule_rail" to LpPackGeometry(
-            packKey = "rule_rail", dockRailWidthDp = 280, dockBarHeightDp = 56,
-            chatBarHeightDp = 110, toolbarHeightDp = 56, minimapSizeDp = 192,
-            panelGapDp = 6, floatingDefaultWidthDp = 480, floatingDefaultHeightDp = 360,
-            sideDockMinWidthDp = 240, sideDockMaxWidthDp = 480, zenHidesChrome = true,
-        ),
-        "press" to LpPackGeometry(
-            packKey = "press", dockRailWidthDp = 300, dockBarHeightDp = 56,
-            chatBarHeightDp = 110, toolbarHeightDp = 56, minimapSizeDp = 192,
-            panelGapDp = 8, floatingDefaultWidthDp = 480, floatingDefaultHeightDp = 360,
-            sideDockMinWidthDp = 240, sideDockMaxWidthDp = 480, zenHidesChrome = true,
-        ),
-    )
+    val GEOMETRY: Map<String, LpPackGeometry> = LpLayoutPackDescriptors.buildGeometryMap()
 
-    /** The default pack key (polished). orbital / compact have no
-     *  geometry record yet (C122 §4) and resolve here, never to a
-     *  missing record. */
+    /** The default pack key (polished). Unknown pack keys resolve here,
+     *  never to a missing record. */
     const val DEFAULT_PACK_KEY = "polished"
 
-    /** Geometry for a pack key; unknown keys resolve to the polished
-     *  default (O1 D-O1-10/D-O1-11 — the model never throws on a pack). */
-    fun geometryFor(packKey: String): LpPackGeometry = GEOMETRY[packKey] ?: GEOMETRY[DEFAULT_PACK_KEY]!!
+    /** Geometry for a pack key or canonical alias; unknown keys resolve to
+     *  the polished default (O1 D-O1-10/D-O1-11 — the model never throws). */
+    fun geometryFor(packKey: String): LpPackGeometry = GEOMETRY[resolvedPackKey(packKey)] ?: GEOMETRY[DEFAULT_PACK_KEY]!!
 
-    /** Resolved pack key for a possibly-unknown key (O1 D-O1-10). A key
-     *  with no geometry record — including the Android-only orbital and
-     *  compact packs until design supplies their numbers — resolves to
-     *  polished; the fallback is visible in A-O1-2. */
-    fun resolvedPackKey(packKey: String): String = if (GEOMETRY.containsKey(packKey)) packKey else DEFAULT_PACK_KEY
+    /** True when [packKey] (after trimming, lowercasing, and canonical alias
+     *  normalization) matches a registered pack in [GEOMETRY]. */
+    fun isKnownPackKey(packKey: String): Boolean {
+        val normalized = packKey.trim().lowercase()
+        if (normalized.isEmpty()) return false
+        val canonical = LpLayoutPackDescriptors.ALIASES[normalized] ?: normalized
+        return GEOMETRY.containsKey(canonical)
+    }
+
+    /** Resolved pack key for a key, canonical alias, or unknown value
+     *  (O1 D-O1-10). All 21 packs and their canonical aliases resolve to their
+     *  registered key; only unknown keys fall back to polished. */
+    fun resolvedPackKey(packKey: String): String {
+        val normalized = packKey.trim().lowercase()
+        if (normalized.isEmpty()) return DEFAULT_PACK_KEY
+        val canonical = LpLayoutPackDescriptors.ALIASES[normalized] ?: normalized
+        return if (GEOMETRY.containsKey(canonical)) canonical else DEFAULT_PACK_KEY
+    }
 
     /** Resolved palette key (A-O1-2): a known key is adopted; an
      *  unknown key leaves the current palette unchanged — palette is

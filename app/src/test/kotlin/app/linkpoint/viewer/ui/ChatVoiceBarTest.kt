@@ -204,6 +204,16 @@ class ChatVoiceBarTest {
         )
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun setVoiceState(
+        voice: app.linkpoint.core.voice.VoiceController,
+        state: VoiceSessionState,
+    ) {
+        val field = app.linkpoint.core.voice.VoiceController::class.java.getDeclaredField("_state")
+        field.isAccessible = true
+        (field.get(voice) as kotlinx.coroutines.flow.MutableStateFlow<VoiceSessionState>).value = state
+    }
+
     @Test
     fun chatScreenRendersPersistentChatVoiceBarAcrossLocalImAndGroupTabsOnCompactPhone() {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
@@ -211,6 +221,7 @@ class ChatVoiceBarTest {
         host.imTarget.value = null
         host.conferenceTarget.value = null
         host.groupTarget.value = null
+        setVoiceState(host.session.voice, VoiceSessionState.IDLE)
         host.subViews.select(ScreenSubViewRegistry.SCREEN_CHAT, "local")
 
         composeRule.setContent {
@@ -224,14 +235,23 @@ class ChatVoiceBarTest {
         val _ = composeRule.onNodeWithTag("chat_voice_bar").assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("chat_voice_channel_button").assertTextContains("Spatial Voice", substring = true)
 
+        // Open IM thread with idle voice: ChatVoiceBar is collapsed to maximize transcript height.
         composeRule.runOnUiThread {
             host.imTarget.value = UUID.randomUUID() to "Aria Vale"
             host.subViews.select(ScreenSubViewRegistry.SCREEN_CHAT, "im")
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_voice_bar").assertDoesNotExist()
+
+        // Active voice keeps ChatVoiceBar visible above the open IM thread.
+        composeRule.runOnUiThread {
+            setVoiceState(host.session.voice, VoiceSessionState.CONNECTED)
+        }
+        composeRule.waitForIdle()
         val _ = composeRule.onNodeWithTag("chat_voice_bar").assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("chat_voice_channel_button").assertTextContains("Direct Voice · Aria Vale", substring = true)
 
+        // Open Group thread with active voice keeps ChatVoiceBar visible.
         composeRule.runOnUiThread {
             host.groupTarget.value = UUID.randomUUID() to "Builders Guild"
             host.subViews.select(ScreenSubViewRegistry.SCREEN_CHAT, "group")
@@ -239,6 +259,13 @@ class ChatVoiceBarTest {
         composeRule.waitForIdle()
         val _ = composeRule.onNodeWithTag("chat_voice_bar").assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("chat_voice_channel_button").assertTextContains("Group Voice · Builders Guild", substring = true)
+
+        // Returning voice to IDLE hides ChatVoiceBar inside the open Group thread.
+        composeRule.runOnUiThread {
+            setVoiceState(host.session.voice, VoiceSessionState.IDLE)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_voice_bar").assertDoesNotExist()
     }
 
     @Test

@@ -122,6 +122,21 @@ data class InventoryChipFilterSelection(
     val filterState: InventoryFilterState = InventoryFilterState(),
     val selectedAssetTypes: Set<Int> = emptySet(),
 ) {
+    /**
+     * Counts all active filter rules across category (`assetFilter` excluding [InventoryAssetFilter.ALL]),
+     * additive extra asset types (`selectedAssetTypes`), permission toggles (`permissionFilters`),
+     * and Trash inclusion (`includeTrash`).
+     */
+    val activeFilterCount: Int
+        get() = (if (filterState.assetFilter != InventoryAssetFilter.ALL) 1 else 0) +
+            selectedAssetTypes.size +
+            filterState.permissionFilters.size +
+            (if (filterState.includeTrash) 1 else 0)
+
+    /** True when at least one inventory filter rule is active. */
+    val hasActiveFilters: Boolean
+        get() = activeFilterCount > 0
+
     /** Selects a category chip and clears any active extra asset-type chips. */
     fun selectAssetFilter(assetFilter: InventoryAssetFilter): InventoryChipFilterSelection = copy(
         filterState = filterState.copy(assetFilter = assetFilter),
@@ -499,6 +514,26 @@ object InventoryActionLogic {
 
     /** True when [item] can be offered to another resident via `Give to Resident`. */
     fun canGiveItem(item: InventoryItem): Boolean = !item.isLink && item.canTransfer
+
+    /**
+     * True when [item] (resolving `AT_LINK` targets when loaded) can be edited in place:
+     * - link must resolve to a concrete non-link item
+     * - neither [item] nor its resolved target may live in the read-only Library
+     * - neither [item] nor its resolved target may live in Trash
+     * - the resolved target must grant owner modify permission (`PERM_MODIFY`)
+     */
+    fun canEditInventoryItem(
+        state: InventoryState,
+        item: InventoryItem,
+    ): Boolean {
+        val resolved = state.resolveItem(item)
+        return !resolved.isLink &&
+            !state.isLibraryItem(item) &&
+            !state.isLibraryItem(resolved) &&
+            !state.isItemInTrash(item) &&
+            !state.isItemInTrash(resolved) &&
+            resolved.canOwnerModify
+    }
 
     /** True when an attachable [item] (or its link target) is tracked as currently attached or linked in Current Outfit. */
     fun isItemAttached(

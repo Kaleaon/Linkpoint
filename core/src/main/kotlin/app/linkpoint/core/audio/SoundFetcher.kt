@@ -26,13 +26,17 @@ class SoundFetcher(
     private val http: Http,
     private val scope: CoroutineScope,
     private val capability: () -> String?,
-    private val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
     val maxBytesPerSound: Int = DEFAULT_MAX_BYTES_PER_SOUND,
     private val retryAfterMs: Long = 30_000,
     private val clock: () -> Long = System::currentTimeMillis,
     maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     private val diskCache: DiskByteCache? = null,
 ) : SoundAssets {
+    @Volatile
+    var maxCacheBytes: Long = maxCacheBytes.coerceAtLeast(0L)
+        private set
+
     val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
     private val gate = Semaphore(this.maxConcurrent)
     private val lock = Any()
@@ -143,16 +147,25 @@ class SoundFetcher(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun evict(keep: UUID) {
+    private fun evict(keep: UUID?) {
         val it = entries.entries.iterator()
         while (cachedBytes > maxCacheBytes && it.hasNext()) {
             val (id, e) = it.next()
-            if (id == keep || !e.result.isCompleted) continue
+            if ((keep != null && id == keep) || !e.result.isCompleted) continue
             val s = e.result.getCompleted().getOrNull()
             if (s != null) {
-                cachedBytes -= s.bytes.size
+                cachedBytes = (cachedBytes - s.bytes.size).coerceAtLeast(0L)
                 it.remove()
             }
+        }
+    }
+
+    /** Update the in-memory sound cache ceiling in bytes and immediately evict oldest completed entries. */
+    fun updateCacheLimits(maxCacheBytes: Long) {
+        val clamped = maxCacheBytes.coerceAtLeast(0L)
+        synchronized(lock) {
+            this.maxCacheBytes = clamped
+            evict(keep = null)
         }
     }
 

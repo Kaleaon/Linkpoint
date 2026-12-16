@@ -245,6 +245,8 @@ object BomLayerManagerLogic {
         wornWearableItemIds: Set<UUID>,
         baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
         hasPbrOverrides: ((SimObject) -> Boolean)? = null,
+        wornAttachmentIds: Set<UUID> = emptySet(),
+        resolveTrackedPointId: ((UUID) -> Int?)? = null,
     ): List<WornAttachmentSummary> {
         val sceneSummaries = ArrayList<WornAttachmentSummary>()
         val sceneByAttachItemId = HashMap<UUID, MutableList<WornAttachmentSummary>>()
@@ -310,42 +312,177 @@ object BomLayerManagerLogic {
 
         val out = ArrayList<WornAttachmentSummary>()
         val matchedSceneKeys = HashSet<String>()
+        val seenItemIds = HashSet<UUID>()
+
+        fun matchSceneSummary(
+            primaryId: UUID,
+            secondaryId: UUID? = null,
+            tertiaryId: UUID? = null,
+            fallbackName: String? = null,
+        ): WornAttachmentSummary? {
+            val byPrimary = sceneByAttachItemId[primaryId]?.firstOrNull { it.key !in matchedSceneKeys }
+            if (byPrimary != null) return byPrimary
+            if (secondaryId != null && secondaryId != primaryId) {
+                val bySecondary = sceneByAttachItemId[secondaryId]?.firstOrNull { it.key !in matchedSceneKeys }
+                if (bySecondary != null) return bySecondary
+            }
+            if (tertiaryId != null && tertiaryId != primaryId && tertiaryId != secondaryId) {
+                val byTertiary = sceneByAttachItemId[tertiaryId]?.firstOrNull { it.key !in matchedSceneKeys }
+                if (byTertiary != null) return byTertiary
+            }
+            if (!fallbackName.isNullOrBlank()) {
+                return sceneByLowerName[fallbackName.lowercase()]?.firstOrNull { it.key !in matchedSceneKeys }
+            }
+            return null
+        }
+
+        fun resolvePoint(
+            matchedScene: WornAttachmentSummary?,
+            primaryId: UUID,
+            secondaryId: UUID? = null,
+        ): Int = matchedScene?.attachmentPoint?.takeIf { it > 0 }
+            ?: resolveTrackedPointId?.invoke(primaryId)?.takeIf { it > 0 }
+            ?: if (secondaryId != null && secondaryId != primaryId) {
+                resolveTrackedPointId?.invoke(secondaryId)?.takeIf { it > 0 }
+            } else {
+                null
+            }
+            ?: 0
+
+        // 1. Current Outfit Folder attachments.
         for (item in cofItems) {
             if (!inv.isAttachableItem(item)) continue
             val targetId = inv.linkTargetId(item)
             if (item.id in wornWearableItemIds || targetId in wornWearableItemIds) continue
+            if (item.id in seenItemIds || targetId in seenItemIds) continue
+            val _ = seenItemIds.add(item.id)
+            val _ = seenItemIds.add(targetId)
             val resolved = inv.resolveItem(item)
             val resolvedName = resolved.name.ifBlank { item.name }.ifBlank { "Attachment" }
-            val matchedByAttachId = sceneByAttachItemId[targetId]
-                ?.firstOrNull { it.key !in matchedSceneKeys }
-                ?: if (item.id != targetId) {
-                    sceneByAttachItemId[item.id]?.firstOrNull { it.key !in matchedSceneKeys }
-                } else {
-                    null
-                }
-            val matchedScene = matchedByAttachId ?: sceneByLowerName[resolvedName.lowercase()]
-                ?.firstOrNull { it.key !in matchedSceneKeys }
+            val matchedScene = matchSceneSummary(
+                primaryId = targetId,
+                secondaryId = item.id,
+                fallbackName = resolvedName,
+            )
             if (matchedScene != null) {
                 val _ = matchedSceneKeys.add(matchedScene.key)
+                matchedScene.detachItemId?.let { val _ = seenItemIds.add(it) }
             }
+            val pt = resolvePoint(matchedScene = matchedScene, primaryId = targetId, secondaryId = item.id)
+            val ptLabel = when {
+                matchedScene != null && matchedScene.attachmentPoint > 0 -> matchedScene.attachmentPointLabel
+                pt > 0 -> AttachmentPoints.nameOf(pt)
+                matchedScene != null -> matchedScene.attachmentPointLabel
+                else -> "Attached"
+            }
+            val isHud = if (pt > 0) AttachmentPoints.isHud(pt) else false
             val _ = out.add(
                 WornAttachmentSummary(
                     key = "cof_${item.id}",
                     detachItemId = targetId,
                     name = resolvedName,
-                    attachmentPoint = matchedScene?.attachmentPoint ?: 0,
-                    attachmentPointLabel = matchedScene?.attachmentPointLabel ?: "Attached",
-                    isHud = matchedScene?.isHud ?: false,
+                    attachmentPoint = pt,
+                    attachmentPointLabel = ptLabel,
+                    isHud = isHud,
                     bomChannelsBound = matchedScene?.bomChannelsBound ?: emptyList(),
                     localId = matchedScene?.localId,
                 ),
             )
         }
 
-        for (sceneSummary in sceneSummaries) {
-            if (sceneSummary.key !in matchedSceneKeys) {
-                val _ = out.add(sceneSummary)
+        // 2. Session-tracked attachments from wornAttachmentIds not already represented in COF.
+        for (attachmentId in wornAttachmentIds) {
+            if (attachmentId in wornWearableItemIds || attachmentId in seenItemIds) continue
+            val raw = inv.findItem(attachmentId)
+            val resolved = raw?.let { inv.resolveItem(it) }
+            if (resolved != null) {
+                val targetId = inv.linkTargetId(resolved)
+                if (resolved.id in wornWearableItemIds ||
+                    targetId in wornWearableItemIds ||
+                    InventoryActionLogic.isWearable(inv, resolved) ||
+                    inv.resolveWearableType(resolved) != null
+                ) {
+                    continue
+                }
+                if (resolved.id in seenItemIds || targetId in seenItemIds) continue
+                val _ = seenItemIds.add(attachmentId)
+                val _ = seenItemIds.add(resolved.id)
+                val _ = seenItemIds.add(targetId)
+                if (raw.id != resolved.id) {
+                    val _ = seenItemIds.add(raw.id)
+                }
+                val baseName = resolved.name.ifBlank { raw.name }
+                val matchedScene = matchSceneSummary(
+                    primaryId = targetId,
+                    secondaryId = attachmentId,
+                    tertiaryId = resolved.id,
+                    fallbackName = baseName.ifBlank { null },
+                )
+                if (matchedScene != null) {
+                    val _ = matchedSceneKeys.add(matchedScene.key)
+                    matchedScene.detachItemId?.let { val _ = seenItemIds.add(it) }
+                }
+                val pt = resolvePoint(matchedScene = matchedScene, primaryId = targetId, secondaryId = attachmentId)
+                val ptLabel = when {
+                    matchedScene != null && matchedScene.attachmentPoint > 0 -> matchedScene.attachmentPointLabel
+                    pt > 0 -> AttachmentPoints.nameOf(pt)
+                    matchedScene != null -> matchedScene.attachmentPointLabel
+                    else -> "Attached"
+                }
+                val isHud = if (pt > 0) AttachmentPoints.isHud(pt) else false
+                val displayName = baseName.ifBlank {
+                    matchedScene?.name ?: if (pt > 0) "${AttachmentPoints.nameOf(pt)} Attachment" else "Attachment"
+                }
+                val _ = out.add(
+                    WornAttachmentSummary(
+                        key = "tracked_$targetId",
+                        detachItemId = targetId,
+                        name = displayName,
+                        attachmentPoint = pt,
+                        attachmentPointLabel = ptLabel,
+                        isHud = isHud,
+                        bomChannelsBound = matchedScene?.bomChannelsBound ?: emptyList(),
+                        localId = matchedScene?.localId,
+                    ),
+                )
+            } else {
+                val _ = seenItemIds.add(attachmentId)
+                val matchedScene = matchSceneSummary(primaryId = attachmentId)
+                if (matchedScene != null) {
+                    val _ = matchedSceneKeys.add(matchedScene.key)
+                    matchedScene.detachItemId?.let { val _ = seenItemIds.add(it) }
+                }
+                val pt = resolvePoint(matchedScene = matchedScene, primaryId = attachmentId)
+                val ptLabel = when {
+                    matchedScene != null && matchedScene.attachmentPoint > 0 -> matchedScene.attachmentPointLabel
+                    pt > 0 -> AttachmentPoints.nameOf(pt)
+                    matchedScene != null -> matchedScene.attachmentPointLabel
+                    else -> "Attached"
+                }
+                val isHud = if (pt > 0) AttachmentPoints.isHud(pt) else false
+                val displayName = matchedScene?.name
+                    ?: if (pt > 0) "${AttachmentPoints.nameOf(pt)} Attachment" else "Attachment"
+                val _ = out.add(
+                    WornAttachmentSummary(
+                        key = "tracked_$attachmentId",
+                        detachItemId = attachmentId,
+                        name = displayName,
+                        attachmentPoint = pt,
+                        attachmentPointLabel = ptLabel,
+                        isHud = isHud,
+                        bomChannelsBound = matchedScene?.bomChannelsBound ?: emptyList(),
+                        localId = matchedScene?.localId,
+                    ),
+                )
             }
+        }
+
+        // 3. Remaining live self-avatar scene objects not matched by COF or wornAttachmentIds.
+        for (sceneSummary in sceneSummaries) {
+            if (sceneSummary.key in matchedSceneKeys) continue
+            val attachId = sceneSummary.detachItemId
+            if (attachId != null && (attachId in seenItemIds || attachId in wornWearableItemIds)) continue
+            val _ = out.add(sceneSummary)
         }
         return out
     }

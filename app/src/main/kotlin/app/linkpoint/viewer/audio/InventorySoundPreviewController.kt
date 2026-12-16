@@ -122,7 +122,7 @@ class InventorySoundPreviewController internal constructor(
         val focusResult = audioFocusCoordinator.requestTonePreviewFocus(attemptFocusOwner) { change ->
             when (change) {
                 AudioManager.AUDIOFOCUS_LOSS -> stopIfGeneration(gen, externalLoss = true)
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> stopIfGeneration(gen, externalLoss = false)
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> stopIfGeneration(gen, externalLoss = false, transientExternalLoss = true)
             }
         }
         if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -241,6 +241,7 @@ class InventorySoundPreviewController internal constructor(
     private fun stopIfGeneration(
         gen: Long,
         externalLoss: Boolean = false,
+        transientExternalLoss: Boolean = false,
     ) {
         val tokenToStop: Long?
         val ownerToAbandon: Any?
@@ -259,7 +260,11 @@ class InventorySoundPreviewController internal constructor(
             val _ = runCatching { bridge.stop(tokenToStop) }
         }
         if (ownerToAbandon != null) {
-            audioFocusCoordinator.abandonTonePreviewFocus(ownerToAbandon, externalLoss = externalLoss)
+            audioFocusCoordinator.abandonTonePreviewFocus(
+                owner = ownerToAbandon,
+                externalLoss = externalLoss,
+                transientExternalLoss = transientExternalLoss,
+            )
         }
     }
 

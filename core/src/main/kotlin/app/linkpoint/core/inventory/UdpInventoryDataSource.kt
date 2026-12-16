@@ -57,7 +57,7 @@ interface UdpInventoryPacketSender {
     ): String? = null
 }
 
-class UdpInventoryDataSource(
+open class UdpInventoryDataSource(
     private val packetSender: UdpInventoryPacketSender? = null,
     private val folderIdGenerator: () -> UUID = { UUID.randomUUID() },
 ) {
@@ -161,7 +161,7 @@ class UdpInventoryDataSource(
         return "udp-folder-$name-$parentId"
     }
 
-    fun deleteFolder(folderId: String): Boolean {
+    open fun deleteFolder(folderId: String): Boolean {
         operationLog.add("UDP:PurgeInventoryDescendents(folderId=$folderId)")
         if (packetSender != null) {
             packetSender.purgeFolder(parseUuid(folderId))

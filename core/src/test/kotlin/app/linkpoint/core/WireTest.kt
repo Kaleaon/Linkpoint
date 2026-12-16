@@ -71,4 +71,41 @@ class WireTest {
         val b = UUID.randomUUID()
         assertEquals(Messages.imSessionId(a, b), Messages.imSessionId(b, a))
     }
+
+    @Test fun cameraConstraintEncodesAsHigh22AndParsesVec4IncludingZeroCoded() {
+        // CameraConstraint is High 22: single byte 0x16 after the 6-byte packet header.
+        assertEquals(22, Msg.CameraConstraint)
+        val body = WireWriter().vec4(0f, 1f, 0f, -64f).toByteArray()
+        assertEquals(16, body.size)
+
+        val unencoded = PacketCodec.encode(1, 0, Msg.CameraConstraint, body)
+        assertEquals(22.toByte(), unencoded[6])
+        val decoded = PacketCodec.decode(unencoded)
+        assertEquals(Msg.CameraConstraint, decoded.messageId)
+        val parsed = Messages.parse(decoded.messageId, decoded.body) as Incoming.CameraConstraint
+        assertEquals(0f, parsed.plane.x, 0f)
+        assertEquals(1f, parsed.plane.y, 0f)
+        assertEquals(0f, parsed.plane.z, 0f)
+        assertEquals(-64f, parsed.plane.w, 0f)
+
+        val zeroCoded = PacketCodec.encodeZeroCoded(2, 0, Msg.CameraConstraint, body)
+        val decodedZero = PacketCodec.decode(zeroCoded)
+        assertEquals(Msg.CameraConstraint, decodedZero.messageId)
+        val parsedZero = Messages.parse(decodedZero.messageId, decodedZero.body) as Incoming.CameraConstraint
+        assertEquals(parsed.plane, parsedZero.plane)
+    }
+
+    @Test fun cameraConstraintRejectsShortAndNonFinitePayloads() {
+        assertTrue(Messages.parse(Msg.CameraConstraint, ByteArray(0)) is Incoming.Unhandled)
+        assertTrue(Messages.parse(Msg.CameraConstraint, ByteArray(15)) is Incoming.Unhandled)
+
+        val nanBody = WireWriter().vec4(Float.NaN, 0f, 1f, -10f).toByteArray()
+        assertTrue(Messages.parse(Msg.CameraConstraint, nanBody) is Incoming.Unhandled)
+
+        val posInfBody = WireWriter().vec4(1f, Float.POSITIVE_INFINITY, 0f, -10f).toByteArray()
+        assertTrue(Messages.parse(Msg.CameraConstraint, posInfBody) is Incoming.Unhandled)
+
+        val negInfBody = WireWriter().vec4(1f, 0f, 0f, Float.NEGATIVE_INFINITY).toByteArray()
+        assertTrue(Messages.parse(Msg.CameraConstraint, negInfBody) is Incoming.Unhandled)
+    }
 }

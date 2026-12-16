@@ -101,6 +101,8 @@ class SharedFramePacingCoordinator(
     @Volatile var lastPresentedFrameNanos: Long = 0L
         private set
 
+    private var lastPresentedUsedTargetTimestamp: Boolean = false
+
     /** True when [vsyncController] has stepped down due to sustained GPU or deadline-miss load. */
     val isGpuOverloaded: Boolean
         get() = vsyncController.isSteppedDownForLoad
@@ -205,6 +207,7 @@ class SharedFramePacingCoordinator(
                 decision.vsyncInterval != previousDecision.vsyncInterval
             ) {
                 lastPresentedFrameNanos = 0L
+                lastPresentedUsedTargetTimestamp = false
             }
         }
 
@@ -252,15 +255,24 @@ class SharedFramePacingCoordinator(
         explicitGpuFallenBehind: Boolean? = null,
         targetFps: Float = currentVSyncDecision.targetFps,
         gpuWaitNanos: Long = 0L,
+        presentationTimeNanos: Long? = null,
     ): FrameCompletionResult {
         val presentedIntervalNanos = if (capturingCubemap) {
             lastPresentedFrameNanos = 0L
+            lastPresentedUsedTargetTimestamp = false
             0L
         } else {
+            val useTargetTimestamp = presentationTimeNanos != null && presentationTimeNanos > 0L
+            val presentedTimestampNanos = if (useTargetTimestamp) presentationTimeNanos else frameTimeNanos
             val previousPresented = lastPresentedFrameNanos
-            lastPresentedFrameNanos = frameTimeNanos
-            if (previousPresented > 0L && frameTimeNanos > previousPresented) {
-                frameTimeNanos - previousPresented
+            val previousUsedTarget = lastPresentedUsedTargetTimestamp
+            lastPresentedFrameNanos = presentedTimestampNanos
+            lastPresentedUsedTargetTimestamp = useTargetTimestamp
+            if (previousPresented > 0L &&
+                previousUsedTarget == useTargetTimestamp &&
+                presentedTimestampNanos > previousPresented
+            ) {
+                presentedTimestampNanos - previousPresented
             } else {
                 0L
             }
@@ -341,6 +353,7 @@ class SharedFramePacingCoordinator(
     ): FrameCompletionResult {
         if (capturingCubemap) {
             lastPresentedFrameNanos = 0L
+            lastPresentedUsedTargetTimestamp = false
         }
         val safeWorkNanos = workNanos.coerceAtLeast(0L)
         val safeTargetFps = targetFps.coerceIn(24f, 144f)
@@ -402,6 +415,7 @@ class SharedFramePacingCoordinator(
             lastRenderedFrameNanos = 0L
         }
         lastPresentedFrameNanos = 0L
+        lastPresentedUsedTargetTimestamp = false
         return if (resetLoadState) {
             resetLoadState()
         } else {
@@ -412,6 +426,7 @@ class SharedFramePacingCoordinator(
     /** Clears only [lastPresentedFrameNanos] (e.g., on surface resize, missing swapchain, or cubemap override). */
     fun resetPresentedTimestamp() {
         lastPresentedFrameNanos = 0L
+        lastPresentedUsedTargetTimestamp = false
     }
 
     /** Clears [vsyncController] load hysteresis and returns whether it was stepped down prior to reset. */

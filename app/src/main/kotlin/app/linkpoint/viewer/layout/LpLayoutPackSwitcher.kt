@@ -78,21 +78,36 @@ object LpLayoutPackSwitcher {
         COMPACT_DOCK,
     }
 
+    /** Explicit placement table covering all 21 `NavChrome` enum names. */
+    val CHROME_PLACEMENTS: Map<String, LpChromePlacement> = mapOf(
+        "BOTTOM_DOCK" to LpChromePlacement.BOTTOM_DOCK,
+        "SKEUOMORPH" to LpChromePlacement.BOTTOM_DOCK,
+        "LIQUID_GLASS" to LpChromePlacement.BOTTOM_DOCK,
+        "M3_EXPRESSIVE" to LpChromePlacement.BOTTOM_DOCK,
+        "FRUTIGER_AERO" to LpChromePlacement.BOTTOM_DOCK,
+        "MAC_AQUA" to LpChromePlacement.BOTTOM_DOCK,
+        "WIN95_CLASSIC" to LpChromePlacement.BOTTOM_DOCK,
+        "BOTTOM_TERMINAL" to LpChromePlacement.BOTTOM_TERMINAL,
+        "BRUTALIST" to LpChromePlacement.BOTTOM_TERMINAL,
+        "PIP_BOY" to LpChromePlacement.BOTTOM_TERMINAL,
+        "WINAMP_CLASSIC" to LpChromePlacement.BOTTOM_TERMINAL,
+        "LCARS_SPLIT_FRAME" to LpChromePlacement.SPLIT_FRAME,
+        "STARGATE_COMMAND" to LpChromePlacement.SPLIT_FRAME,
+        "TOP_PIVOT" to LpChromePlacement.TOP_PIVOT,
+        "PSP_XMB" to LpChromePlacement.TOP_PIVOT,
+        "LEFT_RAIL" to LpChromePlacement.LEFT_RAIL,
+        "SWISS_GRID" to LpChromePlacement.LEFT_RAIL,
+        "CYBERPUNK" to LpChromePlacement.LEFT_RAIL,
+        "BOTTOM_EDITORIAL" to LpChromePlacement.BOTTOM_EDITORIAL,
+        "ORBITAL_HUD" to LpChromePlacement.ORBITAL_CANOPY,
+        "COMPACT_DOCK" to LpChromePlacement.COMPACT_DOCK,
+    )
+
     /** The nav-chrome placement for a navChrome name (O5 §4.2). Unknown
      *  names fall open to the polished placement (BOTTOM_DOCK); never throws.
      *  The names are LayoutPacks.NavChrome entry names (LayoutPacks.kt);
      *  the model takes the name as a string so it never imports Compose. */
-    fun chromePlacementFor(navChromeName: String): LpChromePlacement = when (navChromeName) {
-        "BOTTOM_DOCK", "SKEUOMORPH" -> LpChromePlacement.BOTTOM_DOCK
-        "BOTTOM_TERMINAL", "BRUTALIST" -> LpChromePlacement.BOTTOM_TERMINAL
-        "LCARS_SPLIT_FRAME" -> LpChromePlacement.SPLIT_FRAME
-        "TOP_PIVOT" -> LpChromePlacement.TOP_PIVOT
-        "LEFT_RAIL", "SWISS_GRID", "CYBERPUNK" -> LpChromePlacement.LEFT_RAIL
-        "BOTTOM_EDITORIAL" -> LpChromePlacement.BOTTOM_EDITORIAL
-        "ORBITAL_HUD" -> LpChromePlacement.ORBITAL_CANOPY
-        "COMPACT_DOCK" -> LpChromePlacement.COMPACT_DOCK
-        else -> LpChromePlacement.BOTTOM_DOCK
-    }
+    fun chromePlacementFor(navChromeName: String): LpChromePlacement = CHROME_PLACEMENTS[navChromeName] ?: LpChromePlacement.BOTTOM_DOCK
 
     /** Load the persisted layout state FOR THE NAMED PACK, or that pack's
      *  defaults when no stored state (or a corrupt one) exists —
@@ -155,7 +170,8 @@ object LpLayoutPackSwitcher {
             loaded.copy(zen = current.zen, paletteKey = paletteKey),
             key,
         )
-        val note = if (key != requestedKey) {
+        val isKnown = LpLayoutModel.isKnownPackKey(requestedKey)
+        val note = if (!isKnown) {
             "Layout: $key (unknown pack \"$requestedKey\" fell back to polished)"
         } else if (current.zen) {
             "Layout: $key (applies when Zen is off)"

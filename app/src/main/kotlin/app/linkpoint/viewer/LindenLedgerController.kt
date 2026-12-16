@@ -1,6 +1,8 @@
 package app.linkpoint.viewer
 
+import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.model.PaymentNotice
+import app.linkpoint.viewer.data.ChatLogStore
 import app.linkpoint.viewer.data.LindenLedgerRecord
 import app.linkpoint.viewer.data.LindenLedgerStore
 import app.linkpoint.viewer.data.LindenSpendGuardrailConfig
@@ -74,15 +76,7 @@ class LindenLedgerController(
             activeAccountKey = normalizedKey
             _spendGuardrails.value = loadGuardrails(normalizedKey)
             if (accountChanged) {
-                sessionRunId = UUID.randomUUID().toString()
-                sessionNoticeToRecordKey.clear()
-                lastPersistedByRecordKey.clear()
-                hydratedRecords.clear()
-                historicalDisplayIds.clear()
-                nextHistoricalDisplayId = -1L
-                currentSessionNotices = emptyList()
-                _currentSessionNoticeIds.value = emptySet()
-                _ledgerEntries.value = emptyList()
+                resetInMemoryEntriesLocked()
             }
             hydrationJob?.cancel()
             jobToLaunch = scope.launch(ioDispatcher) {
@@ -97,6 +91,16 @@ class LindenLedgerController(
                 }
             }
             hydrationJob = jobToLaunch
+        }
+    }
+
+    /**
+     * Cancels any in-flight hydration and clears active account binding, in-memory ledger
+     * entries, session notice tracking, and spend guardrails back to empty defaults.
+     */
+    fun reset() {
+        synchronized(lock) {
+            resetLocked()
         }
     }
 
@@ -139,16 +143,16 @@ class LindenLedgerController(
         val normalizedKey = accountKey.trim()
         val toPersist: List<LindenLedgerRecord>
         synchronized(lock) {
+            if (sessionNotices.isEmpty() && activeAccountKey.isEmpty()) {
+                return
+            }
             if (activeAccountKey != normalizedKey) {
                 // Re-bind if caller transitioned accounts before bindAccount ran.
+                hydrationJob?.cancel()
+                hydrationJob = null
                 activeAccountKey = normalizedKey
                 _spendGuardrails.value = loadGuardrails(normalizedKey)
-                sessionRunId = UUID.randomUUID().toString()
-                sessionNoticeToRecordKey.clear()
-                lastPersistedByRecordKey.clear()
-                hydratedRecords.clear()
-                historicalDisplayIds.clear()
-                nextHistoricalDisplayId = -1L
+                resetInMemoryEntriesLocked()
             }
             if (sessionNotices.isEmpty()) {
                 if (currentSessionNotices.isNotEmpty()) {
@@ -197,22 +201,75 @@ class LindenLedgerController(
             if (activeAccountKey == normalizedKey) {
                 hydrationJob?.cancel()
                 hydrationJob = null
-                sessionRunId = UUID.randomUUID().toString()
-                sessionNoticeToRecordKey.clear()
-                lastPersistedByRecordKey.clear()
-                hydratedRecords.clear()
-                historicalDisplayIds.clear()
-                nextHistoricalDisplayId = -1L
-                currentSessionNotices = emptyList()
-                _currentSessionNoticeIds.value = emptySet()
-                _ledgerEntries.value = emptyList()
+                resetInMemoryEntriesLocked()
             }
         }
     }
 
-    /** Purges all persisted ledger directories belonging to a deleted custom grid. */
+    /**
+     * Evicts matching in-memory ledger state synchronously and deletes persisted ledger files for
+     * a removed account asynchronously off the calling thread.
+     */
+    fun clearAccount(accountKey: String) {
+        val normalizedKey = accountKey.trim()
+        if (normalizedKey.isEmpty()) return
+        synchronized(lock) {
+            if (activeAccountKey == normalizedKey) {
+                resetLocked()
+            }
+        }
+        val _ = scope.launch(ioDispatcher) {
+            store.clear(normalizedKey)
+        }
+    }
+
+    /**
+     * Evicts matching in-memory ledger state for a deleted custom grid and purges all persisted
+     * ledger directories belonging to that grid.
+     */
     fun clearGrid(gridCacheKey: String) {
+        if (gridCacheKey.isNotBlank()) {
+            val safeGrid = GridCacheKey.sanitize(gridCacheKey)
+            synchronized(lock) {
+                if (accountMatchesGrid(activeAccountKey, safeGrid)) {
+                    resetLocked()
+                }
+            }
+        }
         store.clearGrid(gridCacheKey)
+    }
+
+    private fun resetLocked() {
+        hydrationJob?.cancel()
+        hydrationJob = null
+        activeAccountKey = ""
+        resetInMemoryEntriesLocked()
+        _spendGuardrails.value = LindenSpendGuardrailConfig()
+    }
+
+    private fun resetInMemoryEntriesLocked() {
+        sessionRunId = UUID.randomUUID().toString()
+        sessionNoticeToRecordKey.clear()
+        lastPersistedByRecordKey.clear()
+        hydratedRecords.clear()
+        historicalDisplayIds.clear()
+        nextHistoricalDisplayId = -1L
+        currentSessionNotices = emptyList()
+        _currentSessionNoticeIds.value = emptySet()
+        _ledgerEntries.value = emptyList()
+    }
+
+    private fun accountMatchesGrid(
+        accountKey: String,
+        safeGrid: String,
+    ): Boolean {
+        if (accountKey.isEmpty() || safeGrid.isEmpty()) return false
+        val canonical = ChatLogStore.parseCanonicalAccountScope(accountKey)
+        if (canonical != null) {
+            return canonical.first == safeGrid
+        }
+        val sanitized = LindenLedgerStore.sanitizeKey(accountKey)
+        return sanitized == safeGrid || sanitized.startsWith("${safeGrid}_")
     }
 
     /** Exports [notices] to [output] as UTF-8 CSV off the UI thread. */

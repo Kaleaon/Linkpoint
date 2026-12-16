@@ -20,7 +20,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -78,6 +77,7 @@ import app.linkpoint.viewer.ui.components.WinampEqVisualizer
 import app.linkpoint.viewer.ui.components.XmbSilkWaveBackdrop
 import app.linkpoint.viewer.ui.components.bevel3DFrame
 import app.linkpoint.viewer.ui.components.frutigerAeroGloss
+import app.linkpoint.viewer.ui.components.macAquaPinstripe
 import app.linkpoint.viewer.ui.components.rememberHapticPerformer
 import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
 import app.linkpoint.viewer.ui.components.showUndoSnackbar
@@ -928,108 +928,6 @@ internal fun AppearanceStudioLauncherCard(
     }
 }
 
-/**
- * Shared LazyColumn sections for Layout Packs and Colour Packs (grouped by preset group).
- * Used by [AppearanceBottomSheet].
- */
-fun LazyListScope.appearanceSettingsItems(
-    currentLayoutKey: String,
-    currentPaletteKey: String,
-    selectedFamily: PaletteFamily,
-    onSelectFamily: (PaletteFamily) -> Unit,
-    onSelectLayout: (String) -> Unit,
-    onSelectPalette: (String) -> Unit,
-    crtEffectsEnabled: Boolean = true,
-    onToggleCrtEffects: ((Boolean) -> Unit)? = null,
-    glassEffectsEnabled: Boolean = true,
-    onToggleGlassEffects: ((Boolean) -> Unit)? = null,
-    crtPausedByPowerPolicy: Boolean = false,
-    glassPausedByPowerPolicy: Boolean = false,
-    largeTypeEnabled: Boolean = false,
-    onToggleLargeType: ((Boolean) -> Unit)? = null,
-) {
-    item(key = "live_design_preview") {
-        val activeLayout = LayoutPacks.byKey(currentLayoutKey)
-        val activePalette = Palettes.byKey(currentPaletteKey)
-        val performHaptic = rememberHapticPerformer()
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            LiveDesignPreviewCard(
-                activeLayout = activeLayout,
-                activePalette = activePalette,
-                crtEffectsEnabled = crtEffectsEnabled && !crtPausedByPowerPolicy,
-                glassEffectsEnabled = glassEffectsEnabled && !glassPausedByPowerPolicy,
-                crtPausedByPowerPolicy = crtPausedByPowerPolicy,
-                glassPausedByPowerPolicy = glassPausedByPowerPolicy,
-                largeTypeEnabled = largeTypeEnabled,
-            )
-            if (onToggleLargeType != null) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    ThemedSwitchRow(
-                        title = stringResource(R.string.settings_large_type_title),
-                        summary = stringResource(
-                            if (largeTypeEnabled) {
-                                R.string.settings_large_type_summary_on
-                            } else {
-                                R.string.settings_large_type_summary_off
-                            },
-                        ),
-                        checked = largeTypeEnabled,
-                        onCheckedChange = {
-                            performHaptic(HapticEffect.CHIP_TAP)
-                            onToggleLargeType(it)
-                        },
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp)
-                            .testTag("appearance_large_type_switch"),
-                    )
-                }
-            }
-            FeaturedDesignCombosStrip(
-                currentLayoutKey = currentLayoutKey,
-                currentPaletteKey = currentPaletteKey,
-                onSelectCombo = { combo ->
-                    onSelectLayout(combo.layoutKey)
-                    onSelectPalette(combo.paletteKey)
-                },
-            )
-        }
-    }
-
-    item(key = "section_layout_packs") {
-        AppearanceLayoutPackSection(
-            currentLayoutKey = currentLayoutKey,
-            crtEffectsEnabled = crtEffectsEnabled,
-            glassEffectsEnabled = glassEffectsEnabled,
-            crtPausedByPowerPolicy = crtPausedByPowerPolicy,
-            glassPausedByPowerPolicy = glassPausedByPowerPolicy,
-            onSelectLayout = onSelectLayout,
-            onToggleCrtEffects = onToggleCrtEffects,
-            onToggleGlassEffects = onToggleGlassEffects,
-        )
-    }
-
-    item(key = "divider_layout_palette") {
-        HorizontalDivider(
-            modifier = Modifier.padding(vertical = 4.dp),
-            color = MaterialTheme.colorScheme.outlineVariant,
-        )
-    }
-
-    item(key = "section_colour_packs") {
-        AppearanceColourPackSection(
-            currentPaletteKey = currentPaletteKey,
-            selectedFamily = selectedFamily,
-            onSelectFamily = onSelectFamily,
-            onSelectPalette = onSelectPalette,
-        )
-    }
-}
-
 /** Live visual card showing the currently selected Layout Pack × Palette and optional CRT overlay. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1052,15 +950,7 @@ private fun LiveDesignPreviewCard(
     val previewLook = remember(activeLayout, cs, lp, look) {
         if (look.layoutKey == activeLayout.key) look else LookResolver.resolve(activeLayout, cs, lp)
     }
-    val previewShape = when (previewLook.previewCardChrome) {
-        PreviewCardChrome.SWISS_HAIRLINE,
-        PreviewCardChrome.BRUTALIST_FRAME,
-        PreviewCardChrome.SKEUOMORPH_TACTILE,
-        PreviewCardChrome.CYBERPUNK_CHAMFER,
-        -> previewLook.cardShape
-
-        else -> MaterialTheme.shapes.medium
-    }
+    val previewShape = previewLook.cardShape
     val isPipBoy = chrome == NavChrome.PIP_BOY
     val supportsGlass = chrome.supportsGlassEffects()
 
@@ -1080,10 +970,18 @@ private fun LiveDesignPreviewCard(
                 .fillMaxWidth()
                 .frutigerAeroGloss(cornerRadius = activeLayout.cornerMedium, tint = cs.surfaceContainerHigh)
 
+        PreviewCardChrome.MAC_AQUA_PINSTRIPE ->
+            Modifier
+                .fillMaxWidth()
+                .macAquaPinstripe()
+
         PreviewCardChrome.SWISS_HAIRLINE,
         PreviewCardChrome.BRUTALIST_FRAME,
         PreviewCardChrome.SKEUOMORPH_TACTILE,
         PreviewCardChrome.CYBERPUNK_CHAMFER,
+        PreviewCardChrome.LCARS_CAP,
+        PreviewCardChrome.CRT_TERMINAL,
+        PreviewCardChrome.METRO_FLAT,
         PreviewCardChrome.STANDARD,
         -> Modifier.fillMaxWidth()
     }
@@ -1091,13 +989,18 @@ private fun LiveDesignPreviewCard(
     val cardColor = when (previewLook.previewCardChrome) {
         PreviewCardChrome.LIQUID_GLASS -> Color.Transparent
 
+        PreviewCardChrome.BEVEL_3D,
+        PreviewCardChrome.FRUTIGER_AERO_GLOSS,
         PreviewCardChrome.SWISS_HAIRLINE,
         PreviewCardChrome.BRUTALIST_FRAME,
         PreviewCardChrome.SKEUOMORPH_TACTILE,
         PreviewCardChrome.CYBERPUNK_CHAMFER,
+        PreviewCardChrome.LCARS_CAP,
+        PreviewCardChrome.MAC_AQUA_PINSTRIPE,
+        PreviewCardChrome.CRT_TERMINAL,
+        PreviewCardChrome.METRO_FLAT,
+        PreviewCardChrome.STANDARD,
         -> previewLook.cardSurface
-
-        else -> cs.surfaceContainer
     }
     val cardBorder = when (previewLook.previewCardChrome) {
         PreviewCardChrome.LIQUID_GLASS, PreviewCardChrome.BEVEL_3D -> null
@@ -1106,11 +1009,20 @@ private fun LiveDesignPreviewCard(
 
         PreviewCardChrome.BRUTALIST_FRAME -> BorderStroke(previewLook.controlBorderWidth, previewLook.controlBorder)
 
-        PreviewCardChrome.SKEUOMORPH_TACTILE -> previewLook.cardBorder
+        PreviewCardChrome.SKEUOMORPH_TACTILE,
+        PreviewCardChrome.METRO_FLAT,
+        PreviewCardChrome.STANDARD,
+        -> previewLook.cardBorder
 
         PreviewCardChrome.CYBERPUNK_CHAMFER -> BorderStroke(1.5.dp, cs.primary)
 
-        PreviewCardChrome.FRUTIGER_AERO_GLOSS, PreviewCardChrome.STANDARD ->
+        PreviewCardChrome.LCARS_CAP -> BorderStroke(2.dp, previewLook.cardAccentBarColor)
+
+        PreviewCardChrome.CRT_TERMINAL -> BorderStroke(1.5.dp, cs.primary.copy(alpha = 0.85f))
+
+        PreviewCardChrome.MAC_AQUA_PINSTRIPE -> BorderStroke(1.dp, previewLook.controlBorder)
+
+        PreviewCardChrome.FRUTIGER_AERO_GLOSS ->
             BorderStroke(activeLayout.borderWidth.coerceAtLeast(1.dp), cs.primary.copy(alpha = 0.65f))
     }
     val cardElevation = if (previewLook.previewCardChrome == PreviewCardChrome.SKEUOMORPH_TACTILE) {

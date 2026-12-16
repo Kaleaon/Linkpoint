@@ -7,6 +7,7 @@ import android.opengl.Matrix
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.env.AuroraAtmosphereFrame
+import app.linkpoint.core.env.DynamicSH
 import app.linkpoint.core.env.Env
 import app.linkpoint.core.env.EnvSample
 import app.linkpoint.core.env.WaterFog
@@ -17,9 +18,11 @@ import app.linkpoint.core.scene.AlphaMode
 import app.linkpoint.core.scene.AlphaResolver
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.AvatarTextureSlots
+import app.linkpoint.core.scene.BeaconClassifier
 import app.linkpoint.core.scene.CategoryBeacon
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.FilamentRenderPolicy
+import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.HudExtents
 import app.linkpoint.core.scene.HudLayout
 import app.linkpoint.core.scene.HudPrimPlacement
@@ -29,6 +32,7 @@ import app.linkpoint.core.scene.MeshFetcher
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.ParticleSprite
 import app.linkpoint.core.scene.PickHit
+import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.ResolvedAlphaKind
 import app.linkpoint.core.scene.ResolvedPbr
 import app.linkpoint.core.scene.SculptFetcher
@@ -57,7 +61,9 @@ import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -263,13 +269,27 @@ internal class GlesEnvironmentPasses(
     private var shadowDepthTex = 0
     private var shadowSize = 0
     private val shadowLightView = FloatArray(16)
+    private val shadowLightViewScratch = FloatArray(16)
     private val shadowLightProj = FloatArray(16)
     private val shadowLightViewProj = FloatArray(16)
     private val shadowDepthClear = floatArrayOf(1.0f)
     private val shadowUvScratch = FloatArray(DRAW_UV_SCRATCH_SIZE)
     private val sunShadowDrawState = GlesDrawShadowState()
     private val terrainIdentity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private var shadowCacheValid = false
+    private var shadowLastSnapX = Float.NaN
+    private var shadowLastSnapY = Float.NaN
+    private var shadowLastSnapZ = Float.NaN
+    private var shadowLastLightDirX = Float.NaN
+    private var shadowLastLightDirY = Float.NaN
+    private var shadowLastLightDirZ = Float.NaN
+    private var shadowLastStructuralVersion = Long.MIN_VALUE
+    private var shadowLastSize = 0
+    private var shadowLastRenderTerrain = false
+    private var shadowFramesSinceLastRedraw = 0
     var shadowActiveThisFrame: Boolean = false
+        private set
+    var shadowRedrawnThisFrame: Boolean = false
         private set
     val shadowMapTexId: Int get() = shadowDepthTex
     val shadowMapSize: Int get() = shadowSize
@@ -448,7 +468,10 @@ internal class GlesEnvironmentPasses(
                     existingMesh,
                     MeshFace(0, pos, nrm, uv, GlesTerrainGrid.EMPTY_INDICES),
                 )
-            if (updated) return
+            if (updated) {
+                shadowCacheValid = false
+                return
+            }
         }
         val idx = GlesTerrainGrid.buildIndices(cols)
         val built =
@@ -460,6 +483,7 @@ internal class GlesEnvironmentPasses(
         if (built != null) {
             terrainMesh?.destroy()
             terrainMesh = built
+            shadowCacheValid = false
         }
     }
 
@@ -623,30 +647,43 @@ internal class GlesEnvironmentPasses(
         sunCascadeReduction: Int = 0,
         gpuOverloaded: Boolean = false,
         deviceTier: DeviceTier = DeviceTier.STANDARD,
+        structuralVersion: Long = 0L,
+        hasDynamicSceneMotion: Boolean = false,
     ) {
         shadowActiveThisFrame = false
+        shadowRedrawnThisFrame = false
         if (!shouldRenderGlesSunShadowMap(
                 isEs3 = isEs3,
                 shadowDetail = shadowDetail,
                 batterySaverEnabled = batterySaverEnabled,
                 sunCascadeReduction = sunCascadeReduction,
                 gpuOverloaded = gpuOverloaded,
+                deviceTier = deviceTier,
             )
         ) {
             destroyShadowResources()
             return
         }
-        if (depthProgram == null) return
+        if (depthProgram == null) {
+            invalidateShadowCache()
+            return
+        }
 
         val lx = lighting.lightDir[0]
         val ly = lighting.lightDir[1]
         val lz = lighting.lightDir[2]
         val len = sqrt(lx * lx + ly * ly + lz * lz)
-        if (len < 1e-4f || lz / len <= 0.03f) return
+        if (len < 1e-4f || lz / len <= 0.03f) {
+            invalidateShadowCache()
+            return
+        }
         val dirX = lx / len
         val dirY = ly / len
         val dirZ = lz / len
 
+        val prevFbo = shadowFbo
+        val prevTex = shadowDepthTex
+        val prevSize = shadowSize
         if (!ensureShadowTarget(
                 viewportWidth = viewportWidth,
                 viewportHeight = viewportHeight,
@@ -657,34 +694,81 @@ internal class GlesEnvironmentPasses(
                 deviceTier = deviceTier,
             )
         ) {
+            invalidateShadowCache()
+            return
+        }
+        val targetReallocated = shadowFbo != prevFbo || shadowDepthTex != prevTex || shadowSize != prevSize
+
+        val halfExtent = GLES_SUN_SHADOW_HALF_EXTENT
+        val lightDist = GLES_SUN_SHADOW_LIGHT_DIST
+        buildGlesSunShadowLightView(
+            focusX = focusPos.x,
+            focusY = focusPos.y,
+            focusZ = focusPos.z,
+            dirX = dirX,
+            dirY = dirY,
+            dirZ = dirZ,
+            shadowSize = shadowSize,
+            outLightView = shadowLightViewScratch,
+            halfExtent = halfExtent,
+            lightDist = lightDist,
+        )
+        val snapX = shadowLightViewScratch[12]
+        val snapY = shadowLightViewScratch[13]
+        val snapZ = shadowLightViewScratch[14]
+        val texelWorld = (halfExtent * 2f) / shadowSize.coerceAtLeast(1)
+        val elapsedFrames = shadowFramesSinceLastRedraw + 1
+        val lightDirChanged =
+            !shadowCacheValid ||
+                hasGlesSunShadowLightDirChanged(
+                    prevDirX = shadowLastLightDirX,
+                    prevDirY = shadowLastLightDirY,
+                    prevDirZ = shadowLastLightDirZ,
+                    curDirX = dirX,
+                    curDirY = dirY,
+                    curDirZ = dirZ,
+                )
+        val snappedOriginChanged =
+            !shadowCacheValid ||
+                hasGlesSunShadowSnappedOriginChanged(
+                    prevSnapX = shadowLastSnapX,
+                    prevSnapY = shadowLastSnapY,
+                    prevSnapZ = shadowLastSnapZ,
+                    curSnapX = snapX,
+                    curSnapY = snapY,
+                    curSnapZ = snapZ,
+                    zEpsilon = texelWorld,
+                )
+        val mustRedraw = shouldRedrawGlesSunShadowMap(
+            hasValidCachedShadow = shadowCacheValid && shadowFbo != 0 && shadowDepthTex != 0,
+            targetReallocated = targetReallocated,
+            framesSinceLastRedraw = elapsedFrames,
+            structuralVersionChanged = structuralVersion != shadowLastStructuralVersion,
+            terrainVisibilityChanged = renderTerrain != shadowLastRenderTerrain,
+            shadowSizeChanged = shadowSize != shadowLastSize,
+            lightDirChanged = lightDirChanged,
+            snappedOriginChanged = snappedOriginChanged,
+            hasDynamicSceneMotion = hasDynamicSceneMotion,
+            deviceTier = deviceTier,
+            sunCascadeReduction = sunCascadeReduction,
+        )
+        if (!mustRedraw) {
+            shadowFramesSinceLastRedraw = elapsedFrames
+            shadowActiveThisFrame = true
             return
         }
 
-        val halfExtent = 48f
-        val lightDist = 96f
-        val upX = if (kotlin.math.abs(dirZ) > 0.96f) 0f else 0f
-        val upY = if (kotlin.math.abs(dirZ) > 0.96f) 1f else 0f
-        val upZ = if (kotlin.math.abs(dirZ) > 0.96f) 0f else 1f
-        Matrix.setLookAtM(
-            shadowLightView,
+        System.arraycopy(shadowLightViewScratch, 0, shadowLightView, 0, 16)
+        Matrix.orthoM(
+            shadowLightProj,
             0,
-            focusPos.x + dirX * lightDist,
-            focusPos.y + dirY * lightDist,
-            focusPos.z + dirZ * lightDist,
-            focusPos.x,
-            focusPos.y,
-            focusPos.z,
-            upX,
-            upY,
-            upZ,
+            -halfExtent,
+            halfExtent,
+            -halfExtent,
+            halfExtent,
+            GLES_SUN_SHADOW_NEAR,
+            GLES_SUN_SHADOW_FAR,
         )
-        // Snap orthographic projection to shadow-map texel increments to suppress shimmering.
-        val texelWorld = (halfExtent * 2f) / shadowSize.coerceAtLeast(1)
-        val snapX = kotlin.math.floor((shadowLightView[12] / texelWorld).toDouble()).toFloat() * texelWorld
-        val snapY = kotlin.math.floor((shadowLightView[13] / texelWorld).toDouble()).toFloat() * texelWorld
-        shadowLightView[12] = snapX
-        shadowLightView[13] = snapY
-        Matrix.orthoM(shadowLightProj, 0, -halfExtent, halfExtent, -halfExtent, halfExtent, 2f, lightDist * 2.5f)
         Matrix.multiplyMM(shadowLightViewProj, 0, shadowLightProj, 0, shadowLightView, 0)
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, shadowFbo)
@@ -727,6 +811,7 @@ internal class GlesEnvironmentPasses(
         val maskedRiggedAvailable = maskedRiggedDepthProgram != null
 
         for (item in opaqueItems) {
+            if (!isDrawItemInGlesSunShadowVolume(item, shadowLightView)) continue
             val selectedId =
                 GlesDrawListPlanner.resolveShadowProgramId(
                     item = item,
@@ -880,7 +965,19 @@ internal class GlesEnvironmentPasses(
         GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
         GLES20.glColorMask(true, true, true, true)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        shadowCacheValid = true
+        shadowLastSnapX = snapX
+        shadowLastSnapY = snapY
+        shadowLastSnapZ = snapZ
+        shadowLastLightDirX = dirX
+        shadowLastLightDirY = dirY
+        shadowLastLightDirZ = dirZ
+        shadowLastStructuralVersion = structuralVersion
+        shadowLastSize = shadowSize
+        shadowLastRenderTerrain = renderTerrain
+        shadowFramesSinceLastRedraw = 0
         shadowActiveThisFrame = true
+        shadowRedrawnThisFrame = true
     }
 
     private fun ensureShadowTarget(
@@ -980,6 +1077,21 @@ internal class GlesEnvironmentPasses(
         destroyShadowResources()
     }
 
+    private fun invalidateShadowCache() {
+        shadowCacheValid = false
+        shadowLastSnapX = Float.NaN
+        shadowLastSnapY = Float.NaN
+        shadowLastSnapZ = Float.NaN
+        shadowLastLightDirX = Float.NaN
+        shadowLastLightDirY = Float.NaN
+        shadowLastLightDirZ = Float.NaN
+        shadowLastStructuralVersion = Long.MIN_VALUE
+        shadowLastSize = 0
+        shadowLastRenderTerrain = false
+        shadowFramesSinceLastRedraw = 0
+        shadowRedrawnThisFrame = false
+    }
+
     private fun destroyShadowResources() {
         if (shadowFbo != 0) {
             GLES20.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
@@ -991,6 +1103,7 @@ internal class GlesEnvironmentPasses(
         }
         shadowSize = 0
         shadowActiveThisFrame = false
+        invalidateShadowCache()
     }
 
     fun drawWater(
@@ -1144,6 +1257,7 @@ internal class GlesEnvironmentPasses(
         linearOutput: Boolean = false,
         categoryBeacons: List<CategoryBeacon> = emptyList(),
         beaconHalfWidth: Float = 0.22f,
+        frustumCuller: FrustumCuller? = null,
     ) {
         if (program == null || particleVbo == 0 || particleIbo == 0) return
         val hasParticles = particleBatches.values.any { it.isNotEmpty() } && maxSpritesTotal > 0
@@ -1306,7 +1420,19 @@ internal class GlesEnvironmentPasses(
                 val bx = cb.position.x
                 val by = cb.position.y
                 val bz = cb.position.z
-                val topZ = bz + 96f
+                if (frustumCuller != null &&
+                    !BeaconClassifier.isColumnVisible(
+                        frustumCuller = frustumCuller,
+                        x = bx,
+                        y = by,
+                        z = bz,
+                        halfWidthMeters = safeHalfW,
+                        heightMeters = CATEGORY_BEACON_HEIGHT_METERS,
+                    )
+                ) {
+                    continue
+                }
+                val topZ = bz + CATEGORY_BEACON_HEIGHT_METERS
                 val cat = cb.category
                 putQuad(
                     bx - rx * safeHalfW,
@@ -1725,6 +1851,11 @@ internal class GlesEnvironmentPasses(
         waterNormalId = null
         waterNormalGlId = 0
         waterNormalFlipY = false
+        shadowFbo = 0
+        shadowDepthTex = 0
+        shadowSize = 0
+        shadowActiveThisFrame = false
+        invalidateShadowCache()
     }
 
     fun destroy() {
@@ -1941,6 +2072,7 @@ internal class GlesHudPass(
     geometrySignature: (SimObject) -> Int = { it.params.hashCode() },
     private val uploadFacesOverride: ((SimObject, Int) -> List<GlesMeshBuffer>?)? = null,
     onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
+    onHudClickActionProvider: () -> ((PickHit, Int) -> Unit)? = { null },
     private val materialFetcher: MaterialFetcher? = null,
 ) {
     private data class HudMember(
@@ -1967,6 +2099,7 @@ internal class GlesHudPass(
         lodFactorProvider = lodFactorProvider,
         geometrySignature = geometrySignature,
         onHudMediaPickProvider = onHudMediaPickProvider,
+        onHudClickActionProvider = onHudClickActionProvider,
     )
     private val slots = LinkedHashMap<Long, GlesHudSlot>()
     private val orthoProj = FloatArray(16)
@@ -2514,17 +2647,29 @@ internal object GlesHudDrawPlanner {
             val pbr = candidate.pbr
             val c = app?.color ?: DEFAULT_WHITE
             val baseFactor = pbr?.baseColor
-            val r = c[0] * (baseFactor?.getOrElse(0) { 1f } ?: 1f)
-            val g = c[1] * (baseFactor?.getOrElse(1) { 1f } ?: 1f)
-            val b = c[2] * (baseFactor?.getOrElse(2) { 1f } ?: 1f)
+            val r = tintSrgbWithLinearFactor(c[0], baseFactor?.getOrElse(0) { 1f } ?: 1f)
+            val g = tintSrgbWithLinearFactor(c[1], baseFactor?.getOrElse(1) { 1f } ?: 1f)
+            val b = tintSrgbWithLinearFactor(c[2], baseFactor?.getOrElse(2) { 1f } ?: 1f)
             val effectiveAlpha = (c[3] * (baseFactor?.getOrElse(3) { 1f } ?: 1f)).coerceIn(0f, 1f)
-            if (pbr?.alphaMode != AlphaMode.OPAQUE && effectiveAlpha < 0.01f) continue
+            val alphaMode = pbr?.alphaMode
+            val maskCutoff = if (alphaMode == AlphaMode.MASK) pbr.alphaCutoff.coerceIn(0f, 1f) else 0f
+            val cullByAlpha = when (alphaMode) {
+                AlphaMode.OPAQUE -> false
+                AlphaMode.MASK -> maskCutoff > 0f && effectiveAlpha < maskCutoff
+                AlphaMode.BLEND, null -> effectiveAlpha < 0.01f
+            }
+            if (cullByAlpha) continue
             val rawTexId = if (app?.hasTexture == true) app.textureId else null
             val sanitizedMediaId = candidate.mediaTextureId?.takeUnless { it == FaceAppearance.NULL_ID }
             val texId = effectiveBaseColorTexture(pbr, rawTexId, sanitizedMediaId)
             if (AvatarTextureSlots.isInvisibleTexture(texId)) continue
             val tex = texId?.let(resolveTexture)
-            if (pbr?.alphaMode != AlphaMode.OPAQUE && tex?.isFullyTransparent == true) continue
+            val cullByTransparentTexture = when (alphaMode) {
+                AlphaMode.OPAQUE -> false
+                AlphaMode.MASK -> maskCutoff > 0f && tex?.isFullyTransparent == true
+                AlphaMode.BLEND, null -> tex?.isFullyTransparent == true
+            }
+            if (cullByTransparentTexture) continue
             val resolvedAlpha = AlphaResolver.resolve(
                 hud = true,
                 isInvisibleTexture = false,
@@ -2568,6 +2713,19 @@ internal object GlesHudDrawPlanner {
         }
         blended.sortWith(compareBy<GlesHudDrawCommand<T>>({ it.orderIndex }, { it.viewZ }))
         return GlesHudDrawPlan(opaque = opaque, blended = blended)
+    }
+
+    /**
+     * Multiply an sRGB [FaceAppearance.color] channel by a linear glTF `baseColorFactor` channel
+     * in linear space and convert back to sRGB, matching Filament's `prim`/`prim_mask`/`prim_blend`
+     * HUD shaders. Skips the round-trip when [linearFactor] is `1f` to avoid floating-point drift
+     * on legacy or untinted HUD colors.
+     */
+    private fun tintSrgbWithLinearFactor(srgbChannel: Float, linearFactor: Float): Float {
+        if (linearFactor == 1f) return srgbChannel
+        val linear = DynamicSH.srgbToLinear(srgbChannel.toDouble().coerceAtLeast(0.0)) *
+            linearFactor.toDouble().coerceAtLeast(0.0)
+        return DynamicSH.linearToSrgb(linear).toFloat()
     }
 
     /**
@@ -2704,9 +2862,265 @@ internal fun handleGlesTerrainDetailTextureDestroy(
 
 internal fun resolveActiveWeatherDropCount(maxDropCount: Int, capacity: Int): Int = maxDropCount.coerceIn(0, capacity.coerceAtLeast(0))
 
+internal const val GLES_SUN_SHADOW_HALF_EXTENT: Float = 48f
+internal const val GLES_SUN_SHADOW_LIGHT_DIST: Float = 96f
+internal const val GLES_SUN_SHADOW_NEAR: Float = 2f
+internal const val GLES_SUN_SHADOW_FAR: Float = GLES_SUN_SHADOW_LIGHT_DIST * 2.5f
+
+/**
+ * Conservative bounding-radius padding (meters) added to rigged avatars, rigged attachments,
+ * and animesh so extended limbs or attachments near the shadow-box boundary are never clipped.
+ */
+internal const val GLES_RIGGED_SHADOW_RADIUS_PADDING_METERS: Float = 1.5f
+
+/** Minimum normalized light-direction delta (`1 - dot`) that forces an immediate shadow redraw. */
+internal const val GLES_SUN_SHADOW_LIGHT_DIR_EPSILON: Float = 0.0001f
+
+/** Minimum snapped X/Y shadow origin delta (meters) that forces an immediate shadow redraw. */
+internal const val GLES_SUN_SHADOW_ORIGIN_EPSILON_METERS: Float = 0.001f
+
+/** Per-frame dynamic shadow redraw cadence on STANDARD / HIGH_END under FULL budget. */
+internal const val GLES_SUN_SHADOW_FULL_CADENCE_FRAMES: Int = 1
+
+/** Reduced dynamic shadow redraw cadence under BALANCED budget (`sunCascadeReduction == 1`). */
+internal const val GLES_SUN_SHADOW_BALANCED_CADENCE_FRAMES: Int = 2
+
+/** Reduced dynamic shadow redraw cadence on CONSTRAINED tier under FULL budget. */
+internal const val GLES_SUN_SHADOW_CONSTRAINED_CADENCE_FRAMES: Int = 2
+
+/** Reduced dynamic shadow redraw cadence on CONSTRAINED tier under BALANCED budget. */
+internal const val GLES_SUN_SHADOW_CONSTRAINED_BALANCED_CADENCE_FRAMES: Int = 3
+
+/** Maximum stationary frames before refreshing a cached GLES sun shadow map. */
+internal const val GLES_SUN_SHADOW_MAX_STALE_FRAMES: Int = 30
+
+/**
+ * Pure-Kotlin column-major lookAt + texel-snapped light-view matrix builder for the directional
+ * GLES sun shadow map. Writes directly into [outLightView] (length >= 16) with zero allocations
+ * and no `android.opengl.Matrix` dependency so JVM unit tests run identically to device code.
+ */
+internal fun buildGlesSunShadowLightView(
+    focusX: Float,
+    focusY: Float,
+    focusZ: Float,
+    dirX: Float,
+    dirY: Float,
+    dirZ: Float,
+    shadowSize: Int,
+    outLightView: FloatArray,
+    halfExtent: Float = GLES_SUN_SHADOW_HALF_EXTENT,
+    lightDist: Float = GLES_SUN_SHADOW_LIGHT_DIST,
+) {
+    require(outLightView.size >= 16) {
+        "outLightView must have length >= 16, got ${outLightView.size}"
+    }
+    val upX = 0f
+    val upY = if (abs(dirZ) > 0.96f) 1f else 0f
+    val upZ = if (abs(dirZ) > 0.96f) 0f else 1f
+
+    // Forward axis f = normalize(center - eye) = (-dirX, -dirY, -dirZ)
+    val fx = -dirX
+    val fy = -dirY
+    val fz = -dirZ
+
+    // Right axis s = normalize(f x up)
+    var sx = fy * upZ - fz * upY
+    var sy = fz * upX - fx * upZ
+    var sz = fx * upY - fy * upX
+    val sLen = sqrt(sx * sx + sy * sy + sz * sz)
+    if (sLen > 1e-6f) {
+        sx /= sLen
+        sy /= sLen
+        sz /= sLen
+    } else {
+        sx = 1f
+        sy = 0f
+        sz = 0f
+    }
+
+    // True up axis u = s x f
+    val ux = sy * fz - sz * fy
+    val uy = sz * fx - sx * fz
+    val uz = sx * fy - sy * fx
+
+    val eyeX = focusX + dirX * lightDist
+    val eyeY = focusY + dirY * lightDist
+    val eyeZ = focusZ + dirZ * lightDist
+
+    outLightView[0] = sx
+    outLightView[1] = ux
+    outLightView[2] = -fx
+    outLightView[3] = 0f
+
+    outLightView[4] = sy
+    outLightView[5] = uy
+    outLightView[6] = -fy
+    outLightView[7] = 0f
+
+    outLightView[8] = sz
+    outLightView[9] = uz
+    outLightView[10] = -fz
+    outLightView[11] = 0f
+
+    val rawTx = -(sx * eyeX + sy * eyeY + sz * eyeZ)
+    val rawTy = -(ux * eyeX + uy * eyeY + uz * eyeZ)
+    val rawTz = fx * eyeX + fy * eyeY + fz * eyeZ
+
+    // Snap orthographic X/Y translation to shadow-map texel increments to suppress edge shimmering.
+    val texelWorld = (halfExtent * 2f) / shadowSize.coerceAtLeast(1)
+    outLightView[12] = floor((rawTx / texelWorld).toDouble()).toFloat() * texelWorld
+    outLightView[13] = floor((rawTy / texelWorld).toDouble()).toFloat() * texelWorld
+    outLightView[14] = rawTz
+    outLightView[15] = 1f
+}
+
+/**
+ * Pure-Kotlin bounding-sphere test against the snapped orthographic directional sun shadow volume
+ * defined by [lightView], [halfExtent], [near], and [far].
+ *
+ * Returns `true` conservatively when bounds are non-finite or negative, and adds
+ * [GLES_RIGGED_SHADOW_RADIUS_PADDING_METERS] for rigged casters so extended limbs/attachments
+ * straddling the shadow boundary are never clipped.
+ */
+internal fun isSphereInGlesSunShadowVolume(
+    lightView: FloatArray,
+    centerX: Float,
+    centerY: Float,
+    centerZ: Float,
+    radius: Float,
+    isRigged: Boolean = false,
+    halfExtent: Float = GLES_SUN_SHADOW_HALF_EXTENT,
+    near: Float = GLES_SUN_SHADOW_NEAR,
+    far: Float = GLES_SUN_SHADOW_FAR,
+): Boolean {
+    if (lightView.size < 16) return true
+    if (!centerX.isFinite() || !centerY.isFinite() || !centerZ.isFinite() || !radius.isFinite() || radius < 0f) {
+        return true
+    }
+    val effectiveRadius = radius + if (isRigged) GLES_RIGGED_SHADOW_RADIUS_PADDING_METERS else 0f
+    val limitXY = halfExtent + effectiveRadius
+    val vx = lightView[0] * centerX + lightView[4] * centerY + lightView[8] * centerZ + lightView[12]
+    if (vx < -limitXY || vx > limitXY) return false
+    val vy = lightView[1] * centerX + lightView[5] * centerY + lightView[9] * centerZ + lightView[13]
+    if (vy < -limitXY || vy > limitXY) return false
+    val vz = lightView[2] * centerX + lightView[6] * centerY + lightView[10] * centerZ + lightView[14]
+    return vz >= -far - effectiveRadius && vz <= -near + effectiveRadius
+}
+
+/** Pure-Kotlin wrapper testing a [GlesDrawItem]'s world bounding sphere against [lightView]. */
+internal fun <T> isDrawItemInGlesSunShadowVolume(
+    item: GlesDrawItem<T>,
+    lightView: FloatArray,
+    halfExtent: Float = GLES_SUN_SHADOW_HALF_EXTENT,
+    near: Float = GLES_SUN_SHADOW_NEAR,
+    far: Float = GLES_SUN_SHADOW_FAR,
+): Boolean = isSphereInGlesSunShadowVolume(
+    lightView = lightView,
+    centerX = item.worldCenterX,
+    centerY = item.worldCenterY,
+    centerZ = item.worldCenterZ,
+    radius = item.worldBoundingRadius,
+    isRigged = item.isRigged,
+    halfExtent = halfExtent,
+    near = near,
+    far = far,
+)
+
+/**
+ * Pure-Kotlin dynamic shadow redraw cadence divisor for [deviceTier] and [sunCascadeReduction].
+ * `STANDARD` and `HIGH_END` under `BudgetTier.FULL` (`sunCascadeReduction == 0`) redraw every
+ * frame (`1`); `BudgetTier.BALANCED` (`sunCascadeReduction >= 1`) and `DeviceTier.CONSTRAINED`
+ * throttle dynamic shadow redraws to a reduced frame cadence.
+ */
+internal fun resolveGlesSunShadowMotionCadence(
+    deviceTier: DeviceTier,
+    sunCascadeReduction: Int,
+): Int = when {
+    deviceTier == DeviceTier.CONSTRAINED && sunCascadeReduction >= 1 ->
+        GLES_SUN_SHADOW_CONSTRAINED_BALANCED_CADENCE_FRAMES
+
+    deviceTier == DeviceTier.CONSTRAINED ->
+        GLES_SUN_SHADOW_CONSTRAINED_CADENCE_FRAMES
+
+    sunCascadeReduction >= 1 ->
+        GLES_SUN_SHADOW_BALANCED_CADENCE_FRAMES
+
+    else ->
+        GLES_SUN_SHADOW_FULL_CADENCE_FRAMES
+}
+
+/** Returns `true` when the normalized light direction shifted beyond [epsilon]. */
+internal fun hasGlesSunShadowLightDirChanged(
+    prevDirX: Float,
+    prevDirY: Float,
+    prevDirZ: Float,
+    curDirX: Float,
+    curDirY: Float,
+    curDirZ: Float,
+    epsilon: Float = GLES_SUN_SHADOW_LIGHT_DIR_EPSILON,
+): Boolean {
+    if (!prevDirX.isFinite() || !prevDirY.isFinite() || !prevDirZ.isFinite()) return true
+    val dot = (prevDirX * curDirX + prevDirY * curDirY + prevDirZ * curDirZ).coerceIn(-1f, 1f)
+    return (1f - dot) >= epsilon
+}
+
+/** Returns `true` when the texel-snapped light-view origin shifted beyond its thresholds. */
+internal fun hasGlesSunShadowSnappedOriginChanged(
+    prevSnapX: Float,
+    prevSnapY: Float,
+    prevSnapZ: Float,
+    curSnapX: Float,
+    curSnapY: Float,
+    curSnapZ: Float,
+    xyEpsilon: Float = GLES_SUN_SHADOW_ORIGIN_EPSILON_METERS,
+    zEpsilon: Float = GLES_SUN_SHADOW_ORIGIN_EPSILON_METERS,
+): Boolean {
+    if (!prevSnapX.isFinite() || !prevSnapY.isFinite() || !prevSnapZ.isFinite()) return true
+    return abs(curSnapX - prevSnapX) >= xyEpsilon ||
+        abs(curSnapY - prevSnapY) >= xyEpsilon ||
+        abs(curSnapZ - prevSnapZ) >= zEpsilon
+}
+
+/**
+ * Pure-Kotlin redraw policy modeled on [FilamentRenderPolicy.shouldRedrawProjectorShadowPass].
+ *
+ * [framesSinceLastRedraw] is 1-based (`1` on the frame immediately following a completed redraw).
+ * Forces an immediate redraw on first active frame, target reallocation/resize, structural or
+ * terrain visibility changes, light-direction shifts, or snapped shadow-origin steps; throttles
+ * dynamic scene motion by [resolveGlesSunShadowMotionCadence]; and skips stationary redraws until
+ * [framesSinceLastRedraw] reaches [maxStaleFrames].
+ */
+internal fun shouldRedrawGlesSunShadowMap(
+    hasValidCachedShadow: Boolean,
+    targetReallocated: Boolean,
+    framesSinceLastRedraw: Int,
+    structuralVersionChanged: Boolean,
+    terrainVisibilityChanged: Boolean,
+    shadowSizeChanged: Boolean,
+    lightDirChanged: Boolean,
+    snappedOriginChanged: Boolean,
+    hasDynamicSceneMotion: Boolean,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
+    sunCascadeReduction: Int = 0,
+    maxStaleFrames: Int = GLES_SUN_SHADOW_MAX_STALE_FRAMES,
+): Boolean {
+    if (!hasValidCachedShadow || targetReallocated) return true
+    if (structuralVersionChanged || terrainVisibilityChanged || shadowSizeChanged) return true
+    if (lightDirChanged || snappedOriginChanged) return true
+    if (hasDynamicSceneMotion) {
+        val cadence = resolveGlesSunShadowMotionCadence(
+            deviceTier = deviceTier,
+            sunCascadeReduction = sunCascadeReduction,
+        )
+        return framesSinceLastRedraw >= minOf(cadence, maxStaleFrames)
+    }
+    return framesSinceLastRedraw >= maxStaleFrames
+}
+
 /**
  * Pure-Kotlin gate deciding whether OpenGL ES directional sun shadow depth rendering should
- * execute for the current ES version, shadow detail, power mode, governor budget, and GPU load.
+ * execute for the current ES version, shadow detail, power mode, governor budget, GPU load,
+ * and [deviceTier].
  */
 internal fun shouldRenderGlesSunShadowMap(
     isEs3: Boolean,
@@ -2714,17 +3128,30 @@ internal fun shouldRenderGlesSunShadowMap(
     batterySaverEnabled: Boolean,
     sunCascadeReduction: Int = 0,
     gpuOverloaded: Boolean = false,
-): Boolean = isEs3 &&
-    sunShadowsEnabled(shadowDetail) &&
-    !batterySaverEnabled &&
-    sunCascadeReduction < 2 &&
-    !gpuOverloaded
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
+): Boolean {
+    if (!isEs3 || !sunShadowsEnabled(shadowDetail) || batterySaverEnabled || gpuOverloaded) {
+        return false
+    }
+    if (RenderTierPolicy.forTier(deviceTier).maxSunShadowCascades <= 0) {
+        return false
+    }
+    if (sunCascadeReduction >= 2) {
+        return false
+    }
+    if (deviceTier == DeviceTier.CONSTRAINED && sunCascadeReduction >= 1 && shadowDetail <= 1) {
+        return false
+    }
+    return true
+}
 
 /**
  * Pure-Kotlin sun shadow-map target resolution for OpenGL ES 3.0, aligned with
  * [FilamentRenderPolicy.resolveShadowMapMaxSize] so [DeviceTier.CONSTRAINED] devices never
  * allocate depth targets larger than their tier ceiling.
  */
+internal const val CATEGORY_BEACON_HEIGHT_METERS: Float = 96f
+
 internal fun resolveGlesSunShadowMapSize(
     viewportWidth: Int,
     viewportHeight: Int,

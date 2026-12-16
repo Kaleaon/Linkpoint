@@ -2,6 +2,7 @@ package app.linkpoint.viewer.ui
 
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.scene.AvatarAppearanceState
+import app.linkpoint.core.scene.LLWearable
 import app.linkpoint.core.scene.VisualParams
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.SliderNumericInputMode
@@ -372,5 +373,304 @@ class BodyShapeEditorTest {
         assertEquals("\u22121,25", AccessibleControlsDefaults.filterSliderNumericInput(" \u22121,25 m ", SliderNumericInputMode.SIGNED_METERS_2M, Locale.GERMANY))
         assertEquals("٧٥٥", AccessibleControlsDefaults.filterSliderNumericInput("\u200F٧٥٫٥\u200E", SliderNumericInputMode.INTEGER_0_TO_100, arLocale))
         assertEquals("\u2212٧٥", AccessibleControlsDefaults.filterSliderNumericInput("\u200F\u200F\u2212٧٥\u200E", SliderNumericInputMode.INTEGER_0_TO_100, arLocale))
+    }
+
+    @Test
+    fun shapeUndoRedoAfterSavingNonShapeWearablesPreservesSavedSkinAndClothing() {
+        val avatarId = UUID.fromString("22222222-1111-4111-8111-111111111111")
+        val shapeId = UUID.fromString("33333333-1111-4111-8111-111111111101")
+        val skinId = UUID.fromString("33333333-1111-4111-8111-111111111102")
+        val shirtId = UUID.fromString("33333333-1111-4111-8111-111111111103")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val shirtSpec = VisualParams.slidersFor(WearableType.SHIRT).first { it.paramIndex >= 0 }
+
+        val initialParams = VisualParams.defaultParams().also {
+            it[heightSpec.paramIndex] = 110.toByte()
+            it[skinSpec.paramIndex] = 80.toByte()
+            it[shirtSpec.paramIndex] = 90.toByte()
+        }
+        val savedShape = LLWearable.createDefault(WearableType.SHAPE, "Base Shape", seedVisualParams = initialParams)
+        val savedSkin = LLWearable.createDefault(WearableType.SKIN, "Base Skin", seedVisualParams = initialParams)
+        val savedShirt = LLWearable.createDefault(WearableType.SHIRT, "Base Shirt", seedVisualParams = initialParams)
+
+        var state = BodyShapeEditorState.initial(
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+            .onWearableLoaded(WearableType.SHAPE, savedShape, shapeId)
+            .onWearableLoaded(WearableType.SKIN, savedSkin, skinId)
+            .onWearableLoaded(WearableType.SHIRT, savedShirt, shirtId)
+
+        val baselineHeightByte = state.params[heightSpec.paramIndex]
+
+        // 1. Edit Shape.
+        state = state.onSliderCommitted(heightSpec, 0.80f, itemId = shapeId)
+        val editedHeightByte = state.params[heightSpec.paramIndex]
+
+        // 2. Edit and save Skin while Shape remains dirty.
+        val editedSkin = savedSkin.withSliderNormalized(skinSpec, 0.90f)
+        val paramsWithSkin = VisualParams.writeSlider(state.params, skinSpec, 0.90f)
+        state = state.onWearableEdited(WearableType.SKIN, editedSkin, paramsWithSkin, skinId)
+        val savedSkinByte = state.params[skinSpec.paramIndex]
+        state = state.onWearableSaved(WearableType.SKIN, editedSkin, itemId = skinId)
+
+        // 3. Edit and save Shirt while Shape remains dirty.
+        val editedShirt = savedShirt.withSliderNormalized(shirtSpec, 0.85f)
+        val paramsWithShirt = VisualParams.writeSlider(state.params, shirtSpec, 0.85f)
+        state = state.onWearableEdited(WearableType.SHIRT, editedShirt, paramsWithShirt, shirtId)
+        val savedShirtByte = state.params[shirtSpec.paramIndex]
+        state = state.onWearableSaved(WearableType.SHIRT, editedShirt, itemId = shirtId)
+
+        assertEquals(setOf(WearableType.SHAPE to shapeId), state.dirtySlots)
+        assertTrue(state.canUndo)
+
+        // 4. Undo Shape -> only Shape reverts; saved Skin & Shirt remain intact and clean.
+        state = state.onUndo()
+        assertEquals(baselineHeightByte, state.params[heightSpec.paramIndex])
+        assertEquals(savedSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(savedShirtByte, state.params[shirtSpec.paramIndex])
+        assertEquals(savedSkinByte, state.baselineParams!![skinSpec.paramIndex])
+        assertEquals(savedShirtByte, state.baselineParams[shirtSpec.paramIndex])
+        assertEquals(editedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(editedShirt, state.draftWearables[WearableType.SHIRT to shirtId])
+        assertEquals(emptySet<Pair<WearableType, UUID?>>(), state.dirtySlots)
+        assertFalse(state.dirty)
+        assertFalse(state.hasAnyDirty)
+        assertFalse(state.canRevert)
+        assertFalse(state.canCompare)
+
+        // 5. Redo Shape -> Shape edit returns; saved Skin & Shirt remain untouched.
+        state = state.onRedo()
+        assertEquals(editedHeightByte, state.params[heightSpec.paramIndex])
+        assertEquals(savedSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(savedShirtByte, state.params[shirtSpec.paramIndex])
+        assertEquals(savedSkinByte, state.baselineParams!![skinSpec.paramIndex])
+        assertEquals(savedShirtByte, state.baselineParams[shirtSpec.paramIndex])
+        assertEquals(editedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(editedShirt, state.draftWearables[WearableType.SHIRT to shirtId])
+        assertEquals(setOf(WearableType.SHAPE to shapeId), state.dirtySlots)
+        assertTrue(state.dirty)
+        assertTrue(state.canRevert)
+        assertTrue(state.canCompare)
+    }
+
+    @Test
+    fun shapeUndoRedoAfterDiscardingNonShapeDraftDoesNotRestoreDiscardedWearable() {
+        val avatarId = UUID.fromString("22222222-1111-4111-8111-111111111112")
+        val shapeId = UUID.fromString("33333333-1111-4111-8111-111111111104")
+        val skinId = UUID.fromString("33333333-1111-4111-8111-111111111105")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+
+        val initialParams = VisualParams.defaultParams().also {
+            it[heightSpec.paramIndex] = 115.toByte()
+            it[skinSpec.paramIndex] = 70.toByte()
+        }
+        val savedShape = LLWearable.createDefault(WearableType.SHAPE, "Base Shape", seedVisualParams = initialParams)
+        val savedSkin = LLWearable.createDefault(WearableType.SKIN, "Base Skin", seedVisualParams = initialParams)
+
+        var state = BodyShapeEditorState.initial(
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+            .onWearableLoaded(WearableType.SHAPE, savedShape, shapeId)
+            .onWearableLoaded(WearableType.SKIN, savedSkin, skinId)
+
+        val baselineHeightByte = state.params[heightSpec.paramIndex]
+        val baselineSkinByte = state.params[skinSpec.paramIndex]
+
+        // 1. Edit Skin first so a naive cross-slot snapshot would capture the dirty Skin draft.
+        val editedSkin = savedSkin.withSliderNormalized(skinSpec, 0.92f)
+        state = state.onWearableEdited(
+            WearableType.SKIN,
+            editedSkin,
+            VisualParams.writeSlider(state.params, skinSpec, 0.92f),
+            skinId,
+        )
+
+        // 2. Edit Shape (both committed step and in-progress drag anchor).
+        state = state.onSliderCommitted(heightSpec, 0.72f, itemId = shapeId)
+        val firstShapeByte = state.params[heightSpec.paramIndex]
+        state = state.onSliderChanged(heightSpec, 0.90f, itemId = shapeId)
+        val secondShapeByte = state.params[heightSpec.paramIndex]
+
+        // 3. Discard Skin draft while Shape remains dirty.
+        state = state.onWearableDiscarded(WearableType.SKIN, skinId)
+        assertEquals(baselineSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(savedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(setOf(WearableType.SHAPE to shapeId), state.dirtySlots)
+
+        // 4. Undo active drag and committed edit -> Skin stays discarded at baseline.
+        state = state.onUndo()
+        assertEquals(firstShapeByte, state.params[heightSpec.paramIndex])
+        assertEquals(baselineSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(savedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(setOf(WearableType.SHAPE to shapeId), state.dirtySlots)
+
+        state = state.onUndo()
+        assertEquals(baselineHeightByte, state.params[heightSpec.paramIndex])
+        assertEquals(baselineSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(savedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(emptySet<Pair<WearableType, UUID?>>(), state.dirtySlots)
+        assertFalse(state.dirty)
+        assertFalse(state.canRevert)
+        assertFalse(state.canCompare)
+
+        // 5. Redo restores Shape steps without resurrecting the discarded Skin draft.
+        state = state.onRedo()
+        state = state.onRedo()
+        assertEquals(secondShapeByte, state.params[heightSpec.paramIndex])
+        assertEquals(baselineSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(savedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(setOf(WearableType.SHAPE to shapeId), state.dirtySlots)
+        assertTrue(state.dirty)
+    }
+
+    @Test
+    fun shapeUndoToBaselineWhileNonShapeWearableRemainsDirtyPreservesNonShapeStateAndDirtyFlags() {
+        val avatarId = UUID.fromString("22222222-1111-4111-8111-111111111113")
+        val shapeId = UUID.fromString("33333333-1111-4111-8111-111111111106")
+        val skinId = UUID.fromString("33333333-1111-4111-8111-111111111107")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+
+        val initialParams = VisualParams.defaultParams().also {
+            it[heightSpec.paramIndex] = 120.toByte()
+            it[skinSpec.paramIndex] = 65.toByte()
+        }
+        val savedShape = LLWearable.createDefault(WearableType.SHAPE, "Base Shape", seedVisualParams = initialParams)
+        val savedSkin = LLWearable.createDefault(WearableType.SKIN, "Base Skin", seedVisualParams = initialParams)
+
+        var state = BodyShapeEditorState.initial(
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+            .onWearableLoaded(WearableType.SHAPE, savedShape, shapeId)
+            .onWearableLoaded(WearableType.SKIN, savedSkin, skinId)
+
+        val baselineHeightByte = state.params[heightSpec.paramIndex]
+
+        // Edit Shape, then edit Skin and leave Skin dirty.
+        state = state.onSliderCommitted(heightSpec, 0.82f, itemId = shapeId)
+        val editedHeightByte = state.params[heightSpec.paramIndex]
+        val editedSkin = savedSkin.withSliderNormalized(skinSpec, 0.94f)
+        state = state.onWearableEdited(
+            WearableType.SKIN,
+            editedSkin,
+            VisualParams.writeSlider(state.params, skinSpec, 0.94f),
+            skinId,
+        )
+        val editedSkinByte = state.params[skinSpec.paramIndex]
+
+        // Undo Shape back to baseline while Skin is still dirty.
+        state = state.onUndo()
+        assertEquals(baselineHeightByte, state.params[heightSpec.paramIndex])
+        assertEquals(editedSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(editedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(setOf(WearableType.SKIN to skinId), state.dirtySlots)
+        assertTrue(state.dirty)
+        assertTrue(state.hasAnyDirty)
+        assertTrue(state.canRevert)
+        assertTrue(state.canCompare)
+
+        // Redo Shape restores Shape dirty state alongside Skin.
+        state = state.onRedo()
+        assertEquals(editedHeightByte, state.params[heightSpec.paramIndex])
+        assertEquals(editedSkinByte, state.params[skinSpec.paramIndex])
+        assertEquals(editedSkin, state.draftWearables[WearableType.SKIN to skinId])
+        assertEquals(setOf(WearableType.SHAPE to shapeId, WearableType.SKIN to skinId), state.dirtySlots)
+        assertTrue(state.dirty)
+        assertTrue(state.hasAnyDirty)
+    }
+
+    @Test
+    fun shapeUndoRebuildsShapeDraftFromSavedWearableWhenEditPrecededLoad() {
+        val avatarId = UUID.fromString("22222222-1111-4111-8111-111111111114")
+        val shapeId = UUID.fromString("33333333-1111-4111-8111-111111111108")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val initialParams = VisualParams.defaultParams().also { it[heightSpec.paramIndex] = 105.toByte() }
+        val savedShape = LLWearable.createDefault(WearableType.SHAPE, "Loaded Shape", seedVisualParams = initialParams)
+
+        // Edit before onWearableLoaded(SHAPE) completes -> snapshot has null shape draft.
+        var state = BodyShapeEditorState.initial(
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+        state = state.onSliderCommitted(heightSpec, 0.85f)
+        state = state.onWearableLoaded(WearableType.SHAPE, savedShape, shapeId)
+
+        // Undo restores baseline params and rebuilds the shape draft aligned with params.
+        state = state.onUndo()
+        assertEquals(105.toByte(), state.params[heightSpec.paramIndex])
+        val restoredDraft = state.draftWearables[WearableType.SHAPE to shapeId]
+        assertNotNull(restoredDraft)
+        assertEquals(
+            VisualParams.readSlider(state.params, heightSpec),
+            restoredDraft!!.readSliderNormalized(heightSpec),
+            0.01f,
+        )
+        assertEquals(emptySet<Pair<WearableType, UUID?>>(), state.dirtySlots)
+        assertFalse(state.dirty)
+    }
+
+    @Test
+    fun nonShapeSliderAndWearableTransitionsDoNotRecordShapeHistoryOrClearRedo() {
+        val avatarId = UUID.fromString("22222222-1111-4111-8111-111111111115")
+        val shapeId = UUID.fromString("33333333-1111-4111-8111-111111111109")
+        val skinId = UUID.fromString("33333333-1111-4111-8111-111111111110")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+
+        val initialParams = VisualParams.defaultParams().also {
+            it[heightSpec.paramIndex] = 128.toByte()
+            it[skinSpec.paramIndex] = 90.toByte()
+        }
+        val savedShape = LLWearable.createDefault(WearableType.SHAPE, "Base Shape", seedVisualParams = initialParams)
+        val savedSkin = LLWearable.createDefault(WearableType.SKIN, "Base Skin", seedVisualParams = initialParams)
+
+        var state = BodyShapeEditorState.initial(
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+            .onWearableLoaded(WearableType.SHAPE, savedShape, shapeId)
+            .onWearableLoaded(WearableType.SKIN, savedSkin, skinId)
+
+        // Create a redo step on Shape.
+        state = state.onSliderCommitted(heightSpec, 0.78f, itemId = shapeId)
+        state = state.onUndo()
+        assertEquals(0, state.undoStack.size)
+        assertEquals(1, state.redoStack.size)
+
+        // Non-shape slider drag/commit/reset and wearable edit must not record shape history or clear redoStack.
+        state = state.onSliderChanged(skinSpec, 0.80f, itemId = skinId)
+        assertNull(state.dragStartSnapshot)
+        state = state.onSliderDragFinished()
+        assertEquals(0, state.undoStack.size)
+        assertEquals(1, state.redoStack.size)
+
+        state = state.onSliderCommitted(skinSpec, 0.88f, itemId = skinId)
+        assertEquals(0, state.undoStack.size)
+        assertEquals(1, state.redoStack.size)
+
+        state = state.onResetSliderToBaseline(skinSpec, itemId = skinId)
+        assertEquals(0, state.undoStack.size)
+        assertEquals(1, state.redoStack.size)
+
+        val editedSkin = savedSkin.withSliderNormalized(skinSpec, 0.95f)
+        state = state.onWearableEdited(
+            WearableType.SKIN,
+            editedSkin,
+            VisualParams.writeSlider(state.params, skinSpec, 0.95f),
+            skinId,
+        )
+        assertEquals(0, state.undoStack.size)
+        assertEquals(1, state.redoStack.size)
+
+        // Saving or discarding Skin when remainingDirty becomes empty preserves Shape redoStack and clears comparingBaseline.
+        state = state.onToggleCompareBaseline()
+        assertTrue(state.comparingBaseline)
+        val afterSave = state.onWearableSaved(WearableType.SKIN, editedSkin, itemId = skinId)
+        assertEquals(1, afterSave.redoStack.size)
+        assertFalse(afterSave.comparingBaseline)
+
+        val afterDiscard = state.onWearableDiscarded(WearableType.SKIN, skinId)
+        assertEquals(1, afterDiscard.redoStack.size)
+        assertFalse(afterDiscard.comparingBaseline)
     }
 }

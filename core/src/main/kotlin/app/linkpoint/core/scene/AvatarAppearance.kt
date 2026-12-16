@@ -503,8 +503,12 @@ object AvatarAnimations {
         UUID.fromString("05ddbff8-aaa9-92a1-2b74-8fe77a29b445"), // ANIM_AGENT_RUN
         UUID.fromString("33339176-7ddc-9397-94a4-bf3403cbc8f5"), // ANIM_AGENT_FEMALE_RUN_NEW
     )
+
+    /** Standard Second Life built-in prim sit animation UUID (`ANIM_AGENT_SIT`). */
+    val PRIM_SIT_ID: UUID = UUID.fromString("1a5fe8ac-a804-8a5d-7cbd-56bd83184568")
+
     private val SIT_IDS = setOf(
-        UUID.fromString("1a5fe8ac-a804-8a5d-7cbd-56bd83184568"), // ANIM_AGENT_SIT
+        PRIM_SIT_ID, // ANIM_AGENT_SIT
         UUID.fromString("b1709c8d-ecd3-54a1-4f28-d55ac0840782"), // ANIM_AGENT_SIT_FEMALE
         UUID.fromString("245f3c54-f1c0-bf2e-811f-4d8eed254016"), // ANIM_AGENT_SIT_GENERIC
     )

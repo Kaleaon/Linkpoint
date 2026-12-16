@@ -19,6 +19,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -26,6 +27,10 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.*
@@ -1208,10 +1213,13 @@ class VoiceSessionTest {
 
     // ---- Handover ICE restart, bounded re-provision, and involuntary disconnect rejoin persistence ----
 
-    @Test fun iceDisconnectedRestartsIceAndCancelsGraceTimerOnConnected() = runBlocking {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun iceDisconnectedRestartsIceAndCancelsGraceTimerOnConnected() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sc = CoroutineScope(SupervisorJob() + dispatcher)
         val http = http()
         val engine = FakeEngine()
-        val sc = scope()
         val s = VoiceChannelSession(
             signaling = VoiceSignaling(http),
             caps = { caps },
@@ -1221,21 +1229,33 @@ class VoiceSessionTest {
             trickleFlushIntervalMs = 20,
             spatialIntervalMs = 20,
             iceDisconnectGraceMs = 250,
+            monotonicClock = { testScheduler.currentTime },
         )
-        s.join(VoiceChannelSpec.Local(), primary = true, availability = VoiceAvailability.WebRtc)
-        val peer = engine.peers.single()
+        try {
+            s.join(VoiceChannelSpec.Local(), primary = true, availability = VoiceAvailability.WebRtc)
+            runCurrent()
+            val peer = engine.peers.single()
 
-        peer.iceDisconnected()
-        peer.signal.awaitCondition(what = "restartIceCount == 1") { peer.restartIceCount == 1 }
-        delay(50)
-        peer.iceConnected()
+            peer.iceDisconnected()
+            runCurrent()
+            assertEquals(1, peer.restartIceCount)
 
-        // Wait past the 250 ms grace window — timer must have been cancelled.
-        delay(350)
-        assertEquals(VoiceSessionState.CONNECTED, s.state.value)
-        assertFalse(peer.closed)
-        s.leave()
-        sc.cancel()
+            // Advance virtual time partway through the 250 ms grace window, then reconnect ICE.
+            advanceTimeBy(50)
+            runCurrent()
+            peer.iceConnected()
+            runCurrent()
+
+            // Advance virtual time past the 250 ms grace window — timer must have been cancelled.
+            advanceTimeBy(350)
+            runCurrent()
+            assertEquals(VoiceSessionState.CONNECTED, s.state.value)
+            assertFalse(peer.closed)
+            s.leave()
+            runCurrent()
+        } finally {
+            sc.cancel()
+        }
     }
 
     @Test fun iceDisconnectedPastGraceWindowFallsBackToFailureTeardown() = runBlocking {

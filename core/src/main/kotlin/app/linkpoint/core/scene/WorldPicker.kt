@@ -165,17 +165,21 @@ object WorldPicker {
         isRiggedProvider: ((SimObject) -> Boolean)? = null,
         derenderedIds: Set<UUID> = emptySet(),
         selfAvatarId: UUID? = null,
+        ignoreAvatars: Boolean = false,
     ): PickHit? {
         val candidates = ArrayList<ObbCandidate>()
 
         for (obj in scene.queryPickCandidates(ray, MIN_PICK_DIST, maxDistance, ignoreLocalId)) {
             if (obj.localId == ignoreLocalId) continue
+            if (ignoreAvatars && obj.isAvatar) continue
             if (derenderedIds.isNotEmpty() && AssetBlacklistStore.isObjectDerendered(obj, scene, derenderedIds, selfAvatarId)) {
                 continue
             }
             // Skip HUD attachments (they live in 2D HUD pass).
             val attachRoot = scene.attachmentRoot(obj)
             if (attachRoot != null && AttachmentPoint.isHud(attachRoot.attachmentPoint)) continue
+            // Skip all avatar body attachments when ignoring avatars (e.g. double-tap landing pick).
+            if (ignoreAvatars && attachRoot != null) continue
             // Skip our own body attachments if ignoring self avatar.
             if (ignoreLocalId != null && attachRoot != null && attachRoot.parentId == ignoreLocalId) continue
 

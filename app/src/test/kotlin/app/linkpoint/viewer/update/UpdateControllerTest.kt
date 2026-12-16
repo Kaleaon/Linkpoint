@@ -96,6 +96,8 @@ class UpdateControllerTest {
         signerValid: Boolean = true,
         canRequestInstall: () -> Boolean = { true },
         launchedApks: MutableList<File> = mutableListOf(),
+        doNotDisturb: MutableStateFlow<Boolean> = MutableStateFlow(false),
+        notifyAppUpdates: MutableStateFlow<Boolean> = MutableStateFlow(true),
     ): UpdateController = UpdateController(
         app = app,
         prefs = prefs,
@@ -107,6 +109,8 @@ class UpdateControllerTest {
         signerVerifier = { signerValid },
         canRequestInstall = canRequestInstall,
         launchInstaller = { launchedApks += it },
+        doNotDisturb = doNotDisturb,
+        notifyAppUpdates = notifyAppUpdates,
     )
 
     @Test
@@ -329,12 +333,12 @@ class UpdateControllerTest {
         poster.postReadyToInstall(release)
         assertNull(shadowNm.getNotification(UpdateNotifications.NOTIFICATION_ID))
 
-        // Granted: channel registered and notification posted with MainActivity install intent.
+        // Granted: versioned channel registered and notification posted with MainActivity install intent.
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         poster.postReadyToInstall(release)
         val posted = shadowNm.getNotification(UpdateNotifications.NOTIFICATION_ID)
         assertNotNull("Expected update-ready notification to be posted", posted)
-        assertEquals(UpdateNotifications.CHANNEL_ID, posted.channelId)
+        assertEquals(UpdateNotifications.channelId(), posted.channelId)
         val contentIntent = shadowOf(posted.contentIntent).savedIntent
         assertTrue(UpdateNotifications.isInstallReadyIntent(contentIntent))
 
@@ -346,5 +350,51 @@ class UpdateControllerTest {
         // Cancel removes posted notification.
         poster.cancel()
         assertNull(shadowNm.getNotification(UpdateNotifications.NOTIFICATION_ID))
+    }
+
+    @Test
+    fun `background update download skips notification when Do Not Disturb is active but keeps ReadyToInstall`() {
+        val foreground = MutableStateFlow(false)
+        val dnd = MutableStateFlow(true)
+        val poster = RecordingNotificationPoster()
+        val launched = mutableListOf<File>()
+        val controller = buildController(
+            appInForeground = foreground,
+            poster = poster,
+            launchedApks = launched,
+            doNotDisturb = dnd,
+        )
+        val release = sampleRelease()
+
+        controller.downloadAndInstall(release)
+
+        val state = controller.state.value
+        assertTrue("Expected ReadyToInstall but was $state", state is UpdateUiState.ReadyToInstall)
+        assertEquals(release, (state as UpdateUiState.ReadyToInstall).release)
+        assertTrue(launched.isEmpty())
+        assertTrue("DND must suppress background update notification", poster.postedReleases.isEmpty())
+    }
+
+    @Test
+    fun `background update download skips notification when notifyAppUpdates is disabled but keeps ReadyToInstall`() {
+        val foreground = MutableStateFlow(false)
+        val notifyUpdates = MutableStateFlow(false)
+        val poster = RecordingNotificationPoster()
+        val launched = mutableListOf<File>()
+        val controller = buildController(
+            appInForeground = foreground,
+            poster = poster,
+            launchedApks = launched,
+            notifyAppUpdates = notifyUpdates,
+        )
+        val release = sampleRelease()
+
+        controller.downloadAndInstall(release)
+
+        val state = controller.state.value
+        assertTrue("Expected ReadyToInstall but was $state", state is UpdateUiState.ReadyToInstall)
+        assertEquals(release, (state as UpdateUiState.ReadyToInstall).release)
+        assertTrue(launched.isEmpty())
+        assertTrue("Disabling notifyAppUpdates must suppress background update notification", poster.postedReleases.isEmpty())
     }
 }

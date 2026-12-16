@@ -15,13 +15,22 @@ import app.linkpoint.core.net.Incoming
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireWriter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -528,5 +537,274 @@ class DisplayNameAndGroupsTest {
         assertEquals("Expected zero onUpdated callbacks when all entries are fresh capability-backed", 0, callbacks.size)
         assertEquals("✦ Alice ✦", cache.get(id1)?.displayName)
         assertEquals("★ Bob ★", cache.get(id2)?.displayName)
+    }
+
+    private fun displayNameResponseXml(
+        id: UUID,
+        username: String,
+        displayName: String,
+        firstName: String = "Test",
+        lastName: String = "Resident",
+    ): ByteArray = Llsd.toXml(
+        mapOf(
+            "agents" to listOf(
+                mapOf(
+                    "id" to id,
+                    "username" to username,
+                    "display_name" to displayName,
+                    "legacy_first_name" to firstName,
+                    "legacy_last_name" to lastName,
+                    "is_display_name_default" to false,
+                ),
+            ),
+            "bad_ids" to emptyList<Any>(),
+        ),
+    ).toByteArray()
+
+    @Test
+    fun clearCancelsInFlightHttp200AndDropsLateNonCancellableResponseWithoutCancellingScope() = runTest {
+        val id1 = UUID.fromString("44444444-0000-0000-0000-000000000001")
+        val id2 = UUID.fromString("44444444-0000-0000-0000-000000000002")
+        val sharedScope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            // Part 1: Cancellable HTTP fetch is cancelled when clear() runs; sharedScope stays active.
+            val started1 = CompletableDeferred<Unit>()
+            val gate1 = CompletableDeferred<Unit>()
+            var cancelled1 = false
+            val updates1 = mutableListOf<Map<UUID, AvatarName>>()
+            val fallbacks1 = mutableListOf<List<UUID>>()
+            val cache1 = DisplayNameCache(
+                http = ScriptedHttp {
+                    val _ = started1.complete(Unit)
+                    try {
+                        gate1.await()
+                    } catch (c: CancellationException) {
+                        cancelled1 = true
+                        throw c
+                    }
+                    HttpResponse(200, displayNameResponseXml(id1, "old.one", "Old Grid One"))
+                },
+                capabilityUrl = { "https://grid-a.example/cap/get-display-names" },
+                onFallbackUdp = { fallbacks1 += it },
+                onUpdated = { updates1 += it },
+                delayFn = {},
+            )
+
+            cache1.request(listOf(id1), sharedScope)
+            started1.await()
+            cache1.clear()
+            testScheduler.advanceUntilIdle()
+
+            assertTrue("Active batch job must be cancelled on clear()", cancelled1)
+            assertTrue("Shared CoroutineScope must remain active after clear()", sharedScope.isActive)
+            assertNull(cache1.get(id1))
+            assertNull(cache1.getEvenIfExpired(id1))
+            assertTrue(cache1.snapshot().isEmpty())
+            assertTrue(updates1.isEmpty())
+            assertTrue(fallbacks1.isEmpty())
+
+            // Part 2: Non-cancellable HTTP 200 returning after clear() is rejected by generation fence.
+            val started2 = CompletableDeferred<Unit>()
+            val gate2 = CompletableDeferred<Unit>()
+            val updates2 = mutableListOf<Map<UUID, AvatarName>>()
+            val fallbacks2 = mutableListOf<List<UUID>>()
+            val cache2 = DisplayNameCache(
+                http = ScriptedHttp {
+                    withContext(NonCancellable) {
+                        val _ = started2.complete(Unit)
+                        gate2.await()
+                        HttpResponse(200, displayNameResponseXml(id2, "old.two", "Old Grid Two"))
+                    }
+                },
+                capabilityUrl = { "https://grid-a.example/cap/get-display-names" },
+                onFallbackUdp = { fallbacks2 += it },
+                onUpdated = { updates2 += it },
+                delayFn = {},
+            )
+
+            cache2.request(listOf(id2), sharedScope)
+            started2.await()
+            cache2.clear()
+            val _ = gate2.complete(Unit)
+            testScheduler.advanceUntilIdle()
+
+            assertTrue("Shared CoroutineScope must still be active", sharedScope.isActive)
+            assertNull("Late HTTP 200 after clear() must not populate cache", cache2.get(id2))
+            assertTrue(cache2.snapshot().isEmpty())
+            assertTrue("Late HTTP 200 after clear() must not invoke onUpdated()", updates2.isEmpty())
+            assertTrue("Late HTTP 200 after clear() must not invoke onFallbackUdp()", fallbacks2.isEmpty())
+        } finally {
+            sharedScope.cancel()
+        }
+    }
+
+    @Test
+    fun clearDuring429BackoffAbortsRetryResetsBackoffAndSuppressesFallback() = runTest {
+        val id = UUID.fromString("55555555-0000-0000-0000-000000000001")
+        val idNext = UUID.fromString("55555555-0000-0000-0000-000000000002")
+        val sharedScope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val backoffStarted = CompletableDeferred<Unit>()
+            val backoffGate = CompletableDeferred<Unit>()
+            var backoffCancelled = false
+            val recordedDelays = mutableListOf<Long>()
+            val updates = mutableListOf<Map<UUID, AvatarName>>()
+            val fallbacks = mutableListOf<List<UUID>>()
+            var respondWith429 = true
+
+            val http = ScriptedHttp {
+                if (respondWith429) {
+                    HttpResponse(429, ByteArray(0), headers = mapOf("retry-after" to "10"))
+                } else {
+                    HttpResponse(200, displayNameResponseXml(idNext, "new.user", "New Grid User"))
+                }
+            }
+            val cache = DisplayNameCache(
+                http = http,
+                capabilityUrl = { "https://grid-a.example/cap/get-display-names" },
+                onFallbackUdp = { fallbacks += it },
+                onUpdated = { updates += it },
+                clock = { 1_700_000_000_000L },
+                delayFn = { ms ->
+                    recordedDelays += ms
+                    val _ = backoffStarted.complete(Unit)
+                    try {
+                        backoffGate.await()
+                    } catch (c: CancellationException) {
+                        backoffCancelled = true
+                        throw c
+                    }
+                },
+            )
+
+            cache.request(listOf(id), sharedScope)
+            backoffStarted.await()
+            cache.clear()
+            testScheduler.advanceUntilIdle()
+
+            assertTrue("Backoff delay must be cancelled on clear()", backoffCancelled)
+            assertEquals("No retry HTTP call may occur after clear()", 1, http.getUrls.size)
+            assertTrue("onFallbackUdp() must not be called after clear()", fallbacks.isEmpty())
+            assertTrue("onUpdated() must not be called after clear()", updates.isEmpty())
+            assertTrue(cache.snapshot().isEmpty())
+
+            // Next-generation request must not inherit cleared backoff state.
+            respondWith429 = false
+            recordedDelays.clear()
+            cache.request(listOf(idNext), sharedScope)
+            testScheduler.advanceUntilIdle()
+
+            assertTrue("Cleared backoff must not delay new-generation fetch", recordedDelays.isEmpty())
+            assertEquals("New Grid User", cache.get(idNext)?.displayName)
+            assertEquals(1, updates.size)
+            assertTrue(fallbacks.isEmpty())
+        } finally {
+            sharedScope.cancel()
+        }
+    }
+
+    @Test
+    fun clearDuringNetworkErrorSuppressesUdpFallback() = runTest {
+        val id = UUID.fromString("66666666-0000-0000-0000-000000000001")
+        val sharedScope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val fallbacks = mutableListOf<List<UUID>>()
+            val cache = DisplayNameCache(
+                http = ScriptedHttp {
+                    withContext(NonCancellable) {
+                        val _ = started.complete(Unit)
+                        gate.await()
+                        throw IOException("simulated socket reset during grid switch")
+                    }
+                },
+                capabilityUrl = { "https://grid-a.example/cap/get-display-names" },
+                onFallbackUdp = { fallbacks += it },
+                delayFn = {},
+            )
+
+            cache.request(listOf(id), sharedScope)
+            started.await()
+            cache.clear()
+            val _ = gate.complete(Unit)
+            testScheduler.advanceUntilIdle()
+
+            assertTrue("Network error completing after clear() must not invoke onFallbackUdp()", fallbacks.isEmpty())
+            assertTrue(cache.snapshot().isEmpty())
+        } finally {
+            sharedScope.cancel()
+        }
+    }
+
+    @Test
+    fun clearAndNewGenerationLookupForSameUuidPreservesNewInFlightAndResult() = runTest {
+        val sharedId = UUID.fromString("77777777-0000-0000-0000-000000000001")
+        val sharedScope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val gridAStarted = CompletableDeferred<Unit>()
+            val gridAGate = CompletableDeferred<Unit>()
+            val gridBStarted = CompletableDeferred<Unit>()
+            val gridBGate = CompletableDeferred<Unit>()
+            var activeCapUrl = "https://grid-a.example/cap/get-display-names"
+            val updates = mutableListOf<Map<UUID, AvatarName>>()
+            val fallbacks = mutableListOf<List<UUID>>()
+
+            val http = ScriptedHttp { url ->
+                if (url.startsWith("https://grid-a.example/")) {
+                    withContext(NonCancellable) {
+                        val _ = gridAStarted.complete(Unit)
+                        gridAGate.await()
+                        HttpResponse(200, displayNameResponseXml(sharedId, "grid.a", "Grid A Resident"))
+                    }
+                } else {
+                    val _ = gridBStarted.complete(Unit)
+                    gridBGate.await()
+                    HttpResponse(200, displayNameResponseXml(sharedId, "grid.b", "Grid B Resident"))
+                }
+            }
+            val cache = DisplayNameCache(
+                http = http,
+                capabilityUrl = { activeCapUrl },
+                onFallbackUdp = { fallbacks += it },
+                onUpdated = { updates += it },
+                delayFn = {},
+            )
+
+            // Start Grid A fetch and wait until it is in flight.
+            cache.request(listOf(sharedId), sharedScope)
+            gridAStarted.await()
+
+            // Switch grids: clear() and start a Grid B request for the exact same UUID.
+            cache.clear()
+            activeCapUrl = "https://grid-b.example/cap/get-display-names"
+            cache.request(listOf(sharedId), sharedScope)
+            gridBStarted.await()
+
+            // Now let the stale Grid A response finish (including its finally block).
+            val _ = gridAGate.complete(Unit)
+            testScheduler.runCurrent()
+
+            assertNull("Stale Grid A response must not populate cache", cache.get(sharedId))
+            assertTrue("Stale Grid A response must not fire onUpdated()", updates.isEmpty())
+
+            // Re-requesting sharedId while Grid B is still in flight must be deduplicated,
+            // proving Grid A's finally block did not remove Grid B's inFlight marker.
+            cache.request(listOf(sharedId), sharedScope)
+            testScheduler.runCurrent()
+            assertEquals("Expected only 1 Grid A and 1 Grid B HTTP fetch", 2, http.getUrls.size)
+
+            // Now let Grid B finish and verify its name lands cleanly.
+            val _ = gridBGate.complete(Unit)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("Grid B Resident", cache.get(sharedId)?.displayName)
+            assertEquals("grid.b", cache.get(sharedId)?.username)
+            assertEquals(1, updates.size)
+            assertEquals("Grid B Resident", updates.single()[sharedId]?.displayName)
+            assertTrue(fallbacks.isEmpty())
+        } finally {
+            sharedScope.cancel()
+        }
     }
 }

@@ -72,6 +72,7 @@ class SoundController(
         backend = backend,
         assets = sounds,
         mutedIds = { session.mutedIds.value },
+        localAvatarId = { session.selfId },
     )
     private val _playing = MutableStateFlow(0)
 
@@ -107,6 +108,12 @@ class SoundController(
         headDeltaQy = qy
         headDeltaQz = qz
         headDeltaQw = qw
+    }
+
+    internal val maxPcmCacheBytes: Long get() = backend.maxPcmCacheBytes
+
+    fun updateCacheLimits(maxPcmCacheBytes: Long) {
+        backend.updateCacheLimits(maxPcmCacheBytes)
     }
 
     fun trimMemory(aggressive: Boolean) {

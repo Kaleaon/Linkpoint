@@ -4,11 +4,15 @@ import app.linkpoint.core.image.TextureFetcher
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.FaceAppearance
+import app.linkpoint.core.scene.GltfMaterial
 import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaFrame
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaFrameEvent
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaImplState
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaPlaybackState
+import app.linkpoint.core.scene.ResolvedPbr
+import app.linkpoint.core.scene.TextureSlot
+import app.linkpoint.core.scene.effectiveSlotTexture
 import app.linkpoint.viewer.world.gles.GlesDrawItem
 import app.linkpoint.viewer.world.gles.GlesHudDrawPlanner
 import app.linkpoint.viewer.world.gles.GlesHudFaceCandidate
@@ -18,6 +22,7 @@ import app.linkpoint.viewer.world.gles.RetainedGlesDrawCache
 import app.linkpoint.viewer.world.gles.drainAndUploadGlesMediaFrames
 import app.linkpoint.viewer.world.gles.mediaSubRectFitsTexture
 import app.linkpoint.viewer.world.gles.resolveGlesFaceBaseTexture
+import app.linkpoint.viewer.world.gles.resolveGlesFaceSlotTexture
 import app.linkpoint.viewer.world.shared.PriorityTextureLoadQueue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -523,6 +528,177 @@ class GlesMediaFramePipelineTest {
             )
             assertNull(missingNormalTex)
             assertEquals("Ordinary face texture miss must still mark pending texture", 1, pendingCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun drainAndUploadPreservesActivePausedMediaPastMaxInactiveAndPrunesAfterDeactivation() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val fetcher = TextureFetcher(
+                http = recordingHttp(CopyOnWriteArrayList()),
+                capability = { null },
+                scope = scope,
+            )
+            val deletedGlIds = ArrayList<Int>()
+            val textures = GlesTextureCache(
+                fetcher = fetcher,
+                isEs3 = true,
+                deleteOverride = { deletedGlIds += it },
+                createMediaTextureIdOverride = { _, _, _ -> 712 },
+                uploadMediaSubRectOverride = { _, _ -> },
+            )
+            val drawCache = RetainedGlesDrawCache<String>()
+            val objectId = UUID.randomUUID()
+            val mediaTexId = UUID.randomUUID()
+            val impl = mediaImpl(objectId, faceIndex = 0, mediaTextureId = mediaTexId, needsNewTexture = true)
+            val activeIds = mutableSetOf(mediaTexId)
+            textures.collectActiveTextureIds = { activeIds.toSet() }
+
+            // Upload an initial media frame, then freeze the scene (retained draw cache stays clean).
+            val uploaded = drainAndUploadGlesMediaFrames(
+                drainFrames = { listOf(MediaFrameEvent(objectId, 0, mediaFrame(64, 64))) },
+                mediaImplFor = { _, _ -> impl },
+                markMediaTextureCreated = { _, _ -> },
+                textures = textures,
+                retainedDrawCache = drawCache,
+                nowMs = System.currentTimeMillis(),
+            )
+            assertTrue(uploaded)
+            warmDrawCache(drawCache, glId = 712)
+
+            // Advance past MAX_INACTIVE_MS with no new frames while mediaTexId remains active.
+            val staleNowMs = System.currentTimeMillis() + ObjectMediaPlayback.MAX_INACTIVE_MS + 60_000L
+            val afterStillScene = drainAndUploadGlesMediaFrames(
+                drainFrames = { emptyList() },
+                mediaImplFor = { _, _ -> impl },
+                markMediaTextureCreated = { _, _ -> },
+                textures = textures,
+                retainedDrawCache = drawCache,
+                nowMs = staleNowMs,
+            )
+            assertFalse(afterStillScene)
+            assertNotNull("Visible paused media texture must stay resident while active", textures.peekResident(mediaTexId))
+            assertEquals(712, textures.peekResident(mediaTexId)?.glId)
+            assertTrue("Active paused media GL texture must not be deleted", deletedGlIds.isEmpty())
+            assertTrue("Active paused media GL texture must remain tracked as top-down", textures.isTopDownGlId(712))
+            assertFalse("Retained draw cache must remain clean on still scene", drawCache.isDirty)
+
+            // Remove mediaTexId from the active set and advance past MAX_INACTIVE_MS -> pruned cleanly.
+            val _ = activeIds.remove(mediaTexId)
+            val afterDeactivationMs = staleNowMs + ObjectMediaPlayback.MAX_INACTIVE_MS + 1L
+            val afterDeactivation = drainAndUploadGlesMediaFrames(
+                drainFrames = { emptyList() },
+                mediaImplFor = { _, _ -> impl },
+                markMediaTextureCreated = { _, _ -> },
+                textures = textures,
+                retainedDrawCache = drawCache,
+                nowMs = afterDeactivationMs,
+            )
+            assertFalse(afterDeactivation)
+            assertNull("Deactivated media texture must be pruned once idle", textures.peekResident(mediaTexId))
+            assertEquals(listOf(712), deletedGlIds)
+            assertFalse("Pruned GL texture ID must be removed from topDownGlIds", textures.isTopDownGlId(712))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun pbrEmissiveSyntheticMediaUsesResidentLookupWithoutQueueingFetches() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val requestedUrls = CopyOnWriteArrayList<String>()
+            val fetcher = TextureFetcher(
+                http = recordingHttp(requestedUrls),
+                capability = { "https://caps.invalid/texture" },
+                scope = scope,
+            )
+            val textures = GlesTextureCache(
+                fetcher = fetcher,
+                isEs3 = true,
+                createMediaTextureIdOverride = { _, _, _ -> 815 },
+                uploadMediaSubRectOverride = { _, _ -> },
+            )
+            val syntheticMediaId = UUID.randomUUID()
+            val ordinaryEmissiveId = UUID.randomUUID()
+            val pbr = ResolvedPbr.resolve(
+                GltfMaterial(textures = mapOf(TextureSlot.EMISSIVE to ordinaryEmissiveId)),
+                override = null,
+            )
+            var pendingCalls = 0
+
+            // PBR emissive slot overridden by synthetic media UUID before any frame arrives:
+            // must use resident-only lookup without queueing priority fetches or HTTP requests.
+            val mediaEmissiveId = effectiveSlotTexture(pbr, TextureSlot.EMISSIVE, syntheticMediaId)
+            assertEquals(syntheticMediaId, mediaEmissiveId)
+            val missingEmissive = resolveGlesFaceSlotTexture(
+                textures = textures,
+                slotTexId = mediaEmissiveId,
+                mediaId = syntheticMediaId,
+                isJelly = false,
+                priorityTier = PriorityTextureLoadQueue.TIER_WORLD_NEAR,
+                distanceSq = 4f,
+                targetMaxDimension = 512,
+                highPriority = false,
+                onPendingTexture = { pendingCalls++ },
+            )
+            assertNull(missingEmissive)
+            assertEquals("Synthetic media emissive miss must not mark pending texture", 0, pendingCalls)
+            assertTrue("Synthetic media emissive UUID must never trigger HTTP texture fetch", requestedUrls.isEmpty())
+
+            // Once a media frame is uploaded, PBR emissive resolves the resident top-down media texture.
+            assertTrue(textures.updateMediaFrame(syntheticMediaId, mediaFrame(64, 64), 0xFFFFFFFF.toInt(), clearFirst = true))
+            val residentEmissive = resolveGlesFaceSlotTexture(
+                textures = textures,
+                slotTexId = mediaEmissiveId,
+                mediaId = syntheticMediaId,
+                isJelly = false,
+                priorityTier = PriorityTextureLoadQueue.TIER_WORLD_NEAR,
+                distanceSq = 4f,
+                targetMaxDimension = 512,
+                highPriority = false,
+                onPendingTexture = { pendingCalls++ },
+            )
+            assertNotNull(residentEmissive)
+            assertEquals(815, residentEmissive!!.glId)
+            assertTrue(residentEmissive.isTopDown)
+            assertEquals(0, pendingCalls)
+            assertTrue("Resident synthetic media emissive lookup must never trigger HTTP fetch", requestedUrls.isEmpty())
+
+            // FaceAppearance.NULL_ID must never be treated as a valid media UUID.
+            val nullIdResult = resolveGlesFaceSlotTexture(
+                textures = textures,
+                slotTexId = FaceAppearance.NULL_ID,
+                mediaId = FaceAppearance.NULL_ID,
+                isJelly = false,
+                priorityTier = PriorityTextureLoadQueue.TIER_WORLD_NEAR,
+                distanceSq = 4f,
+                targetMaxDimension = 512,
+                highPriority = false,
+                onPendingTexture = { pendingCalls++ },
+            )
+            assertNull(nullIdResult)
+            assertEquals("FaceAppearance.NULL_ID must not bypass standard slot lookup", 1, pendingCalls)
+
+            // Ordinary non-media PBR emissive texture still enqueues priority fetch on miss.
+            val resolvedOrdinaryEmissive = effectiveSlotTexture(pbr, TextureSlot.EMISSIVE, null)
+            assertEquals(ordinaryEmissiveId, resolvedOrdinaryEmissive)
+            val missingOrdinaryEmissive = resolveGlesFaceSlotTexture(
+                textures = textures,
+                slotTexId = resolvedOrdinaryEmissive,
+                mediaId = null,
+                isJelly = false,
+                priorityTier = PriorityTextureLoadQueue.TIER_WORLD_NEAR,
+                distanceSq = 4f,
+                targetMaxDimension = 512,
+                highPriority = false,
+                onPendingTexture = { pendingCalls++ },
+            )
+            assertNull(missingOrdinaryEmissive)
+            assertEquals("Ordinary PBR emissive miss must still mark pending texture", 2, pendingCalls)
         } finally {
             scope.cancel()
         }

@@ -1,5 +1,6 @@
 package app.linkpoint.core.scene
 
+import java.util.Collections
 import java.util.EnumSet
 
 /**
@@ -29,6 +30,39 @@ enum class BeaconCategory(
 
     /** Media-on-a-Prim / shared media objects. */
     MEDIA(0.88f, 0.30f, 0.98f, 0.78f),
+    ;
+
+    /** Unique bit flag representing this category in a compact `Int` bitmask. */
+    val bit: Int get() = 1 shl ordinal
+
+    companion object {
+        private val ALL_MASK: Int = (1 shl entries.size) - 1
+
+        /** Precomputed unmodifiable [Set] for every possible category bitmask (64 entries). */
+        private val CACHED_SETS_BY_MASK: Array<Set<BeaconCategory>> = Array(1 shl entries.size) { mask ->
+            if (mask == 0) {
+                emptySet()
+            } else {
+                val set = EnumSet.noneOf(BeaconCategory::class.java)
+                for (cat in entries) {
+                    if ((mask and cat.bit) != 0) set.add(cat)
+                }
+                Collections.unmodifiableSet(set)
+            }
+        }
+
+        /** Returns a cached, unmodifiable [Set] for [mask] without allocating. */
+        fun categorySetForMask(mask: Int): Set<BeaconCategory> = CACHED_SETS_BY_MASK[mask and ALL_MASK]
+
+        /** Converts a [Set] of [BeaconCategory] values into a compact bitmask. */
+        fun maskOf(categories: Set<BeaconCategory>): Int {
+            var mask = 0
+            for (cat in categories) {
+                mask = mask or cat.bit
+            }
+            return mask
+        }
+    }
 }
 
 /** A single world-space category beacon emitted by [BeaconClassifier.collectCategoryBeacons]. */
@@ -58,8 +92,14 @@ object BeaconClassifier {
     /** Bounded pool cap so crowded regions stay within mobile GPU budgets. */
     const val DEFAULT_MAX_BEACONS: Int = 64
 
+    /** Default Filament beacon sky-column height in meters. */
+    const val DEFAULT_COLUMN_HEIGHT_METERS: Float = 48f
+
+    /** Default beacon column half-width in meters for frustum AABB testing. */
+    const val DEFAULT_COLUMN_HALF_WIDTH_METERS: Float = 0.22f
+
     /** Deterministic priority order when an object matches multiple enabled categories. */
-    private val PRIORITY_ORDER: List<BeaconCategory> = listOf(
+    private val PRIORITY_ORDER: Array<BeaconCategory> = arrayOf(
         BeaconCategory.SOUND,
         BeaconCategory.PARTICLE,
         BeaconCategory.MEDIA,
@@ -68,29 +108,33 @@ object BeaconClassifier {
         BeaconCategory.SCRIPTED,
     )
 
+    private val DISTANCE_COMPARATOR = Comparator<CategoryBeacon> { a, b ->
+        a.distanceSq.compareTo(b.distanceSq)
+    }
+
     /** Returns all [BeaconCategory] values matched by [obj]. */
     fun classify(obj: SimObject): Set<BeaconCategory> {
-        val categories = EnumSet.noneOf(BeaconCategory::class.java)
+        var mask = 0
         if ((obj.updateFlags and FLAG_SCRIPTED) != 0L) {
-            categories.add(BeaconCategory.SCRIPTED)
+            mask = mask or BeaconCategory.SCRIPTED.bit
         }
         if ((obj.updateFlags and FLAG_HANDLE_TOUCH) != 0L) {
-            categories.add(BeaconCategory.TOUCH_SCRIPTED)
+            mask = mask or BeaconCategory.TOUCH_SCRIPTED.bit
         }
         if ((obj.updateFlags and FLAG_PHYSICAL) != 0L) {
-            categories.add(BeaconCategory.PHYSICAL)
+            mask = mask or BeaconCategory.PHYSICAL.bit
         }
         val sound = obj.sound
         if (sound != null && !sound.stopped) {
-            categories.add(BeaconCategory.SOUND)
+            mask = mask or BeaconCategory.SOUND.bit
         }
         if (obj.particles != null) {
-            categories.add(BeaconCategory.PARTICLE)
+            mask = mask or BeaconCategory.PARTICLE.bit
         }
         if (hasMedia(obj)) {
-            categories.add(BeaconCategory.MEDIA)
+            mask = mask or BeaconCategory.MEDIA.bit
         }
-        return categories
+        return BeaconCategory.categorySetForMask(mask)
     }
 
     /** Returns true when [obj] carries shared media textures, entries, or a media version marker. */
@@ -99,13 +143,14 @@ object BeaconClassifier {
         !obj.mediaVersion.isNullOrBlank()
 
     /**
-     * Returns the highest-priority [BeaconCategory] matched by [obj] that is present in
-     * [enabledCategories], or null if [obj] does not match any enabled category.
+     * Returns the highest-priority [BeaconCategory] matched by [obj] whose bit is set in
+     * [enabledCategoryMask], or null if [obj] does not match any enabled category.
      */
-    fun primaryCategory(obj: SimObject, enabledCategories: Set<BeaconCategory>): BeaconCategory? {
-        if (enabledCategories.isEmpty()) return null
-        for (cat in PRIORITY_ORDER) {
-            if (cat !in enabledCategories) continue
+    fun primaryCategory(obj: SimObject, enabledCategoryMask: Int): BeaconCategory? {
+        if (enabledCategoryMask == 0) return null
+        for (i in PRIORITY_ORDER.indices) {
+            val cat = PRIORITY_ORDER[i]
+            if ((enabledCategoryMask and cat.bit) == 0) continue
             val matches = when (cat) {
                 BeaconCategory.SCRIPTED -> (obj.updateFlags and FLAG_SCRIPTED) != 0L
                 BeaconCategory.TOUCH_SCRIPTED -> (obj.updateFlags and FLAG_HANDLE_TOUCH) != 0L
@@ -119,6 +164,15 @@ object BeaconClassifier {
         return null
     }
 
+    /**
+     * Returns the highest-priority [BeaconCategory] matched by [obj] that is present in
+     * [enabledCategories], or null if [obj] does not match any enabled category.
+     */
+    fun primaryCategory(obj: SimObject, enabledCategories: Set<BeaconCategory>): BeaconCategory? {
+        if (enabledCategories.isEmpty()) return null
+        return primaryCategory(obj, BeaconCategory.maskOf(enabledCategories))
+    }
+
     /** Returns true when [obj] is worn on a HUD attachment point (either root or child prim). */
     fun isHudAttachment(scene: SceneStore, obj: SimObject): Boolean {
         if (AttachmentPoint.isHud(obj.attachmentPoint)) return true
@@ -127,8 +181,33 @@ object BeaconClassifier {
     }
 
     /**
+     * Allocation-free frustum visibility test for a vertical beacon column anchored at `(x, y, z)`
+     * extending upward by [heightMeters] with horizontal half-width [halfWidthMeters].
+     */
+    fun isColumnVisible(
+        frustumCuller: FrustumCuller,
+        x: Float,
+        y: Float,
+        z: Float,
+        halfWidthMeters: Float = DEFAULT_COLUMN_HALF_WIDTH_METERS,
+        heightMeters: Float = DEFAULT_COLUMN_HEIGHT_METERS,
+    ): Boolean {
+        val hw = halfWidthMeters.coerceAtLeast(0.01f)
+        val h = heightMeters.coerceAtLeast(0f)
+        return frustumCuller.intersectsAabb(
+            minX = x - hw,
+            minY = y - hw,
+            minZ = z,
+            maxX = x + hw,
+            maxY = y + hw,
+            maxZ = z + h,
+        )
+    }
+
+    /**
      * Collects up to [maxBeacons] nearest world objects matching [enabledCategories], sorted by
-     * ascending squared distance from [cameraPos]. Excludes avatars and worn HUD attachments.
+     * ascending squared distance from [cameraPos]. Excludes avatars, worn HUD attachments, and
+     * (when [frustumCuller] is provided) off-frustum beacon columns.
      */
     fun collectCategoryBeacons(
         scene: SceneStore,
@@ -136,34 +215,96 @@ object BeaconClassifier {
         enabledCategories: Set<BeaconCategory>,
         maxRangeMeters: Float = Float.POSITIVE_INFINITY,
         maxBeacons: Int = DEFAULT_MAX_BEACONS,
+        frustumCuller: FrustumCuller? = null,
+        columnHeightMeters: Float = DEFAULT_COLUMN_HEIGHT_METERS,
+        columnHalfWidthMeters: Float = DEFAULT_COLUMN_HALF_WIDTH_METERS,
     ): List<CategoryBeacon> {
-        if (enabledCategories.isEmpty() || maxBeacons <= 0) return emptyList()
-        val useRange = maxRangeMeters.isFinite() && maxRangeMeters > 0f
-        val maxDistSq = if (useRange) maxRangeMeters * maxRangeMeters else Float.POSITIVE_INFINITY
+        val mask = BeaconCategory.maskOf(enabledCategories)
+        if (mask == 0 || maxBeacons <= 0) return emptyList()
         val matches = ArrayList<CategoryBeacon>()
+        collectCategoryBeaconsInto(
+            scene = scene,
+            cameraPosX = cameraPos.x,
+            cameraPosY = cameraPos.y,
+            cameraPosZ = cameraPos.z,
+            enabledCategoryMask = mask,
+            maxRangeMeters = maxRangeMeters,
+            maxBeacons = maxBeacons,
+            out = matches,
+            posScratch = FloatArray(3),
+            frustumCuller = frustumCuller,
+            columnHeightMeters = columnHeightMeters,
+            columnHalfWidthMeters = columnHalfWidthMeters,
+        )
+        return matches
+    }
+
+    /**
+     * Populates [out] with up to [maxBeacons] nearest matching world beacons using primitive camera
+     * coordinates, a category bitmask, and a caller-owned [posScratch] array (`size >= 3`) to avoid
+     * per-object `Pair<Vec3, Quat>` and collection copy allocations.
+     */
+    fun collectCategoryBeaconsInto(
+        scene: SceneStore,
+        cameraPosX: Float,
+        cameraPosY: Float,
+        cameraPosZ: Float,
+        enabledCategoryMask: Int,
+        maxRangeMeters: Float = Float.POSITIVE_INFINITY,
+        maxBeacons: Int = DEFAULT_MAX_BEACONS,
+        out: MutableList<CategoryBeacon>,
+        posScratch: FloatArray,
+        frustumCuller: FrustumCuller? = null,
+        columnHeightMeters: Float = DEFAULT_COLUMN_HEIGHT_METERS,
+        columnHalfWidthMeters: Float = DEFAULT_COLUMN_HALF_WIDTH_METERS,
+    ) {
+        out.clear()
+        if (enabledCategoryMask == 0 || maxBeacons <= 0) return
+        val useRange = maxRangeMeters.isFinite() && maxRangeMeters > 0f
+        if (maxRangeMeters <= 0f) return
+        val maxDistSq = if (useRange) maxRangeMeters * maxRangeMeters else Float.POSITIVE_INFINITY
+        val halfW = columnHalfWidthMeters.coerceAtLeast(0.01f)
+        val colH = columnHeightMeters.coerceAtLeast(0f)
 
         scene.forEachObject { obj ->
             if (obj.isAvatar) return@forEachObject
             if (isHudAttachment(scene, obj)) return@forEachObject
-            val category = primaryCategory(obj, enabledCategories) ?: return@forEachObject
-            val worldPos = scene.worldTransform(obj)?.first ?: return@forEachObject
-            val dx = worldPos.x - cameraPos.x
-            val dy = worldPos.y - cameraPos.y
-            val dz = worldPos.z - cameraPos.z
+            val category = primaryCategory(obj, enabledCategoryMask) ?: return@forEachObject
+            if (!scene.worldPosition(obj, posScratch, 0)) return@forEachObject
+            val wx = posScratch[0]
+            val wy = posScratch[1]
+            val wz = posScratch[2]
+            val dx = wx - cameraPosX
+            val dy = wy - cameraPosY
+            val dz = wz - cameraPosZ
             val distSq = dx * dx + dy * dy + dz * dz
             if (distSq > maxDistSq) return@forEachObject
-            matches.add(
+            if (frustumCuller != null &&
+                !frustumCuller.intersectsAabb(
+                    minX = wx - halfW,
+                    minY = wy - halfW,
+                    minZ = wz,
+                    maxX = wx + halfW,
+                    maxY = wy + halfW,
+                    maxZ = wz + colH,
+                )
+            ) {
+                return@forEachObject
+            }
+            out.add(
                 CategoryBeacon(
                     localId = obj.localId,
                     category = category,
-                    position = worldPos,
+                    position = Vec3(wx, wy, wz),
                     distanceSq = distSq,
                 ),
             )
         }
 
-        if (matches.size <= 1) return matches
-        matches.sortBy { it.distanceSq }
-        return if (matches.size > maxBeacons) matches.subList(0, maxBeacons).toList() else matches
+        if (out.size <= 1) return
+        out.sortWith(DISTANCE_COMPARATOR)
+        if (out.size > maxBeacons) {
+            out.subList(maxBeacons, out.size).clear()
+        }
     }
 }

@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
+import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointHeading
@@ -72,10 +73,13 @@ internal fun InventoryAssetPickerSheet(
     val inv by session.inventory.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    val initialFolderId = remember(assetType, inv.rootId, inv.folders.size) {
-        BuildStudioTextureLogic.defaultFolderIdForAssetType(inv, assetType)
+    var useLibrary by remember(assetType) { mutableStateOf(false) }
+    val effectiveUseLibrary = useLibrary && inv.libraryRootId != null
+    val activeRootId = if (effectiveUseLibrary) inv.libraryRootId else inv.rootId
+    val initialFolderId = remember(assetType, effectiveUseLibrary, inv.rootId, inv.libraryRootId, inv.folders.size) {
+        BuildStudioTextureLogic.defaultFolderIdForAssetType(inv, assetType, useLibrary = effectiveUseLibrary)
     }
-    var currentFolderId by remember(assetType, initialFolderId) { mutableStateOf(initialFolderId) }
+    var currentFolderId by remember(assetType, effectiveUseLibrary, initialFolderId) { mutableStateOf(initialFolderId) }
     var searchQuery by remember(assetType) { mutableStateOf("") }
     var loadingFolder by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableIntStateOf(0) }
@@ -96,7 +100,7 @@ internal fun InventoryAssetPickerSheet(
         }
     }
 
-    val activeFolderId = currentFolderId ?: inv.rootId
+    val activeFolderId = currentFolderId ?: activeRootId
     val visible = remember(inv, activeFolderId, assetType, searchQuery) {
         if (activeFolderId == null) {
             InventoryVisibleEntries(isGlobalSearch = false, folders = emptyList(), items = emptyList())
@@ -154,7 +158,7 @@ internal fun InventoryAssetPickerSheet(
             ThemedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text(stringResource(R.string.world_build_studio_picker_search_hint)) },
+                label = { Text(stringResource(R.string.world_build_studio_picker_search_hint)) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,
                 modifier = Modifier
@@ -163,13 +167,54 @@ internal fun InventoryAssetPickerSheet(
                     .testTag("inventory_picker_search"),
             )
 
+            if (inv.libraryRootId != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("inventory_picker_root_switcher"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ThemedChip(
+                        selected = !effectiveUseLibrary,
+                        onClick = {
+                            if (effectiveUseLibrary) {
+                                useLibrary = false
+                                currentFolderId = BuildStudioTextureLogic.defaultFolderIdForAssetType(
+                                    inv,
+                                    assetType,
+                                    useLibrary = false,
+                                )
+                            }
+                        },
+                        label = { Text(stringResource(R.string.inventory_picker_root_my_inventory)) },
+                        modifier = Modifier.testTag("inventory_picker_root_personal"),
+                    )
+                    ThemedChip(
+                        selected = effectiveUseLibrary,
+                        onClick = {
+                            if (!effectiveUseLibrary) {
+                                useLibrary = true
+                                currentFolderId = BuildStudioTextureLogic.defaultFolderIdForAssetType(
+                                    inv,
+                                    assetType,
+                                    useLibrary = true,
+                                )
+                            }
+                        },
+                        label = { Text(stringResource(R.string.inventory_tab_library)) },
+                        modifier = Modifier.testTag("inventory_picker_root_library"),
+                    )
+                }
+            }
+
             if (!visible.isGlobalSearch && activeFolderId != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (parentFolderId != null && activeFolderId != inv.rootId) {
+                    if (parentFolderId != null && activeFolderId != inv.rootId && activeFolderId != inv.libraryRootId) {
                         ThemedIconButton(
                             onClick = { currentFolderId = parentFolderId },
                             modifier = Modifier
@@ -279,6 +324,7 @@ internal fun InventoryAssetPickerSheet(
                     items(visible.items, key = { "item_${it.id}" }) { item ->
                         val resolvedAssetId = BuildStudioTextureLogic.resolvePickerAssetId(inv, item)
                         if (resolvedAssetId != null) {
+                            val displayName = BuildStudioTextureLogic.resolvePickerDisplayName(inv, item)
                             Surface(
                                 color = cs.surfaceContainerHigh,
                                 shape = MaterialTheme.shapes.small,
@@ -287,7 +333,7 @@ internal fun InventoryAssetPickerSheet(
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = 48.dp)
                                     .clickable(role = Role.Button) {
-                                        onSelect(resolvedAssetId, item.name)
+                                        onSelect(resolvedAssetId, displayName)
                                         onDismiss()
                                     }
                                     .testTag("inventory_picker_item_${item.id}"),
@@ -310,7 +356,7 @@ internal fun InventoryAssetPickerSheet(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = item.name,
+                                            text = displayName,
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = cs.onSurface,
                                             maxLines = 1,

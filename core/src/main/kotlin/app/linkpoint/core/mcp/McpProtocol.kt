@@ -236,7 +236,7 @@ object McpCatalog {
         McpToolDefinition(
             name = "configure_viewer_settings",
             title = "Configure Viewer & Render Settings",
-            description = "Update renderBackend (filament/gles), graphicsPreset (low/medium/high/ultra/recommended), showRenderStats, developerMode, performanceMonitor, drawDistanceMeters, palette, layout, rlvaEnabled, miniMapVisible, aoEnabled, or localHoverHeight.",
+            description = "Update renderBackend (filament/gles), graphicsPreset (low/medium/high/ultra/recommended), showRenderStats, developerMode, performanceMonitor, drawDistanceMeters, palette, layout, rlvaEnabled, miniMapVisible, aoEnabled, localHoverHeight, or privacyShieldEnabled.",
             category = McpToolCategory.APP_CONTROL,
             defaultPermission = McpToolPermission.ASK,
             inputSchema = objectSchema(
@@ -252,6 +252,7 @@ object McpCatalog {
                 "miniMapVisible" to prop("boolean"),
                 "aoEnabled" to prop("boolean"),
                 "localHoverHeight" to prop("number"),
+                "privacyShieldEnabled" to prop("boolean"),
             ),
         ),
 

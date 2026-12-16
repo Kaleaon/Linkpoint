@@ -15,7 +15,6 @@ import app.linkpoint.core.model.OutfitActionResult
 import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
-import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Messages
@@ -143,6 +142,16 @@ class LibraryAutoCopyBeforeWearTest {
                             val _ = r.u32() // GestureFlags
                             val _ = activatedGestures.add(itemId)
                         }
+                    }
+
+                    Msg.LogoutRequest -> {
+                        send(
+                            Outgoing(
+                                Msg.LogoutReply,
+                                WireWriter().uuid(agent).uuid(agent).u8(1).uuid(UUID(0, 0)).toByteArray(),
+                                true,
+                            ),
+                        )
                     }
                 }
             }
@@ -304,7 +313,7 @@ class LibraryAutoCopyBeforeWearTest {
         libRootId: UUID,
         libOutfitId: UUID,
     ): ViewerSession {
-        val session = ViewerSession(stubHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        val session = createTestViewerSession(stubHttp(), scope)
         val login = LoginResult(
             agentId = sim.agent.toString(),
             sessionId = UUID.randomUUID().toString(),

@@ -143,7 +143,7 @@
     <string name="settings_background_battery_opt_unrestricted">制限なし — Android はバックグラウンドで Linkpoint を一時停止しません。 タップしてシステムの設定を確認します。</string>
     <string name="settings_background_keep_wifi_on_summary_off">オフ — バッテリーを節約するためにアイドル時に Android 睡眠 Wi-Fi を許可します</string>
     <string name="settings_background_keep_wifi_on_summary_on">アクティブ — バックグラウンドドロップを減らすためにログインしながら、低レイテンシのWi-Fiロックを保持</string>
-    <string name="settings_background_keep_wifi_on_title">接続中にWi-Fi Awakeをキープ</string>
+    <string name="settings_background_keep_wifi_on_title">接続中に Wi-Fi をスリープさせない</string>
     <string name="settings_brand_header_title">Linkpoint設定</string>
     <string name="settings_cache_cached_grids_active_badge">使用中</string>
     <string name="settings_cache_cached_grids_clear_inactive_body">%1$s（%2$s）のディスク上のキャッシュファイルを削除します。使用中のグリッドや他のグリッドのキャッシュは保持されます。</string>
@@ -203,6 +203,9 @@
     <string name="settings_cellular_data_saver_title">モバイルデータ節約</string>
     <string name="settings_cellular_data_saver_usage_label">セッション従量使用量: %1$s MB</string>
     <string name="settings_cellular_data_saver_usage_reset">リセット</string>
+    <string name="settings_chat_bar_command_line_summary_off">チャットコマンドに先頭のスラッシュを必須にし、通常の語句はローカルチャットに送信します</string>
+    <string name="settings_chat_bar_command_line_summary_on">先頭のスラッシュなしで Firestorm コマンド（gth、gtp、flr、tp2cam、dd、cao、calc）を実行します</string>
+    <string name="settings_chat_bar_command_line_title">チャットバーコマンドライン</string>
     <string name="settings_chat_translation_downloaded_packs_header">ダウンロード済みのオフラインパック</string>
     <string name="settings_chat_translation_local_auto_summary">受信した外国語のローカルチャットを端末内で自動的にインライン翻訳します</string>
     <string name="settings_chat_translation_local_auto_title">ローカルチャットを自動翻訳</string>
@@ -287,7 +290,7 @@
     <string name="settings_estate_tools_buy_pass">購入パス・L$ %1$s(%2$s)</string>
     <string name="settings_estate_tools_buy_pass_body">L$ %2$s (%3$s) の「%1$s」への一時的なアクセスを購入するか? 現在の残高: %4$s.</string>
     <string name="settings_estate_tools_buy_pass_sent">L$ %1$s の Bought の小包のアクセスのパス。</string>
-    <string name="settings_estate_tools_buy_pass_title">Parcel Access Pass を購入する</string>
+    <string name="settings_estate_tools_buy_pass_title">区画アクセスパスを購入</string>
     <string name="settings_estate_tools_cancel_restart">再スタートをキャンセルする</string>
     <string name="settings_estate_tools_confirm">確認する</string>
     <string name="settings_estate_tools_covenant_updated">共益者更新: %1$s</string>
@@ -465,8 +468,8 @@
     <string name="settings_lovense_paired_toy_item">%1$s・%2$s・電池:%3$s</string>
     <string name="settings_lovense_paired_toys_header">組まれたおもちゃ(%1$d)</string>
     <string name="settings_lovense_panel_title">Lovenseハプティックス(標準API)</string>
-    <string name="settings_lovense_panic_stop_action">1-Tap PANIC STOP すべてのおもちゃ</string>
-    <string name="settings_lovense_panic_stop_engaged">PANIC STOP ENGAGED(リストップまでタップ)</string>
+    <string name="settings_lovense_panic_stop_action">ワンタップ緊急停止（すべてのトイ）</string>
+    <string name="settings_lovense_panic_stop_engaged">緊急停止が作動中（タップして再停止）</string>
     <string name="settings_lovense_resume_action">履歴書のハプティック出力</string>
     <string name="settings_lovense_revoke">リボケ</string>
     <string name="settings_lovense_save_endpoint">エンドポイントの保存</string>
@@ -627,7 +630,7 @@
     <string name="settings_outfits_appearance_live_shape_subtitle">組み込み型の衝突ボリュームをローカルに更新し、VisualParamsをグリッドに同期</string>
     <string name="settings_outfits_appearance_loading_wearable">ウェアラブルなローディング…</string>
     <string name="settings_outfits_appearance_no_inventory_textures">在庫がまだ積み込まれるテクスチャはありません。 テクスチャフォルダを開き、下にあるテクスチャUUIDを貼り付けます。</string>
-    <string name="settings_outfits_appearance_no_modify_hint">アイテムの修正なし — Save As Copy を使用する</string>
+    <string name="settings_outfits_appearance_no_modify_hint">変更不可アイテム — 「コピーとして保存」を使用してください</string>
     <string name="settings_outfits_appearance_outfits">アウトフィット</string>
     <string name="settings_outfits_appearance_pick">ピックアップ</string>
     <string name="settings_outfits_appearance_pick_texture_title">%1$sを選ぶ</string>
@@ -740,6 +743,15 @@
     <string name="settings_parcel_admin_parcel_media_url">パーセル メディア URL</string>
     <string name="settings_parcel_admin_parcel_music_stream_url">Parcel ミュージックストリーム URL</string>
     <string name="settings_parcel_admin_parcel_name">小包の名前</string>
+    <string name="settings_parcel_admin_pass_apply">パス設定を適用</string>
+    <string name="settings_parcel_admin_pass_confirmed">区画パス設定を更新しました（シミュレーターで確認済み）。</string>
+    <string name="settings_parcel_admin_pass_hours_invalid">正の時間数を入力してください（例: 1 または 2.5）。</string>
+    <string name="settings_parcel_admin_pass_hours_label">パスの有効時間（時間）</string>
+    <string name="settings_parcel_admin_pass_price_invalid">0 L$ より大きい整数を入力してください。</string>
+    <string name="settings_parcel_admin_pass_price_label">パス価格（L$）</string>
+    <string name="settings_parcel_admin_pass_sell_summary">訪問者が入場料を支払って、この区画に時間制限付きで入場できるようにします。</string>
+    <string name="settings_parcel_admin_pass_sell_switch">入場パスを販売</string>
+    <string name="settings_parcel_admin_pass_title">入場パス</string>
     <string name="settings_parcel_admin_permissions_confirmed">適用される小包の許可(シミュレータによって確認される)。</string>
     <string name="settings_parcel_admin_readonly_notice">読み取り専用: 小包所有者または認定グループ役員のみが小包の設定を変更したり、オブジェクトを返すことができます。</string>
     <string name="settings_parcel_admin_refresh_owners">更新</string>
@@ -770,7 +782,7 @@
     <string name="settings_rlva_remove_trusted_owner_cd">信頼できる所有者%1$sを削除します</string>
     <string name="settings_rlva_trusted_owner_add">追加する</string>
     <string name="settings_rlva_trusted_owner_empty">信頼できる所有者はまだ追加されていません。 オブジェクトを許可するために、上記のアバターUUIDを貼り付けます。</string>
-    <string name="settings_rlva_trusted_owner_invalid">有効なnon-zero UUID (例:a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6)を入力してください。</string>
+    <string name="settings_rlva_trusted_owner_invalid">有効なゼロ以外の UUID（例: a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6）を入力してください。</string>
     <string name="settings_rlva_trusted_owner_uuid_label">信頼の所有者 UUID</string>
     <string name="settings_rlva_trusted_owners_header">信頼できる所有者UUID(%1$d)</string>
     <string name="settings_search_clear_cd">検索をクリア</string>
@@ -848,6 +860,8 @@
     <string name="settings_world_haptics_title">ワールドイベント触覚フィードバック</string>
     <string name="sound_metered_audio_paused_notice">モバイルデータ節約のため区画オーディオが一時停止されています。</string>
     <string name="sound_metered_audio_play_anyway">このまま再生</string>
+    <string name="sound_notif_channel_app_updates_desc">インストール準備ができたアプリのアップデート</string>
+    <string name="sound_notif_channel_app_updates_title">アプリのアップデート</string>
     <string name="sound_notif_channel_group_chat_desc">グループチャットとグループ通知</string>
     <string name="sound_notif_channel_group_chat_title">グループチャットと通知</string>
     <string name="sound_notif_channel_inventory_offers_desc">アイテムやランドマークの提供</string>
@@ -863,6 +877,8 @@
     <string name="sound_notif_channel_summary_with_tone">%1$s · 通知音: %2$s</string>
     <string name="sound_notif_channel_voice_incoming_call_desc">着信音声通話の着信音（アプリ内およびバックグラウンド）</string>
     <string name="sound_notif_channel_voice_incoming_call_title">着信音声通話</string>
+    <string name="sound_notif_channel_voice_missed_call_desc">バックグラウンド時の不在音声通話通知</string>
+    <string name="sound_notif_channel_voice_missed_call_title">不在音声通話</string>
     <string name="sound_notif_channel_world_alerts_desc">テレポート招待、フレンド申請、ダイアログ</string>
     <string name="sound_notif_channel_world_alerts_title">ワールドアラート</string>
     <string name="sound_notif_choose_tone">通知音を選択</string>
@@ -916,9 +932,16 @@
     <string name="theme_studio_contrast_ink2_bg">背景上の控えめなテキスト</string>
     <string name="theme_studio_contrast_ink2_surf">サーフェス上の控えめなテキスト</string>
     <string name="theme_studio_contrast_ink2_surf2">浮き出しサーフェス上の控えめなテキスト</string>
+    <string name="theme_studio_contrast_ink2_surface_container">サーフェスコンテナ上の控えめなテキスト</string>
+    <string name="theme_studio_contrast_ink2_surface_container_high">高サーフェスコンテナ上の控えめなテキスト</string>
+    <string name="theme_studio_contrast_ink2_surface_container_low">低サーフェスコンテナ上の控えめなテキスト</string>
     <string name="theme_studio_contrast_ink_bg">背景上のテキスト</string>
+    <string name="theme_studio_contrast_ink_pric">プライマリコンテナ上のテキスト</string>
     <string name="theme_studio_contrast_ink_surf">サーフェス上のテキスト</string>
     <string name="theme_studio_contrast_ink_surf2">浮き出しサーフェス上のテキスト</string>
+    <string name="theme_studio_contrast_ink_surface_container">サーフェスコンテナ上のテキスト</string>
+    <string name="theme_studio_contrast_ink_surface_container_high">高サーフェスコンテナ上のテキスト</string>
+    <string name="theme_studio_contrast_ink_surface_container_low">低サーフェスコンテナ上のテキスト</string>
     <string name="theme_studio_contrast_muted_bg">背景上のタイムスタンプ文字</string>
     <string name="theme_studio_contrast_muted_surf">サーフェス上のタイムスタンプ文字</string>
     <string name="theme_studio_contrast_muted_surf2">浮き出しサーフェス上のタイムスタンプ文字</string>

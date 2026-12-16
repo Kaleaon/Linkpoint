@@ -574,6 +574,9 @@ class TextureFetcher(
     /** Active limit on in-flight staged raw J2K bytes held in memory. */
     val maxStagedRawBytesLimit: Long get() = _maxStagedRawBytesLimit
 
+    /** Maximum cumulative in-flight raw J2K staging bytes retained in JVM memory. */
+    val maxStagedRawBytes: Long get() = _maxStagedRawBytesLimit
+
     @Volatile
     private var compressionProfile: TextureCompressionProfile = initialCompressionProfile
 

@@ -16,6 +16,7 @@ PRE_PUSH_HOOK = REPO_ROOT / ".githooks" / "pre-push"
 APPLY_RULESET_SCRIPT = REPO_ROOT / "tools" / "ci" / "apply_main_ruleset.sh"
 MAIN_RULESET_FILE = REPO_ROOT / ".github" / "rulesets" / "main-protection.json"
 SHARED_RULESET_FILE = REPO_ROOT / ".github" / "rulesets" / "shared-branches-protection.json"
+SYNC_RULESET_FILE = REPO_ROOT / ".github" / "rulesets" / "sync-branches-protection.json"
 ZERO_SHA = "0" * 40
 
 
@@ -230,6 +231,7 @@ else:
         self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
         self.assertIn("ruleset 'Protect main'", result.stdout)
         self.assertIn("ruleset 'Protect shared branches'", result.stdout)
+        self.assertIn("ruleset 'Protect sync branches'", result.stdout)
 
     def test_apply_creates_and_verifies_both_rulesets(self) -> None:
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -241,18 +243,21 @@ else:
         self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
         self.assertIn("Verified active ruleset #101 (Protect main)", result.stdout)
         self.assertIn("Verified active ruleset #102 (Protect shared branches)", result.stdout)
+        self.assertIn("Verified active ruleset #103 (Protect sync branches)", result.stdout)
 
         state = json.loads(state_file.read_text(encoding="utf-8"))
-        self.assertEqual(len(state["calls"]), 2)
+        self.assertEqual(len(state["calls"]), 3)
         self.assertEqual(state["calls"][0][0], "POST")
         self.assertEqual(state["calls"][1][0], "POST")
+        self.assertEqual(state["calls"][2][0], "POST")
 
         # Re-running apply updates existing rulesets via PUT.
         result_update = self._run_apply_script(fake_gh_dir=fake_gh_dir)
         self.assertEqual(result_update.returncode, 0, msg=f"{result_update.stdout}\n{result_update.stderr}")
         state = json.loads(state_file.read_text(encoding="utf-8"))
-        self.assertEqual(state["calls"][2][0], "PUT")
         self.assertEqual(state["calls"][3][0], "PUT")
+        self.assertEqual(state["calls"][4][0], "PUT")
+        self.assertEqual(state["calls"][5][0], "PUT")
 
     def test_verify_detects_drifted_pull_request_parameters(self) -> None:
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -265,9 +270,12 @@ else:
         shared_ruleset = json.loads(SHARED_RULESET_FILE.read_text(encoding="utf-8"))
         shared_ruleset["id"] = 2
 
+        sync_ruleset = json.loads(SYNC_RULESET_FILE.read_text(encoding="utf-8"))
+        sync_ruleset["id"] = 3
+
         state_file = tmpdir / "state.json"
         state_file.write_text(
-            json.dumps({"rulesets": [main_ruleset, shared_ruleset], "calls": []}),
+            json.dumps({"rulesets": [main_ruleset, shared_ruleset, sync_ruleset], "calls": []}),
             encoding="utf-8",
         )
         fake_gh_dir = self._create_fake_gh(state_file)
@@ -285,9 +293,12 @@ else:
         shared_ruleset["id"] = 2
         shared_ruleset["rules"].append({"type": "deletion"})
 
+        sync_ruleset = json.loads(SYNC_RULESET_FILE.read_text(encoding="utf-8"))
+        sync_ruleset["id"] = 3
+
         state_file = tmpdir / "state.json"
         state_file.write_text(
-            json.dumps({"rulesets": [main_ruleset, shared_ruleset], "calls": []}),
+            json.dumps({"rulesets": [main_ruleset, shared_ruleset, sync_ruleset], "calls": []}),
             encoding="utf-8",
         )
         fake_gh_dir = self._create_fake_gh(state_file)
@@ -295,6 +306,31 @@ else:
         result = self._run_apply_script("--verify", fake_gh_dir=fake_gh_dir)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unexpected rule type deletion (must be excluded)", result.stderr)
+
+    def test_verify_detects_forbidden_rules_on_sync_branches(self) -> None:
+        for forbidden_rule in ("pull_request", "non_fast_forward"):
+            with self.subTest(forbidden_rule=forbidden_rule):
+                tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                main_ruleset = json.loads(MAIN_RULESET_FILE.read_text(encoding="utf-8"))
+                main_ruleset["id"] = 1
+
+                shared_ruleset = json.loads(SHARED_RULESET_FILE.read_text(encoding="utf-8"))
+                shared_ruleset["id"] = 2
+
+                sync_ruleset = json.loads(SYNC_RULESET_FILE.read_text(encoding="utf-8"))
+                sync_ruleset["id"] = 3
+                sync_ruleset["rules"].append({"type": forbidden_rule})
+
+                state_file = tmpdir / "state.json"
+                state_file.write_text(
+                    json.dumps({"rulesets": [main_ruleset, shared_ruleset, sync_ruleset], "calls": []}),
+                    encoding="utf-8",
+                )
+                fake_gh_dir = self._create_fake_gh(state_file)
+
+                result = self._run_apply_script("--verify", fake_gh_dir=fake_gh_dir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"unexpected rule type {forbidden_rule} (must be excluded)", result.stderr)
 
     def test_verify_alerts_when_zero_active_rulesets_exist(self) -> None:
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -307,6 +343,7 @@ else:
         self.assertIn("refs/heads/main has zero active branch rulesets", result.stderr)
         self.assertIn("ruleset 'Protect main' not found", result.stderr)
         self.assertIn("ruleset 'Protect shared branches' not found", result.stderr)
+        self.assertIn("ruleset 'Protect sync branches' not found", result.stderr)
 
     def test_verify_detects_missing_merge_queue_rule(self) -> None:
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -317,9 +354,12 @@ else:
         shared_ruleset = json.loads(SHARED_RULESET_FILE.read_text(encoding="utf-8"))
         shared_ruleset["id"] = 2
 
+        sync_ruleset = json.loads(SYNC_RULESET_FILE.read_text(encoding="utf-8"))
+        sync_ruleset["id"] = 3
+
         state_file = tmpdir / "state.json"
         state_file.write_text(
-            json.dumps({"rulesets": [main_ruleset, shared_ruleset], "calls": []}),
+            json.dumps({"rulesets": [main_ruleset, shared_ruleset, sync_ruleset], "calls": []}),
             encoding="utf-8",
         )
         fake_gh_dir = self._create_fake_gh(state_file)
@@ -340,9 +380,12 @@ else:
         shared_ruleset = json.loads(SHARED_RULESET_FILE.read_text(encoding="utf-8"))
         shared_ruleset["id"] = 2
 
+        sync_ruleset = json.loads(SYNC_RULESET_FILE.read_text(encoding="utf-8"))
+        sync_ruleset["id"] = 3
+
         state_file = tmpdir / "state.json"
         state_file.write_text(
-            json.dumps({"rulesets": [main_ruleset, shared_ruleset], "calls": []}),
+            json.dumps({"rulesets": [main_ruleset, shared_ruleset, sync_ruleset], "calls": []}),
             encoding="utf-8",
         )
         fake_gh_dir = self._create_fake_gh(state_file)

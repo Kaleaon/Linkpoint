@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -71,6 +72,7 @@ import app.linkpoint.viewer.AutomationBannerState
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.SubViewEntry
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedAlertDialog
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
@@ -79,6 +81,7 @@ import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSegmentedSubViewBar
 import app.linkpoint.viewer.ui.components.ThemedSwitch
@@ -1423,6 +1426,7 @@ private fun RoutineBuilderSheet(
                     color = cs.onSurfaceVariant,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .linkpointPoliteStatus()
                         .testTag("routine_step_validation_hint"),
                 )
             }
@@ -1685,6 +1689,7 @@ private fun RoutineBuilderSheet(
                     color = cs.onSurfaceVariant,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .linkpointPoliteStatus()
                         .testTag("routine_builder_save_hint"),
                 )
             }
@@ -1868,21 +1873,12 @@ private fun AutomationRuleEditorSheet(
             }
 
             if (blockedByLoopGuard) {
-                Surface(
-                    color = cs.errorContainer.copy(alpha = 0.45f),
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, cs.error.copy(alpha = 0.6f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("rule_teleport_loop_warning"),
-                ) {
-                    Text(
-                        text = stringResource(R.string.automation_teleport_loop_guard_warning),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.onErrorContainer,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
+                ThemedInlineStatusBanner(
+                    message = stringResource(R.string.automation_teleport_loop_guard_warning),
+                    tone = StatusBadgeTone.ERROR,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("rule_teleport_loop_warning"),
+                )
             }
 
             ThemedSectionTitle(stringResource(R.string.automation_debounce_section_title))
@@ -2107,6 +2103,7 @@ private fun AutomationRuleEditorSheet(
                     color = cs.onSurfaceVariant,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .linkpointPoliteStatus()
                         .testTag("rule_editor_save_hint"),
                 )
             }

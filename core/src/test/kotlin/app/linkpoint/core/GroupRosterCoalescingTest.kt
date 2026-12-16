@@ -535,4 +535,252 @@ class GroupRosterCoalescingTest {
             }
         }
     }
+
+    @Test
+    fun groupMembersAndRolesEvictLeastRecentlyUsedGroupsByDeviceTier() = runBlocking<Unit> {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val session = ViewerSession(
+                http = noopHttp,
+                scope = scope,
+                deviceTier = DeviceTier.CONSTRAINED,
+                groupRosterFlushWindowMs = 5_000L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            val g1 = UUID.randomUUID()
+            val g2 = UUID.randomUUID()
+            val g3 = UUID.randomUUID()
+
+            for ((idx, gid) in listOf(g1, g2, g3).withIndex()) {
+                session.handleGroupMembersReply(
+                    Incoming.GroupMembersReply(
+                        groupId = gid,
+                        requestId = UUID.randomUUID(),
+                        totalMemberCount = 1,
+                        members = listOf(member(idx + 1)),
+                    ),
+                )
+                session.handleGroupRoleDataReply(
+                    Incoming.GroupRoleDataReply(
+                        groupId = gid,
+                        requestId = UUID.randomUUID(),
+                        totalRoleCount = 1,
+                        roles = listOf(role(idx + 1)),
+                    ),
+                )
+            }
+
+            // CONSTRAINED cap is 2 groups: g1 should be evicted, g2 and g3 retained.
+            assertEquals(2, session.groupMembers.value.size)
+            assertNull("Oldest group member roster should be LRU-evicted", session.groupMembers.value[g1])
+            assertTrue(session.groupMembers.value.containsKey(g2))
+            assertTrue(session.groupMembers.value.containsKey(g3))
+
+            assertEquals(2, session.groupRoles.value.size)
+            assertNull("Oldest group role roster should be LRU-evicted", session.groupRoles.value[g1])
+            assertTrue(session.groupRoles.value.containsKey(g2))
+            assertTrue(session.groupRoles.value.containsKey(g3))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun fiftyThousandMemberRosterCapsRetainedMembersBoundsNameLookupsAndPreservesTierTotal() = runBlocking<Unit> {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val session = ViewerSession(
+                    http = noopHttp,
+                    scope = scope,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                    groupRosterFlushWindowMs = 5_000L,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                )
+                session.connect(fakeLogin(sim))
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+                val groupId = UUID.randomUUID()
+                val baselineNamePackets = sim.packets.count { it.first == Msg.UUIDNameRequest }
+
+                session.requestGroupMembers(groupId)
+                val memberReqPacket = sim.awaitState(what = "GroupMembersRequest") { f ->
+                    f.packets.lastOrNull { it.first == Msg.GroupMembersRequest }
+                }
+                val reqId = extractRequestId(Outgoing(memberReqPacket.first, memberReqPacket.second, true))
+
+                val totalMembers = 50_000
+                val batchSize = 500
+                var expectedContribution = 0
+                var index = 1
+                while (index <= totalMembers) {
+                    val end = minOf(index + batchSize - 1, totalMembers)
+                    val batch = ArrayList<GroupMember>(end - index + 1)
+                    for (i in index..end) {
+                        val contrib = if (i % 10 == 0) 16 else 0
+                        expectedContribution += contrib
+                        val _ = batch.add(
+                            GroupMember(
+                                agentId = UUID(0x5000L, i.toLong()),
+                                contribution = contrib,
+                                onlineStatus = "Online",
+                                agentPowers = 0L,
+                                title = "Member",
+                                isOwner = i == 1,
+                            ),
+                        )
+                    }
+                    session.handleGroupMembersReply(
+                        Incoming.GroupMembersReply(
+                            groupId = groupId,
+                            requestId = reqId,
+                            totalMemberCount = totalMembers,
+                            members = batch,
+                        ),
+                    )
+                    index = end + 1
+                }
+
+                val state = session.groupMembers.value[groupId]!!
+                assertEquals(
+                    "CONSTRAINED tier must cap retained members at 1,000",
+                    DeviceTierDefaults.CONSTRAINED_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
+                    state.members.size,
+                )
+                assertEquals(totalMembers, state.totalCount)
+                assertFalse("Completion must clear loading even when truncated", state.loading)
+                assertTrue("Completion must set complete=true even when truncated", state.complete)
+                assertTrue("Truncated roster must be marked truncated=true", state.truncated)
+                assertEquals(
+                    "Pre-accumulated tier contribution must include all 50,000 members",
+                    expectedContribution,
+                    state.totalContribution,
+                )
+
+                val namePackets = sim.awaitState(what = "bounded UUIDNameRequest packet") { f ->
+                    val packets = f.packets.filter { it.first == Msg.UUIDNameRequest }
+                    if (packets.size > baselineNamePackets) packets.drop(baselineNamePackets) else null
+                }
+                assertEquals(
+                    "50,000-member roster must only auto-prefetch up to 50 names (1 UUIDNameRequest packet)",
+                    1,
+                    namePackets.size,
+                )
+                val requestedCount = WireReader(namePackets.first().second).u8()
+                assertEquals(
+                    DeviceTierDefaults.DEFAULT_GROUP_ROSTER_INITIAL_NAME_LOOKUP_CAP,
+                    requestedCount,
+                )
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun trimNavigationCachesEvictsGroupRostersAcrossAllMemoryTrimTiers() = runBlocking<Unit> {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val session = ViewerSession(
+                http = noopHttp,
+                scope = scope,
+                deviceTier = DeviceTier.STANDARD,
+                groupRosterFlushWindowMs = 5_000L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            // STANDARD cap = 4 groups. Populate 4 completed groups: g1, g2, g3, g4.
+            val g1 = UUID.randomUUID()
+            val g2 = UUID.randomUUID()
+            val g3 = UUID.randomUUID()
+            val g4 = UUID.randomUUID()
+            for ((idx, gid) in listOf(g1, g2, g3, g4).withIndex()) {
+                session.handleGroupMembersReply(
+                    Incoming.GroupMembersReply(
+                        groupId = gid,
+                        requestId = UUID.randomUUID(),
+                        totalMemberCount = 1,
+                        members = listOf(member(idx + 1)),
+                    ),
+                )
+                session.handleGroupRoleDataReply(
+                    Incoming.GroupRoleDataReply(
+                        groupId = gid,
+                        requestId = UUID.randomUUID(),
+                        totalRoleCount = 1,
+                        roles = listOf(role(idx + 1)),
+                    ),
+                )
+            }
+            assertEquals(4, session.groupMembers.value.size)
+            assertEquals(4, session.groupRoles.value.size)
+
+            // 1. MODERATE trims to half capacity (4 / 2 = 2) while keeping the most recent groups.
+            session.trimNavigationCaches(MemoryTrimTier.MODERATE)
+            assertEquals(2, session.groupMembers.value.size)
+            assertEquals(2, session.groupRoles.value.size)
+            assertNull(session.groupMembers.value[g1])
+            assertNull(session.groupMembers.value[g2])
+            assertTrue(session.groupMembers.value.containsKey(g3))
+            assertTrue(session.groupMembers.value.containsKey(g4))
+
+            // Start an in-flight (incomplete) roster load for g5 and flush it progressively.
+            val g5 = UUID.randomUUID()
+            session.handleGroupMembersReply(
+                Incoming.GroupMembersReply(
+                    groupId = g5,
+                    requestId = UUID.randomUUID(),
+                    totalMemberCount = 10,
+                    members = listOf(member(50)),
+                ),
+            )
+            session.handleGroupRoleDataReply(
+                Incoming.GroupRoleDataReply(
+                    groupId = g5,
+                    requestId = UUID.randomUUID(),
+                    totalRoleCount = 5,
+                    roles = listOf(role(50)),
+                ),
+            )
+            session.flushPendingGroupRosters()
+            assertTrue(session.groupMembers.value.containsKey(g5))
+            assertTrue(session.groupRoles.value.containsKey(g5))
+
+            // 2. NORMAL evicts inactive completed groups (g3, g4) while keeping in-flight g5.
+            session.trimNavigationCaches(MemoryTrimTier.NORMAL)
+            assertEquals(setOf(g5), session.groupMembers.value.keys)
+            assertEquals(setOf(g5), session.groupRoles.value.keys)
+
+            // 3. AGGRESSIVE keeps actively in-flight g5, and clears all idle rosters once completed.
+            session.trimNavigationCaches(MemoryTrimTier.AGGRESSIVE)
+            assertEquals(setOf(g5), session.groupMembers.value.keys)
+            assertEquals(setOf(g5), session.groupRoles.value.keys)
+
+            // Complete a fresh idle group g6 and verify AGGRESSIVE clears idle rosters.
+            val g6 = UUID.randomUUID()
+            session.handleGroupMembersReply(
+                Incoming.GroupMembersReply(
+                    groupId = g6,
+                    requestId = UUID.randomUUID(),
+                    totalMemberCount = 1,
+                    members = listOf(member(60)),
+                ),
+            )
+            session.handleGroupRoleDataReply(
+                Incoming.GroupRoleDataReply(
+                    groupId = g6,
+                    requestId = UUID.randomUUID(),
+                    totalRoleCount = 1,
+                    roles = listOf(role(60)),
+                ),
+            )
+            assertTrue(session.groupMembers.value.containsKey(g6))
+            session.trimNavigationCaches(MemoryTrimTier.AGGRESSIVE)
+            assertNull("AGGRESSIVE trim must clear idle completed member rosters", session.groupMembers.value[g6])
+            assertNull("AGGRESSIVE trim must clear idle completed role rosters", session.groupRoles.value[g6])
+        } finally {
+            scope.cancel()
+        }
+    }
 }

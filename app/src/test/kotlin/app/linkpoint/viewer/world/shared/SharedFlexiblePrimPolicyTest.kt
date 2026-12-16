@@ -306,7 +306,17 @@ class SharedFlexiblePrimPolicyTest {
         scratch.ensureCapacity(face.vertexCount)
         val written = flex.deformFaceInto(face, 1.35f, scratch.positions, scratch.normals)
         val newFilBuf = ByteBuffer.allocateDirect(face.vertexCount * Geometry.STRIDE).order(ByteOrder.nativeOrder())
-        Geometry.packDynamicVerticesInto(written, scratch.positions, scratch.normals, face.uvs, newFilBuf, scratch.boundsMinMax)
+        Geometry.packDynamicVerticesInto(
+            written,
+            scratch.positions,
+            scratch.normals,
+            face.uvs,
+            face.indices,
+            newFilBuf,
+            scratch.boundsMinMax,
+            scratch.tangents,
+            scratch.bitangents,
+        )
 
         assertEquals(legacyFilBuf.remaining(), newFilBuf.remaining())
         for (i in 0 until legacyFilBuf.remaining()) {
@@ -391,7 +401,7 @@ class SharedFlexiblePrimPolicyTest {
             worldCenterPosOf = { it.worldCenterPos },
             worldHalfExtentsOf = { it.worldHalfExtents },
             scaleOf = { it.scale },
-            updateFaceVertices = { _, n, pos, _, _, bounds ->
+            updateFaceVertices = { _, n, pos, _, _, _, bounds ->
                 filamentFaceUploads++
                 var minX = Float.MAX_VALUE
                 var maxX = -Float.MAX_VALUE
@@ -529,8 +539,8 @@ class SharedFlexiblePrimPolicyTest {
                 worldCenterPosOf = { it.position },
                 worldHalfExtentsOf = { unitHalfExtents },
                 scaleOf = { it.scale },
-                updateFaceVertices = { _, n, pos, nrm, uvs, bounds ->
-                    Geometry.packDynamicVerticesInto(n, pos, nrm, uvs, packBuf, bounds)
+                updateFaceVertices = { _, n, pos, nrm, uvs, indices, bounds ->
+                    Geometry.packDynamicVerticesInto(n, pos, nrm, uvs, indices, packBuf, bounds, scratch.tangents, scratch.bitangents)
                     checksum += bounds[0].toRawBits()
                     optFaceOps++
                     true
@@ -629,7 +639,17 @@ class SharedFlexiblePrimPolicyTest {
                 for (fi in baseFaces.indices) {
                     val face = baseFaces[fi]
                     val written = sampleFlex.deformFaceInto(face, t, scratch.positions, scratch.normals)
-                    Geometry.packDynamicVerticesInto(written, scratch.positions, scratch.normals, face.uvs, packBuf, scratch.boundsMinMax)
+                    Geometry.packDynamicVerticesInto(
+                        written,
+                        scratch.positions,
+                        scratch.normals,
+                        face.uvs,
+                        face.indices,
+                        packBuf,
+                        scratch.boundsMinMax,
+                        scratch.tangents,
+                        scratch.bitangents,
+                    )
                     sink = sink xor scratch.boundsMinMax[0].toRawBits()
                 }
             }

@@ -4,6 +4,7 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
+import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.view.Surface
@@ -151,6 +152,10 @@ internal class GlesContextManager {
         private set
     var compressionProfile: TextureCompressionProfile = TextureCompressionProfile.UNCOMPRESSED
         private set
+    var supportsPresentationTime: Boolean = false
+        private set
+    var appliedSwapInterval: Int = 0
+        private set
     var lastError: String? = null
         private set
 
@@ -248,7 +253,10 @@ internal class GlesContextManager {
             }
         },
         makeCurrentWindow = ::makeCurrentWindowStatus,
-        onAttached = { EGL14.eglSwapInterval(display, 1) },
+        onAttached = {
+            appliedSwapInterval = 0
+            val _ = setSwapInterval(1)
+        },
     )
 
     /** Attach a [Surface] from [android.view.SurfaceHolder] as the active swap target. */
@@ -269,6 +277,7 @@ internal class GlesContextManager {
             EGL14.eglDestroySurface(display, windowSurface)
             windowSurface = EGL14.EGL_NO_SURFACE
         }
+        appliedSwapInterval = 0
     }
 
     fun makeCurrentWindowStatus(): GlesEglStatus {
@@ -287,8 +296,28 @@ internal class GlesContextManager {
         return GlesEglErrorPolicy.classify(succeeded = false, eglError = err)
     }
 
-    fun swapBuffersStatus(): GlesEglStatus {
+    /**
+     * Updates the active window surface's `EGL14.eglSwapInterval`, caching the last successfully
+     * applied interval to avoid redundant EGL calls on every frame.
+     */
+    fun setSwapInterval(interval: Int): Boolean {
+        val clamped = interval.coerceAtLeast(1)
+        if (!isInitialized || windowSurface == EGL14.EGL_NO_SURFACE) return false
+        if (appliedSwapInterval == clamped) return true
+        val succeeded = EGL14.eglSwapInterval(display, clamped)
+        if (succeeded) {
+            appliedSwapInterval = clamped
+        }
+        return succeeded
+    }
+
+    fun swapBuffersStatus(presentationTimeNanos: Long? = null): GlesEglStatus {
         if (!isInitialized || windowSurface == EGL14.EGL_NO_SURFACE) return GlesEglStatus.NOT_READY
+        if (presentationTimeNanos != null && presentationTimeNanos > 0L && supportsPresentationTime) {
+            val _ = runCatching {
+                EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNanos)
+            }
+        }
         if (EGL14.eglSwapBuffers(display, windowSurface)) return GlesEglStatus.OK
         val err = EGL14.eglGetError()
         lastError = "eglSwapBuffers failed (0x${err.toString(16)})"
@@ -299,7 +328,7 @@ internal class GlesContextManager {
 
     fun makeCurrentOffscreen(): Boolean = makeCurrentOffscreenStatus() == GlesEglStatus.OK
 
-    fun swapBuffers(): Boolean = swapBuffersStatus() == GlesEglStatus.OK
+    fun swapBuffers(presentationTimeNanos: Long? = null): Boolean = swapBuffersStatus(presentationTimeNanos) == GlesEglStatus.OK
 
     fun destroy() {
         if (display != EGL14.EGL_NO_DISPLAY) {
@@ -321,6 +350,8 @@ internal class GlesContextManager {
         }
         config = null
         compressionProfile = TextureCompressionProfile.UNCOMPRESSED
+        supportsPresentationTime = false
+        appliedSwapInterval = 0
     }
 
     private fun chooseConfig(dpy: EGLDisplay, preferEs3: Boolean): EGLConfig? {
@@ -390,5 +421,11 @@ internal class GlesContextManager {
             extensions = extensions,
             compressedFormats = compressedFormats,
         )
+        val eglExtensions = if (display != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS)
+        } else {
+            null
+        }
+        supportsPresentationTime = GlesPresentationPacingPolicy.supportsPresentationTime(eglExtensions)
     }
 }

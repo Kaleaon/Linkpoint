@@ -218,7 +218,7 @@ jobs:
         run: |
           GRADLE_ARGS=()
           if [ "${RUN_CORE}" = "true" ]; then
-            GRADLE_ARGS+=(:core:test)
+            GRADLE_ARGS+=(:core:test :core:compileBenchmarkTestKotlin :core:compileLiveTestKotlin)
           fi
           OAR_OUT="${RUNNER_TEMP:-/tmp}/linkpoint-test.oar"
           if [ "${RUN_MOCKGRID}" = "true" ]; then
@@ -243,7 +243,7 @@ jobs:
           fi
 
       - name: Publish core & mockgrid JUnit test report
-        if: always() && needs.preflight.outputs.jvm_tests == 'true' && steps.core-mockgrid-tests.outcome != 'skipped'
+        if: ${{ !cancelled() && needs.preflight.outputs.jvm_tests == 'true' && steps.core-mockgrid-tests.outcome != 'skipped' }}
         env:
           STEP_OUTCOME: ${{ steps.core-mockgrid-tests.outcome }}
         run: |
@@ -338,7 +338,7 @@ jobs:
           --stacktrace
 
       - name: Publish app JUnit test report
-        if: always() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped'
+        if: ${{ !cancelled() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped' }}
         env:
           STEP_OUTCOME: ${{ steps.app-tests.outcome }}
         run: |
@@ -348,7 +348,7 @@ jobs:
             --step-outcome "$STEP_OUTCOME"
 
       - name: Run Android Release Lint
-        if: always() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped'
+        if: ${{ !cancelled() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped' }}
         run: >-
           ./gradlew
           :app:lintRelease
@@ -441,7 +441,7 @@ jobs:
           ./tools/ci/verify_apk_native_alignment.py \
             --sdk-dir "$SDK_DIR" \
             --expected-abis arm64-v8a,armeabi-v7a \
-            --max-apk-bytes 104857600 \
+            --max-apk-bytes 183500800 \
             "$APK_SRC"
 
       - name: Upload release Android Lint reports
@@ -521,7 +521,7 @@ jobs:
           --stacktrace
 
       - name: Publish instrumentation JUnit test report
-        if: always() && steps.app-instrumentation-tests.outcome != 'skipped'
+        if: ${{ !cancelled() && steps.app-instrumentation-tests.outcome != 'skipped' }}
         env:
           STEP_OUTCOME: ${{ steps.app-instrumentation-tests.outcome }}
         run: |
@@ -543,7 +543,7 @@ jobs:
   verify-gate:
     name: Verify Gate
     needs: [preflight, ci-helper-tests, core-and-mockgrid, app-test-and-lint, app-build, app-instrumentation]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

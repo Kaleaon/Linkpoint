@@ -58,12 +58,8 @@ class LpLayoutModelTest {
         map["layout.paletteKey"] = "no_such_palette"
         val loaded = model.fromProperties(map, vp, currentPaletteKey = "ink")
         assertEquals("ink", loaded.paletteKey)
-        // Android-only packs fall back to polished until design supplies
-        // their geometry (C122 §4) — the fallback is visible, not silent.
-        assertEquals("polished", model.resolvedPackKey("orbital"))
-        assertEquals("polished", model.resolvedPackKey("compact"))
-        assertEquals("polished", model.defaultState("orbital", vp).packKey)
-        assertEquals("polished", model.defaultState("compact", vp).packKey)
+        assertEquals("polished", model.resolvedPackKey("unknown_pack"))
+        assertEquals("polished", model.defaultState("unknown_pack", vp).packKey)
     }
 
     @Test

@@ -21,6 +21,7 @@ import app.linkpoint.core.scene.MaterialFetcher
 import app.linkpoint.core.scene.MeshFetcher
 import app.linkpoint.core.scene.PredictiveTexturePreloader
 import app.linkpoint.core.scene.SculptFetcher
+import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.world.gles.GlesWorldRenderer
 import app.linkpoint.viewer.world.shared.DeviceMemoryProfile
@@ -802,6 +803,7 @@ object RenderBackendProbe {
         session: app.linkpoint.core.worlds.WorldSession,
         settings: PlanetRenderSettings = PlanetRenderSettings.DEFAULT,
         deviceTier: app.linkpoint.core.DeviceTier = app.linkpoint.core.DeviceTier.STANDARD,
+        memoryBudgetProfile: MemoryBudgetProfile = MemoryBudgetProfile.forAndroidContext(context),
         input: () -> app.linkpoint.core.worlds.MoveInput,
     ): Pair<PlanetRenderSurface, RenderBackendStatus> {
         val (major, minor) = detectDeviceGlEsVersion(context)
@@ -819,6 +821,7 @@ object RenderBackendProbe {
                     settings = settings,
                     requestedFilamentApi = activeFilamentApi,
                     deviceTier = deviceTier,
+                    memoryBudgetProfile = memoryBudgetProfile,
                     input = input,
                 )
                 Triple(filament, filament.activeFilamentApi, filament.vulkanFallbackReason)

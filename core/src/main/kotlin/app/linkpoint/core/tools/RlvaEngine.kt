@@ -5,6 +5,8 @@ import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.PI
+import kotlin.math.floor
 
 /** Policy controlling which object owners are allowed to issue RLVa `@commands`. */
 enum class RlvaOwnerVerificationMode {
@@ -69,7 +71,12 @@ sealed class RlvaEffect {
     data class ReplyOnChannel(val channel: Int, val message: String) : RlvaEffect()
     data class ForceSit(val targetId: UUID) : RlvaEffect()
     data object ForceUnsit : RlvaEffect()
-    data class ForceTeleport(val x: Float, val y: Float, val z: Float) : RlvaEffect()
+    data class ForceTeleport(
+        val regionHandle: Long,
+        val localX: Float,
+        val localY: Float,
+        val localZ: Float,
+    ) : RlvaEffect()
     data class ForceYaw(val yawRadians: Float) : RlvaEffect()
     data class QuerySharedFolder(val channel: Int, val subPath: String, val includeWornState: Boolean) : RlvaEffect()
     data class FindSharedFolder(val channel: Int, val criteria: String) : RlvaEffect()
@@ -214,17 +221,34 @@ class RlvaEngine(
 
                 "tpto" -> {
                     if (param.equals("force", ignoreCase = true) && option.isNotEmpty()) {
-                        val parts = option.split('/').mapNotNull { it.toFloatOrNull() }
-                        if (parts.size >= 3) {
-                            effects += RlvaEffect.ForceTeleport(parts[0], parts[1], parts[2])
+                        val coordPart = option.substringBefore(';').trim()
+                        val rawParts = coordPart.split('/')
+                        if (rawParts.size == 3) {
+                            val globalX = rawParts[0].trim().toDoubleOrNull()
+                            val globalY = rawParts[1].trim().toDoubleOrNull()
+                            val globalZ = rawParts[2].trim().toDoubleOrNull()
+                            if (
+                                globalX != null && globalY != null && globalZ != null &&
+                                globalX.isFinite() && globalY.isFinite() && globalZ.isFinite() &&
+                                globalX >= 0.0 && globalY >= 0.0 && globalZ >= 0.0
+                            ) {
+                                val regionX = floor(globalX / 256.0).toLong() * 256L
+                                val regionY = floor(globalY / 256.0).toLong() * 256L
+                                val regionHandle = (regionX shl 32) or (regionY and 0xFFFFFFFFL)
+                                val localX = (globalX % 256.0).toFloat().coerceIn(0f, 256f)
+                                val localY = (globalY % 256.0).toFloat().coerceIn(0f, 256f)
+                                val localZ = globalZ.toFloat().coerceIn(0f, 4096f)
+                                effects += RlvaEffect.ForceTeleport(regionHandle, localX, localY, localZ)
+                            }
                         }
                     }
                 }
 
                 "setrot" -> {
                     if (param.equals("force", ignoreCase = true) && option.isNotEmpty()) {
-                        option.toFloatOrNull()?.let { rad ->
-                            effects += RlvaEffect.ForceYaw(rad)
+                        option.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { rlvaRad ->
+                            val slYaw = wrapAngle((PI / 2.0 - rlvaRad).toFloat())
+                            effects += RlvaEffect.ForceYaw(slYaw)
                         }
                     }
                 }
@@ -912,5 +936,17 @@ class RlvaEngine(
         const val RLV_VERSION_STRING = "RestrainedLove viewer v2.9.28 (Linkpoint RLVa 2.4.2)"
         const val RLVA_VERSION_NEW_STRING = "RestrainedLove viewer v2.9.28 (Linkpoint RLVa 2.4.2.0)"
         const val RLVA_VERSION_NUM = "2092800"
+
+        /** Wrap an angle in radians into `[-PI, PI]`. */
+        internal fun wrapAngle(angle: Float): Float {
+            val twoPi = (2.0 * PI).toFloat()
+            var wrapped = angle % twoPi
+            if (wrapped > PI) {
+                wrapped -= twoPi
+            } else if (wrapped < -PI) {
+                wrapped += twoPi
+            }
+            return wrapped
+        }
     }
 }

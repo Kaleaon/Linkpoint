@@ -36,6 +36,24 @@ enum class ThumbstickPlacement(val label: String, val shortLabel: String) {
     }
 }
 
+/** Action performed when double-tapping land or non-avatar surfaces in the 3D viewport. */
+enum class DoubleTapLandAction(val label: String, val shortLabel: String) {
+    NONE("None", "None"),
+    AUTO_PILOT_WALK("Auto-pilot Walk", "Walk"),
+    LOCAL_TELEPORT("Local Teleport", "Teleport"),
+    ;
+
+    val isEnabled: Boolean get() = this != NONE
+
+    companion object {
+        val DEFAULT: DoubleTapLandAction = LOCAL_TELEPORT
+
+        fun fromKey(raw: String?): DoubleTapLandAction = entries.firstOrNull {
+            it.name.equals(raw?.trim(), ignoreCase = true)
+        } ?: DEFAULT
+    }
+}
+
 /**
  * Saved resident account profile for Linkpoint's one-tap Alt Switcher.
  * Passwords and MFA hashes are NEVER stored here — they stay strictly inside Keystore-backed [SecretStore].

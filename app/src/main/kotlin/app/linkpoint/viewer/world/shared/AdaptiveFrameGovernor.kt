@@ -116,11 +116,10 @@ class AdaptiveFrameGovernor(
         if (tier == DeviceTier.CONSTRAINED && currentTier.level < BudgetTier.BALANCED.level) {
             currentTier = BudgetTier.BALANCED
             healthyFrames = 0
-            val snap = snapshotFor(currentTier, emaFrameMs, currentSnapshot.targetFrameTimeMs)
-            currentSnapshot = snap
-            return snap
         }
-        return currentSnapshot
+        val snap = snapshotFor(currentTier, emaFrameMs, currentSnapshot.targetFrameTimeMs)
+        currentSnapshot = snap
+        return snap
     }
 
     /**
@@ -248,7 +247,7 @@ class AdaptiveFrameGovernor(
             maxParticles = 768,
             particleStepDivisor = 2,
             distantDiscardBoost = 1,
-            preferCompactOpaqueRgb565 = false,
+            preferCompactOpaqueRgb565 = activeDeviceTier == DeviceTier.CONSTRAINED,
             predictivePreloadsAllowed = true,
             dynamicResMaxScale = 0.90f,
             dynamicResMinScale = 0.60f,

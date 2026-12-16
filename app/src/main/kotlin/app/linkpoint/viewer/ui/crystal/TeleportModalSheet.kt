@@ -5,12 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -51,6 +46,10 @@ import app.linkpoint.core.model.TeleportPhase
 import app.linkpoint.core.model.TeleportPresentationMode
 import app.linkpoint.core.model.TeleportSessionState
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.LocalLinkpointMotion
+import app.linkpoint.viewer.theme.MotionProfile
+import app.linkpoint.viewer.theme.MotionResolver
+import app.linkpoint.viewer.theme.ResolvedMotionTokens
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.SearchableTeleportHistoryDropdown
 import app.linkpoint.viewer.ui.components.ThemedButton
@@ -138,33 +137,28 @@ object TeleportBannerTransitionDefaults {
         }
     }
 
-    fun enterTransition(reducedMotion: Boolean): EnterTransition = if (reducedMotion) {
+    fun enterTransition(motion: ResolvedMotionTokens): EnterTransition = if (motion.isMotionCollapsed) {
         EnterTransition.None
     } else {
         slideInVertically(
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
+            animationSpec = motion.settleSpec(),
             initialOffsetY = { fullHeight -> -fullHeight },
-        ) + fadeIn(
-            animationSpec = tween(
-                durationMillis = ENTER_FADE_DURATION_MS,
-                easing = FastOutSlowInEasing,
-            ),
-        )
+        ) + fadeIn(animationSpec = motion.fadeInSpec())
     }
 
-    fun exitTransition(reducedMotion: Boolean): ExitTransition = if (reducedMotion) {
+    fun exitTransition(motion: ResolvedMotionTokens): ExitTransition = if (motion.isMotionCollapsed) {
         ExitTransition.None
     } else {
-        fadeOut(
-            animationSpec = tween(
-                durationMillis = EXIT_FADE_DURATION_MS,
-                easing = FastOutSlowInEasing,
-            ),
-        )
+        fadeOut(animationSpec = motion.fadeOutSpec())
     }
+
+    fun enterTransition(reducedMotion: Boolean): EnterTransition = enterTransition(
+        MotionResolver.resolve(MotionProfile.STANDARD, reducedMotion = reducedMotion),
+    )
+
+    fun exitTransition(reducedMotion: Boolean): ExitTransition = exitTransition(
+        MotionResolver.resolve(MotionProfile.STANDARD, reducedMotion = reducedMotion),
+    )
 }
 
 /**
@@ -196,6 +190,12 @@ fun TeleportModalSheet(
     }
 
     val reducedMotion = rememberReducedMotionEnabled()
+    val themeMotion = LocalLinkpointMotion.current
+    val effectiveMotion = if (reducedMotion && !themeMotion.isMotionCollapsed) {
+        themeMotion.collapsed()
+    } else {
+        themeMotion
+    }
     val silentLocalAnnouncement = TeleportBannerTransitionDefaults.silentLocalAnnouncement(teleportState).orEmpty()
 
     TransitionPoliteAnnouncer(
@@ -205,8 +205,8 @@ fun TeleportModalSheet(
 
     AnimatedVisibility(
         visible = shouldShow,
-        enter = TeleportBannerTransitionDefaults.enterTransition(reducedMotion),
-        exit = TeleportBannerTransitionDefaults.exitTransition(reducedMotion),
+        enter = TeleportBannerTransitionDefaults.enterTransition(effectiveMotion),
+        exit = TeleportBannerTransitionDefaults.exitTransition(effectiveMotion),
         label = "teleport_banner_visibility",
         modifier = modifier.fillMaxWidth(),
     ) {
@@ -259,13 +259,15 @@ fun TeleportModalSheetContent(
     val failureAnnouncement = localizedFailureReason ?: teleport.error ?: teleport.statusText
     val percent = teleport.stepPercent.coerceIn(0, 100)
     var historyExpanded by rememberSaveable(teleport.attemptId) { mutableStateOf(false) }
+    val themeMotion = LocalLinkpointMotion.current
+    val effectiveMotion = if (reducedMotion && !themeMotion.isMotionCollapsed) {
+        themeMotion.collapsed()
+    } else {
+        themeMotion
+    }
     val animatedProgress by animateFloatAsState(
         targetValue = (percent / 100f).coerceIn(0f, 1f),
-        animationSpec = if (reducedMotion) {
-            snap()
-        } else {
-            tween(durationMillis = 220, easing = FastOutSlowInEasing)
-        },
+        animationSpec = effectiveMotion.reflowSpec(),
         label = "teleportBannerProgress",
     )
     val cs = MaterialTheme.colorScheme

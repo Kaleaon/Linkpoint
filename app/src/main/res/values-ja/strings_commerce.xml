@@ -165,7 +165,11 @@
     <string name="transactions_daily_budget_title">1日のL$予算</string>
     <string name="transactions_export_csv">CSV出力</string>
     <string name="transactions_export_csv_failed">CSV出力に失敗しました: %1$s</string>
-    <string name="transactions_export_csv_success">%1$d 件の取引をCSVに出力しました。</string>
+    <string name="transactions_export_csv_open_error">CSV出力先を開けませんでした</string>
+    <plurals name="transactions_export_csv_success">
+        <item quantity="other">%1$d 件の取引をCSVに出力しました。</item>
+    </plurals>
+    <string name="transactions_export_csv_unknown_error">不明なエラー</string>
     <string name="transactions_guardrails_button">支出ガード</string>
     <string name="transactions_guardrails_daily_cap_label">1日の支出上限（L$、0=オフ）</string>
     <string name="transactions_guardrails_duplicate_window_label">重複支払い警告ウィンドウ（秒、0=オフ）</string>

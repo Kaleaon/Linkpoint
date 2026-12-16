@@ -13,6 +13,8 @@ import app.linkpoint.core.login.AccountKey
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.tools.Contact
+import app.linkpoint.core.tools.ContactSetState
+import app.linkpoint.core.tools.ContactSets
 import app.linkpoint.core.tools.Contacts
 import app.linkpoint.core.tools.RlvaEngine
 import app.linkpoint.core.tools.RlvaOwnerVerificationMode
@@ -345,6 +347,9 @@ class Prefs(
     var autoSendDictatedChat: Boolean
         get() = sp.getBoolean("auto_send_dictated_chat", false)
         set(v) = sp.edit { putBoolean("auto_send_dictated_chat", v) }
+    var chatBarCommandLineEnabled: Boolean
+        get() = sp.getBoolean("chat_bar_command_line_enabled", true)
+        set(v) = sp.edit { putBoolean("chat_bar_command_line_enabled", v) }
     var customMusicUrl: String
         get() = sp.getString("custom_music_url", "") ?: ""
         set(v) = sp.edit { putString("custom_music_url", v.trim()) }
@@ -430,6 +435,11 @@ class Prefs(
     var showAvatarNameplates: Boolean
         get() = sp.getBoolean("show_avatar_nameplates", true)
         set(v) = sp.edit { putBoolean("show_avatar_nameplates", v) }
+
+    /** Persisted manual toggle for the unified Privacy Shield (recording auto-activation is never persisted). */
+    var privacyShieldManualEnabled: Boolean
+        get() = sp.getBoolean(KEY_PRIVACY_SHIELD_MANUAL_ENABLED, false)
+        set(v) = sp.edit { putBoolean(KEY_PRIVACY_SHIELD_MANUAL_ENABLED, v) }
 
     var antiAliasingMode: AntiAliasingMode
         get() = AntiAliasingMode.byKey(sp.getString("anti_aliasing_mode", deviceTierDefaults.antiAliasingModeKey))
@@ -573,6 +583,12 @@ class Prefs(
         const val KEY_GRAPHICS_AUTO_TIER_APPLIED = "graphics_auto_tier_applied_v1"
         const val KEY_ACCOUNT_MATURITY_RATING = "account_maturity_rating"
         const val KEY_ACCOUNT_MATURITY_RATING_V2_PREFIX = "account_maturity_rating_v2_"
+        const val KEY_WORLD_MAP_SHOW_PEOPLE = "world_map_show_people"
+        const val KEY_WORLD_MAP_SHOW_INFOHUBS = "world_map_show_infohubs"
+        const val KEY_WORLD_MAP_SHOW_LAND_FOR_SALE = "world_map_show_land_for_sale"
+        const val KEY_WORLD_MAP_SHOW_GENERAL_EVENTS = "world_map_show_general_events"
+        const val KEY_WORLD_MAP_SHOW_MODERATE_EVENTS = "world_map_show_moderate_events"
+        const val KEY_WORLD_MAP_SHOW_ADULT_EVENTS = "world_map_show_adult_events"
         internal const val KEY_CONTACTS_LEGACY = "contacts"
         const val KEY_CONTACTS_V2_PREFIX = "contacts_v2_"
         internal const val KEY_RLVA_TRUSTED_OWNERS_LEGACY = "rlva_trusted_owners"
@@ -588,6 +604,7 @@ class Prefs(
         const val KEY_APP_LOCALE_MIGRATED_TO_PLATFORM = "app_locale_migrated_to_platform"
         const val KEY_BIOMETRIC_PAYMENT_CONFIRM = "biometric_payment_confirm_enabled"
         const val KEY_BIOMETRIC_PAYMENT_THRESHOLD = "biometric_payment_threshold_linden"
+        const val KEY_PRIVACY_SHIELD_MANUAL_ENABLED = "privacy_shield_manual_enabled"
         const val KEY_BIOMETRIC_SAVED_ACCOUNT_UNLOCK = "biometric_saved_account_unlock_enabled"
         const val KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX = "linden_spend_guardrails_v1_"
         const val KEY_AUTOMATION_CUSTOM_ROUTINES = "automation_custom_routines_v1"
@@ -603,6 +620,8 @@ class Prefs(
         internal const val KEY_NOTIFY_RADAR_ALERTS = "notify_radar_alerts"
         internal const val KEY_NOTIFY_MCP_APPROVALS = "notify_mcp_approvals"
         internal const val KEY_NOTIFY_INCOMING_VOICE_CALLS = "notify_incoming_voice_calls"
+        internal const val KEY_NOTIFY_MISSED_VOICE_CALLS = "notify_missed_voice_calls"
+        internal const val KEY_NOTIFY_APP_UPDATES = "notify_app_updates"
         internal const val KEY_RADAR_ALERT_CHAT_RANGE = "radar_alert_chat_range"
         internal const val KEY_RADAR_ALERT_DRAW_DISTANCE = "radar_alert_draw_distance"
         internal const val KEY_RADAR_ALERT_REGION = "radar_alert_region"
@@ -613,6 +632,10 @@ class Prefs(
         internal const val KEY_NOTIFY_REVISION_PREFIX = "notify_channel_rev_"
         const val INCOMING_VOICE_CALL_TONE_CHANNEL_ID = "voice_incoming_call"
         const val DEFAULT_INCOMING_VOICE_CALL_CHANNEL_REVISION = 2
+        const val MISSED_VOICE_CALL_TONE_CHANNEL_ID = "voice_missed_call"
+        const val DEFAULT_MISSED_VOICE_CALL_CHANNEL_REVISION = 1
+        const val APP_UPDATES_TONE_CHANNEL_ID = "app_updates"
+        const val DEFAULT_APP_UPDATES_CHANNEL_REVISION = 1
         internal const val KEY_NOTIFY_CHAT_BUBBLES = "notify_chat_bubbles"
         internal const val KEY_KEYWORD_ALERTS_ENABLED = "keyword_alerts_enabled"
         internal const val KEY_KEYWORD_ALERTS_LIST = "keyword_alerts_list"
@@ -626,6 +649,7 @@ class Prefs(
         internal const val KEY_CACHED_GPU_RENDERER_FINGERPRINT = "cached_gpu_renderer_fingerprint"
         internal const val KEY_RENDER_ATTEMPT_MARKER = "render_attempt_in_progress"
         internal const val KEY_OUTFIT_PINNED_PREFIX = "outfit_pinned_v1_"
+        const val KEY_CONTACT_SETS_V1_PREFIX = "contact_sets_v1_"
         internal const val KEY_OUTFIT_METADATA_PREFIX = "outfit_metadata_v1_"
 
         /** Tri-state notification tone sentinel representing an explicitly silent channel. */
@@ -728,7 +752,9 @@ class Prefs(
                 matchesAccountScopedKey(storedKey, "ao_profile_", scopes) ||
                 matchesAccountScopedKey(storedKey, "asset_blacklist_v1_", scopes) ||
                 matchesAccountScopedKey(storedKey, KEY_OUTFIT_PINNED_PREFIX, scopes) ||
+                matchesAccountScopedKey(storedKey, KEY_CONTACT_SETS_V1_PREFIX, scopes) ||
                 matchesAccountScopedKey(storedKey, KEY_OUTFIT_METADATA_PREFIX, scopes) ||
+                matchesAccountScopedKey(storedKey, KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX, scopes) ||
                 scopes.any { scope ->
                     storedKey == "recent_teleports_$scope" ||
                         storedKey == "avatar_overrides_v2_$scope" ||
@@ -1563,6 +1589,16 @@ class Prefs(
         get() = sp.getBoolean(KEY_NOTIFY_INCOMING_VOICE_CALLS, true)
         set(v) = sp.edit { putBoolean(KEY_NOTIFY_INCOMING_VOICE_CALLS, v) }
 
+    /** Post background missed voice call notifications with a Call Back action. */
+    var notifyMissedVoiceCalls: Boolean
+        get() = sp.getBoolean(KEY_NOTIFY_MISSED_VOICE_CALLS, true)
+        set(v) = sp.edit { putBoolean(KEY_NOTIFY_MISSED_VOICE_CALLS, v) }
+
+    /** Post background notifications when a downloaded app update is ready to install. */
+    var notifyAppUpdates: Boolean
+        get() = sp.getBoolean(KEY_NOTIFY_APP_UPDATES, true)
+        set(v) = sp.edit { putBoolean(KEY_NOTIFY_APP_UPDATES, v) }
+
     /** Whether Android 13+ POST_NOTIFICATIONS runtime permission has already been requested once. */
     var notificationPermissionRequested: Boolean
         get() = sp.getBoolean("notification_permission_requested", false)
@@ -1634,6 +1670,66 @@ class Prefs(
                 putInt(
                     "$KEY_NOTIFY_REVISION_PREFIX$INCOMING_VOICE_CALL_TONE_CHANNEL_ID",
                     v.coerceAtLeast(DEFAULT_INCOMING_VOICE_CALL_CHANNEL_REVISION),
+                )
+            }
+        }
+
+    /**
+     * Tri-state missed voice call notification tone URI (`null` = system default `TYPE_NOTIFICATION`,
+     * [NOTIFICATION_TONE_SILENT] = silent, or custom URI string).
+     * Stored under `notify_tone_voice_missed_call` so settings backup/restore covers it via
+     * [KEY_NOTIFY_TONE_PREFIX].
+     */
+    var missedVoiceCallToneUri: String?
+        get() = notificationToneUri(MISSED_VOICE_CALL_TONE_CHANNEL_ID)
+        set(v) = setNotificationToneUri(MISSED_VOICE_CALL_TONE_CHANNEL_ID, v)
+
+    /**
+     * Device-local active Android `NotificationChannel` revision counter for missed voice calls
+     * (`voice_missed_call_v<revision>`), defaulting to `1`.
+     * Stored under `notify_channel_rev_voice_missed_call` and excluded from backup via
+     * [KEY_NOTIFY_REVISION_PREFIX].
+     */
+    var missedVoiceCallChannelRevision: Int
+        get() = sp.getInt(
+            "$KEY_NOTIFY_REVISION_PREFIX$MISSED_VOICE_CALL_TONE_CHANNEL_ID",
+            DEFAULT_MISSED_VOICE_CALL_CHANNEL_REVISION,
+        ).coerceAtLeast(DEFAULT_MISSED_VOICE_CALL_CHANNEL_REVISION)
+        set(v) {
+            sp.edit {
+                putInt(
+                    "$KEY_NOTIFY_REVISION_PREFIX$MISSED_VOICE_CALL_TONE_CHANNEL_ID",
+                    v.coerceAtLeast(DEFAULT_MISSED_VOICE_CALL_CHANNEL_REVISION),
+                )
+            }
+        }
+
+    /**
+     * Tri-state app update notification tone URI (`null` = system default `TYPE_NOTIFICATION`,
+     * [NOTIFICATION_TONE_SILENT] = silent, or custom URI string).
+     * Stored under `notify_tone_app_updates` so settings backup/restore covers it via
+     * [KEY_NOTIFY_TONE_PREFIX].
+     */
+    var appUpdatesToneUri: String?
+        get() = notificationToneUri(APP_UPDATES_TONE_CHANNEL_ID)
+        set(v) = setNotificationToneUri(APP_UPDATES_TONE_CHANNEL_ID, v)
+
+    /**
+     * Device-local active Android `NotificationChannel` revision counter for app updates
+     * (`app_updates_v<revision>`), defaulting to `1`.
+     * Stored under `notify_channel_rev_app_updates` and excluded from backup via
+     * [KEY_NOTIFY_REVISION_PREFIX].
+     */
+    var appUpdatesChannelRevision: Int
+        get() = sp.getInt(
+            "$KEY_NOTIFY_REVISION_PREFIX$APP_UPDATES_TONE_CHANNEL_ID",
+            DEFAULT_APP_UPDATES_CHANNEL_REVISION,
+        ).coerceAtLeast(DEFAULT_APP_UPDATES_CHANNEL_REVISION)
+        set(v) {
+            sp.edit {
+                putInt(
+                    "$KEY_NOTIFY_REVISION_PREFIX$APP_UPDATES_TONE_CHANNEL_ID",
+                    v.coerceAtLeast(DEFAULT_APP_UPDATES_CHANNEL_REVISION),
                 )
             }
         }
@@ -1713,6 +1809,36 @@ class Prefs(
     var keepWifiOn: Boolean
         get() = sp.getBoolean(KEY_KEEP_WIFI_ON, true)
         set(v) = sp.edit { putBoolean(KEY_KEEP_WIFI_ON, v) }
+
+    /** World Map overlay: show people dots (nearby avatars & remote AGENT_LOCATIONS, default on). */
+    var worldMapShowPeople: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_PEOPLE, true)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_PEOPLE, v) }
+
+    /** World Map overlay: show Infohubs and Telehubs (default on). */
+    var worldMapShowInfohubs: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_INFOHUBS, true)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_INFOHUBS, v) }
+
+    /** World Map overlay: show Land for Sale parcels (default on). */
+    var worldMapShowLandForSale: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_LAND_FOR_SALE, true)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_LAND_FOR_SALE, v) }
+
+    /** World Map overlay: show General (PG) Events (default on). */
+    var worldMapShowGeneralEvents: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_GENERAL_EVENTS, true)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_GENERAL_EVENTS, v) }
+
+    /** World Map overlay: show Moderate Events (default on). */
+    var worldMapShowModerateEvents: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_MODERATE_EVENTS, true)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_MODERATE_EVENTS, v) }
+
+    /** World Map overlay: show Adult Events (default off until resident opts in). */
+    var worldMapShowAdultEvents: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_ADULT_EVENTS, false)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_ADULT_EVENTS, v) }
 
     /** Keep the 3D Filament scene parked in memory when switching to Chat, Map, or other tabs. */
     var keepWorldSceneInBackground: Boolean
@@ -1853,6 +1979,11 @@ class Prefs(
     var thumbstickPlacement: ThumbstickPlacement
         get() = ThumbstickPlacement.fromKey(sp.getString("thumbstick_placement", null))
         set(v) = sp.edit { putString("thumbstick_placement", v.name) }
+
+    /** 3D viewport double-tap land action (`NONE`, `AUTO_PILOT_WALK`, or `LOCAL_TELEPORT`). */
+    var doubleTapLandAction: DoubleTapLandAction
+        get() = DoubleTapLandAction.fromKey(sp.getString("double_tap_land_action", null))
+        set(v) = sp.edit { putString("double_tap_land_action", v.name) }
 
     /** Global HUD overlay scale (0.50..1.75) and viewport edge padding (0.00..0.30) settings. */
     var hudOverlayLayoutSettings: HudOverlayLayoutSettings
@@ -2176,7 +2307,9 @@ class Prefs(
         val favKey = cachedFavoritesStorageKey(gridKey, residentName)
         val legacyFavKey = legacyCachedFavoritesStorageKey(gridKey, residentName)
         val pinnedOutfitsKey = pinnedOutfitsStorageKey(gridKey, residentName)
+        val contactSetsKey = contactSetsStorageKey(gridKey, residentName)
         val outfitMetadataKey = outfitMetadataStorageKey(gridKey, residentName)
+        val spendGuardrailsKey = lindenSpendGuardrailsStorageKey(gridKey, residentName)
         sp.edit {
             putString("saved_account_profiles", SavedAccountCodec.encode(updated))
             if (favKey != null) {
@@ -2188,11 +2321,25 @@ class Prefs(
             if (pinnedOutfitsKey != null) {
                 remove(pinnedOutfitsKey)
             }
+            if (contactSetsKey != null) {
+                remove(contactSetsKey)
+            }
             if (outfitMetadataKey != null) {
                 remove(outfitMetadataKey)
             }
+            if (spendGuardrailsKey != null) {
+                remove(spendGuardrailsKey)
+            }
         }
         return updated
+    }
+
+    private fun lindenSpendGuardrailsStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.ROOT)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        val scope = canonicalAccountScope(cleanGrid, cleanName)
+        return "$KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX$scope"
     }
 
     private fun pinnedOutfitsStorageKey(gridKey: String, residentName: String): String? {
@@ -2245,6 +2392,43 @@ class Prefs(
         val safeScope = ChatLogStore.sanitizeKey(accountScope)
         if (safeScope.isEmpty()) return
         sp.edit { remove("$KEY_OUTFIT_PINNED_PREFIX$safeScope") }
+    }
+
+    private fun contactSetsStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.US)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        val scope = canonicalAccountScope(cleanGrid, cleanName)
+        return "$KEY_CONTACT_SETS_V1_PREFIX${ChatLogStore.sanitizeKey(scope)}"
+    }
+
+    /** Per-account Contact Sets store (named sets, colors, presence alert flags, and private aliases). */
+    fun loadContactSets(accountScope: String): ContactSetState {
+        val safeScope = ChatLogStore.sanitizeKey(accountScope)
+        if (safeScope.isEmpty()) return ContactSetState.EMPTY
+        return ContactSets.decode(sp.getString("$KEY_CONTACT_SETS_V1_PREFIX$safeScope", null))
+    }
+
+    fun saveContactSets(
+        accountScope: String,
+        state: ContactSetState,
+    ) {
+        val safeScope = ChatLogStore.sanitizeKey(accountScope)
+        if (safeScope.isEmpty()) return
+        val key = "$KEY_CONTACT_SETS_V1_PREFIX$safeScope"
+        sp.edit {
+            if (state.sets.isEmpty() && state.aliases.isEmpty()) {
+                remove(key)
+            } else {
+                putString(key, ContactSets.encode(state))
+            }
+        }
+    }
+
+    fun clearContactSets(accountScope: String) {
+        val safeScope = ChatLogStore.sanitizeKey(accountScope)
+        if (safeScope.isEmpty()) return
+        sp.edit { remove("$KEY_CONTACT_SETS_V1_PREFIX$safeScope") }
     }
 
     /** Per-account cached outfit metadata index for offline lookbook browsing. */
@@ -2411,6 +2595,38 @@ class Prefs(
     var miniMapVisible: Boolean
         get() = sp.getBoolean("minimap_visible", false)
         set(v) = sp.edit { putBoolean("minimap_visible", v) }
+
+    var miniMapAutoCenter: Boolean
+        get() = sp.getBoolean("minimap_auto_center", true)
+        set(v) = sp.edit { putBoolean("minimap_auto_center", v) }
+
+    var miniMapShowChatRings: Boolean
+        get() = sp.getBoolean("minimap_show_chat_rings", true)
+        set(v) = sp.edit { putBoolean("minimap_show_chat_rings", v) }
+
+    var miniMapShowWhisperRing: Boolean
+        get() = sp.getBoolean("minimap_show_whisper_ring", true)
+        set(v) = sp.edit { putBoolean("minimap_show_whisper_ring", v) }
+
+    var miniMapShowChatRing: Boolean
+        get() = sp.getBoolean("minimap_show_chat_ring", true)
+        set(v) = sp.edit { putBoolean("minimap_show_chat_ring", v) }
+
+    var miniMapShowShoutRing: Boolean
+        get() = sp.getBoolean("minimap_show_shout_ring", true)
+        set(v) = sp.edit { putBoolean("minimap_show_shout_ring", v) }
+
+    var miniMapShowObjects: Boolean
+        get() = sp.getBoolean("minimap_show_objects", false)
+        set(v) = sp.edit { putBoolean("minimap_show_objects", v) }
+
+    var miniMapShowPropertyLines: Boolean
+        get() = sp.getBoolean("minimap_show_property_lines", true)
+        set(v) = sp.edit { putBoolean("minimap_show_property_lines", v) }
+
+    var miniMapShowParcelsForSale: Boolean
+        get() = sp.getBoolean("minimap_show_parcels_for_sale", false)
+        set(v) = sp.edit { putBoolean("minimap_show_parcels_for_sale", v) }
 
     var savedPosePresetsJson: String
         get() = sp.getString("avatar_pose_presets_json", "[]") ?: "[]"

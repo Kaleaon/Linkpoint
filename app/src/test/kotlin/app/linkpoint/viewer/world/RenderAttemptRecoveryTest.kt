@@ -3,8 +3,10 @@ package app.linkpoint.viewer.world
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -313,54 +315,51 @@ class RenderAttemptRecoveryTest {
     fun renderAttemptMarkerStaysSetDuringOptionalStagingAndBeforeFirstFrame() = runBlocking {
         var marker = ""
         val markerSnapshots = mutableListOf<Pair<String, String>>()
-        val firstFrameRendered = CompletableDeferred<Unit>()
+        val stagingFinished = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
 
-        val thrown = runCatching {
-            StagedMaterialPreloader.withRenderAttemptGuard(
+        val job = launch {
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
                 shouldTrack = true,
+                isActive = MutableStateFlow(true),
                 beginAttempt = { marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.VULKAN) },
                 completeAttempt = { marker = "" },
-            ) { markAttemptComplete ->
-                val engine = StagedMaterialPreloader.initializeAndStageOptional(
-                    needsCorePreload = false,
-                    optionalNames = listOf("water"),
-                    preloadCore = { emptyMap() },
-                    createEngine = { "filament" },
-                    onEngineReady = {
-                        markerSnapshots += "onEngineReady" to marker
-                    },
-                    shouldStageOptional = { it == "filament" },
-                    prepareOptional = { name ->
-                        markerSnapshots += "prepareOptional:$name" to marker
-                        PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
-                    },
-                    attachOptional = { _, name, _ ->
-                        markerSnapshots += "attachOptional:$name" to marker
-                        true
-                    },
-                    warmOptionalVariant = { _, name ->
-                        markerSnapshots += "warmOptionalVariant:$name" to marker
-                    },
-                )
-                if (engine == "filament") {
-                    markerSnapshots += "beforeFirstFrameAwait" to marker
-                    val _ = firstFrameRendered.completeExceptionally(
-                        UnsatisfiedLinkError("simulated native crash during SwapChain/first frame"),
-                    )
-                    firstFrameRendered.await()
-                    markAttemptComplete()
-                }
-            }
-        }.exceptionOrNull()
+                needsCorePreload = false,
+                optionalNames = listOf("water"),
+                preloadCore = { emptyMap() },
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
+                },
+                onEngineReady = {
+                    markerSnapshots += "onEngineReady" to marker
+                },
+                prepareOptional = { name ->
+                    markerSnapshots += "prepareOptional:$name" to marker
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, name, _ ->
+                    markerSnapshots += "attachOptional:$name" to marker
+                    true
+                },
+                warmOptionalVariant = { _, name ->
+                    markerSnapshots += "warmOptionalVariant:$name" to marker
+                    val _ = stagingFinished.complete(Unit)
+                },
+            )
+        }
 
-        assertTrue(thrown is UnsatisfiedLinkError)
+        stagingFinished.await()
+        yield()
+        markerSnapshots += "waitingForFirstFrame" to marker
         assertEquals(
             listOf(
                 "onEngineReady" to "filament:vulkan",
                 "prepareOptional:water" to "filament:vulkan",
                 "attachOptional:water" to "filament:vulkan",
                 "warmOptionalVariant:water" to "filament:vulkan",
-                "beforeFirstFrameAwait" to "filament:vulkan",
+                "waitingForFirstFrame" to "filament:vulkan",
             ),
             markerSnapshots,
         )
@@ -371,45 +370,49 @@ class RenderAttemptRecoveryTest {
                 persistedBackend = RenderEngineBackend.FILAMENT,
             ),
         )
+
+        assertTrue(gate.onBackendFrameCompleted())
+        job.join()
+        assertEquals("", marker)
     }
 
     @Test
     fun renderAttemptGuardClearsMarkerOnCancellationWhileWaitingForFirstFrame() = runBlocking {
         var marker = ""
         var completeCalls = 0
-        val waitingForFirstFrame = CompletableDeferred<Unit>()
-        val firstFrameRendered = CompletableDeferred<Unit>()
+        val stagingFinished = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
 
         val job = launch {
-            StagedMaterialPreloader.withRenderAttemptGuard(
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
                 shouldTrack = true,
+                isActive = MutableStateFlow(true),
                 beginAttempt = { marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.OPENGL_ES) },
                 completeAttempt = {
                     completeCalls++
                     marker = ""
                 },
-            ) { markAttemptComplete ->
-                val engine = StagedMaterialPreloader.initializeAndStageOptional(
-                    needsCorePreload = false,
-                    optionalNames = listOf("sky"),
-                    preloadCore = { emptyMap() },
-                    createEngine = { "filament" },
-                    onEngineReady = { },
-                    shouldStageOptional = { it == "filament" },
-                    prepareOptional = { name ->
-                        PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
-                    },
-                    attachOptional = { _, _, _ -> true },
-                )
-                if (engine == "filament") {
-                    val _ = waitingForFirstFrame.complete(Unit)
-                    firstFrameRendered.await()
-                    markAttemptComplete()
-                }
-            }
+                needsCorePreload = false,
+                optionalNames = listOf("sky"),
+                preloadCore = { emptyMap() },
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
+                },
+                onEngineReady = { },
+                prepareOptional = { name ->
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, _, _ ->
+                    val _ = stagingFinished.complete(Unit)
+                    true
+                },
+            )
         }
 
-        waitingForFirstFrame.await()
+        stagingFinished.await()
+        yield()
         assertEquals("filament:opengl_es", marker)
         assertEquals(0, completeCalls)
         job.cancelAndJoin()
@@ -422,42 +425,44 @@ class RenderAttemptRecoveryTest {
         var marker = ""
         var completeCalls = 0
         val stagingFinished = CompletableDeferred<Unit>()
-        val firstFrameRendered = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
 
         val job = launch {
-            StagedMaterialPreloader.withRenderAttemptGuard(
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
                 shouldTrack = true,
+                isActive = MutableStateFlow(true),
                 beginAttempt = { marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.VULKAN) },
                 completeAttempt = {
                     completeCalls++
                     marker = ""
                 },
-            ) { markAttemptComplete ->
-                val engine = StagedMaterialPreloader.initializeAndStageOptional(
-                    needsCorePreload = false,
-                    optionalNames = listOf("water", "terrain"),
-                    preloadCore = { emptyMap() },
-                    createEngine = { "filament" },
-                    onEngineReady = { },
-                    shouldStageOptional = { it == "filament" },
-                    prepareOptional = { name ->
-                        PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
-                    },
-                    attachOptional = { _, _, _ -> true },
-                )
-                if (engine == "filament") {
-                    val _ = stagingFinished.complete(Unit)
-                    firstFrameRendered.await()
-                    markAttemptComplete()
-                }
-            }
+                needsCorePreload = false,
+                optionalNames = listOf("water", "terrain"),
+                preloadCore = { emptyMap() },
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
+                },
+                onEngineReady = { },
+                prepareOptional = { name ->
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, name, _ ->
+                    if (name == "terrain") {
+                        val _ = stagingFinished.complete(Unit)
+                    }
+                    true
+                },
+            )
         }
 
         stagingFinished.await()
+        yield()
         assertEquals("filament:vulkan", marker)
         assertEquals(0, completeCalls)
 
-        val _ = firstFrameRendered.complete(Unit)
+        assertTrue(gate.onBackendFrameCompleted())
         job.join()
         assertEquals("", marker)
         assertEquals(1, completeCalls)
@@ -469,41 +474,39 @@ class RenderAttemptRecoveryTest {
         var completeCalls = 0
         val optionalStarted = CompletableDeferred<Unit>()
         val allowOptionalToFinish = CompletableDeferred<Unit>()
-        val firstFrameRendered = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
 
         val job = launch {
-            StagedMaterialPreloader.withRenderAttemptGuard(
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
                 shouldTrack = true,
+                isActive = MutableStateFlow(true),
                 beginAttempt = { marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.VULKAN) },
                 completeAttempt = {
                     completeCalls++
                     marker = ""
                 },
-            ) { markAttemptComplete ->
-                val engine = StagedMaterialPreloader.initializeAndStageOptional(
-                    needsCorePreload = false,
-                    optionalNames = listOf("water"),
-                    preloadCore = { emptyMap() },
-                    createEngine = { "filament" },
-                    onEngineReady = { },
-                    shouldStageOptional = { it == "filament" },
-                    prepareOptional = { name ->
-                        val _ = optionalStarted.complete(Unit)
-                        allowOptionalToFinish.await()
-                        PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
-                    },
-                    attachOptional = { _, _, _ -> true },
-                )
-                if (engine == "filament") {
-                    firstFrameRendered.await()
-                    markAttemptComplete()
-                }
-            }
+                needsCorePreload = false,
+                optionalNames = listOf("water"),
+                preloadCore = { emptyMap() },
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
+                },
+                onEngineReady = { },
+                prepareOptional = { name ->
+                    val _ = optionalStarted.complete(Unit)
+                    allowOptionalToFinish.await()
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, _, _ -> true },
+            )
         }
 
         optionalStarted.await()
         // First frame renders before optional staging finishes: marker must stay set until staging finishes.
-        val _ = firstFrameRendered.complete(Unit)
+        assertTrue(gate.onBackendFrameCompleted())
+        yield()
         assertEquals("filament:vulkan", marker)
         assertEquals(0, completeCalls)
 
@@ -517,38 +520,239 @@ class RenderAttemptRecoveryTest {
     fun renderAttemptMarkerClearsImmediatelyOnNonFilamentFallback() = runBlocking {
         var marker = ""
         var completeCalls = 0
-        val firstFrameRendered = CompletableDeferred<Unit>()
+        var firstFrameListenerAttached = false
 
-        StagedMaterialPreloader.withRenderAttemptGuard(
+        val engine = StagedMaterialPreloader.coordinateRenderAttempt(
             shouldTrack = true,
+            isActive = MutableStateFlow(true),
             beginAttempt = { marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.OPENGL_ES) },
             completeAttempt = {
                 completeCalls++
                 marker = ""
             },
-        ) { markAttemptComplete ->
-            val engine = StagedMaterialPreloader.initializeAndStageOptional(
+            needsCorePreload = false,
+            optionalNames = listOf("water"),
+            preloadCore = { emptyMap() },
+            createEngine = { "gles_fallback" },
+            requiresFirstFrame = { it == "filament" },
+            attachFirstFrameListener = { _, _ -> firstFrameListenerAttached = true },
+            onEngineReady = { },
+            prepareOptional = { error("should not stage optional for GLES fallback") },
+            attachOptional = { _, _, _ -> false },
+        )
+
+        assertEquals("gles_fallback", engine)
+        assertFalse(firstFrameListenerAttached)
+        assertEquals("", marker)
+        assertEquals(1, completeCalls)
+    }
+
+    @Test
+    fun inactiveMountedWorldScreenDoesNotArmMarkerUntilActiveThenGuardsFirstFrame() = runBlocking {
+        var marker = ""
+        var beginCalls = 0
+        var completeCalls = 0
+        val isActive = MutableStateFlow(false)
+        val stagingFinished = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
+
+        val job = launch {
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
+                shouldTrack = true,
+                isActive = isActive,
+                beginAttempt = {
+                    beginCalls++
+                    marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.VULKAN)
+                },
+                completeAttempt = {
+                    completeCalls++
+                    marker = ""
+                },
                 needsCorePreload = false,
                 optionalNames = listOf("water"),
                 preloadCore = { emptyMap() },
-                createEngine = { "gles_fallback" },
-                onEngineReady = { activeEngine ->
-                    if (activeEngine != "filament") {
-                        markAttemptComplete()
-                    }
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
                 },
-                shouldStageOptional = { it == "filament" },
-                prepareOptional = { error("should not stage optional for GLES fallback") },
-                attachOptional = { _, _, _ -> false },
+                onEngineReady = { },
+                prepareOptional = { name ->
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, _, _ ->
+                    val _ = stagingFinished.complete(Unit)
+                    true
+                },
             )
-            if (engine == "filament") {
-                firstFrameRendered.await()
-                markAttemptComplete()
-            }
         }
 
+        stagingFinished.await()
+        yield()
+        // WorldScreen is mounted behind Graphics Settings (isActive = false): marker must stay disarmed.
+        assertEquals("", marker)
+        assertEquals(0, beginCalls)
+        assertEquals(0, completeCalls)
+
+        // Returning to WorldScreen arms the marker before the first visible Filament frame renders.
+        isActive.value = true
+        yield()
+        assertEquals("filament:vulkan", marker)
+        assertEquals(1, beginCalls)
+        assertEquals(0, completeCalls)
+
+        assertTrue(gate.onBackendFrameCompleted())
+        job.join()
+        assertEquals("", marker)
+        assertEquals(1, beginCalls)
+        assertEquals(1, completeCalls)
+    }
+
+    @Test
+    fun activeToInactiveDisarmsMarkerBeforeFirstFrameAndRearmsWhenReturningActive() = runBlocking {
+        var marker = ""
+        var beginCalls = 0
+        var completeCalls = 0
+        val isActive = MutableStateFlow(true)
+        val stagingFinished = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
+
+        val job = launch {
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
+                shouldTrack = true,
+                isActive = isActive,
+                beginAttempt = {
+                    beginCalls++
+                    marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.OPENGL_ES)
+                },
+                completeAttempt = {
+                    completeCalls++
+                    marker = ""
+                },
+                needsCorePreload = false,
+                optionalNames = listOf("sky"),
+                preloadCore = { emptyMap() },
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
+                },
+                onEngineReady = { },
+                prepareOptional = { name ->
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, _, _ ->
+                    val _ = stagingFinished.complete(Unit)
+                    true
+                },
+            )
+        }
+
+        stagingFinished.await()
+        yield()
+        assertEquals("filament:opengl_es", marker)
+        assertEquals(1, beginCalls)
+        assertEquals(0, completeCalls)
+
+        // Navigating to Graphics Settings sets isActive = false and calls renderer.stop(); marker must disarm.
+        isActive.value = false
+        yield()
+        assertEquals("", marker)
+        assertEquals(1, beginCalls)
+        assertEquals(1, completeCalls)
+
+        // Returning to WorldScreen before the first frame completes re-arms the marker.
+        isActive.value = true
+        yield()
+        assertEquals("filament:opengl_es", marker)
+        assertEquals(2, beginCalls)
+        assertEquals(1, completeCalls)
+
+        assertTrue(gate.onBackendFrameCompleted())
+        job.join()
+        assertEquals("", marker)
+        assertEquals(2, beginCalls)
+        assertEquals(2, completeCalls)
+    }
+
+    @Test
+    fun cancellationAfterActiveToInactiveDisarmDoesNotDoubleComplete() = runBlocking {
+        var marker = ""
+        var completeCalls = 0
+        val isActive = MutableStateFlow(true)
+        val stagingFinished = CompletableDeferred<Unit>()
+        val gate = FirstFrameSignalGate()
+
+        val job = launch {
+            val _ = StagedMaterialPreloader.coordinateRenderAttempt(
+                shouldTrack = true,
+                isActive = isActive,
+                beginAttempt = { marker = RenderBackendProbe.encodeRenderAttemptMarker(FilamentGraphicsApi.VULKAN) },
+                completeAttempt = {
+                    completeCalls++
+                    marker = ""
+                },
+                needsCorePreload = false,
+                optionalNames = listOf("water"),
+                preloadCore = { emptyMap() },
+                createEngine = { "filament" },
+                requiresFirstFrame = { it == "filament" },
+                attachFirstFrameListener = { _, onRendered ->
+                    gate.onFirstFrameRendered = onRendered
+                },
+                onEngineReady = { },
+                prepareOptional = { name ->
+                    PreparedMaterialPayload(name = name, bytes = byteArrayOf(1), source = "test", elapsedMs = 0)
+                },
+                attachOptional = { _, _, _ ->
+                    val _ = stagingFinished.complete(Unit)
+                    true
+                },
+            )
+        }
+
+        stagingFinished.await()
+        yield()
+        isActive.value = false
+        yield()
         assertEquals("", marker)
         assertEquals(1, completeCalls)
+
+        job.cancelAndJoin()
+        assertEquals("", marker)
+        assertEquals(1, completeCalls)
+    }
+
+    @Test
+    fun firstFrameSignalGateFiresAtMostOnceAndSuppressesCallbacksAfterDestroy() {
+        var fires = 0
+        val gate = FirstFrameSignalGate()
+        gate.onFirstFrameRendered = { fires++ }
+
+        assertFalse(gate.hasCompleted)
+        assertTrue(gate.onBackendFrameCompleted())
+        assertTrue(gate.hasCompleted)
+        assertEquals(1, fires)
+        assertNull(gate.onFirstFrameRendered)
+
+        // Subsequent backend frame completions are no-ops.
+        assertFalse(gate.onBackendFrameCompleted())
+        assertEquals(1, fires)
+
+        // Destroyed gate suppresses any late backend frame callback and clears the listener.
+        var destroyedFires = 0
+        val destroyedGate = FirstFrameSignalGate()
+        destroyedGate.onFirstFrameRendered = { destroyedFires++ }
+        destroyedGate.markDestroyed()
+        assertNull(destroyedGate.onFirstFrameRendered)
+        assertFalse(destroyedGate.onBackendFrameCompleted())
+        assertFalse(destroyedGate.hasCompleted)
+        assertEquals(0, destroyedFires)
+
+        // Attaching a listener after destroy is also suppressed.
+        destroyedGate.onFirstFrameRendered = { destroyedFires++ }
+        assertNull(destroyedGate.onFirstFrameRendered)
+        assertEquals(0, destroyedFires)
     }
 
     @Test

@@ -77,6 +77,7 @@ class HudRenderer(
         lodFactorProvider = { host.lodFactor },
         geometrySignature = { host.signature(it) },
         onHudMediaPickProvider = { host.onHudMediaPick },
+        onHudClickActionProvider = { host.onHudClickAction },
     )
     private val syncGate = HudSyncGate()
     private val hudScene: Scene = engine.createScene()

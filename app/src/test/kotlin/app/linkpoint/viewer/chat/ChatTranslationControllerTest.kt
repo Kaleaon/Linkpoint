@@ -589,4 +589,65 @@ class ChatTranslationControllerTest {
         assertTrue(result is TranslationResult.Skipped)
         assertNull(controller.pendingDownloadPrompt.value)
     }
+
+    @Test
+    fun resetSessionStateAndCloseIncrementObservableSessionEpoch() = runTest {
+        val engine = FakeChatTranslationEngine()
+        val controller = createController(engine, this)
+
+        assertEquals(0L, controller.sessionEpoch.value)
+
+        controller.resetSessionState()
+        assertEquals(1L, controller.sessionEpoch.value)
+
+        controller.resetSessionState()
+        assertEquals(2L, controller.sessionEpoch.value)
+
+        controller.close()
+        assertEquals(3L, controller.sessionEpoch.value)
+    }
+
+    @Test
+    fun translateOutgoingSucceedsInNewEpochAfterResetSkipsInFlightAttempt() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var callIndex = 0
+        val engine = FakeChatTranslationEngine().apply {
+            detectedLanguage = "en"
+            onTranslate = { text, target, _ ->
+                val attempt = ++callIndex
+                if (attempt == 1) {
+                    val _ = started.complete(Unit)
+                    withContext(NonCancellable) {
+                        release.await()
+                    }
+                    TranslationResult.Translated("[stale->$target] $text", "en", target)
+                } else {
+                    TranslationResult.Translated("[fresh->$target] $text", "en", target)
+                }
+            }
+        }
+        val controller = createController(engine, this)
+        val initialEpoch = controller.sessionEpoch.value
+
+        val firstDeferred = async {
+            controller.translateOutgoing(text = "Hello world", replyTargetLanguage = "es")
+        }
+        runCurrent()
+        started.await()
+
+        controller.resetSessionState()
+        assertEquals(initialEpoch + 1L, controller.sessionEpoch.value)
+
+        val _ = release.complete(Unit)
+        val firstResult = firstDeferred.await()
+        assertEquals(TranslationResult.Skipped(TranslationSkipReason.BLANK), firstResult)
+
+        val retryResult = controller.translateOutgoing(text = "Hello world", replyTargetLanguage = "es")
+        assertTrue(retryResult is TranslationResult.Translated)
+        assertEquals(
+            "[fresh->es] Hello world",
+            (retryResult as TranslationResult.Translated).translatedText,
+        )
+    }
 }

@@ -306,9 +306,12 @@ object DynamicCubemap {
             }
         }
         internal val dir: DoubleArray = DoubleArray(3)
+        internal val sunDir: DoubleArray = DoubleArray(3)
+        internal val moonDir: DoubleArray = DoubleArray(3)
         internal val disp: DoubleArray = DoubleArray(3)
         internal val sampleRgb: FloatArray = FloatArray(3)
         internal val cubemap: Cubemap = Cubemap(size, levels, outputData)
+        internal val level0Cubemap: Cubemap = Cubemap(size, 1, arrayOf(outputData[0]))
     }
 
     /** Immutable precomputed GGX importance-sampling table for one mip level. */
@@ -326,28 +329,72 @@ object DynamicCubemap {
 
     private val ggxTablesBySize = ConcurrentHashMap<Int, Array<GgxLevelTable?>>()
 
+    private const val SRGB_LUT_STEPS = 1024
+
     /**
-     * Lazily cached immutable level-0 sky directions for [BASE_SIZE] (64x64), 6 faces x 4,096
-     * texels x 3 doubles (`[dx, dy, dz]`). Avoids repeating 24,576 normalizations on rebuilds.
+     * Precomputed float sRGB EOTF lookup table (1,025 entries over `[0, 1]`) with linear
+     * interpolation, eliminating 73,728 `Math.pow` calls per 64x64 level-0 rebuild with
+     * `< 1e-6` max error.
      */
-    private val baseLevel0Directions: Array<DoubleArray> by lazy {
+    private val srgbToLinearFloatLut: FloatArray = FloatArray(SRGB_LUT_STEPS + 1) { i ->
+        DynamicSH.srgbToLinear(i.toDouble() / SRGB_LUT_STEPS).toFloat()
+    }
+
+    internal fun srgbToLinearFast(c: Double): Float {
+        if (c <= 0.0) return 0f
+        val scaled = c * SRGB_LUT_STEPS
+        val idx = scaled.toInt()
+        if (idx >= SRGB_LUT_STEPS) return 1f
+        val frac = (scaled - idx).toFloat()
+        val lo = srgbToLinearFloatLut[idx]
+        return lo + (srgbToLinearFloatLut[idx + 1] - lo) * frac
+    }
+
+    private class BaseLevel0Table(
+        val directions: Array<DoubleArray>,
+        val tSky: Array<DoubleArray>,
+        val tGround: Array<DoubleArray>,
+        val up: Array<BooleanArray>,
+    )
+
+    /**
+     * Lazily cached immutable level-0 sky directions and elevation shaping tables (`|z|^0.6`,
+     * `|z|^0.7`, `z >= 0.0`) for [BASE_SIZE] (64x64), 6 faces x 4,096 texels. Eliminates
+     * 24,576 normalizations and 49,152 `Math.pow` calls on every rebuild.
+     */
+    private val baseLevel0Table: BaseLevel0Table by lazy {
         val invSize = 1.0 / BASE_SIZE
+        val texelCount = BASE_SIZE * BASE_SIZE
         val dir = DoubleArray(3)
-        Array(FACE_COUNT) { face ->
-            val dirs = DoubleArray(BASE_SIZE * BASE_SIZE * 3)
+        val directions = Array(FACE_COUNT) { DoubleArray(texelCount * 3) }
+        val tSky = Array(FACE_COUNT) { DoubleArray(texelCount) }
+        val tGround = Array(FACE_COUNT) { DoubleArray(texelCount) }
+        val up = Array(FACE_COUNT) { BooleanArray(texelCount) }
+        for (face in 0 until FACE_COUNT) {
+            val faceDirs = directions[face]
+            val faceTSky = tSky[face]
+            val faceTGround = tGround[face]
+            val faceUp = up[face]
             var outIdx = 0
+            var texelIdx = 0
             for (y in 0 until BASE_SIZE) {
                 val v = (y + 0.5) * invSize
                 for (x in 0 until BASE_SIZE) {
                     faceDirectionInto(face, (x + 0.5) * invSize, v, dir)
-                    dirs[outIdx] = dir[0]
-                    dirs[outIdx + 1] = dir[1]
-                    dirs[outIdx + 2] = dir[2]
+                    val dz = dir[2]
+                    faceDirs[outIdx] = dir[0]
+                    faceDirs[outIdx + 1] = dir[1]
+                    faceDirs[outIdx + 2] = dz
+                    val absZ = abs(dz)
+                    faceTSky[texelIdx] = absZ.pow(0.6)
+                    faceTGround[texelIdx] = absZ.pow(0.7)
+                    faceUp[texelIdx] = dz >= 0.0
                     outIdx += 3
+                    texelIdx++
                 }
             }
-            dirs
         }
+        BaseLevel0Table(directions, tSky, tGround, up)
     }
 
     /**
@@ -492,6 +539,22 @@ object DynamicCubemap {
     fun generate(sky: Sky, state: SkyState, size: Int = BASE_SIZE): Cubemap = generate(sky, state, Scratch(size))
 
     /**
+     * Renders only mip level 0 of the resolved sky into a fresh 1-level cubemap. Intended for
+     * callers that offload mip 1..6 GGX prefiltering to the GPU.
+     */
+    fun generateLevel0(sky: Sky, state: SkyState, size: Int = BASE_SIZE): Cubemap = generateLevel0(sky, state, Scratch(size))
+
+    /**
+     * Renders only mip level 0 of the resolved sky into [scratch]'s reusable level-0 buffers,
+     * skipping CPU box-pyramid generation and CPU GGX prefiltering. Returns [scratch]'s 1-level
+     * [Cubemap] view backed by [scratch]'s level-0 buffers.
+     */
+    fun generateLevel0(sky: Sky, state: SkyState, scratch: Scratch): Cubemap {
+        fillLevel0(sky, state, scratch)
+        return scratch.level0Cubemap
+    }
+
+    /**
      * Renders the resolved sky into [scratch]'s reusable buffers without allocating new float
      * arrays. Returns [scratch]'s [Cubemap] view backed by [scratch]'s buffers.
      */
@@ -500,40 +563,7 @@ object DynamicCubemap {
         val levels = scratch.levels
         val data = scratch.outputData
         val dir = scratch.dir
-        val disp = scratch.disp
-        // Level 0: the sky function, linearised (reuses scratch arrays — zero per-texel heap allocs).
-        if (size == BASE_SIZE) {
-            val cachedDirs = baseLevel0Directions
-            val texelCount = BASE_SIZE * BASE_SIZE
-            for (face in 0 until FACE_COUNT) {
-                val dst = data[0][face]
-                val faceDirs = cachedDirs[face]
-                var i = 0
-                for (t in 0 until texelCount) {
-                    DynamicSH.skyRadiance(sky, state, faceDirs[i], faceDirs[i + 1], faceDirs[i + 2], disp)
-                    dst[i] = DynamicSH.srgbToLinear(disp[0]).toFloat()
-                    dst[i + 1] = DynamicSH.srgbToLinear(disp[1]).toFloat()
-                    dst[i + 2] = DynamicSH.srgbToLinear(disp[2]).toFloat()
-                    i += 3
-                }
-            }
-        } else {
-            val invSize = 1.0 / size
-            for (face in 0 until FACE_COUNT) {
-                val dst = data[0][face]
-                for (y in 0 until size) {
-                    val v = (y + 0.5) * invSize
-                    for (x in 0 until size) {
-                        faceDirectionInto(face, (x + 0.5) * invSize, v, dir)
-                        DynamicSH.skyRadiance(sky, state, dir[0], dir[1], dir[2], disp)
-                        val i = (y * size + x) * 3
-                        dst[i] = DynamicSH.srgbToLinear(disp[0]).toFloat()
-                        dst[i + 1] = DynamicSH.srgbToLinear(disp[1]).toFloat()
-                        dst[i + 2] = DynamicSH.srgbToLinear(disp[2]).toFloat()
-                    }
-                }
-            }
-        }
+        fillLevel0(sky, state, scratch)
 
         // Mip chain: Float-precision GGX importance-sampled roughness prefiltering (split-sum,
         // filtered importance sampling over a reusable box-filtered pyramid of level 0).
@@ -573,6 +603,111 @@ object DynamicCubemap {
             }
         }
         return scratch.cubemap
+    }
+
+    private fun fillLevel0(sky: Sky, state: SkyState, scratch: Scratch) {
+        val size = scratch.size
+        val level0 = scratch.outputData[0]
+        val dir = scratch.dir
+        val disp = scratch.disp
+        val zenith = sky.blueDensity
+        val horizon = sky.blueHorizon
+        val sunlightColor = sky.sunlightColor
+        val moonBrightness = sky.moonBrightness
+        val sunDir = scratch.sunDir
+        val moonDir = scratch.moonDir
+        val sunActive = DynamicSH.normalizeGlowDirection(state.sunUp, state.sunDirection, sunDir)
+        val sunDx = sunDir[0]
+        val sunDy = sunDir[1]
+        val sunDz = sunDir[2]
+        val moonActive = DynamicSH.normalizeGlowDirection(state.moonUp, state.moonDirection, moonDir)
+        val moonDx = moonDir[0]
+        val moonDy = moonDir[1]
+        val moonDz = moonDir[2]
+
+        // Level 0: the sky function, linearised through the precomputed float sRGB EOTF LUT
+        // (zero Math.pow and at most 2 Math.sqrt calls per BASE_SIZE rebuild).
+        if (size == BASE_SIZE) {
+            val table = baseLevel0Table
+            val cachedDirs = table.directions
+            val cachedTSky = table.tSky
+            val cachedTGround = table.tGround
+            val cachedUp = table.up
+            val texelCount = BASE_SIZE * BASE_SIZE
+            for (face in 0 until FACE_COUNT) {
+                val dst = level0[face]
+                val faceDirs = cachedDirs[face]
+                val faceTSky = cachedTSky[face]
+                val faceTGround = cachedTGround[face]
+                val faceUp = cachedUp[face]
+                var i = 0
+                for (t in 0 until texelCount) {
+                    DynamicSH.evalSkyRadiancePrecomputed(
+                        zenith = zenith,
+                        horizon = horizon,
+                        sunlightColor = sunlightColor,
+                        moonBrightness = moonBrightness,
+                        x = faceDirs[i],
+                        y = faceDirs[i + 1],
+                        z = faceDirs[i + 2],
+                        tSky = faceTSky[t],
+                        tGround = faceTGround[t],
+                        up = faceUp[t],
+                        sunActive = sunActive,
+                        sunDx = sunDx,
+                        sunDy = sunDy,
+                        sunDz = sunDz,
+                        moonActive = moonActive,
+                        moonDx = moonDx,
+                        moonDy = moonDy,
+                        moonDz = moonDz,
+                        outRgb = disp,
+                    )
+                    dst[i] = srgbToLinearFast(disp[0])
+                    dst[i + 1] = srgbToLinearFast(disp[1])
+                    dst[i + 2] = srgbToLinearFast(disp[2])
+                    i += 3
+                }
+            }
+        } else {
+            val invSize = 1.0 / size
+            for (face in 0 until FACE_COUNT) {
+                val dst = level0[face]
+                for (y in 0 until size) {
+                    val v = (y + 0.5) * invSize
+                    for (x in 0 until size) {
+                        faceDirectionInto(face, (x + 0.5) * invSize, v, dir)
+                        val dz = dir[2]
+                        val absZ = abs(dz)
+                        DynamicSH.evalSkyRadiancePrecomputed(
+                            zenith = zenith,
+                            horizon = horizon,
+                            sunlightColor = sunlightColor,
+                            moonBrightness = moonBrightness,
+                            x = dir[0],
+                            y = dir[1],
+                            z = dz,
+                            tSky = absZ.pow(0.6),
+                            tGround = absZ.pow(0.7),
+                            up = dz >= 0.0,
+                            sunActive = sunActive,
+                            sunDx = sunDx,
+                            sunDy = sunDy,
+                            sunDz = sunDz,
+                            moonActive = moonActive,
+                            moonDx = moonDx,
+                            moonDy = moonDy,
+                            moonDz = moonDz,
+                            outRgb = disp,
+                        )
+                        val i = (y * size + x) * 3
+                        dst[i] = srgbToLinearFast(disp[0])
+                        dst[i + 1] = srgbToLinearFast(disp[1])
+                        dst[i + 2] = srgbToLinearFast(disp[2])
+                    }
+                }
+            }
+        }
     }
 
     private fun prefilterLevelWithCachedBasis(

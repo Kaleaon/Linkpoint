@@ -373,4 +373,39 @@ class DynamicCubemapTest {
             assertEquals("night mismatch at level=$level", freshNight.levelBuffer(level), second.levelBuffer(level))
         }
     }
+
+    @Test fun generateLevel0MatchesFullLevel0AndPacksSingle96KibSlab() {
+        val noon = noonSample()
+        val night = midnightSample()
+        val scratch = DynamicCubemap.Scratch(DynamicCubemap.BASE_SIZE)
+
+        val level0Noon = DynamicCubemap.generateLevel0(noon.sky, noon.state, scratch)
+        assertEquals(DynamicCubemap.BASE_SIZE, level0Noon.size)
+        assertEquals(1, level0Noon.levels)
+        assertEquals(96 * 1024, level0Noon.levelBytes(0))
+        assertEquals(96 * 1024, level0Noon.totalBytes())
+
+        val fullNoon = DynamicCubemap.generate(noon.sky, noon.state, DynamicCubemap.BASE_SIZE)
+        assertEquals(fullNoon.levelBuffer(0), level0Noon.levelBuffer(0))
+
+        val level0Night = DynamicCubemap.generateLevel0(night.sky, night.state, scratch)
+        assertSame("Scratch.generateLevel0 must reuse its 1-level Cubemap view", level0Noon, level0Night)
+        val freshLevel0Night = DynamicCubemap.generateLevel0(night.sky, night.state, DynamicCubemap.BASE_SIZE)
+        assertEquals(freshLevel0Night.levelBuffer(0), level0Night.levelBuffer(0))
+    }
+
+    @Test fun srgbToLinearFastMatchesExactEotfAcrossRange() {
+        assertEquals(0f, DynamicCubemap.srgbToLinearFast(-0.1), 0f)
+        assertEquals(0f, DynamicCubemap.srgbToLinearFast(0.0), 0f)
+        assertEquals(1f, DynamicCubemap.srgbToLinearFast(1.0), 0f)
+        assertEquals(1f, DynamicCubemap.srgbToLinearFast(1.5), 0f)
+        var maxErr = 0.0
+        for (i in 0..4096) {
+            val c = i / 4096.0
+            val expected = DynamicSH.srgbToLinear(c)
+            val actual = DynamicCubemap.srgbToLinearFast(c).toDouble()
+            maxErr = maxOf(maxErr, abs(expected - actual))
+        }
+        assertTrue("sRGB LUT max error $maxErr must be < 1e-5", maxErr < 1e-5)
+    }
 }

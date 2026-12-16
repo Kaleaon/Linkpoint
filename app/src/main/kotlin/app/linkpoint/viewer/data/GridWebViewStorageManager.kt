@@ -208,7 +208,7 @@ class GridWebViewStorageManager internal constructor(
     initialGridKey: String = GridCacheKey.DEFAULT,
     internal var backend: WebViewProfileBackend = AndroidXWebViewProfileBackend,
     private val mainThreadExecutor: (Runnable) -> Unit = ::runOnAndroidMainThread,
-    private val maxProfiles: Int = DeviceTierDefaults.STANDARD_MAX_WEBVIEW_PROFILES,
+    maxProfiles: Int = DeviceTierDefaults.STANDARD_MAX_WEBVIEW_PROFILES,
     private val lruStore: ProfileLruStore = InMemoryProfileLruStore(),
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val webViewDataDirProvider: () -> File? = { null },
@@ -226,6 +226,30 @@ class GridWebViewStorageManager internal constructor(
         clockMs = System::currentTimeMillis,
         webViewDataDirProvider = { context?.let { File(it.dataDir, WEBVIEW_DATA_DIR_NAME) } },
     )
+
+    @Volatile
+    private var maxProfiles: Int = maxProfiles.coerceAtLeast(0)
+
+    internal val currentMaxProfiles: Int get() = maxProfiles
+
+    /**
+     * Update the maximum retained `grid_*` WebView profile count in place and schedule excess
+     * inactive profile cleanup on the main thread when lowered.
+     */
+    fun updateMaxProfiles(newMaxProfiles: Int) {
+        val clamped = newMaxProfiles.coerceAtLeast(0)
+        val previous = maxProfiles
+        maxProfiles = clamped
+        if (clamped < previous && clamped > 0) {
+            mainThreadExecutor(
+                Runnable {
+                    if (!backend.isMultiProfileSupported()) return@Runnable
+                    val activeProfile = synchronized(lock) { profileNameForGridKey(lastFallbackGridKey) }
+                    enforceProfileCapOnMainThread(protectedProfileName = activeProfile)
+                },
+            )
+        }
+    }
 
     private val lock = Any()
     private val activeWebViewsByProfile = LinkedHashMap<String, MutableList<WeakReference<WebView>>>()

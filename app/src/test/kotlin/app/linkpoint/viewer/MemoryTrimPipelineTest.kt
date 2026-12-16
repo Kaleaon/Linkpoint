@@ -29,6 +29,7 @@ import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldBeacon
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.world.AntiAliasingMode
+import app.linkpoint.viewer.world.DeferredTextureDestroyQueue
 import app.linkpoint.viewer.world.FrameRateCap
 import app.linkpoint.viewer.world.GraphicsPreset
 import app.linkpoint.viewer.world.HudLayoutTransform
@@ -37,10 +38,14 @@ import app.linkpoint.viewer.world.PendingTrimSignal
 import app.linkpoint.viewer.world.RenderEngineBackend
 import app.linkpoint.viewer.world.RenderThreadTrimDispatcher
 import app.linkpoint.viewer.world.SsaoQuality
+import app.linkpoint.viewer.world.TerrainPbrLayerState
+import app.linkpoint.viewer.world.TerrainPbrSliceCache
 import app.linkpoint.viewer.world.VSyncMode
 import app.linkpoint.viewer.world.WorldRenderEngine
 import app.linkpoint.viewer.world.WorldStats
 import app.linkpoint.viewer.world.WorldSurfaceView
+import app.linkpoint.viewer.world.releaseTerrainPbrArrays
+import app.linkpoint.viewer.world.runAggressiveOffscreenPassTeardown
 import app.linkpoint.viewer.world.shared.ProjectedWorldLabel
 import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
 import app.linkpoint.viewer.world.shared.SharedTextureCacheCoordinator
@@ -48,10 +53,14 @@ import app.linkpoint.viewer.world.shared.SharedTextureEntry
 import app.linkpoint.viewer.world.shared.TextureCacheBackend
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -180,10 +189,17 @@ class MemoryTrimPipelineTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun viewerHostInitDoesNotClearSharedRenderPoolOnInitialDisconnectedReplay() {
+    fun viewerHostInitDoesNotClearSharedRenderPoolOnInitialDisconnectedReplay() = runTest {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
-        val freshHost = ViewerHost(app, Prefs(app, app.deviceTierDefaults), app.bugReporter)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val freshHost = ViewerHost(
+            app = app,
+            prefs = Prefs(app, app.deviceTierDefaults),
+            bugReporter = app.bugReporter,
+            scopeDispatcher = dispatcher,
+        )
         try {
             val sample = TextureData(
                 width = 16,
@@ -192,8 +208,8 @@ class MemoryTrimPipelineTest {
                 levels = listOf(ByteArray(16 * 16 * 4) { 0x55 }),
             )
             freshHost.sharedRenderPool.putTexture(UUID.randomUUID(), sample)
-            // Wait briefly for ViewerHost.init's Dispatchers.Default session.state collector to run.
-            Thread.sleep(100L)
+            // Deterministically drain ViewerHost.init's session.state collector on the test dispatcher.
+            runCurrent()
             assertTrue(
                 "Initial DISCONNECTED replay in ViewerHost.init must not asynchronously clear sharedRenderPool",
                 freshHost.sharedRenderPool.textureCount >= 1,
@@ -354,6 +370,131 @@ class MemoryTrimPipelineTest {
         }
     }
 
+    @Test
+    fun normalAndAggressiveTrimsReleaseTerrainCachesPbrArraysAndOffscreenTargetsAcrossForegroundAndStoppedPaths() {
+        val sliceCache = TerrainPbrSliceCache(dim = 256, maxEntries = 4, dispatcher = Dispatchers.Unconfined)
+        val pbrState = TerrainPbrLayerState(arrayOfNulls<String>(4))
+        val destroyed = mutableListOf<String>()
+        val deferredQueue = DeferredTextureDestroyQueue<String>(
+            frameDelay = 2,
+            isAlive = { true },
+            destroy = { destroyed += it },
+        )
+        var sliceUploadBufferAllocated = true
+        var normalArray: String? = "terrain_normal_array"
+        var mrArray: String? = "terrain_mr_array"
+        var refractionReleased = false
+        var planarMirrorReleased = false
+        var localProbeReleased = false
+
+        val sample = TextureData(4, 4, false, listOf(ByteArray(4 * 4 * 4) { 0x44 }))
+        val sliceId = UUID.randomUUID()
+        try {
+            assertNull(sliceCache.requestOrGet(sliceId) { sample })
+            assertEquals(1, sliceCache.readyCount)
+            pbrState.normalApplied[0] = true
+            pbrState.mrApplied[0] = true
+
+            val pendingTrim = PendingTrimSignal()
+            var started = true
+
+            fun drainTrim(fromStoppedHandler: Boolean) {
+                val tier = pendingTrim.consumeTier() ?: return
+                sliceCache.trim()
+                sliceUploadBufferAllocated = false
+                if (tier.isAggressive) {
+                    val oldNormal = normalArray
+                    val oldMr = mrArray
+                    normalArray = null
+                    mrArray = null
+                    releaseTerrainPbrArrays(
+                        state = pbrState,
+                        normalArray = oldNormal,
+                        mrArray = oldMr,
+                        rebindNormalDefault = {},
+                        rebindMrDefault = {},
+                        resetNormalUse = {},
+                        resetMrUse = {},
+                        retireTexture = { val _ = deferredQueue.enqueue(it) },
+                    )
+                    runAggressiveOffscreenPassTeardown(
+                        unbindAndReleaseProjectorShadow = {},
+                        unbindAndReleaseRefraction = {
+                            refractionReleased = true
+                            val _ = deferredQueue.enqueue("refraction_color")
+                        },
+                        unbindPlanarMirror = {},
+                        releasePlanarMirrorTarget = {
+                            planarMirrorReleased = true
+                            val _ = deferredQueue.enqueue("planar_mirror_color")
+                        },
+                        hasActiveLocalProbe = true,
+                        restoreOutdoorReflections = {},
+                        hasAllocatedLocalProbeTargets = true,
+                        releaseLocalProbeTargets = {
+                            localProbeReleased = true
+                            val _ = deferredQueue.enqueue("local_probe_staging")
+                        },
+                    )
+                }
+                if (fromStoppedHandler) {
+                    val _ = deferredQueue.flushAll()
+                }
+            }
+
+            // Foreground NORMAL trim clears slice cache and upload buffer while retaining PBR arrays & offscreen targets.
+            pendingTrim.request(MemoryTrimTier.NORMAL)
+            drainTrim(fromStoppedHandler = false)
+            assertEquals(0, sliceCache.readyCount)
+            assertFalse(sliceUploadBufferAllocated)
+            assertNotNull(normalArray)
+            assertNotNull(mrArray)
+            assertTrue(pbrState.normalApplied[0])
+            assertFalse(refractionReleased)
+            assertFalse(planarMirrorReleased)
+            assertFalse(localProbeReleased)
+
+            // Slice cache remains functional after NORMAL trim.
+            assertNull(sliceCache.requestOrGet(sliceId) { sample })
+            assertEquals(1, sliceCache.readyCount)
+
+            // Background stopped-handler AGGRESSIVE trim releases PBR arrays + all offscreen targets and flushes immediately.
+            val dispatcher = RenderThreadTrimDispatcher(
+                pendingTrim = pendingTrim,
+                mainHandler = Handler(Looper.getMainLooper()),
+                isStarted = { started },
+                isDestroyed = { false },
+                onDrainStopped = { drainTrim(fromStoppedHandler = true) },
+            )
+            started = false
+            dispatcher.onStopped()
+            dispatcher.requestTrim(MemoryTrimTier.AGGRESSIVE)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(0, sliceCache.readyCount)
+            assertNull(normalArray)
+            assertNull(mrArray)
+            assertFalse(pbrState.normalApplied[0])
+            assertFalse(pbrState.mrApplied[0])
+            assertTrue(refractionReleased)
+            assertTrue(planarMirrorReleased)
+            assertTrue(localProbeReleased)
+            assertEquals(0, deferredQueue.pendingCount)
+            assertEquals(
+                listOf(
+                    "terrain_normal_array",
+                    "terrain_mr_array",
+                    "refraction_color",
+                    "planar_mirror_color",
+                    "local_probe_staging",
+                ),
+                destroyed,
+            )
+        } finally {
+            sliceCache.clear()
+        }
+    }
+
     private fun readAppSource(relPath: String): String {
         val candidates = listOf(File(relPath), File("app", relPath))
         val file = candidates.firstOrNull { it.exists() }
@@ -423,6 +564,7 @@ class MemoryTrimPipelineTest {
         override var onSpatialPoseUpdated: ((eye: Vec3, center: Vec3, avatarPos: Vec3) -> Unit)? = null
         override var onWorldPick: ((PickHit) -> Unit)? = null
         override var onHudMediaPick: ((PickHit) -> Unit)? = null
+        override var onHudClickAction: ((PickHit, Int) -> Unit)? = null
         override var diagnosticPickMode: Boolean = false
         override var onDiagnosticPick: ((List<DiagnosticPickHit>) -> Unit)? = null
         override var renderDebugFilter: RenderDebugFilter = RenderDebugFilter()

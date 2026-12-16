@@ -9,7 +9,9 @@ import app.linkpoint.core.login.LoginRequest
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ChatKind
 import app.linkpoint.core.net.UrlConnectionHttp
+import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.sim.LocalGridServer
+import app.linkpoint.core.terrain.TerrainPatch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -556,5 +559,350 @@ class WorldChatBarTest {
         assertTrue(stringsWorld.contains("name=\"world_chat_history_hide_cd\""))
         assertTrue(stringsWorld.contains("name=\"world_chat_history_show_unread_cd\""))
         assertTrue(stringsWorld.contains("name=\"world_chat_toast_open_history_action\""))
+    }
+
+    @Test
+    fun parseViewerSlashCommandSupportsFirestormCommandsBareAndSlashForms() {
+        // gth: altitude in bare and slash forms; bare /gth keeps TeleportHome backward compatibility
+        assertEquals(SlashCommandAction.TeleportToAltitude(2000f), parseViewerSlashCommand("gth 2000"))
+        assertEquals(SlashCommandAction.TeleportToAltitude(2000f), parseViewerSlashCommand("/gth 2000"))
+        assertEquals(SlashCommandAction.TeleportToAltitude(0f), parseViewerSlashCommand("GTH 0"))
+        assertEquals(SlashCommandAction.TeleportHome, parseViewerSlashCommand("/gth"))
+
+        // gtp: local region coordinates with optional Z
+        assertEquals(SlashCommandAction.TeleportLocalCoords(128f, 128f, 30f), parseViewerSlashCommand("gtp 128 128 30"))
+        assertEquals(SlashCommandAction.TeleportLocalCoords(128f, 128f, 30f), parseViewerSlashCommand("/gtp 128 128 30"))
+        assertEquals(SlashCommandAction.TeleportLocalCoords(64f, 192f, null), parseViewerSlashCommand("gtp 64 192"))
+        assertEquals(SlashCommandAction.TeleportLocalCoords(64f, 192f, 45f), parseViewerSlashCommand("gtp 64,192,45"))
+
+        // flr, tp2cam, tph, clrchat
+        assertEquals(SlashCommandAction.TeleportToFloor, parseViewerSlashCommand("flr"))
+        assertEquals(SlashCommandAction.TeleportToFloor, parseViewerSlashCommand("/flr"))
+        assertEquals(SlashCommandAction.TeleportToCamera, parseViewerSlashCommand("tp2cam"))
+        assertEquals(SlashCommandAction.TeleportToCamera, parseViewerSlashCommand("/tp2cam"))
+        assertEquals(SlashCommandAction.TeleportHome, parseViewerSlashCommand("tph"))
+        assertEquals(SlashCommandAction.TeleportHome, parseViewerSlashCommand("/tph"))
+        assertEquals(SlashCommandAction.ClearChat, parseViewerSlashCommand("clrchat"))
+        assertEquals(SlashCommandAction.ClearChat, parseViewerSlashCommand("/clrchat"))
+
+        // tp2 <resident>
+        assertEquals(SlashCommandAction.TeleportToResident("Pal Friendly"), parseViewerSlashCommand("tp2 Pal Friendly"))
+        assertEquals(SlashCommandAction.TeleportToResident("Pal Friendly"), parseViewerSlashCommand("/tp2 Pal Friendly"))
+
+        // mapto <region> [x y z]
+        assertEquals(
+            SlashCommandAction.TeleportDestination("Ahern", 128f, 128f, 25f),
+            parseViewerSlashCommand("mapto Ahern"),
+        )
+        assertEquals(
+            SlashCommandAction.TeleportDestination("Sandbox Island", 50f, 60f, 22f),
+            parseViewerSlashCommand("mapto Sandbox Island 50 60 22"),
+        )
+        assertEquals(
+            SlashCommandAction.TeleportDestination("Ahern", 100f, 200f, 35f),
+            parseViewerSlashCommand("/mapto Ahern/100/200/35"),
+        )
+
+        // dd <meters>
+        assertEquals(SlashCommandAction.SetDrawDistance(64f), parseViewerSlashCommand("dd 64"))
+        assertEquals(SlashCommandAction.SetDrawDistance(256f), parseViewerSlashCommand("/dd 256"))
+
+        // cao <on|off|toggle>
+        assertEquals(SlashCommandAction.SetClientAo(AoCommandMode.ON), parseViewerSlashCommand("cao on"))
+        assertEquals(SlashCommandAction.SetClientAo(AoCommandMode.OFF), parseViewerSlashCommand("cao OFF"))
+        assertEquals(SlashCommandAction.SetClientAo(AoCommandMode.TOGGLE), parseViewerSlashCommand("/cao toggle"))
+
+        // calc <expression>
+        assertEquals(
+            SlashCommandAction.EvaluateMath("2+2*3", 8.0, "8"),
+            parseViewerSlashCommand("calc 2+2*3"),
+        )
+        assertEquals(
+            SlashCommandAction.EvaluateMath("(2+3)*4", 20.0, "20"),
+            parseViewerSlashCommand("/calc (2+3)*4"),
+        )
+
+        // Normal local chat phrases remain channel 0 chat
+        assertEquals(
+            SlashCommandAction.SendChat("hello everyone", LocalChatRange.SAY.chatType, 0),
+            parseViewerSlashCommand("hello everyone"),
+        )
+        assertEquals(
+            SlashCommandAction.SendChat("stop that", LocalChatRange.SAY.chatType, 0),
+            parseViewerSlashCommand("stop that"),
+        )
+    }
+
+    @Test
+    fun parseViewerSlashCommandRespectsCommandLineToggleOff() {
+        val bareCommands = listOf(
+            "gth 2000",
+            "gtp 128 128 30",
+            "flr",
+            "tp2cam",
+            "tp2 Pal",
+            "tph",
+            "mapto Ahern",
+            "dd 64",
+            "cao off",
+            "clrchat",
+            "calc 2+2",
+            "gth abc",
+            "dd -10",
+        )
+        for (cmd in bareCommands) {
+            assertEquals(
+                "Expected SendChat when command line is disabled for '$cmd'",
+                SlashCommandAction.SendChat(cmd, LocalChatRange.SAY.chatType, 0),
+                parseViewerSlashCommand(cmd, commandLineEnabled = false),
+            )
+            assertNull(
+                "Expected no validation error when command line is disabled for '$cmd'",
+                validateSlashCommandError(cmd, commandLineEnabled = false),
+            )
+            assertFalse(
+                "Expected bare '$cmd' not to be treated as command input when disabled",
+                isViewerChatBarCommandInput(cmd, commandLineEnabled = false),
+            )
+        }
+
+        // Slash-prefixed commands still work when bare command line is disabled
+        assertEquals(
+            SlashCommandAction.TeleportToAltitude(2000f),
+            parseViewerSlashCommand("/gth 2000", commandLineEnabled = false),
+        )
+        assertEquals(
+            SlashCommandAction.TeleportHome,
+            parseViewerSlashCommand("/gth", commandLineEnabled = false),
+        )
+        assertEquals(
+            SlashCommandAction.SetDrawDistance(64f),
+            parseViewerSlashCommand("/dd 64", commandLineEnabled = false),
+        )
+        assertEquals(
+            SlashCommandAction.TeleportToCamera,
+            parseViewerSlashCommand("/tp2cam", commandLineEnabled = false),
+        )
+        assertEquals(
+            SlashCommandAction.SetClientAo(AoCommandMode.OFF),
+            parseViewerSlashCommand("/cao off", commandLineEnabled = false),
+        )
+        assertTrue(isViewerChatBarCommandInput("/gth 2000", commandLineEnabled = false))
+    }
+
+    @Test
+    fun malformedFirestormCommandsReturnNullAndValidationErrorWithoutLeakingToChat() {
+        val malformed = listOf(
+            "gth",
+            "gth abc",
+            "gth -10",
+            "/gth abc",
+            "gtp",
+            "gtp 128",
+            "gtp a b c",
+            "flr now",
+            "tp2cam extra",
+            "tp2",
+            "tph now",
+            "mapto",
+            "mapto 128 128",
+            "dd",
+            "dd -10",
+            "dd 0",
+            "dd far",
+            "/dd -10",
+            "cao",
+            "cao maybe",
+            "clrchat all",
+            "calc",
+            "calc 1/0",
+            "calc 2+*3",
+            "calc Runtime.getRuntime()",
+        )
+        for (input in malformed) {
+            assertNull("Malformed '$input' must not parse into an action or SendChat", parseViewerSlashCommand(input))
+            assertNotNull("Malformed '$input' must return an inline validation error", validateSlashCommandError(input))
+            assertTrue("Malformed '$input' must be excluded from translation preview", isViewerChatBarCommandInput(input))
+        }
+    }
+
+    @Test
+    fun safeMathExpressionEvaluatorHandlesArithmeticAndRejectsUnsafeInput() {
+        assertEquals(MathEvalResult.Success(8.0, "8"), SafeMathExpressionEvaluator.evaluate("2+2*3"))
+        assertEquals(MathEvalResult.Success(12.0, "12"), SafeMathExpressionEvaluator.evaluate("(2 + 2) * 3"))
+        assertEquals(MathEvalResult.Success(2.5, "2.5"), SafeMathExpressionEvaluator.evaluate("5 / 2"))
+        assertEquals(MathEvalResult.Success(-3.0, "-3"), SafeMathExpressionEvaluator.evaluate("-5 + 2"))
+        assertEquals(MathEvalResult.Success(256.0, "256"), SafeMathExpressionEvaluator.evaluate("2^8"))
+        assertEquals(MathEvalResult.Success(1.0, "1"), SafeMathExpressionEvaluator.evaluate("10 % 3"))
+        assertEquals(MathEvalResult.Success(0.0, "0"), SafeMathExpressionEvaluator.evaluate("0 * -5"))
+
+        assertTrue(SafeMathExpressionEvaluator.evaluate("1 / 0") is MathEvalResult.Error)
+        assertTrue(SafeMathExpressionEvaluator.evaluate("5 % 0") is MathEvalResult.Error)
+        assertTrue(SafeMathExpressionEvaluator.evaluate("(2 + 3") is MathEvalResult.Error)
+        assertTrue(SafeMathExpressionEvaluator.evaluate("()") is MathEvalResult.Error)
+        assertTrue(SafeMathExpressionEvaluator.evaluate("Math.sin(1)") is MathEvalResult.Error)
+    }
+
+    @Test
+    fun dispatchChatOrSlashCommandExecutesFirestormCommandsAndRespectsToggle() = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-firestorm-cmd-test").toFile()
+        val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val session = ViewerSession(
+                http = http,
+                scope = scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            LocalGridServer(dir.resolve("residents.properties"), "127.0.0.1", httpPort = 0, udpPort = 0).use { server ->
+                server.start()
+                val grid = Grid("local", "Linkpoint Local", server.endpoint.loginUrl)
+                val login = LoginClient.login(http, LoginRequest(grid, "Firestorm Tester", "local", deviceId = "dev-fs-cmd"))
+                session.connect(login)
+
+                val sentChats = mutableListOf<Triple<String, Int, Int>>()
+                val sendRecorder: (String, Int, Int) -> Unit = { msg, type, ch -> sentChats += Triple(msg, type, ch) }
+
+                // gth 2000 & clamping to 4096
+                val gthOk = dispatchChatOrSlashCommandResult(session, "gth 2000", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Status("Teleporting to altitude 2000 m"), gthOk)
+                val gthClamped = dispatchChatOrSlashCommandResult(session, "gth 9999", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Status("Teleporting to altitude 4096 m"), gthClamped)
+
+                // gtp 128 128 30
+                val gtpOk = dispatchChatOrSlashCommandResult(session, "gtp 128 128 30", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Status("Teleporting to 128, 128, 30"), gtpOk)
+
+                // flr: error when heightmap not loaded, status when heightmap patch present
+                val flrMissing = dispatchChatOrSlashCommandResult(session, "flr", onSendChat = sendRecorder)
+                assertTrue(flrMissing is SlashCommandDispatchResult.Error)
+                assertFalse(flrMissing.clearInput)
+
+                val curPos = session.agentPosition.value ?: Vec3(128f, 128f, 30f)
+                val patchX = curPos.x.toInt().coerceIn(0, 255) / 16
+                val patchY = curPos.y.toInt().coerceIn(0, 255) / 16
+                session.heightmap.put(TerrainPatch(patchX, patchY, FloatArray(16 * 16) { 24.5f }))
+                val flrOk = dispatchChatOrSlashCommandResult(session, "flr", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Status("Teleporting to ground (24 m)"), flrOk)
+
+                // tp2cam: error when unavailable, status when camera eye provided
+                val camUnavailable = dispatchChatOrSlashCommandResult(
+                    session,
+                    "tp2cam",
+                    onSendChat = sendRecorder,
+                    cameraEyeProvider = { null },
+                )
+                assertTrue(camUnavailable is SlashCommandDispatchResult.Error)
+                assertFalse(camUnavailable.clearInput)
+
+                val camOk = dispatchChatOrSlashCommandResult(
+                    session,
+                    "tp2cam",
+                    onSendChat = sendRecorder,
+                    cameraEyeProvider = { Vec3(100f, 150f, 80f) },
+                )
+                assertEquals(SlashCommandDispatchResult.Status("Teleporting to camera (100, 150, 80)"), camOk)
+
+                // tp2: unmatched resident returns Error and preserves input
+                val tp2Missing = dispatchChatOrSlashCommandResult(session, "tp2 MissingResident", onSendChat = sendRecorder)
+                assertTrue(tp2Missing is SlashCommandDispatchResult.Error)
+                assertFalse(tp2Missing.clearInput)
+
+                // tph -> TeleportHome
+                val tphOk = dispatchChatOrSlashCommandResult(session, "tph", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Status("Teleporting home"), tphOk)
+
+                // dd -> clamps to supported viewer range (32..512 m)
+                var recordedDd = -1f
+                val ddOk = dispatchChatOrSlashCommandResult(
+                    session,
+                    "dd 64",
+                    onSendChat = sendRecorder,
+                    onSetDrawDistance = { meters ->
+                        recordedDd = meters
+                        meters
+                    },
+                )
+                assertEquals(64f, recordedDd, 0.01f)
+                assertEquals(SlashCommandDispatchResult.Status("Draw distance set to 64 m"), ddOk)
+
+                val ddClampedHigh = dispatchChatOrSlashCommandResult(
+                    session,
+                    "dd 2048",
+                    onSendChat = sendRecorder,
+                    onSetDrawDistance = { meters ->
+                        recordedDd = meters
+                        meters
+                    },
+                )
+                assertEquals(512f, recordedDd, 0.01f)
+                assertEquals(SlashCommandDispatchResult.Status("Draw distance set to 512 m"), ddClampedHigh)
+
+                // cao on / off / toggle
+                var aoState = false
+                val aoHandler: (AoCommandMode) -> Boolean = { mode ->
+                    aoState = when (mode) {
+                        AoCommandMode.ON -> true
+                        AoCommandMode.OFF -> false
+                        AoCommandMode.TOGGLE -> !aoState
+                    }
+                    aoState
+                }
+                assertEquals(
+                    SlashCommandDispatchResult.Status("Client AO enabled"),
+                    dispatchChatOrSlashCommandResult(session, "cao on", onSendChat = sendRecorder, onSetAoEnabled = aoHandler),
+                )
+                assertTrue(aoState)
+                assertEquals(
+                    SlashCommandDispatchResult.Status("Client AO disabled"),
+                    dispatchChatOrSlashCommandResult(session, "cao off", onSendChat = sendRecorder, onSetAoEnabled = aoHandler),
+                )
+                assertFalse(aoState)
+                assertEquals(
+                    SlashCommandDispatchResult.Status("Client AO enabled"),
+                    dispatchChatOrSlashCommandResult(session, "cao toggle", onSendChat = sendRecorder, onSetAoEnabled = aoHandler),
+                )
+                assertTrue(aoState)
+
+                // clrchat invokes clear callback
+                var cleared = false
+                val clrOk = dispatchChatOrSlashCommandResult(
+                    session,
+                    "clrchat",
+                    onSendChat = sendRecorder,
+                    onClearChat = { cleared = true },
+                )
+                assertTrue(cleared)
+                assertEquals(SlashCommandDispatchResult.Status("Chat history cleared"), clrOk)
+
+                // calc appends local system message and returns Status
+                val calcOk = dispatchChatOrSlashCommandResult(session, "calc 2+2*3", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Status("2+2*3 = 8"), calcOk)
+                assertTrue(
+                    "Expected calc result to be appended as a local system message",
+                    session.chat.value.any { it.kind == ChatKind.SYSTEM && it.text == "2+2*3 = 8" },
+                )
+
+                // Malformed command does not send to channel 0
+                val badCmd = dispatchChatOrSlashCommandResult(session, "gth abc", onSendChat = sendRecorder)
+                assertEquals(SlashCommandDispatchResult.Ignored, badCmd)
+                assertTrue("No Firestorm command should have leaked to channel 0", sentChats.isEmpty())
+
+                // When commandLineEnabled is false, bare Firestorm command sends as normal channel 0 chat
+                val bareDisabled = dispatchChatOrSlashCommandResult(
+                    session,
+                    "gth 2000",
+                    commandLineEnabled = false,
+                    onSendChat = sendRecorder,
+                )
+                assertEquals(SlashCommandDispatchResult.ChatSent, bareDisabled)
+                assertEquals(listOf(Triple("gth 2000", LocalChatRange.SAY.chatType, 0)), sentChats)
+
+                session.logout()
+            }
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
     }
 }

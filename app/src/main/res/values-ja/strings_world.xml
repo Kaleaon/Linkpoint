@@ -114,7 +114,6 @@
     <string name="hud_layout_reset_button">HUDレイアウトをリセット</string>
     <string name="hud_layout_section_title">HUDオーバーレイと余白</string>
     <string name="offline_grid_cached_grids_active_summary">%1$s · 使用中</string>
-    <string name="offline_grid_cached_grids_cleared_notice">%1$s のキャッシュを消去しました。</string>
     <string name="offline_grid_cached_grids_title">キャッシュ済みグリッド</string>
     <string name="outfits_avatar_health_card_subtitle">止まらないアニメーションの停止、スクリプト権限の取り消し、変形したスケルトンの初期化を行います</string>
     <string name="outfits_avatar_health_open_button">開く</string>
@@ -142,6 +141,8 @@
     <string name="planet_readout_grounded">接地</string>
     <string name="planet_readout_position">%1$.1f, %2$.1f, %3$.1f m · %4$s</string>
     <string name="planet_status_subtitle">%1$s · シード %2$d · %3$s</string>
+    <string name="privacy_shield_redacted_chat_body">プライバシーシールド有効中はメッセージが非表示です</string>
+    <string name="privacy_shield_redacted_chat_sender">非公開チャット</string>
     <string name="quick_routines_cancelled_banner">%1$s を停止しました (%2$s)</string>
     <string name="quick_routines_dismiss_button">閉じる</string>
     <string name="quick_routines_failed_banner">%1$s がステップ %2$d (%3$s) で失敗しました: %4$s</string>
@@ -248,6 +249,8 @@
         <item quantity="other">取得済みコントロール</item>
     </plurals>
     <string name="world_avatar_health_close_cd">アバター状態を閉じる</string>
+    <string name="world_avatar_health_experiences_subtitle">アバターをアニメーションまたはテレポートさせる許可済みエクスペリエンスを確認・取り消し</string>
+    <string name="world_avatar_health_experiences_title">エクスペリエンスを管理</string>
     <string name="world_avatar_health_force_appearance_subtitle">Bakes on Mesh レイヤーとクラシックウェアラブルを再ベイクします</string>
     <string name="world_avatar_health_force_appearance_title">外観を強制更新</string>
     <string name="world_avatar_health_full_reset_button">アバターを完全リセット</string>
@@ -297,6 +300,9 @@
     <string name="world_build_studio_close">閉じる</string>
     <string name="world_build_studio_copy_all_to_inventory">全てを在庫にコピーする</string>
     <string name="world_build_studio_copy_and_wear">コピー&amp;ウェア</string>
+    <string name="world_build_studio_copy_position_cd">位置をコピー</string>
+    <string name="world_build_studio_copy_rotation_cd">回転をコピー</string>
+    <string name="world_build_studio_copy_size_cd">サイズをコピー</string>
     <string name="world_build_studio_custom_uuid">注文 UUID</string>
     <string name="world_build_studio_delink">デリンク</string>
     <string name="world_build_studio_description">説明:</string>
@@ -378,6 +384,9 @@
     <string name="world_build_studio_open_full_perms">完全なパームタブを開く</string>
     <string name="world_build_studio_part_child_badge">子パーツ %1$d / %2$d</string>
     <string name="world_build_studio_part_root_badge">ルート (1 / %1$d)</string>
+    <string name="world_build_studio_paste_position_cd">位置を貼り付け</string>
+    <string name="world_build_studio_paste_rotation_cd">回転を貼り付け</string>
+    <string name="world_build_studio_paste_size_cd">サイズを貼り付け</string>
     <string name="world_build_studio_pbr_alpha_blend">ブレンド</string>
     <string name="world_build_studio_pbr_alpha_cutoff">アルファカットオフ</string>
     <string name="world_build_studio_pbr_alpha_mask">マスク</string>
@@ -434,6 +443,8 @@
     <string name="world_build_studio_picker_title_material">PBR材料を選ぶ</string>
     <string name="world_build_studio_picker_title_texture">テキストを選ぶ</string>
     <string name="world_build_studio_picker_up">アップスカート</string>
+    <string name="world_build_studio_position_copied">位置をコピーしました</string>
+    <string name="world_build_studio_position_pasted">位置を貼り付けました</string>
     <string name="world_build_studio_position_section">位置(m)</string>
     <string name="world_build_studio_prev_part">前のパーツ</string>
     <string name="world_build_studio_price_l">価格(L$)</string>
@@ -449,6 +460,8 @@
     <string name="world_build_studio_rot_y">回転 Y</string>
     <string name="world_build_studio_rot_z">回転 Z</string>
     <string name="world_build_studio_rotation">回転数</string>
+    <string name="world_build_studio_rotation_copied">回転をコピーしました</string>
+    <string name="world_build_studio_rotation_pasted">回転を貼り付けました</string>
     <string name="world_build_studio_rotation_section">回転(deg)</string>
     <string name="world_build_studio_script_reset">スクリプトをリセット</string>
     <string name="world_build_studio_script_reset_status">%1$s をリセットしました</string>
@@ -483,6 +496,8 @@
         <item quantity="other">%1$d プリズム 選択・ルート #%2$d</item>
     </plurals>
     <string name="world_build_studio_set_sale">セット販売</string>
+    <string name="world_build_studio_size_copied">サイズをコピーしました</string>
+    <string name="world_build_studio_size_pasted">サイズを貼り付けました</string>
     <string name="world_build_studio_size_section">サイズ(m)</string>
     <string name="world_build_studio_size_x">サイズ X</string>
     <string name="world_build_studio_size_y">サイズ Y</string>
@@ -649,6 +664,15 @@
     <string name="world_map_landmarks_resolving">座標を解決中…</string>
     <string name="world_map_landmarks_teleport">テレポート</string>
     <string name="world_map_landmarks_unresolved">座標未解決 — タップしてテレポートしランドマークを使用します</string>
+    <string name="world_map_legend_button_cd">マップ凡例とレイヤー</string>
+    <string name="world_map_legend_layer_adult_events">アダルトイベント</string>
+    <string name="world_map_legend_layer_general_events">一般イベント</string>
+    <string name="world_map_legend_layer_infohubs">インフォハブとテレハブ</string>
+    <string name="world_map_legend_layer_land_for_sale">販売中の土地</string>
+    <string name="world_map_legend_layer_moderate_events">モデレートイベント</string>
+    <string name="world_map_legend_layer_people">人々</string>
+    <string name="world_map_legend_reset">リセット</string>
+    <string name="world_map_legend_title">マップ凡例とレイヤー</string>
     <string name="world_map_mini_bookmark">ブックマーク</string>
     <string name="world_map_mini_coords">&lt;%1$d, %2$d, %3$d&gt;</string>
     <string name="world_map_mini_home">テレポート ホーム</string>
@@ -683,11 +707,25 @@
     <string name="world_map_teleport_home">テレポート ホーム</string>
     <string name="world_map_teleport_to">%1$sへの通信</string>
     <string name="world_map_teleport_to_region_or_slurl">地域またはSLurlへの通信</string>
+    <string name="world_minimap_about_land">土地情報</string>
     <string name="world_minimap_altitude_above">上 (+%1$dm)</string>
     <string name="world_minimap_altitude_below">下 (-%1$dm)</string>
     <string name="world_minimap_altitude_level">同じ高さ</string>
+    <string name="world_minimap_auto_center">自動中央揃え</string>
     <string name="world_minimap_callout_dismiss_cd">住人カードを閉じる</string>
     <string name="world_minimap_callout_walk">歩く</string>
+    <string name="world_minimap_chat_rings">チャット距離リング</string>
+    <string name="world_minimap_menu_cd">ミニマップオプション</string>
+    <string name="world_minimap_recenter">中央に戻す</string>
+    <string name="world_minimap_ring_chat">チャットリング</string>
+    <string name="world_minimap_ring_shout">シャウトリング</string>
+    <string name="world_minimap_ring_whisper">ウィスパーリング</string>
+    <string name="world_minimap_show_objects">オブジェクトを表示</string>
+    <string name="world_minimap_show_parcels_for_sale">販売中の区画を表示</string>
+    <string name="world_minimap_show_property_lines">境界線を表示</string>
+    <string name="world_minimap_stop_tracking">追跡を停止</string>
+    <string name="world_minimap_track">追跡</string>
+    <string name="world_minimap_world_map">ワールドマップ</string>
     <string name="world_movement_hide_cd">動きのパッドを隠す</string>
     <string name="world_movement_reveal_cd">動きのパッドを表示する</string>
     <string name="world_outfit_lookbook_add">追加</string>
@@ -741,8 +779,13 @@
     <string name="world_phototools_shadows">シャドウ</string>
     <string name="world_phototools_sky_aurora">スカイオーロラ</string>
     <string name="world_phototools_sky_env_locked_rlva">RLVa(@setenv=n)でロックされたSky&amp;環境編集</string>
+    <string name="world_phototools_studio_portrait_backdrop">スタジオポートレートと背景</string>
     <string name="world_phototools_sun_azimuth">サン・アツィムス</string>
     <string name="world_phototools_sun_elevation">太陽の上昇</string>
+    <string name="world_phototools_tab_camera">カメラ</string>
+    <string name="world_phototools_tab_capture">撮影</string>
+    <string name="world_phototools_tab_environment">空</string>
+    <string name="world_phototools_tab_look">ルック</string>
     <string name="world_phototools_temperature">色温度</string>
     <string name="world_phototools_three_way_color_grading">3ウェイカラーグレーディング</string>
     <string name="world_phototools_tint">色合い</string>
@@ -817,6 +860,10 @@
     <string name="world_quick_prefs_hover_text">ホバーテキスト</string>
     <string name="world_quick_prefs_joystick_horizontal_section">ジョイスティック 横</string>
     <string name="world_quick_prefs_labels_section">ラベルとネームプレート</string>
+    <string name="world_quick_prefs_privacy_section">プライバシー</string>
+    <string name="world_quick_prefs_privacy_shield_recording_summary">画面録画中は自動的に有効になります</string>
+    <string name="world_quick_prefs_privacy_shield_summary">L$残高・地域名・ネームプレート・ホバーテキスト・通知プレビューを隠します</string>
+    <string name="world_quick_prefs_privacy_shield_title">プライバシーシールド</string>
     <string name="world_quick_prefs_reset_0_00m">リセット 0.00m</string>
     <string name="world_quick_prefs_subtitle">ルーチン · プレゼンス · ライティング · グラフィック</string>
     <string name="world_quick_prefs_thumbstick_section">指棒配置</string>

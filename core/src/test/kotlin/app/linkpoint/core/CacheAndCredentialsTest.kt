@@ -469,6 +469,205 @@ class CacheAndCredentialsTest {
     }
 
     @Test
+    fun prefetchAvatarAssetsHandlesMultiPrimLinksetsCapZeroAndDenseWorldPrims() {
+        val manager = AssetCacheManager(
+            initialRootDir = File(tempRoot, "prefetch-indexed"),
+            initialTotalLimitBytes = 64L * 1024L * 1024L,
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val engine = BackgroundAssetCacheEngine(
+            cacheManager = manager,
+            scope = scope,
+            ioDispatcher = Dispatchers.IO,
+        )
+        try {
+            val selfId = UUID.randomUUID()
+            val nearId = UUID.randomUUID()
+            val farId = UUID.randomUUID()
+            val selfRootMesh = UUID.randomUUID()
+            val selfChildMesh = UUID.randomUUID()
+            val selfGrandchildSculpt = UUID.randomUUID()
+            val hudRootMesh = UUID.randomUUID()
+            val hudChildMesh = UUID.randomUUID()
+            val nearRootMesh = UUID.randomUUID()
+            val nearChildMesh = UUID.randomUUID()
+            val farRootMesh = UUID.randomUUID()
+
+            fun populateAvatarsAndAttachments(store: SceneStore) {
+                store.putForTest(
+                    SimObject(
+                        localId = 1L,
+                        fullId = selfId,
+                        pcode = PCode.AVATAR,
+                        position = Vec3(100f, 100f, 25f),
+                    ),
+                )
+                store.putForTest(
+                    SimObject(
+                        localId = 2L,
+                        fullId = nearId,
+                        pcode = PCode.AVATAR,
+                        position = Vec3(105f, 100f, 25f),
+                    ),
+                )
+                store.putForTest(
+                    SimObject(
+                        localId = 3L,
+                        fullId = farId,
+                        pcode = PCode.AVATAR,
+                        position = Vec3(180f, 100f, 25f),
+                    ),
+                )
+                // Multi-prim body attachment linkset on self (root -> child -> grandchild)
+                store.putForTest(
+                    SimObject(
+                        localId = 10L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 1L,
+                        attachmentPoint = 1, // CHEST
+                        sculpt = SculptInfo(selfRootMesh, 5),
+                    ),
+                )
+                store.putForTest(
+                    SimObject(
+                        localId = 11L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 10L,
+                        sculpt = SculptInfo(selfChildMesh, 5),
+                    ),
+                )
+                store.putForTest(
+                    SimObject(
+                        localId = 12L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 11L,
+                        sculpt = SculptInfo(selfGrandchildSculpt, 1),
+                    ),
+                )
+                // Multi-prim HUD attachment on self — root and linked child must be excluded
+                store.putForTest(
+                    SimObject(
+                        localId = 20L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 1L,
+                        attachmentPoint = 35, // HUD_CENTER
+                        sculpt = SculptInfo(hudRootMesh, 5),
+                    ),
+                )
+                store.putForTest(
+                    SimObject(
+                        localId = 21L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 20L,
+                        sculpt = SculptInfo(hudChildMesh, 5),
+                    ),
+                )
+                // Multi-prim body attachment on near avatar
+                store.putForTest(
+                    SimObject(
+                        localId = 30L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 2L,
+                        attachmentPoint = 2, // HEAD
+                        sculpt = SculptInfo(nearRootMesh, 5),
+                    ),
+                )
+                store.putForTest(
+                    SimObject(
+                        localId = 31L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 30L,
+                        sculpt = SculptInfo(nearChildMesh, 5),
+                    ),
+                )
+                // Body attachment on far avatar (beyond maxAvatars = 2)
+                store.putForTest(
+                    SimObject(
+                        localId = 40L,
+                        fullId = UUID.randomUUID(),
+                        parentId = 3L,
+                        attachmentPoint = 2, // HEAD
+                        sculpt = SculptInfo(farRootMesh, 5),
+                    ),
+                )
+            }
+
+            val sparseStore = SceneStore()
+            populateAvatarsAndAttachments(sparseStore)
+
+            val denseStore = SceneStore()
+            populateAvatarsAndAttachments(denseStore)
+            for (i in 0 until 2_500) {
+                denseStore.putForTest(
+                    SimObject(
+                        localId = 10_000L + i,
+                        fullId = UUID(0xCAFE_0000L, i.toLong()),
+                        position = Vec3((i % 250).toFloat(), ((i / 250) % 250).toFloat(), 25f),
+                        sculpt = SculptInfo(UUID(0xBEEF_0000L, i.toLong()), 5),
+                    ),
+                )
+            }
+
+            // maxAvatars == 0 and negative values must return 0 immediately without calling hooks.
+            var hookInvocations = 0
+            val zeroHooks = AvatarPrefetchHooks(
+                requestMesh = { hookInvocations++ },
+                requestMaterial = { hookInvocations++ },
+                requestTexture = { hookInvocations++ },
+                requestSculpt = { hookInvocations++ },
+                requestAnim = { hookInvocations++ },
+            )
+            assertEquals(0, engine.prefetchAvatarAssets(denseStore, selfId, zeroHooks, maxAvatars = 0))
+            assertEquals(0, engine.prefetchAvatarAssets(denseStore, selfId, zeroHooks, maxAvatars = -3))
+            assertEquals(0, hookInvocations)
+
+            // Empty / avatar-less scene must also return 0.
+            val worldOnlyStore = SceneStore()
+            worldOnlyStore.putForTest(
+                SimObject(
+                    localId = 500L,
+                    fullId = UUID.randomUUID(),
+                    sculpt = SculptInfo(UUID.randomUUID(), 5),
+                ),
+            )
+            assertEquals(0, engine.prefetchAvatarAssets(worldOnlyStore, selfId, zeroHooks, maxAvatars = 8))
+            assertEquals(0, hookInvocations)
+
+            fun collectAssets(store: SceneStore): Triple<Int, Set<UUID>, Set<UUID>> {
+                val meshes = LinkedHashSet<UUID>()
+                val sculpts = LinkedHashSet<UUID>()
+                val count = engine.prefetchAvatarAssets(
+                    scene = store,
+                    selfId = selfId,
+                    hooks = AvatarPrefetchHooks(
+                        requestMesh = { val _ = meshes.add(it) },
+                        requestSculpt = { val _ = sculpts.add(it) },
+                    ),
+                    maxAvatars = 2,
+                )
+                return Triple(count, meshes, sculpts)
+            }
+
+            val (sparseCount, sparseMeshes, sparseSculpts) = collectAssets(sparseStore)
+            val (denseCount, denseMeshes, denseSculpts) = collectAssets(denseStore)
+
+            assertEquals(setOf(selfRootMesh, selfChildMesh, nearRootMesh, nearChildMesh), sparseMeshes)
+            assertEquals(setOf(selfGrandchildSculpt), sparseSculpts)
+            assertFalse("HUD root mesh must be excluded", hudRootMesh in sparseMeshes)
+            assertFalse("HUD child mesh must be excluded", hudChildMesh in sparseMeshes)
+            assertFalse("Far avatar beyond maxAvatars=2 must be excluded", farRootMesh in sparseMeshes)
+            assertEquals(5, sparseCount)
+
+            assertEquals("Dense scene must produce identical request count", sparseCount, denseCount)
+            assertEquals("Dense scene must produce identical mesh set", sparseMeshes, denseMeshes)
+            assertEquals("Dense scene must produce identical sculpt set", sparseSculpts, denseSculpts)
+        } finally {
+            engine.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun assetCacheManagerPreservesAllBucketsAcrossRestarts() {
         val root = File(tempRoot, "cross-session")
         val first = AssetCacheManager(
@@ -962,7 +1161,9 @@ class CacheAndCredentialsTest {
         val oldAditiStreaming = seedStreamingDir(File(manager.gridDirectory(Grid.ADITI.key), CacheBucket.STREAMING.dirName))
         val oldLegacyStreaming = seedStreamingDir(File(initialRoot, CacheBucket.STREAMING.dirName))
         val relocatedRoot = File(tempRoot, "streaming-cb-relocated")
-        manager.configureLocation(relocatedRoot, isExternal = true, clearOldLocation = true)
+        val relocateResult = manager.configureLocation(relocatedRoot, isExternal = true, clearOldLocation = true)
+        assertTrue(relocateResult.changed)
+        assertTrue(relocateResult.cleanupWarnings.isEmpty())
         assertEquals(
             setOf(
                 oldAgniStreaming.canonicalFile to true,

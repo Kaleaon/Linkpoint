@@ -2,9 +2,12 @@ package app.linkpoint.viewer.world
 
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.scene.FilamentDithering
+import app.linkpoint.core.scene.FilamentEngineArenaBudget
+import app.linkpoint.core.scene.FilamentEngineWorkload
 import app.linkpoint.core.scene.FilamentPowerLoadPolicy
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.RenderTierPolicy
+import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.world.gles.isGlesOptionalPostAllowed
 import app.linkpoint.viewer.world.gles.resolveGlesScaledSurfaceSize
 import app.linkpoint.viewer.world.gles.resolveGlesSurfaceScale
@@ -32,6 +35,10 @@ class DeviceTierRenderCapsTest {
             deviceTier = DeviceTier.CONSTRAINED,
         )
         assertEquals(BudgetTier.BALANCED, gov.currentSnapshot.tier)
+        assertTrue(
+            "CONSTRAINED must enable RGB565 compaction from frame zero in BALANCED",
+            gov.currentSnapshot.preferCompactOpaqueRgb565,
+        )
 
         // Sustained healthy frames never promote CONSTRAINED to FULL.
         repeat(30) {
@@ -43,6 +50,7 @@ class DeviceTierRenderCapsTest {
                 gpuOverloaded = false,
             )
             assertEquals(BudgetTier.BALANCED, snap.tier)
+            assertTrue(snap.preferCompactOpaqueRgb565)
         }
 
         // Frame-time overload steps BALANCED -> CONSERVE.
@@ -54,6 +62,7 @@ class DeviceTierRenderCapsTest {
             )
         }
         assertEquals(BudgetTier.CONSERVE, gov.currentSnapshot.tier)
+        assertTrue(gov.currentSnapshot.preferCompactOpaqueRgb565)
 
         // Healthy frames recover CONSERVE -> BALANCED and stop at BALANCED.
         repeat(30) {
@@ -64,6 +73,7 @@ class DeviceTierRenderCapsTest {
             )
         }
         assertEquals(BudgetTier.BALANCED, gov.currentSnapshot.tier)
+        assertTrue(gov.currentSnapshot.preferCompactOpaqueRgb565)
 
         // Battery Saver and ThermalPressure.THROTTLING force immediate CONSERVE.
         val saverSnap = gov.recordFrameTimeNanos(
@@ -107,6 +117,7 @@ class DeviceTierRenderCapsTest {
                 deviceTier = tier,
             )
             assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+            assertFalse(gov.currentSnapshot.preferCompactOpaqueRgb565)
 
             repeat(3) {
                 val _ = gov.recordFrameTimeNanos(
@@ -117,6 +128,10 @@ class DeviceTierRenderCapsTest {
                 )
             }
             assertEquals(BudgetTier.BALANCED, gov.currentSnapshot.tier)
+            assertFalse(
+                "$tier must keep preferCompactOpaqueRgb565 disabled in BALANCED",
+                gov.currentSnapshot.preferCompactOpaqueRgb565,
+            )
 
             repeat(10) {
                 val _ = gov.recordFrameTimeNanos(
@@ -127,9 +142,11 @@ class DeviceTierRenderCapsTest {
                 )
             }
             assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+            assertFalse(gov.currentSnapshot.preferCompactOpaqueRgb565)
 
             gov.reset()
             assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+            assertFalse(gov.currentSnapshot.preferCompactOpaqueRgb565)
         }
     }
 
@@ -447,5 +464,58 @@ class DeviceTierRenderCapsTest {
         val materialsSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/Materials.kt")
         assertTrue(materialsSrc.contains("deviceTier: DeviceTier = DeviceTier.STANDARD"))
         assertTrue(materialsSrc.contains("cacheCapsFor(activeDeviceTier)"))
+    }
+
+    @Test
+    fun `FilamentEngineConfigFactory scales WorldRenderer and PlanetRenderer arenas for CONSTRAINED and low-RAM profiles while preserving STANDARD and HIGH_END`() {
+        val highEndMemory = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * 1024L * 1024L,
+            totalDeviceRamBytes = 8L * 1024L * 1024L * 1024L,
+            isLowRamDevice = false,
+        )
+        val lowRamMemory = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * 1024L * 1024L,
+            totalDeviceRamBytes = 2L * 1024L * 1024L * 1024L,
+            isLowRamDevice = true,
+        )
+
+        val constrainedWorld = FilamentEngineConfigFactory.resolveArenaBudget(
+            deviceTier = DeviceTier.CONSTRAINED,
+            memoryBudgetProfile = highEndMemory,
+            workload = FilamentEngineWorkload.WORLD,
+        )
+        val constrainedPlanet = FilamentEngineConfigFactory.resolveArenaBudget(
+            deviceTier = DeviceTier.CONSTRAINED,
+            memoryBudgetProfile = highEndMemory,
+            workload = FilamentEngineWorkload.PLANET,
+        )
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD, constrainedWorld)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET, constrainedPlanet)
+        assertTrue(constrainedWorld.estimatedTotalArenaMB * 2L <= FilamentEngineArenaBudget.DEFAULT.estimatedTotalArenaMB)
+        assertTrue(constrainedPlanet.estimatedTotalArenaMB * 4L <= FilamentEngineArenaBudget.DEFAULT.estimatedTotalArenaMB)
+
+        val lowRamStandardWorld = FilamentEngineConfigFactory.resolveArenaBudget(
+            deviceTier = DeviceTier.STANDARD,
+            memoryBudgetProfile = lowRamMemory,
+            workload = FilamentEngineWorkload.WORLD,
+        )
+        val lowRamStandardPlanet = FilamentEngineConfigFactory.resolveArenaBudget(
+            deviceTier = DeviceTier.STANDARD,
+            memoryBudgetProfile = lowRamMemory,
+            workload = FilamentEngineWorkload.PLANET,
+        )
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD, lowRamStandardWorld)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET, lowRamStandardPlanet)
+
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for (workload in FilamentEngineWorkload.entries) {
+                val budget = FilamentEngineConfigFactory.resolveArenaBudget(
+                    deviceTier = tier,
+                    memoryBudgetProfile = highEndMemory,
+                    workload = workload,
+                )
+                assertEquals(FilamentEngineArenaBudget.DEFAULT, budget)
+            }
+        }
     }
 }

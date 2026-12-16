@@ -114,7 +114,6 @@
     <string name="hud_layout_reset_button">Сбросить макет HUD</string>
     <string name="hud_layout_section_title">Наложения HUD и отступы</string>
     <string name="offline_grid_cached_grids_active_summary">%1$s · Активный</string>
-    <string name="offline_grid_cached_grids_cleared_notice">Кэш для %1$s очищен.</string>
     <string name="offline_grid_cached_grids_title">Кэшированные гриды</string>
     <string name="outfits_avatar_health_card_subtitle">Остановить зависшие анимации, отозвать права скриптов или сбросить деформированный скелет</string>
     <string name="outfits_avatar_health_open_button">Открыть</string>
@@ -142,6 +141,8 @@
     <string name="planet_readout_grounded">На земле</string>
     <string name="planet_readout_position">%1$.1f, %2$.1f, %3$.1f м · %4$s</string>
     <string name="planet_status_subtitle">%1$s · Зерно %2$d · %3$s</string>
+    <string name="privacy_shield_redacted_chat_body">Сообщение скрыто при активном Щите приватности</string>
+    <string name="privacy_shield_redacted_chat_sender">Личный чат</string>
     <string name="quick_routines_cancelled_banner">%1$s остановлен (%2$s)</string>
     <string name="quick_routines_dismiss_button">Закрыть</string>
     <string name="quick_routines_failed_banner">Сбой %1$s на шаге %2$d (%3$s): %4$s</string>
@@ -263,6 +264,8 @@
         <item quantity="other">Перехваченных элементов управления</item>
     </plurals>
     <string name="world_avatar_health_close_cd">Закрыть «Здоровье аватара»</string>
+    <string name="world_avatar_health_experiences_subtitle">Просмотрите или отзовите разрешённые впечатления, анимирующие или телепортирующие ваш аватар</string>
+    <string name="world_avatar_health_experiences_title">Управление впечатлениями</string>
     <string name="world_avatar_health_force_appearance_subtitle">Перезапечь слои Bakes on Mesh и классическую одежду</string>
     <string name="world_avatar_health_force_appearance_title">Принудительно обновить внешность</string>
     <string name="world_avatar_health_full_reset_button">Полный сброс аватара</string>
@@ -312,6 +315,9 @@
     <string name="world_build_studio_close">Закрыть</string>
     <string name="world_build_studio_copy_all_to_inventory">Скопировать всё в инвентарь</string>
     <string name="world_build_studio_copy_and_wear">Скопировать и надеть</string>
+    <string name="world_build_studio_copy_position_cd">Копировать позицию</string>
+    <string name="world_build_studio_copy_rotation_cd">Копировать вращение</string>
+    <string name="world_build_studio_copy_size_cd">Копировать размер</string>
     <string name="world_build_studio_custom_uuid">Свой UUID</string>
     <string name="world_build_studio_delink">Разъединить</string>
     <string name="world_build_studio_description">Описание</string>
@@ -393,6 +399,9 @@
     <string name="world_build_studio_open_full_perms">Открыть полную вкладку прав</string>
     <string name="world_build_studio_part_child_badge">Дочерняя %1$d из %2$d</string>
     <string name="world_build_studio_part_root_badge">Корень (1 из %1$d)</string>
+    <string name="world_build_studio_paste_position_cd">Вставить позицию</string>
+    <string name="world_build_studio_paste_rotation_cd">Вставить вращение</string>
+    <string name="world_build_studio_paste_size_cd">Вставить размер</string>
     <string name="world_build_studio_pbr_alpha_blend">Смешивание</string>
     <string name="world_build_studio_pbr_alpha_cutoff">Порог альфы</string>
     <string name="world_build_studio_pbr_alpha_mask">Маска</string>
@@ -449,6 +458,8 @@
     <string name="world_build_studio_picker_title_material">Выбрать PBR-материал</string>
     <string name="world_build_studio_picker_title_texture">Выбрать текстуру</string>
     <string name="world_build_studio_picker_up">Вверх</string>
+    <string name="world_build_studio_position_copied">Позиция скопирована</string>
+    <string name="world_build_studio_position_pasted">Позиция вставлена</string>
     <string name="world_build_studio_position_section">Позиция (м)</string>
     <string name="world_build_studio_prev_part">Предыдущая часть</string>
     <string name="world_build_studio_price_l">Цена (L$)</string>
@@ -464,6 +475,8 @@
     <string name="world_build_studio_rot_y">Повор. Y</string>
     <string name="world_build_studio_rot_z">Повор. Z</string>
     <string name="world_build_studio_rotation">Поворот</string>
+    <string name="world_build_studio_rotation_copied">Вращение скопировано</string>
+    <string name="world_build_studio_rotation_pasted">Вращение вставлено</string>
     <string name="world_build_studio_rotation_section">Поворот (град.)</string>
     <string name="world_build_studio_script_reset">Сбросить скрипт</string>
     <string name="world_build_studio_script_reset_status">Сброшен скрипт %1$s</string>
@@ -516,6 +529,8 @@
         <item quantity="other">Выбрано %1$d прима · Корень #%2$d</item>
     </plurals>
     <string name="world_build_studio_set_sale">Настроить продажу</string>
+    <string name="world_build_studio_size_copied">Размер скопирован</string>
+    <string name="world_build_studio_size_pasted">Размер вставлен</string>
     <string name="world_build_studio_size_section">Размер (м)</string>
     <string name="world_build_studio_size_x">Размер X</string>
     <string name="world_build_studio_size_y">Размер Y</string>
@@ -688,6 +703,15 @@
     <string name="world_map_landmarks_resolving">Определение координат…</string>
     <string name="world_map_landmarks_teleport">Телепорт</string>
     <string name="world_map_landmarks_unresolved">Координаты ожидаются — нажмите «Телепорт», чтобы использовать закладку</string>
+    <string name="world_map_legend_button_cd">Легенда карты и слои</string>
+    <string name="world_map_legend_layer_adult_events">События для взрослых</string>
+    <string name="world_map_legend_layer_general_events">Общие события</string>
+    <string name="world_map_legend_layer_infohubs">Инфохабы и телехабы</string>
+    <string name="world_map_legend_layer_land_for_sale">Земля на продажу</string>
+    <string name="world_map_legend_layer_moderate_events">Умеренные события</string>
+    <string name="world_map_legend_layer_people">Люди</string>
+    <string name="world_map_legend_reset">Сбросить</string>
+    <string name="world_map_legend_title">Легенда и слои карты</string>
     <string name="world_map_mini_bookmark">Закладка</string>
     <string name="world_map_mini_coords">&lt;%1$d, %2$d, %3$d&gt;</string>
     <string name="world_map_mini_home">Телепорт домой</string>
@@ -725,11 +749,25 @@
     <string name="world_map_teleport_home">Телепорт домой</string>
     <string name="world_map_teleport_to">Телепорт в %1$s</string>
     <string name="world_map_teleport_to_region_or_slurl">Телепорт в регион или по SLurl</string>
+    <string name="world_minimap_about_land">О земле</string>
     <string name="world_minimap_altitude_above">Выше (+%1$dм)</string>
     <string name="world_minimap_altitude_below">Ниже (-%1$dм)</string>
     <string name="world_minimap_altitude_level">На уровне</string>
+    <string name="world_minimap_auto_center">Автоцентрирование</string>
     <string name="world_minimap_callout_dismiss_cd">Закрыть карточку жителя</string>
     <string name="world_minimap_callout_walk">Идти</string>
+    <string name="world_minimap_chat_rings">Кольца дальности чата</string>
+    <string name="world_minimap_menu_cd">Параметры миникарты</string>
+    <string name="world_minimap_recenter">В центр</string>
+    <string name="world_minimap_ring_chat">Кольцо чата</string>
+    <string name="world_minimap_ring_shout">Кольцо крика</string>
+    <string name="world_minimap_ring_whisper">Кольцо шёпота</string>
+    <string name="world_minimap_show_objects">Показать объекты</string>
+    <string name="world_minimap_show_parcels_for_sale">Показать участки на продажу</string>
+    <string name="world_minimap_show_property_lines">Показать границы участков</string>
+    <string name="world_minimap_stop_tracking">Остановить отслеживание</string>
+    <string name="world_minimap_track">Отслеживать</string>
+    <string name="world_minimap_world_map">Карта мира</string>
     <string name="world_movement_hide_cd">Скрыть джойстик движения</string>
     <string name="world_movement_reveal_cd">Показать джойстик движения</string>
     <string name="world_outfit_lookbook_add">Добавить</string>
@@ -786,8 +824,13 @@
     <string name="world_phototools_shadows">Тени</string>
     <string name="world_phototools_sky_aurora">Небесное сияние</string>
     <string name="world_phototools_sky_env_locked_rlva">Правка неба и окружения заблокирована RLVa (@setenv=n)</string>
+    <string name="world_phototools_studio_portrait_backdrop">Студийный портрет и фон</string>
     <string name="world_phototools_sun_azimuth">Азимут солнца</string>
     <string name="world_phototools_sun_elevation">Высота солнца</string>
+    <string name="world_phototools_tab_camera">Камера</string>
+    <string name="world_phototools_tab_capture">Съемка</string>
+    <string name="world_phototools_tab_environment">Небо</string>
+    <string name="world_phototools_tab_look">Стиль</string>
     <string name="world_phototools_temperature">Температура</string>
     <string name="world_phototools_three_way_color_grading">3-полосная цветокоррекция</string>
     <string name="world_phototools_tint">Оттенок</string>
@@ -862,6 +905,10 @@
     <string name="world_quick_prefs_hover_text">Парящий текст</string>
     <string name="world_quick_prefs_joystick_horizontal_section">Горизонталь джойстика</string>
     <string name="world_quick_prefs_labels_section">Подписи и таблички имён</string>
+    <string name="world_quick_prefs_privacy_section">Приватность</string>
+    <string name="world_quick_prefs_privacy_shield_recording_summary">Автоматически активно во время записи экрана</string>
+    <string name="world_quick_prefs_privacy_shield_summary">Скрывает баланс L$, название региона, таблички имён, всплывающий текст и предпросмотр уведомлений</string>
+    <string name="world_quick_prefs_privacy_shield_title">Щит приватности</string>
     <string name="world_quick_prefs_reset_0_00m">Сброс 0,00 м</string>
     <string name="world_quick_prefs_subtitle">Сценарии · Статус · Освещение · Графика</string>
     <string name="world_quick_prefs_thumbstick_section">Расположение стика</string>

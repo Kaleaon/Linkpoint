@@ -216,4 +216,141 @@ class LindenLedgerStoreTest {
         )
         assertFalse(csv.contains("password", ignoreCase = true))
     }
+
+    @Test
+    fun neutralizesSpreadsheetFormulaPrefixesInCsvExport() {
+        val notices = listOf(
+            PaymentNotice(
+                id = 1L,
+                direction = PaymentDirection.OUTGOING,
+                status = PaymentStatus.CONFIRMED,
+                targetId = UUID.randomUUID(),
+                targetName = "=1+1",
+                isResident = false,
+                ownerName = "+1+1",
+                amount = 100,
+                description = "-1+1",
+                balanceAfter = 900,
+                timestampMs = 1_700_000_000_000L,
+            ),
+            PaymentNotice(
+                id = 2L,
+                direction = PaymentDirection.INCOMING,
+                status = PaymentStatus.RECEIVED,
+                targetId = UUID.randomUUID(),
+                targetName = "@SUM(1,1)",
+                isResident = true,
+                ownerName = "\t=1+1",
+                amount = 200,
+                description = "",
+                simulatorMessage = "  =1+1 ",
+                balanceAfter = 1100,
+                timestampMs = 1_700_000_060_000L,
+            ),
+            PaymentNotice(
+                id = 3L,
+                direction = PaymentDirection.OUTGOING,
+                status = PaymentStatus.CONFIRMED,
+                targetId = UUID.randomUUID(),
+                targetName = "=1+1,promo",
+                isResident = false,
+                ownerName = "\tplain",
+                amount = 50,
+                description = "=HYPERLINK(\"https://example.com\",\"click\")",
+                balanceAfter = 1050,
+                timestampMs = 1_700_000_120_000L,
+            ),
+            PaymentNotice(
+                id = 4L,
+                direction = PaymentDirection.OUTGOING,
+                status = PaymentStatus.CONFIRMED,
+                targetId = null,
+                targetName = "",
+                isResident = false,
+                ownerName = null,
+                amount = 25,
+                description = "",
+                simulatorMessage = "\n=1+1",
+                balanceAfter = 1025,
+                timestampMs = 1_700_000_180_000L,
+            ),
+        )
+
+        val out = ByteArrayOutputStream()
+        val count = LindenLedgerStore.exportCsv(notices, out, zoneId = ZoneOffset.UTC)
+        assertEquals(4, count)
+
+        val lines = out.toString(Charsets.UTF_8.name()).trimEnd().lines()
+        assertEquals(5, lines.size)
+        assertEquals(LindenLedgerStore.CSV_HEADER, lines[0])
+
+        // Raw RFC-4180 format checks: leading quote is applied inside CSV double quotes
+        assertEquals(
+            "2023-11-14 22:13:20,OUTGOING,CONFIRMED,'=1+1,'+1+1,100,900,'-1+1",
+            lines[1],
+        )
+        assertEquals(
+            "2023-11-14 22:14:20,INCOMING,RECEIVED,\"'@SUM(1,1)\",'\t=1+1,200,1100,'  =1+1 ",
+            lines[2],
+        )
+        assertEquals(
+            "2023-11-14 22:15:20,OUTGOING,CONFIRMED,\"'=1+1,promo\",'\tplain,50,1050,\"'=HYPERLINK(\"\"https://example.com\"\",\"\"click\"\")\"",
+            lines[3],
+        )
+        assertEquals(
+            "2023-11-14 22:16:20,OUTGOING,CONFIRMED,—,,25,1025,' =1+1",
+            lines[4],
+        )
+
+        // Parse every data row as RFC-4180 CSV and verify no text cell triggers spreadsheet formula evaluation
+        for (line in lines.drop(1)) {
+            val cells = parseCsvLine(line)
+            assertEquals("Expected 8 CSV columns per row", 8, cells.size)
+            for (index in listOf(3, 4, 7)) {
+                val cell = cells[index]
+                val trimmed = cell.trimStart(' ', '\t')
+                val isFormula = cell.startsWith('\t') ||
+                    (trimmed.isNotEmpty() && trimmed[0] in charArrayOf('=', '+', '-', '@'))
+                assertFalse("Unneutralized formula cell: $cell", isFormula)
+            }
+        }
+    }
+
+    private fun parseCsvLine(line: String): List<String> {
+        val cells = mutableListOf<String>()
+        val current = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < line.length && line[i + 1] == '"') {
+                        current.append('"')
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                when (ch) {
+                    ',' -> {
+                        cells.add(current.toString())
+                        current.setLength(0)
+                    }
+
+                    '"' -> inQuotes = true
+
+                    else -> current.append(ch)
+                }
+            }
+            i++
+        }
+        assertFalse("Unclosed quote in CSV line: $line", inQuotes)
+        cells.add(current.toString())
+        return cells
+    }
 }

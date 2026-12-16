@@ -686,4 +686,58 @@ class BugReportAndMatParserTest {
         val unfiltered = MatFileParser.parse(unfilteredSrc)
         assertEquals(emptyList<String>(), unfiltered.variantFilter)
     }
+
+    @Test
+    fun matFileParserExtractsPostLightingBlendingAndSpecularAaAoProperties() {
+        val litSrc = """
+            material {
+                name : prim_lit_blend,
+                shadingModel : lit,
+                blending : transparent,
+                postLightingBlending : add,
+                specularAntiAliasing : true,
+                specularAntiAliasingVariance : 0.15,
+                specularAntiAliasingThreshold : 0.2,
+                specularAmbientOcclusion : bentNormals,
+                multiBounceAmbientOcclusion : true,
+                requires : [ uv0, tangents ]
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+
+        val parsed = MatFileParser.parse(litSrc)
+        assertEquals("prim_lit_blend", parsed.name)
+        assertEquals("add", parsed.postLightingBlending)
+        assertTrue(parsed.specularAntiAliasing)
+        assertEquals(0.15f, parsed.specularAntiAliasingVariance!!, 1e-6f)
+        assertEquals(0.2f, parsed.specularAntiAliasingThreshold!!, 1e-6f)
+        assertEquals("bentNormals", parsed.specularAmbientOcclusion)
+        assertTrue(parsed.multiBounceAmbientOcclusion)
+
+        val defaultsSrc = """
+            material {
+                name : unlit_plain,
+                shadingModel : unlit
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+
+        val defaults = MatFileParser.parse(defaultsSrc)
+        assertNull(defaults.postLightingBlending)
+        assertFalse(defaults.specularAntiAliasing)
+        assertNull(defaults.specularAntiAliasingVariance)
+        assertNull(defaults.specularAntiAliasingThreshold)
+        assertNull(defaults.specularAmbientOcclusion)
+        assertFalse(defaults.multiBounceAmbientOcclusion)
+    }
 }

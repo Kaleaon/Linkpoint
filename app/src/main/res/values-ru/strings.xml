@@ -169,6 +169,7 @@
     <string name="group_land_accounting_panel_title">Бухгалтерия L$ группы</string>
     <string name="group_land_accounting_period_current">Текущая неделя</string>
     <string name="group_land_accounting_period_weeks_ago">%1$d нед. назад</string>
+    <string name="group_land_accounting_planning_empty">Сводка планирования за этот период не загружена.</string>
     <string name="group_land_accounting_prev_period_cd">Предыдущий период</string>
     <string name="group_land_accounting_projected_stipend">Ожидаемая выплата</string>
     <string name="group_land_accounting_sales_empty">Нет операций за этот период.</string>
@@ -181,10 +182,12 @@
     <string name="group_land_apply_button">Применить</string>
     <string name="group_land_area_sqm">%1$s м²</string>
     <string name="group_land_contribution_invalid">Введите целое число квадратных метров (0 или больше).</string>
+    <string name="group_land_contribution_offline">Нет подключения к симулятору. Переподключитесь перед обновлением вклада.</string>
     <string name="group_land_contribution_saved">Обновление вклада отправлено на симулятор.</string>
     <string name="group_land_metric_available">Доступно</string>
     <string name="group_land_metric_contributed">Внесено</string>
     <string name="group_land_metric_in_use">Используется</string>
+    <string name="group_land_offline_error">Нет подключения к симулятору. Переподключитесь и нажмите «Обновить».</string>
     <string name="group_land_parcels_empty">У этой группы нет земельных участков.</string>
     <string name="group_land_parcels_loading">Загрузка участков группы…</string>
     <string name="group_land_parcels_panel_title">Участки группы</string>
@@ -291,6 +294,8 @@
     <string name="group_roles_panel_subtitle">Управление титулами, описаниями и правами участников</string>
     <string name="group_roles_panel_title">Роли группы</string>
     <string name="group_roles_this_group">этой группы</string>
+    <string name="group_search_clear_cd">Очистить поиск групп</string>
+    <string name="group_search_empty_title">Нет групп, соответствующих «%1$s».</string>
     <string name="group_search_members_generic">Поиск участников…</string>
     <plurals name="group_search_members_hint">
         <item quantity="one">Поиск %1$d участника…</item>
@@ -298,6 +303,11 @@
         <item quantity="many">Поиск %1$d участников…</item>
         <item quantity="other">Поиск %1$d участников…</item>
     </plurals>
+    <string name="group_search_placeholder">Фильтр групп…</string>
+    <string name="group_search_reset_action">Сбросить фильтр</string>
+    <string name="group_sort_alphabetical">По алфавиту</string>
+    <string name="group_sort_recent_activity">Недавняя активность</string>
+    <string name="group_sort_unread_first">Сначала непрочитанные</string>
     <string name="group_tab_bans">Баны</string>
     <string name="group_tab_land_and_money">Земля и L$</string>
     <string name="group_tab_members">Участники</string>
@@ -461,6 +471,7 @@
     <string name="inventory_multi_select_done">Выйти из режима выбора</string>
     <string name="inventory_multi_select_select_all">Выбрать все</string>
     <string name="inventory_multi_select_toggle">Выбрать предметы</string>
+    <string name="inventory_picker_root_my_inventory">Мой инвентарь</string>
     <string name="inventory_properties_acquired">Получено</string>
     <string name="inventory_properties_asset_uuid">UUID ресурса</string>
     <string name="inventory_properties_copied_uuid">%1$s скопирован в буфер обмена.</string>
@@ -723,6 +734,13 @@
     <string name="phototools_status_saved_2d">Сохранено %1$s в Pictures/Linkpoint</string>
     <string name="phototools_status_snapshot_failed">Ошибка снимка</string>
     <string name="phototools_status_upload_failed">Ошибка загрузки: %1$s</string>
+    <string name="phototools_video_block_battery_saver">Запись видео отключена при активном режиме энергосбережения</string>
+    <string name="phototools_video_block_conserve_budget">Запись видео отключена, пока рендерер работает в экономичном режиме</string>
+    <string name="phototools_video_block_constrained_device">Запись видео отключена на устройствах с ограниченными ресурсами</string>
+    <string name="phototools_video_block_gpu_overloaded">Запись видео отключена при перегрузке GPU</string>
+    <string name="phototools_video_block_insufficient_storage">Недостаточно свободного места в кэше для начала записи видео</string>
+    <string name="phototools_video_block_low_graphics_preset">Запись видео отключена при низком пресете графики</string>
+    <string name="phototools_video_block_thermal_throttling">Запись видео отключена при тепловом троттлинге устройства</string>
     <string name="phototools_video_fps_note">H.264 MP4 без HUD · макс. 30 кадров/с</string>
     <string name="phototools_video_record">Записать клип</string>
     <string name="phototools_video_share_chooser">Поделиться видеоклипом</string>
@@ -769,6 +787,10 @@
     <string name="qs_tile_away_label">Linkpoint: Отошёл</string>
     <string name="qs_tile_busy_label">Linkpoint: Занят</string>
     <string name="qs_tile_content_description">%1$s, %2$s</string>
+    <string name="qs_tile_privacy_shield_label">Щит приватности</string>
+    <string name="qs_tile_privacy_shield_off">Выкл.</string>
+    <string name="qs_tile_privacy_shield_on">Защита включена</string>
+    <string name="qs_tile_privacy_shield_recording">Авто (Запись)</string>
     <string name="qs_tile_voice_mic_live">Микрофон вкл.</string>
     <string name="qs_tile_voice_mute_label">Голос Linkpoint</string>
     <string name="qs_tile_voice_off">Голос выкл.</string>
@@ -869,6 +891,7 @@
         <item quantity="many">Восстановлено %1$d настроек</item>
         <item quantity="other">Восстановлено %1$d настройки</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">Файл резервной копии слишком большой (максимум %1$d МБ).</string>
     <string name="settings_backup_security_note">Сохранённые пароли, хэши MFA, токены MCP, ID устройства и отметки Условий никогда не экспортируются, не перезаписываются и не сбрасываются.</string>
     <string name="settings_backup_select_all">Выбрать все</string>
     <string name="settings_backup_select_none">Снять выбор</string>

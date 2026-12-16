@@ -2032,6 +2032,105 @@ class CofCoordinatorAndAttachmentTrackerTest {
     }
 
     @Test
+    fun syncWearableLayerOrderAndLinkRemovalMarkCofStaleWhenUdpFallbackThrows(): Unit = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val cofFolder = InventoryFolder(cofId, rootId, "Current Outfit", ViewerSession.FT_CURRENT_OUTFIT, 10)
+
+        val tat1Id = UUID.randomUUID()
+        val tat2Id = UUID.randomUUID()
+        val link1Id = UUID.randomUUID()
+        val link2Id = UUID.randomUUID()
+        val noCircuitMessage = "Not connected to simulator circuit"
+
+        val throwingSender = object : app.linkpoint.core.inventory.UdpInventoryPacketSender {
+            override fun createFolder(folderId: UUID, parentId: UUID, name: String, folderType: Int): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun updateFolder(folderId: UUID, parentId: UUID, name: String, folderType: Int): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun moveFolder(folderId: UUID, targetFolderId: UUID): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun removeFolder(folderId: UUID): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun purgeFolder(folderId: UUID): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun moveItem(itemId: UUID, targetFolderId: UUID, newName: String): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun updateItem(item: InventoryItem): Nothing = throw IllegalStateException(noCircuitMessage)
+
+            override fun removeItem(itemId: UUID): Nothing = throw IllegalStateException(noCircuitMessage)
+        }
+
+        val failingAis = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = error("unused")
+            override suspend fun deleteFolder(folderId: String): Boolean = error("unused")
+            override suspend fun deleteItem(itemId: String): Boolean = throw IOException("AIS unreachable")
+            override suspend fun deleteItemWithVersions(itemId: String): app.linkpoint.core.inventory.AisMutationResult<Boolean> = throw IOException("AIS unreachable")
+            override suspend fun updateItemPropertiesWithVersions(
+                itemId: String,
+                update: app.linkpoint.core.model.InventoryItemPropertiesUpdate,
+            ): app.linkpoint.core.inventory.AisMutationResult<String> = throw IOException("AIS unreachable")
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+        }
+
+        val mutatedFolders = CopyOnWriteArrayList<String>()
+        val repo = InventoryRepository(
+            aisClient = failingAis,
+            udpDataSource = UdpInventoryDataSource(packetSender = throwingSender),
+            onUdpFolderMutated = { val _ = mutatedFolders.add(it) },
+        )
+
+        val initialLinks = listOf(
+            InventoryItem(link1Id, cofId, "Tat 1", ViewerSession.AT_LINK, 18, "@1400", tat1Id, flags = WearableType.TATTOO.code),
+            InventoryItem(link2Id, cofId, "Tat 2", ViewerSession.AT_LINK, 18, "@1401", tat2Id, flags = WearableType.TATTOO.code),
+        )
+        val invFlow = MutableStateFlow(
+            InventoryState(
+                rootId = rootId,
+                folders = mapOf(
+                    rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                    cofId to cofFolder,
+                ),
+                items = mapOf(cofId to initialLinks),
+                loaded = setOf(cofId, rootId),
+            ),
+        )
+        val syncFailures = CopyOnWriteArrayList<Pair<String, Throwable?>>()
+        val coordinator = CofSyncCoordinator(
+            mutex = Mutex(),
+            currentCofId = { cofId },
+            inventoryFlow = invFlow,
+            fetchFolder = { error("COF already loaded") },
+            repositoryProvider = { repo },
+            onSyncFailure = { msg, cause -> val _ = syncFailures.add(msg to cause) },
+        )
+
+        // 1. syncWearableLayerOrder: AIS IOException -> UDP fallback throws -> COF stale, local descriptions unchanged, onSyncFailure invoked.
+        assertFalse(coordinator.syncWearableLayerOrder(WearableType.TATTOO, listOf(tat2Id, tat1Id)))
+        assertFalse("COF must be marked stale after UDP fallback failure in syncWearableLayerOrder", cofId in invFlow.value.loaded)
+        val afterOrderById = invFlow.value.items[cofId].orEmpty().associateBy { it.id }
+        assertEquals("@1400", afterOrderById[link1Id]?.description)
+        assertEquals("@1401", afterOrderById[link2Id]?.description)
+        assertEquals(1, syncFailures.size)
+        assertTrue(syncFailures[0].second is IllegalStateException)
+        assertEquals(noCircuitMessage, syncFailures[0].second?.message)
+
+        // Restore loaded flag to test link removal independently.
+        invFlow.value = invFlow.value.copy(loaded = setOf(cofId, rootId))
+
+        // 2. Link removal: AIS IOException -> UDP fallback throws -> COF stale, local links preserved, onSyncFailure invoked.
+        assertFalse(coordinator.removeLinksByIds(cofId, listOf(link1Id, link2Id)))
+        assertFalse("COF must be marked stale after UDP fallback failure in link removal", cofId in invFlow.value.loaded)
+        assertEquals(setOf(link1Id, link2Id), invFlow.value.items[cofId].orEmpty().map { it.id }.toSet())
+        assertEquals(2, syncFailures.size)
+        assertTrue(syncFailures[1].second is IllegalStateException)
+        assertEquals(noCircuitMessage, syncFailures[1].second?.message)
+        assertTrue("Throwing UDP fallback must not invoke onUdpFolderMutated", mutatedFolders.isEmpty())
+    }
+
+    @Test
     fun aisAddAndDeleteWithoutCofVersionMarkCofVersionStaleForFullAndPartialBatches(): Unit = runBlocking {
         val rootId = UUID.randomUUID()
         val cofId = UUID.randomUUID()

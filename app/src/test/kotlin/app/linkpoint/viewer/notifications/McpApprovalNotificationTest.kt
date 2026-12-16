@@ -410,4 +410,113 @@ class McpApprovalNotificationTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `cancelForSessionReset dismisses active notification and keeps controller observing next session`() {
+        val pending = MutableStateFlow<List<McpPendingApproval>>(emptyList())
+        val inForeground = MutableStateFlow(false)
+        val inPip = MutableStateFlow(false)
+        val poster = FakePoster()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = McpApprovalNotificationController(
+            scope = scope,
+            pendingApprovals = pending,
+            appInForeground = inForeground,
+            isInPictureInPictureMode = inPip,
+            poster = poster,
+            clock = { 10_000L },
+        )
+        try {
+            controller.start()
+            pending.value = listOf(samplePending(id = "req-epoch-0"))
+            assertEquals(1, poster.posted.size)
+            assertEquals(0, poster.cancelCount)
+
+            // Session teardown explicitly cancels the heads-up notification immediately.
+            controller.cancelForSessionReset()
+            assertEquals(1, poster.cancelCount)
+            pending.value = emptyList()
+
+            // A new session's pending approval still posts normally because observation stays active.
+            pending.value = listOf(samplePending(id = "req-epoch-1").copy(sessionEpoch = 1L))
+            assertEquals(2, poster.posted.size)
+            assertEquals("req-epoch-1", poster.posted.last().pending.id)
+            assertEquals(1L, poster.posted.last().pending.sessionEpoch)
+            assertFalse(poster.posted.last().onlyAlertOnce)
+        } finally {
+            controller.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `dispatcher rejects stale session epoch actions for approve, deny, and extend`() = runBlocking {
+        val bridge = FakeBridge()
+        val policy = McpPolicyController(approvalTimeoutMs = 45_000L)
+        policy.setPermission("send_local_chat", McpToolPermission.ASK)
+
+        val expectedNonce = "test-session-epoch-nonce"
+        val dispatcher = McpApprovalActionDispatcher(
+            expectedNonceProvider = { expectedNonce },
+            policyControllerProvider = { policy },
+        )
+
+        // Advance session epoch to 1 (simulating a grid or account switch)
+        policy.resetSessionState(reason = "grid_switch", clearAuditLog = true)
+        assertEquals(1L, policy.currentSessionEpoch())
+
+        val call = async {
+            policy.authorizeAndExecuteTool(
+                clientName = "MainGridAgent",
+                toolName = "send_local_chat",
+                arguments = buildJsonObject { put("message", JsonPrimitive("Hello Main Grid")) },
+                bridge = bridge,
+            )
+        }
+        val pending = withTimeout(2_000L) {
+            policy.pendingApprovals.first { it.isNotEmpty() }.first()
+        }
+        assertEquals(1L, pending.sessionEpoch)
+
+        // Delayed notification actions carrying prior epoch 0 must be rejected
+        assertFalse(
+            dispatcher.dispatch(
+                action = McpApprovalNotificationActions.ACTION_APPROVE,
+                requestId = pending.id,
+                providedNonce = expectedNonce,
+                providedSessionEpoch = 0L,
+            ),
+        )
+        assertFalse(
+            dispatcher.dispatch(
+                action = McpApprovalNotificationActions.ACTION_EXTEND,
+                requestId = pending.id,
+                providedNonce = expectedNonce,
+                providedSessionEpoch = 0L,
+            ),
+        )
+        assertFalse(
+            dispatcher.dispatch(
+                action = McpApprovalNotificationActions.ACTION_DENY,
+                requestId = pending.id,
+                providedNonce = expectedNonce,
+                providedSessionEpoch = 0L,
+            ),
+        )
+        assertEquals(1, policy.pendingApprovals.value.size)
+        assertTrue(bridge.executedTools.isEmpty())
+
+        // Matching epoch 1 succeeds
+        assertTrue(
+            dispatcher.dispatch(
+                action = McpApprovalNotificationActions.ACTION_APPROVE,
+                requestId = pending.id,
+                providedNonce = expectedNonce,
+                providedSessionEpoch = 1L,
+            ),
+        )
+        val result = withTimeout(2_000L) { call.await() }
+        assertFalse(result.isError)
+        assertEquals(1, bridge.executedTools.size)
+    }
 }

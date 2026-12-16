@@ -689,7 +689,7 @@ fun LoginScreen(host: ViewerHost) {
                             Modifier
                                 .width(56.dp)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 4.dp))
+                                .clip(RoundedCornerShape(topStart = layout.cornerMedium, bottomStart = layout.cornerMedium / 3))
                                 .background(cs.primary),
                         )
                         Box(Modifier.weight(1f).fillMaxHeight().background(cs.secondary))
@@ -697,7 +697,7 @@ fun LoginScreen(host: ViewerHost) {
                             Modifier
                                 .width(30.dp)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
+                                .clip(look.navIndicatorShape)
                                 .background(cs.tertiary),
                         )
                     }
@@ -727,7 +727,7 @@ fun LoginScreen(host: ViewerHost) {
                         Box(
                             Modifier
                                 .size(8.dp)
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(look.badgeShape)
                                 .background(cs.primary),
                         )
                         Text(
@@ -784,7 +784,7 @@ fun LoginScreen(host: ViewerHost) {
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(if (idx == 3) 6.dp else 4.dp)
-                                        .clip(RoundedCornerShape(1.dp))
+                                        .clip(RoundedCornerShape(layout.cornerSmall / 2))
                                         .background(
                                             if (idx == 0 || idx == 3 || idx == 6) {
                                                 cs.primary
@@ -805,7 +805,7 @@ fun LoginScreen(host: ViewerHost) {
 
                 LoginHeaderStyle.LIQUID_GLASS_PILL -> {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = look.badgeShape,
                         color = cs.primaryContainer.copy(alpha = 0.52f),
                         border = BorderStroke(1.dp, cs.onSurface.copy(alpha = 0.18f)),
                         modifier = Modifier.testTag("login_header_liquid_glass"),
@@ -821,7 +821,7 @@ fun LoginScreen(host: ViewerHost) {
 
                 LoginHeaderStyle.M3_EXPRESSIVE_PILL -> {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = look.badgeShape,
                         color = cs.primaryContainer,
                         modifier = Modifier.testTag("login_header_m3_expressive"),
                     ) {
@@ -915,7 +915,7 @@ fun LoginScreen(host: ViewerHost) {
                         Box(
                             modifier = Modifier
                                 .size(8.dp)
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(look.badgeShape)
                                 .background(cs.primary),
                         )
                         Text(
@@ -1023,6 +1023,116 @@ fun LoginScreen(host: ViewerHost) {
                             fontWeight = FontWeight.Bold,
                             color = look.headerForeground,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+
+                LoginHeaderStyle.DOCK_PILL -> {
+                    Surface(
+                        shape = look.badgeShape,
+                        color = look.headerBackground,
+                        border = BorderStroke(1.dp, look.headerDividerColor),
+                        modifier = Modifier.testTag("login_header_polished"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(cs.primary),
+                            )
+                            Text(
+                                text = "${layout.name} · ${stringResource(R.string.shell_login_tab_sign_in)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = look.headerForeground,
+                            )
+                        }
+                    }
+                }
+
+                LoginHeaderStyle.COMPACT_STRIP -> {
+                    Surface(
+                        shape = look.cardShape,
+                        color = look.headerBackground,
+                        border = BorderStroke(1.dp, look.headerDividerColor),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login_header_compact"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = layout.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = look.headerForeground,
+                            )
+                            Text(
+                                text = stringResource(R.string.shell_login_tab_sign_in),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.primary,
+                            )
+                        }
+                    }
+                }
+
+                LoginHeaderStyle.ART_DECO_RULE -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login_header_artdeco"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        HorizontalDivider(thickness = 1.dp, color = cs.primary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = layout.name.uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.primary,
+                            )
+                            Text(
+                                text = stringResource(R.string.shell_login_tab_sign_in).uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                        HorizontalDivider(thickness = 0.5.dp, color = look.headerDividerColor)
+                    }
+                }
+
+                LoginHeaderStyle.METRO_PIVOT -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login_header_metro"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .background(cs.primary),
+                        )
+                        Text(
+                            text = stringResource(R.string.shell_login_tab_sign_in),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = cs.primary,
                         )
                     }
                 }

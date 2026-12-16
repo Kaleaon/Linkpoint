@@ -428,4 +428,431 @@ class BuildStudioTextureLogicTest {
         assertEquals(-90.5f, LocaleFormatters.parseDecimalFloat("−٩٠٫٥") ?: 0f, 0.01f)
         assertEquals(1.5f, LocaleFormatters.parseDecimalFloat("1,2,3") ?: 1.5f, 0.001f)
     }
+
+    @Test
+    fun pickerExcludesTrashFoldersTrashedItemsAndLinksToTrash() {
+        val rootId = UUID.fromString("00000000-0000-4000-8000-000000000101")
+        val texturesFolderId = UUID.fromString("00000000-0000-4000-8000-000000000102")
+        val trashFolderId = UUID.fromString("00000000-0000-4000-8000-000000000103")
+        val trashSubFolderId = UUID.fromString("00000000-0000-4000-8000-000000000104")
+
+        val activeTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000101"),
+            parentId = texturesFolderId,
+            name = "Active Marble",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "Clean stone",
+            assetId = tex1,
+        )
+        val trashedTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000102"),
+            parentId = trashFolderId,
+            name = "Trashed Marble",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "Old stone",
+            assetId = tex2,
+        )
+        val nestedTrashedTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000103"),
+            parentId = trashSubFolderId,
+            name = "Nested Trashed Marble",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "",
+            assetId = tex3,
+        )
+        val linkToTrash = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000104"),
+            parentId = texturesFolderId,
+            name = "Shortcut To Trashed Marble",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = trashedTex.id,
+        )
+
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                texturesFolderId to InventoryFolder(texturesFolderId, rootId, "Textures", 0, 1),
+                trashFolderId to InventoryFolder(trashFolderId, rootId, "Trash", 14, 1),
+                trashSubFolderId to InventoryFolder(trashSubFolderId, trashFolderId, "Deleted Set", -1, 1),
+            ),
+            items = mapOf(
+                texturesFolderId to listOf(activeTex, linkToTrash),
+                trashFolderId to listOf(trashedTex),
+                trashSubFolderId to listOf(nestedTrashedTex),
+            ),
+            loaded = setOf(rootId, texturesFolderId, trashFolderId, trashSubFolderId),
+        )
+
+        // Browse at root must hide the Trash folder.
+        val rootBrowse = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            rootId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "",
+        )
+        assertEquals(listOf(texturesFolderId), rootBrowse.folders.map { it.id })
+
+        // Browse inside Trash must hide subfolders and trashed items.
+        val trashBrowse = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            trashFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "",
+        )
+        assertTrue(trashBrowse.folders.isEmpty())
+        assertTrue(trashBrowse.items.isEmpty())
+
+        // Browse in Textures must exclude links whose target resides in Trash.
+        val texBrowse = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            texturesFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "",
+        )
+        assertEquals(listOf(activeTex), texBrowse.items)
+
+        // Global search must exclude trashed items, nested trashed items, and links into Trash.
+        val search = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            rootId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "marble",
+        )
+        assertTrue(search.isGlobalSearch)
+        assertEquals(listOf(activeTex), search.items)
+
+        // resolveAssetDisplayName must ignore trashed items and links to Trash.
+        assertEquals("Active Marble", BuildStudioTextureLogic.resolveAssetDisplayName(state, tex1))
+        assertNull(BuildStudioTextureLogic.resolveAssetDisplayName(state, tex2))
+        assertNull(BuildStudioTextureLogic.resolveAssetDisplayName(state, tex3))
+    }
+
+    @Test
+    fun pickerDefaultFolderAndSearchSeparateMyInventoryFromLibrary() {
+        val rootId = UUID.fromString("00000000-0000-4000-8000-000000000201")
+        val personalTexFolderId = UUID.fromString("00000000-0000-4000-8000-000000000202")
+        val libraryRootId = UUID.fromString("00000000-0000-4000-8000-000000000203")
+        val libraryTexFolderId = UUID.fromString("00000000-0000-4000-8000-000000000204")
+        val libraryOwnerId = UUID.fromString("ba2a564a-f0f1-4b82-9c61-b7520bfcd09f")
+
+        val personalTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000201"),
+            parentId = personalTexFolderId,
+            name = "Personal Wood",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "Oak grain",
+            assetId = tex1,
+        )
+        val libraryTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000202"),
+            parentId = libraryTexFolderId,
+            name = "Library Wood",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "Pine grain",
+            assetId = tex2,
+            ownerId = libraryOwnerId,
+        )
+
+        // Put Library Textures FIRST in the folders map to verify personal lookup never picks Library.
+        val foldersWithLibFirst = linkedMapOf(
+            libraryRootId to InventoryFolder(libraryRootId, null, "Library", 8, 1),
+            libraryTexFolderId to InventoryFolder(libraryTexFolderId, libraryRootId, "Textures", 0, 1),
+            rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            personalTexFolderId to InventoryFolder(personalTexFolderId, rootId, "Textures", 0, 1),
+        )
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libraryRootId,
+            libraryOwnerId = libraryOwnerId,
+            folders = foldersWithLibFirst,
+            items = mapOf(
+                personalTexFolderId to listOf(personalTex),
+                libraryTexFolderId to listOf(libraryTex),
+            ),
+            loaded = setOf(rootId, personalTexFolderId, libraryRootId, libraryTexFolderId),
+        )
+
+        assertEquals(
+            personalTexFolderId,
+            BuildStudioTextureLogic.defaultFolderIdForAssetType(state, InventoryActionLogic.ASSET_TEXTURE, useLibrary = false),
+        )
+        assertEquals(
+            libraryTexFolderId,
+            BuildStudioTextureLogic.defaultFolderIdForAssetType(state, InventoryActionLogic.ASSET_TEXTURE, useLibrary = true),
+        )
+        assertEquals(
+            libraryRootId,
+            BuildStudioTextureLogic.defaultFolderIdForAssetType(state, InventoryActionLogic.ASSET_MATERIAL, useLibrary = true),
+        )
+
+        // Search inside My Inventory does not leak Library items, and vice versa.
+        val personalSearch = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            personalTexFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "wood",
+        )
+        assertEquals(listOf(personalTex), personalSearch.items)
+
+        val librarySearch = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            libraryRootId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "wood",
+        )
+        assertEquals(listOf(libraryTex), librarySearch.items)
+
+        // Grids without a Library fall back to My Inventory even if useLibrary = true.
+        val noLibraryState = InventoryState(
+            rootId = rootId,
+            libraryRootId = null,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                personalTexFolderId to InventoryFolder(personalTexFolderId, rootId, "Textures", 0, 1),
+            ),
+        )
+        assertEquals(
+            personalTexFolderId,
+            BuildStudioTextureLogic.defaultFolderIdForAssetType(noLibraryState, InventoryActionLogic.ASSET_TEXTURE, useLibrary = true),
+        )
+    }
+
+    @Test
+    fun pickerResolvesLinkDisplayNamesInSearchAndLookupAndRejectsUnloadedLinks() {
+        val rootId = UUID.fromString("00000000-0000-4000-8000-000000000301")
+        val texturesFolderId = UUID.fromString("00000000-0000-4000-8000-000000000302")
+        val favoritesFolderId = UUID.fromString("00000000-0000-4000-8000-000000000303")
+
+        val targetTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000301"),
+            parentId = texturesFolderId,
+            name = "Aurora Skybox",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "Northern lights HDRI",
+            assetId = tex1,
+        )
+        val linkToTarget = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000302"),
+            parentId = favoritesFolderId,
+            name = "Link Placeholder",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = targetTex.id,
+        )
+        val blankTargetTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000303"),
+            parentId = texturesFolderId,
+            name = "",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "",
+            assetId = tex2,
+        )
+        val linkToBlankTarget = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000304"),
+            parentId = favoritesFolderId,
+            name = "Fallback Label",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "Fallback description",
+            assetId = blankTargetTex.id,
+        )
+        val brokenLink = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000305"),
+            parentId = favoritesFolderId,
+            name = "Unloaded Link",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = UUID.fromString("99999999-0000-4000-8000-000000000305"),
+        )
+
+        // Put favoritesFolderId first so resolveAssetDisplayName encounters the link before the target.
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                texturesFolderId to InventoryFolder(texturesFolderId, rootId, "Textures", 0, 1),
+                favoritesFolderId to InventoryFolder(favoritesFolderId, rootId, "Favorites", -1, 1),
+            ),
+            items = linkedMapOf(
+                favoritesFolderId to listOf(linkToTarget, linkToBlankTarget, brokenLink),
+                texturesFolderId to listOf(targetTex, blankTargetTex),
+            ),
+            loaded = setOf(rootId, texturesFolderId, favoritesFolderId),
+        )
+
+        assertEquals("Aurora Skybox", BuildStudioTextureLogic.resolvePickerDisplayName(state, linkToTarget))
+        assertEquals("Fallback Label", BuildStudioTextureLogic.resolvePickerDisplayName(state, linkToBlankTarget))
+        assertNull(BuildStudioTextureLogic.resolvePickerAssetId(state, brokenLink))
+        assertEquals("Aurora Skybox", BuildStudioTextureLogic.resolveAssetDisplayName(state, tex1))
+
+        // Searching by resolved target name and description matches the link.
+        val byTargetName = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            favoritesFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "aurora",
+        )
+        assertEquals(setOf(targetTex.id, linkToTarget.id), byTargetName.items.map { it.id }.toSet())
+
+        val byTargetDesc = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            favoritesFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "northern lights",
+        )
+        assertEquals(setOf(targetTex.id, linkToTarget.id), byTargetDesc.items.map { it.id }.toSet())
+
+        // Fallback to link's own name/description when resolved target metadata is blank.
+        val byFallback = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            favoritesFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "fallback",
+        )
+        assertEquals(listOf(linkToBlankTarget), byFallback.items)
+
+        // Broken/unloaded link must never appear in browse or search.
+        val favBrowse = BuildStudioTextureLogic.filterPickerEntries(
+            state,
+            favoritesFolderId,
+            InventoryActionLogic.ASSET_TEXTURE,
+            query = "",
+        )
+        assertFalse(favBrowse.items.any { it.id == brokenLink.id })
+    }
+
+    @Test
+    fun profileTexturePickerFiltersTrashResolvesLinksCollectsSubfoldersAndSeparatesLibrary() {
+        val rootId = UUID.fromString("00000000-0000-4000-8000-000000000401")
+        val personalTexId = UUID.fromString("00000000-0000-4000-8000-000000000402")
+        val personalSubId = UUID.fromString("00000000-0000-4000-8000-000000000403")
+        val personalDeepSubId = UUID.fromString("00000000-0000-4000-8000-000000000404")
+        val trashId = UUID.fromString("00000000-0000-4000-8000-000000000405")
+        val libraryRootId = UUID.fromString("00000000-0000-4000-8000-000000000406")
+        val libraryTexId = UUID.fromString("00000000-0000-4000-8000-000000000407")
+        val librarySubId = UUID.fromString("00000000-0000-4000-8000-000000000408")
+        val libraryOwnerId = UUID.fromString("ba2a564a-f0f1-4b82-9c61-b7520bfcd09f")
+
+        val portraitTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000401"),
+            parentId = personalSubId,
+            name = "Studio Portrait",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "Warm rim light",
+            assetId = tex1,
+        )
+        val linkedPortrait = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000402"),
+            parentId = personalTexId,
+            name = "Old Link Alias",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = portraitTex.id,
+        )
+        val trashedTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000403"),
+            parentId = trashId,
+            name = "Discarded Photo",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "",
+            assetId = tex2,
+        )
+        val linkToTrash = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000404"),
+            parentId = personalTexId,
+            name = "Stale Trash Link",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = trashedTex.id,
+        )
+        val unloadedLink = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000405"),
+            parentId = personalTexId,
+            name = "Missing Target Link",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = UUID.fromString("99999999-0000-4000-8000-000000000405"),
+        )
+        val libraryTex = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000406"),
+            parentId = libraryTexId,
+            name = "Default Grid Backdrop",
+            assetType = InventoryActionLogic.ASSET_TEXTURE,
+            invType = 0,
+            description = "",
+            assetId = tex3,
+            ownerId = libraryOwnerId,
+        )
+
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libraryRootId,
+            libraryOwnerId = libraryOwnerId,
+            folders = linkedMapOf(
+                libraryRootId to InventoryFolder(libraryRootId, null, "Library", 8, 1),
+                libraryTexId to InventoryFolder(libraryTexId, libraryRootId, "Textures", 0, 1),
+                librarySubId to InventoryFolder(librarySubId, libraryTexId, "Landscapes", -1, 1),
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                personalTexId to InventoryFolder(personalTexId, rootId, "Textures", 0, 1),
+                personalSubId to InventoryFolder(personalSubId, personalTexId, "Portraits", -1, 1),
+                personalDeepSubId to InventoryFolder(personalDeepSubId, personalSubId, "2026", -1, 1),
+                trashId to InventoryFolder(trashId, rootId, "Trash", 14, 1),
+            ),
+            items = mapOf(
+                personalTexId to listOf(linkedPortrait, linkToTrash, unloadedLink),
+                personalSubId to listOf(portraitTex),
+                trashId to listOf(trashedTex),
+                libraryTexId to listOf(libraryTex),
+            ),
+            loaded = setOf(rootId, personalTexId, trashId, libraryTexId),
+        )
+
+        // Personal root folder selection skips Library Textures even when Library appears first.
+        assertEquals(personalTexId, selectProfileTexturesRootFolderId(state, useLibrary = false))
+        assertEquals(libraryTexId, selectProfileTexturesRootFolderId(state, useLibrary = true))
+
+        // Unloaded descendant collection gathers nested subfolders under personal Textures.
+        assertEquals(
+            listOf(personalSubId, personalDeepSubId),
+            collectUnloadedProfileTextureFolderIds(state, useLibrary = false),
+        )
+        assertEquals(
+            listOf(librarySubId),
+            collectUnloadedProfileTextureFolderIds(state, useLibrary = true),
+        )
+
+        // My Inventory texture collection resolves AT_LINK, excludes Trash/links-to-Trash/unloaded links/Library.
+        val personalEntries = collectProfilePickerTextures(state, query = "", useLibrary = false)
+        assertEquals(2, personalEntries.size)
+        assertEquals(setOf(portraitTex.id, linkedPortrait.id), personalEntries.map { it.item.id }.toSet())
+        assertTrue(personalEntries.all { it.assetId == tex1 && it.displayName == "Studio Portrait" })
+
+        // Searching by resolved target name matches both target and AT_LINK entry.
+        val personalSearch = collectProfilePickerTextures(state, query = "studio portrait", useLibrary = false)
+        assertEquals(2, personalSearch.size)
+
+        // Library scope returns only Library textures.
+        val libraryEntries = collectProfilePickerTextures(state, query = "", useLibrary = true)
+        assertEquals(1, libraryEntries.size)
+        assertEquals(libraryTex.id, libraryEntries.single().item.id)
+        assertEquals(tex3, libraryEntries.single().assetId)
+        assertEquals("Default Grid Backdrop", libraryEntries.single().displayName)
+    }
 }

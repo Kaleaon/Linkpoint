@@ -49,6 +49,7 @@ class SharedAvatarPoseCoordinator(
         var cachedMeshDecodeVersion: Long = Long.MIN_VALUE,
         var hasMeshAttachments: Boolean = false,
         var wasInFrustum: Boolean = true,
+        var wasBeyondSkinDistance: Boolean = false,
         var cachedIsSelf: Boolean = false,
         var lastCollisionPlane: Vec4? = null,
     )
@@ -235,6 +236,7 @@ class SharedAvatarPoseCoordinator(
         frustumCuller: FrustumCuller? = null,
         batterySaverEnabled: Boolean = false,
         governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        maxSkinDistanceMeters: Float = DEFAULT_MAX_SKIN_DISTANCE_METERS,
     ) {
         consumePendingSkeletonReset(ownAvatarId)
         seen.clear()
@@ -277,6 +279,7 @@ class SharedAvatarPoseCoordinator(
                 frustumCuller = frustumCuller,
                 batterySaverEnabled = batterySaverEnabled,
                 governorTier = governorTier,
+                maxSkinDistanceMeters = maxSkinDistanceMeters,
             )
         }
 
@@ -319,6 +322,7 @@ class SharedAvatarPoseCoordinator(
         frustumCuller: FrustumCuller? = null,
         batterySaverEnabled: Boolean = false,
         governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        maxSkinDistanceMeters: Float = DEFAULT_MAX_SKIN_DISTANCE_METERS,
     ) {
         consumePendingSkeletonReset(ownAvatarId)
         seen.clear()
@@ -344,6 +348,7 @@ class SharedAvatarPoseCoordinator(
                 frustumCuller = frustumCuller,
                 batterySaverEnabled = batterySaverEnabled,
                 governorTier = governorTier,
+                maxSkinDistanceMeters = maxSkinDistanceMeters,
             )
         }
 
@@ -492,11 +497,13 @@ class SharedAvatarPoseCoordinator(
         frustumCuller: FrustumCuller? = null,
         batterySaverEnabled: Boolean = false,
         governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        maxSkinDistanceMeters: Float = DEFAULT_MAX_SKIN_DISTANCE_METERS,
     ) {
         val wt = scene.interpolatedWorldTransform(o, nowNanos) ?: return
         val pos = wt.first
         val appState = scene.avatarAppearance(o.fullId)
         val isSelf = ownAvatarId != null && o.fullId == ownAvatarId
+        val maxSkinDistSq = maxSkinDistanceMeters * maxSkinDistanceMeters
         val structuralVer = scene.structuralVersion
         val settingsVer = complexitySettingsCounter.get()
         val hasPbr = baseColorResolver != null || pbrResolver != null
@@ -598,6 +605,7 @@ class SharedAvatarPoseCoordinator(
                 cachedMeshDecodeVersion = effectiveMeshDecodeVer,
                 hasMeshAttachments = hasMeshAttachments,
                 wasInFrustum = inFrustum,
+                wasBeyondSkinDistance = !isSelf && cameraPos != null && distanceSquared(pos, cameraPos) > maxSkinDistSq,
                 cachedIsSelf = isSelf,
                 lastCollisionPlane = o.collisionPlane,
             )
@@ -705,7 +713,19 @@ class SharedAvatarPoseCoordinator(
             val reenteredFrustum = !existing.wasInFrustum
             existing.wasInFrustum = true
 
+            val isJelly = existing.jellyDolled && !isSelf
+            if (isJelly) {
+                return
+            }
+
             val camDistSq = distanceSquared(pos, cameraPos)
+            if (!isSelf && cameraPos != null && camDistSq > maxSkinDistSq) {
+                existing.wasBeyondSkinDistance = true
+                return
+            }
+            val reenteredSkinRange = existing.wasBeyondSkinDistance
+            existing.wasBeyondSkinDistance = false
+
             val hasCustomAnims = existing.animPlayer.hasTracks() ||
                 activeAnimIds.isNotEmpty() ||
                 activeAnimSequences.isNotEmpty()
@@ -716,26 +736,22 @@ class SharedAvatarPoseCoordinator(
                 isActive -> ACTIVE_SKIN_INTERVAL_NS
                 else -> IDLE_SKIN_INTERVAL_NS
             }
-            val isJelly = existing.jellyDolled && !isSelf
             val cadence = resolveSkinCadenceNs(
                 baseCadenceNs = baseCadence,
                 isSelf = isSelf,
-                isJellyDolled = isJelly,
+                isJellyDolled = false,
                 camDistSq = camDistSq,
                 batterySaverEnabled = batterySaverEnabled,
                 governorTier = governorTier,
             )
 
-            val shouldRecompute = if (isJelly) {
-                reenteredFrustum || nowNanos - existing.lastSkinNanos >= cadence
-            } else {
-                reenteredFrustum || unJellyDolled || motionChanged || morphChanged || hoverChanged ||
-                    scaleChanged || planeChanged || existing.overridesDirty || nowNanos - existing.lastSkinNanos >= cadence
-            }
+            val shouldRecompute = reenteredFrustum || reenteredSkinRange || unJellyDolled ||
+                motionChanged || morphChanged || hoverChanged || scaleChanged || planeChanged ||
+                existing.overridesDirty || nowNanos - existing.lastSkinNanos >= cadence
 
             if (shouldRecompute) {
                 existing.overridesDirty = false
-                val useWorkspaceAnim = !isJelly && animFetcher != null && hasCustomAnims
+                val useWorkspaceAnim = animFetcher != null && hasCustomAnims
                 if (useWorkspaceAnim) {
                     AvatarRig.writeProceduralLocalRotationsInto(
                         existing.poseWorkspace,
@@ -1009,5 +1025,6 @@ class SharedAvatarPoseCoordinator(
         const val JELLYDOLL_SKIN_INTERVAL_NS = 250_000_000L
         const val MID_CADENCE_DISTANCE_SQ = 16f * 16f
         const val FAR_CADENCE_DISTANCE_SQ = 32f * 32f
+        const val DEFAULT_MAX_SKIN_DISTANCE_METERS = 96f
     }
 }

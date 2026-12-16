@@ -601,4 +601,245 @@ class BomLayerManagerLogicTest {
         assertFalse(unloadedGestureId in detachIds)
         assertFalse(unresolvedUnknownId in detachIds)
     }
+
+    @Test
+    fun buildAttachmentSummariesResolvesCofOnlyHudAndSlotPointsFromTrackedResolver() {
+        val cofId = UUID.randomUUID()
+        val hudLinkId = UUID.randomUUID()
+        val hudTargetId = UUID.randomUUID()
+        val chestLinkId = UUID.randomUUID()
+        val chestTargetId = UUID.randomUUID()
+        val unknownLinkId = UUID.randomUUID()
+        val unknownTargetId = UUID.randomUUID()
+
+        val inv = InventoryState(
+            folders = mapOf(cofId to InventoryFolder(cofId, null, "Current Outfit", 46, 1)),
+            items = mapOf(
+                cofId to listOf(
+                    InventoryItem(hudLinkId, cofId, "Dance HUD", 24, 6, "", hudTargetId),
+                    InventoryItem(chestLinkId, cofId, "Backpack", 24, 6, "", chestTargetId),
+                    InventoryItem(unknownLinkId, cofId, "Mystery Item", 24, 6, "", unknownTargetId),
+                ),
+            ),
+            loaded = setOf(cofId),
+        )
+
+        val trackedPoints = mapOf(
+            hudTargetId to 32, // HUD Top Right
+            chestLinkId to 1, // Chest (keyed by link item.id to verify fallback)
+        )
+
+        val summaries = BomLayerManagerLogic.buildAttachmentSummaries(
+            cofItems = inv.items[cofId].orEmpty(),
+            inv = inv,
+            sceneObjects = emptyList(),
+            objectProperties = emptyMap(),
+            selfLocalId = 10L,
+            wornWearableItemIds = emptySet(),
+            resolveTrackedPointId = { trackedPoints[it] },
+        )
+
+        assertEquals(3, summaries.size)
+
+        val hudSummary = summaries.first { it.detachItemId == hudTargetId }
+        assertEquals(32, hudSummary.attachmentPoint)
+        assertEquals("HUD Top Right", hudSummary.attachmentPointLabel)
+        assertTrue(hudSummary.isHud)
+
+        val chestSummary = summaries.first { it.detachItemId == chestTargetId }
+        assertEquals(1, chestSummary.attachmentPoint)
+        assertEquals("Chest", chestSummary.attachmentPointLabel)
+        assertFalse(chestSummary.isHud)
+
+        val unknownSummary = summaries.first { it.detachItemId == unknownTargetId }
+        assertEquals(0, unknownSummary.attachmentPoint)
+        assertEquals("Attached", unknownSummary.attachmentPointLabel)
+        assertFalse(unknownSummary.isHud)
+    }
+
+    @Test
+    fun buildAttachmentSummariesReconcilesTrackedOnlyAttachmentsWithInventorySceneAndPointFallback() {
+        val rootId = UUID.randomUUID()
+        val objectsId = UUID.randomUUID()
+        val loadedTrackedId = UUID.randomUUID()
+        val unloadedTrackedHudId = UUID.randomUUID()
+        val trackedWithSceneId = UUID.randomUUID()
+
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                objectsId to InventoryFolder(objectsId, rootId, "Objects", 6, 1),
+            ),
+            items = mapOf(
+                objectsId to listOf(
+                    InventoryItem(loadedTrackedId, objectsId, "Mesh Wings", 6, 6, "", UUID.randomUUID()),
+                    InventoryItem(trackedWithSceneId, objectsId, "BoM Mesh Head", 6, 6, "", UUID.randomUUID()),
+                ),
+            ),
+            loaded = setOf(rootId, objectsId),
+        )
+
+        val headRoot = SimObject(
+            localId = 1201L,
+            fullId = UUID.randomUUID(),
+            parentId = 10L,
+            attachmentPoint = 2, // Skull
+            attachItemId = trackedWithSceneId,
+            textures = TextureEntry(solidFace(AvatarTextureSlots.BOM_HEAD), emptyMap()),
+        )
+
+        val trackedPoints = mapOf(
+            loadedTrackedId to 45, // Left Wing
+            unloadedTrackedHudId to 35, // HUD Center
+        )
+
+        val summaries = BomLayerManagerLogic.buildAttachmentSummaries(
+            cofItems = emptyList(),
+            inv = inv,
+            sceneObjects = listOf(headRoot),
+            objectProperties = emptyMap(),
+            selfLocalId = 10L,
+            wornWearableItemIds = emptySet(),
+            wornAttachmentIds = setOf(loadedTrackedId, unloadedTrackedHudId, trackedWithSceneId),
+            resolveTrackedPointId = { trackedPoints[it] },
+        )
+
+        assertEquals(3, summaries.size)
+
+        val wings = summaries.first { it.detachItemId == loadedTrackedId }
+        assertEquals("Mesh Wings", wings.name)
+        assertEquals(45, wings.attachmentPoint)
+        assertEquals("Left Wing", wings.attachmentPointLabel)
+        assertFalse(wings.isHud)
+        assertNull(wings.localId)
+
+        val unloadedHud = summaries.first { it.detachItemId == unloadedTrackedHudId }
+        assertEquals("HUD Center Attachment", unloadedHud.name)
+        assertEquals(35, unloadedHud.attachmentPoint)
+        assertEquals("HUD Center", unloadedHud.attachmentPointLabel)
+        assertTrue(unloadedHud.isHud)
+        assertNull(unloadedHud.localId)
+
+        val head = summaries.first { it.detachItemId == trackedWithSceneId }
+        assertEquals("BoM Mesh Head", head.name)
+        assertEquals(2, head.attachmentPoint)
+        assertEquals("Skull", head.attachmentPointLabel)
+        assertFalse(head.isHud)
+        assertEquals(1201L, head.localId)
+        assertEquals(listOf("Head"), head.bomChannelsBound)
+    }
+
+    @Test
+    fun buildAttachmentSummariesDeduplicatesAcrossCofTrackedAndSceneAndExcludesWearables() {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val clothingId = UUID.randomUUID()
+        val bodyTargetId = UUID.randomUUID()
+        val bodyLinkId = UUID.randomUUID()
+        val shirtId = UUID.randomUUID()
+        val wornWearableId = UUID.randomUUID()
+
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                cofId to InventoryFolder(cofId, rootId, "Current Outfit", 46, 1),
+                clothingId to InventoryFolder(clothingId, rootId, "Clothing", 5, 1),
+            ),
+            items = mapOf(
+                cofId to listOf(
+                    InventoryItem(bodyLinkId, cofId, "Legacy Mesh Body", 24, 6, "", bodyTargetId),
+                ),
+                clothingId to listOf(
+                    InventoryItem(shirtId, clothingId, "Classic Shirt", 5, 18, "", UUID.randomUUID(), flags = WearableType.SHIRT.code),
+                ),
+            ),
+            loaded = setOf(rootId, cofId, clothingId),
+        )
+
+        val bodySceneRoot = SimObject(
+            localId = 1301L,
+            fullId = UUID.randomUUID(),
+            parentId = 10L,
+            attachmentPoint = 1, // Chest
+            attachItemId = bodyTargetId,
+            textures = TextureEntry(
+                solidFace(FaceAppearance.BLANK_ID),
+                mapOf(0 to solidFace(AvatarTextureSlots.BOM_UPPER), 1 to solidFace(AvatarTextureSlots.BOM_LOWER)),
+            ),
+        )
+
+        val summaries = BomLayerManagerLogic.buildAttachmentSummaries(
+            cofItems = inv.items[cofId].orEmpty(),
+            inv = inv,
+            sceneObjects = listOf(bodySceneRoot),
+            objectProperties = emptyMap(),
+            selfLocalId = 10L,
+            wornWearableItemIds = setOf(wornWearableId),
+            wornAttachmentIds = setOf(bodyTargetId, bodyLinkId, shirtId, wornWearableId),
+            resolveTrackedPointId = { 1 },
+        )
+
+        assertEquals(1, summaries.size)
+        val body = summaries.single()
+        assertEquals(bodyTargetId, body.detachItemId)
+        assertEquals(1301L, body.localId)
+        assertEquals(listOf("Upper", "Lower"), body.bomChannelsBound)
+        assertEquals(1, body.attachmentPoint)
+        assertEquals("Chest", body.attachmentPointLabel)
+    }
+
+    @Test
+    fun collectWardrobeCandidatesMarksReconciledAndTrackedAttachmentsAsAlreadyWorn() {
+        val rootId = UUID.randomUUID()
+        val objectsId = UUID.randomUUID()
+        val trackedBagId = UUID.randomUUID()
+        val unwornHatId = UUID.randomUUID()
+
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                objectsId to InventoryFolder(objectsId, rootId, "Objects", 6, 1),
+            ),
+            items = mapOf(
+                objectsId to listOf(
+                    InventoryItem(trackedBagId, objectsId, "Tracked Messenger Bag", 6, 6, "", UUID.randomUUID()),
+                    InventoryItem(unwornHatId, objectsId, "Unworn Sun Hat", 6, 6, "", UUID.randomUUID()),
+                ),
+            ),
+            loaded = setOf(rootId, objectsId),
+        )
+
+        val wornAttachmentIds = setOf(trackedBagId)
+        val summaries = BomLayerManagerLogic.buildAttachmentSummaries(
+            cofItems = emptyList(),
+            inv = inv,
+            sceneObjects = emptyList(),
+            objectProperties = emptyMap(),
+            selfLocalId = 10L,
+            wornWearableItemIds = emptySet(),
+            wornAttachmentIds = wornAttachmentIds,
+            resolveTrackedPointId = { if (it == trackedBagId) 9 else null },
+        )
+        val attachedTargetIds = buildSet {
+            val _ = addAll(wornAttachmentIds)
+            for (summary in summaries) {
+                summary.detachItemId?.let { val _ = add(it) }
+            }
+        }
+
+        val candidates = BomLayerManagerLogic.collectWardrobeCandidates(
+            inv = inv,
+            wornWearableIds = emptySet(),
+            attachedIds = attachedTargetIds,
+            category = LayerManagerCategory.ATTACHMENTS,
+        )
+
+        val bag = candidates.first { it.targetItemId == trackedBagId }
+        val hat = candidates.first { it.targetItemId == unwornHatId }
+        assertTrue(bag.isAlreadyWorn)
+        assertFalse(hat.isAlreadyWorn)
+    }
 }

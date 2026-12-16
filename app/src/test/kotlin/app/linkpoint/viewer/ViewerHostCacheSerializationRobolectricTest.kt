@@ -20,6 +20,7 @@ import app.linkpoint.viewer.data.WebViewProfileBackend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -968,6 +969,183 @@ class ViewerHostCacheSerializationRobolectricTest {
             host.prefs.clearRecentTeleportLocations(customGrid.key)
             val _ = host.prefs.removeCustomGrid(customGrid.key)
             switchOnIoBlocking(host, Grid.AGNI)
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun startupWithExternalCachePreferenceSyncsExternalLocationOverview() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val originalPref = app.host.prefs.cacheLocationExternal
+        assertNotNull("Robolectric test environment must provide externalCacheDir", app.externalCacheDir)
+
+        app.host.prefs.cacheLocationExternal = true
+        val restartedHost = ViewerHost(app = app)
+        try {
+            val expectedBaseRoot = File(app.externalCacheDir!!, "linkpoint_cache").absolutePath
+            assertTrue(restartedHost.caches.initialOverview().externalLocation)
+            assertTrue(restartedHost.caches.overview().externalLocation)
+            assertTrue(restartedHost.cacheOverview.value.externalLocation)
+            assertEquals(expectedBaseRoot, restartedHost.caches.baseRootDirectory().absolutePath)
+        } finally {
+            restartedHost.scope.cancel()
+            restartedHost.sharedRenderPool.shutdown()
+            restartedHost.streamingCache.release()
+            app.host.prefs.cacheLocationExternal = originalPref
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun setCacheLocationExternalSamePathPreservesStreamingAndDownloadsExtraCaches() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        try {
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val activeGridRoot = host.caches.rootDirectory()
+            val streamingFile = File(File(activeGridRoot, CacheBucket.STREAMING.dirName).apply { mkdirs() }, "seg.ts")
+            val httpFile = File(File(activeGridRoot, "downloads_http").apply { mkdirs() }, "entry.bin")
+            val coilFile = File(File(activeGridRoot, "downloads_coil").apply { mkdirs() }, "tile.bin")
+            streamingFile.writeBytes("stream-bytes".toByteArray())
+            httpFile.writeBytes("http-bytes".toByteArray())
+            coilFile.writeBytes("coil-bytes".toByteArray())
+
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            assertTrue(
+                "Same-path toggle must succeed, got: ${host.cacheOperationState.value}",
+                host.cacheOperationState.value is CacheOperationState.Succeeded,
+            )
+            assertTrue("Streaming cache file must survive same-path toggle", streamingFile.exists())
+            assertTrue("HTTP downloads extra cache file must survive same-path toggle", httpFile.exists())
+            assertTrue("Coil downloads extra cache file must survive same-path toggle", coilFile.exists())
+            assertFalse(host.prefs.cacheLocationExternal)
+            assertFalse(host.cacheOverview.value.externalLocation)
+        } finally {
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun setCacheLocationExternalTargetCreationFailureLeavesAllSubsystemsOnOriginalRoot() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+        val externalBase = requireNotNull(app.externalCacheDir) { "externalCacheDir required for test" }
+        val blockingTargetFile = File(externalBase, "linkpoint_cache")
+
+        try {
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val originalBaseRoot = host.caches.baseRootDirectory().absolutePath
+            val originalGridRoot = host.caches.rootDirectory().absolutePath
+            val originalSoundDir = host.soundController.currentCacheDirectory().absolutePath
+            val originalStreamingRoot = host.streamingCache.currentRootDir().absolutePath
+
+            val streamingFile = File(File(originalGridRoot, CacheBucket.STREAMING.dirName).apply { mkdirs() }, "keep.ts")
+            val httpFile = File(File(originalGridRoot, "downloads_http").apply { mkdirs() }, "keep.bin")
+            streamingFile.writeBytes("keep-stream".toByteArray())
+            httpFile.writeBytes("keep-http".toByteArray())
+
+            if (blockingTargetFile.exists()) {
+                val _ = blockingTargetFile.deleteRecursively()
+            }
+            blockingTargetFile.writeText("blocks-directory-creation")
+
+            host.setCacheLocationExternal(true)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            assertTrue(
+                "Target creation failure must report Failed, got: ${host.cacheOperationState.value}",
+                host.cacheOperationState.value is CacheOperationState.Failed,
+            )
+            assertEquals(originalBaseRoot, host.caches.baseRootDirectory().absolutePath)
+            assertEquals(originalGridRoot, host.caches.rootDirectory().absolutePath)
+            assertFalse(host.caches.overview().externalLocation)
+            assertFalse(host.cacheOverview.value.externalLocation)
+            assertFalse(host.prefs.cacheLocationExternal)
+            assertEquals(originalSoundDir, host.soundController.currentCacheDirectory().absolutePath)
+            assertEquals(originalStreamingRoot, host.streamingCache.currentRootDir().absolutePath)
+            assertTrue("Streaming cache must not be wiped when target creation fails", streamingFile.exists())
+            assertTrue("Downloads extra cache must not be wiped when target creation fails", httpFile.exists())
+        } finally {
+            val _ = blockingTargetFile.delete()
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun setCacheLocationExternalOldRootCleanupFailureCompletesCutoverAndReportsWarning() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+        var lockedDir: File? = null
+
+        try {
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val oldBaseRoot = host.caches.baseRootDirectory()
+            val dirToLock = File(oldBaseRoot, "locked_cleanup_dir").apply { mkdirs() }
+            File(dirToLock, "pinned.dat").writeBytes("locked".toByteArray())
+            assertTrue("Test requires read-only directory support", dirToLock.setWritable(false))
+            lockedDir = dirToLock
+
+            host.setCacheLocationExternal(true)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val state = host.cacheOperationState.value
+            assertTrue("Partial cleanup failure must still succeed cutover, got: $state", state is CacheOperationState.Succeeded)
+            val message = (state as CacheOperationState.Succeeded).message
+            assertTrue(
+                "Success message must include cleanup warning, got: $message",
+                message.contains("Failed to remove previous cache directory"),
+            )
+
+            val expectedBaseRoot = File(requireNotNull(app.externalCacheDir), "linkpoint_cache").absolutePath
+            val activeGridRoot = host.caches.rootDirectory()
+            assertEquals(expectedBaseRoot, host.caches.baseRootDirectory().absolutePath)
+            assertTrue(host.caches.overview().externalLocation)
+            assertTrue(host.cacheOverview.value.externalLocation)
+            assertTrue(host.prefs.cacheLocationExternal)
+            for ((bucket, cache) in host.caches.allDiskCaches()) {
+                assertEquals(
+                    "Bucket ${bucket.dirName} must point to external root",
+                    File(activeGridRoot, bucket.dirName).absolutePath,
+                    cache.directory().absolutePath,
+                )
+            }
+            assertEquals(
+                File(activeGridRoot, "sound_stage").absolutePath,
+                host.soundController.currentCacheDirectory().absolutePath,
+            )
+            assertEquals(activeGridRoot.absolutePath, host.streamingCache.currentRootDir().absolutePath)
+        } finally {
+            val _ = lockedDir?.setWritable(true)
+            val _ = lockedDir?.deleteRecursively()
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
             host.webViewStorage.backend = originalBackend
         }
     }

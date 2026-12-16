@@ -439,4 +439,120 @@ class WorldMapProtocolAndLandmarksTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun activeItemTypesForLayersMapsEnabledCategoriesAndIncludesLandForSale() {
+        val defaults = MapItemType.activeItemTypesForLayers()
+        assertEquals(
+            listOf(
+                MapItemType.AGENT_LOCATIONS,
+                MapItemType.TELEHUB,
+                MapItemType.INFOHUB,
+                MapItemType.LAND_FOR_SALE,
+                MapItemType.ADULT_LAND_FOR_SALE,
+                MapItemType.PG_EVENT,
+                MapItemType.MATURE_EVENT,
+            ),
+            defaults,
+        )
+        assertFalse("Adult events must default to disabled", MapItemType.ADULT_EVENT in defaults)
+
+        val landOnly = MapItemType.activeItemTypesForLayers(
+            showPeople = false,
+            showInfohubs = false,
+            showLandForSale = true,
+            showGeneralEvents = false,
+            showModerateEvents = false,
+            showAdultEvents = false,
+        )
+        assertEquals(listOf(MapItemType.LAND_FOR_SALE, MapItemType.ADULT_LAND_FOR_SALE), landOnly)
+
+        val allDisabled = MapItemType.activeItemTypesForLayers(
+            showPeople = false,
+            showInfohubs = false,
+            showLandForSale = false,
+            showGeneralEvents = false,
+            showModerateEvents = false,
+            showAdultEvents = false,
+        )
+        assertTrue(allDisabled.isEmpty())
+    }
+
+    @Test
+    fun requestRegionMapItemsTracksCooldownPerTypeAndFetchesLandForSaleImmediately() = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-world-map-cooldown-test").toFile()
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            LocalGridServer(dir.resolve("residents.properties"), "127.0.0.1", httpPort = 0, udpPort = 0).use { server ->
+                server.start()
+                var clockNow = 10_000L
+                val session = ViewerSession(
+                    http = http,
+                    scope = scope,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                    monotonicClock = { clockNow },
+                )
+                val grid = Grid("local", "Linkpoint Local", server.endpoint.loginUrl)
+                val login = LoginClient.login(http, LoginRequest(grid, "Land Browser", "local", deviceId = "dev-land"))
+                session.connect(login)
+
+                val handle = session.region.value!!.handle
+
+                // Initial request fetches People + Infohubs
+                val firstSent = session.requestRegionMapItems(
+                    regionHandle = handle,
+                    itemTypes = listOf(MapItemType.AGENT_LOCATIONS, MapItemType.INFOHUB),
+                )
+                assertEquals(2, firstSent)
+
+                // Re-requesting the same types within the 15s cooldown sends 0 packets
+                clockNow += 1_000L
+                val duplicateSent = session.requestRegionMapItems(
+                    regionHandle = handle,
+                    itemTypes = listOf(MapItemType.AGENT_LOCATIONS, MapItemType.INFOHUB),
+                )
+                assertEquals(0, duplicateSent)
+
+                // Enabling Land for Sale within the 15s cooldown fetches ONLY the newly enabled types immediately
+                clockNow += 1_000L
+                val landToggleSent = session.requestRegionMapItems(
+                    regionHandle = handle,
+                    itemTypes = listOf(
+                        MapItemType.AGENT_LOCATIONS,
+                        MapItemType.INFOHUB,
+                        MapItemType.LAND_FOR_SALE,
+                        MapItemType.ADULT_LAND_FOR_SALE,
+                    ),
+                )
+                assertEquals(
+                    "Expected only LAND_FOR_SALE and ADULT_LAND_FOR_SALE to dispatch immediately",
+                    2,
+                    landToggleSent,
+                )
+
+                val _ = session.mapItems.awaitState(timeoutMs = 5_000L, what = "LAND_FOR_SALE MapItemReply") { map ->
+                    map[handle]?.get(MapItemType.LAND_FOR_SALE)?.isNotEmpty() == true
+                }
+                val landItem = session.mapItems.value[handle]?.get(MapItemType.LAND_FOR_SALE)?.firstOrNull()
+                assertNotNull("Expected sample LAND_FOR_SALE item from LocalGridServer", landItem)
+                assertEquals("${LocalGridServer.REGION_NAME} Parcel for Sale", landItem!!.name)
+                assertEquals(512, landItem.extra)
+                assertEquals(1500, landItem.extra2)
+
+                // After 15s cooldown expires, all requested types dispatch again
+                clockNow += 15_001L
+                val afterCooldownSent = session.requestRegionMapItems(
+                    regionHandle = handle,
+                    itemTypes = listOf(MapItemType.AGENT_LOCATIONS, MapItemType.LAND_FOR_SALE),
+                )
+                assertEquals(2, afterCooldownSent)
+
+                session.logout()
+            }
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
 }

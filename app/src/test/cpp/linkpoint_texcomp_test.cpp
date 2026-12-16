@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -254,6 +255,108 @@ void test_rg8_and_rgba8_level_packing() {
     CHECK(std::memcmp(src, rgba_out, sizeof(src)) == 0, "RGBA8 pack preserves all 4 channels");
 }
 
+void test_overflow_and_boundary_dimensions() {
+    using linkpoint::texcomp::Format;
+    using linkpoint::texcomp::compress_level_rgba;
+    using linkpoint::texcomp::compressed_level_bytes;
+
+    const Format all_formats[] = {
+        Format::kRgba8,
+        Format::kAstc4x4,
+        Format::kEtc2EacRgba8,
+        Format::kEtc2Rgb8,
+        Format::kRg8,
+    };
+
+    const int32_t kInt32Min = std::numeric_limits<int32_t>::min();
+    const int32_t kInt32Max = std::numeric_limits<int32_t>::max();
+    constexpr uint64_t kMaxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+
+    uint8_t dummy_in[64] = {};
+    uint8_t dummy_out[64] = {};
+
+    // Non-positive dimensions must return 0 bytes and fail compression.
+    const int32_t invalid_dims[][2] = {
+        {0, 0},
+        {0, 4},
+        {4, 0},
+        {-1, 4},
+        {4, -1},
+        {-16, -16},
+        {kInt32Min, 4},
+        {4, kInt32Min},
+    };
+    for (const auto& dims : invalid_dims) {
+        for (Format fmt : all_formats) {
+            CHECK(compressed_level_bytes(dims[0], dims[1], fmt) == 0,
+                  "non-positive dimensions must return 0 compressed_level_bytes");
+            CHECK(!compress_level_rgba(dummy_in, dims[0], dims[1], fmt, dummy_out, sizeof(dummy_out)),
+                  "non-positive dimensions must fail compress_level_rgba");
+        }
+    }
+
+    // 65536 x 65536 overflows 32-bit size_t for RGBA8, RG8, ASTC 4x4, and ETC2 EAC RGBA8.
+    const uint64_t expected_64k_rgba8 = 65536ULL * 65536ULL * 4ULL;
+    const uint64_t expected_64k_rg8 = 65536ULL * 65536ULL * 2ULL;
+    const uint64_t expected_64k_block16 = 16384ULL * 16384ULL * 16ULL;
+    const uint64_t expected_64k_block8 = 16384ULL * 16384ULL * 8ULL;
+
+    CHECK(compressed_level_bytes(65536, 65536, Format::kRgba8) ==
+              (expected_64k_rgba8 > kMaxSizeT ? 0 : static_cast<size_t>(expected_64k_rgba8)),
+          "65536x65536 RGBA8 byte size must be exact or 0 on overflow");
+    CHECK(compressed_level_bytes(65536, 65536, Format::kRg8) ==
+              (expected_64k_rg8 > kMaxSizeT ? 0 : static_cast<size_t>(expected_64k_rg8)),
+          "65536x65536 RG8 byte size must be exact or 0 on overflow");
+    CHECK(compressed_level_bytes(65536, 65536, Format::kAstc4x4) ==
+              (expected_64k_block16 > kMaxSizeT ? 0 : static_cast<size_t>(expected_64k_block16)),
+          "65536x65536 ASTC 4x4 byte size must be exact or 0 on overflow");
+    CHECK(compressed_level_bytes(65536, 65536, Format::kEtc2EacRgba8) ==
+              (expected_64k_block16 > kMaxSizeT ? 0 : static_cast<size_t>(expected_64k_block16)),
+          "65536x65536 ETC2 EAC RGBA8 byte size must be exact or 0 on overflow");
+    CHECK(compressed_level_bytes(65536, 65536, Format::kEtc2Rgb8) ==
+              (expected_64k_block8 > kMaxSizeT ? 0 : static_cast<size_t>(expected_64k_block8)),
+          "65536x65536 ETC2 RGB8 byte size must be exact or 0 on overflow");
+
+    // INT32_MAX dimensions must not trigger signed overflow in (w + 3) / 4 or byte math.
+    const uint64_t max_blocks = (static_cast<uint64_t>(kInt32Max) - 1ULL) / 4ULL + 1ULL;
+    const uint64_t expected_max_row_rgba8 = static_cast<uint64_t>(kInt32Max) * 4ULL;
+    const uint64_t expected_max_row_rg8 = static_cast<uint64_t>(kInt32Max) * 2ULL;
+    const uint64_t expected_max_row_block16 = max_blocks * 16ULL;
+    const uint64_t expected_max_row_block8 = max_blocks * 8ULL;
+
+    CHECK(compressed_level_bytes(kInt32Max, 1, Format::kRgba8) ==
+              (expected_max_row_rgba8 > kMaxSizeT ? 0 : static_cast<size_t>(expected_max_row_rgba8)),
+          "INT32_MAX x 1 RGBA8 byte size must be overflow-safe");
+    CHECK(compressed_level_bytes(kInt32Max, 1, Format::kRg8) ==
+              (expected_max_row_rg8 > kMaxSizeT ? 0 : static_cast<size_t>(expected_max_row_rg8)),
+          "INT32_MAX x 1 RG8 byte size must be overflow-safe");
+    CHECK(compressed_level_bytes(kInt32Max, 1, Format::kAstc4x4) ==
+              (expected_max_row_block16 > kMaxSizeT ? 0 : static_cast<size_t>(expected_max_row_block16)),
+          "INT32_MAX x 1 ASTC 4x4 byte size must be overflow-safe");
+    CHECK(compressed_level_bytes(1, kInt32Max, Format::kEtc2Rgb8) ==
+              (expected_max_row_block8 > kMaxSizeT ? 0 : static_cast<size_t>(expected_max_row_block8)),
+          "1 x INT32_MAX ETC2 RGB8 byte size must be overflow-safe");
+
+    const uint64_t expected_max_sq_block16 = max_blocks * max_blocks * 16ULL;
+    CHECK(compressed_level_bytes(kInt32Max, kInt32Max, Format::kAstc4x4) ==
+              (expected_max_sq_block16 > kMaxSizeT ? 0 : static_cast<size_t>(expected_max_sq_block16)),
+          "INT32_MAX x INT32_MAX ASTC 4x4 byte size must be overflow-safe");
+
+    // compress_level_rgba must reject overflowing/undersized outputs cleanly.
+    const int32_t huge_dims[][2] = {
+        {65536, 65536},
+        {kInt32Max, 1},
+        {1, kInt32Max},
+        {kInt32Max, kInt32Max},
+    };
+    for (const auto& dims : huge_dims) {
+        for (Format fmt : all_formats) {
+            CHECK(!compress_level_rgba(dummy_in, dims[0], dims[1], fmt, dummy_out, sizeof(dummy_out)),
+                  "huge dimensions with small output buffer must fail compress_level_rgba");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -263,6 +366,7 @@ int main() {
     test_srgb_checkerboard_downsample();
     test_tangent_normal_downsample_renormalizes_and_preserves_alpha();
     test_rg8_and_rgba8_level_packing();
+    test_overflow_and_boundary_dimensions();
     std::printf("All linkpoint_texcomp tests passed!\n");
     return 0;
 }

@@ -5,9 +5,9 @@ name: Branch Hygiene
 # - Prunes stale unmerged PR-less `origin/stitch/*` branches at least
 #   `min_commits_behind` commits behind `origin/main` (default: 500), using the
 #   script's fail-closed GitHub open-PR verification.
-# - Always protects `main`, `master`, `HEAD`, `stitch/pr-assets`, and all open
-#   pull request branches, and writes candidate counts, full 40-character SHAs,
-#   and recovery commands to `GITHUB_STEP_SUMMARY`.
+# - Always protects `main`, `master`, `HEAD`, `stitch/pr-assets`, `import-build`,
+#   `tests-only`, and all open pull request branches, and writes candidate counts,
+#   full 40-character SHAs, and recovery commands to `GITHUB_STEP_SUMMARY`.
 
 on:
   schedule:
@@ -77,7 +77,12 @@ jobs:
           : > "${MERGED_LOG}"
           : > "${STALE_LOG}"
 
-          MERGED_ARGS=(--fetch)
+          MERGED_ARGS=(
+            --fetch
+            --repo "${GITHUB_REPOSITORY}"
+            --protect import-build
+            --protect tests-only
+          )
           if [ "${DRY_RUN}" = "true" ]; then
             MERGED_ARGS+=(--dry-run)
           fi
@@ -93,6 +98,8 @@ jobs:
               --prune-stale-without-pr
               --min-commits-behind "${MIN_COMMITS_BEHIND}"
               --repo "${GITHUB_REPOSITORY}"
+              --protect import-build
+              --protect tests-only
             )
             if [ "${DRY_RUN}" = "true" ]; then
               STALE_ARGS+=(--dry-run)

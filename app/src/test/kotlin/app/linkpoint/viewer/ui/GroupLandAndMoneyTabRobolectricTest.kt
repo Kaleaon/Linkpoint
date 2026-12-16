@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToKey
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.TextLayoutResult
@@ -389,6 +391,56 @@ class GroupLandAndMoneyTabRobolectricTest {
         composeRule.waitForIdle()
         assertEquals(GroupAccountingSubView.SALES, activeSubView)
         val _ = composeRule.onNodeWithTag("group_accounting_sales_list").assertIsDisplayed()
+    }
+
+    @Test
+    fun accountingPeriodNavigationButtonsAcceptFocusWhenEnabled() {
+        var currentInterval by mutableIntStateOf(1)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                GroupLandAndMoneyTab(
+                    groupId = groupId,
+                    personalContribution = 1024,
+                    totalContributed = 4608,
+                    parcelsState = GroupParcelsState(groupId = groupId, hasReceivedReply = true, complete = true),
+                    accountingState = GroupAccountingState(
+                        groupId = groupId,
+                        currentInterval = currentInterval,
+                    ),
+                    canViewAccounting = true,
+                    activeSubView = GroupAccountingSubView.PLANNING,
+                    onSelectSubView = {},
+                    onSelectInterval = { currentInterval = it },
+                    onApplyContribution = { GroupContributionResult.Submitted },
+                    onTeleportToParcel = {},
+                    onRefreshParcels = {},
+                    onRefreshAccounting = {},
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("group_land_and_money_tab").performScrollToKey("grp_land_accounting_card_$groupId")
+
+        val prevBtn = composeRule.onNodeWithTag("group_accounting_prev_period")
+        val _ = prevBtn.assertIsDisplayed()
+        val _ = prevBtn.assertWidthIsAtLeast(48.dp)
+        val _ = prevBtn.assertHeightIsAtLeast(48.dp)
+        val _ = prevBtn.performSemanticsAction(SemanticsActions.RequestFocus)
+        composeRule.waitForIdle()
+        val _ = prevBtn.assertIsFocused()
+
+        val nextBtn = composeRule.onNodeWithTag("group_accounting_next_period")
+        val _ = nextBtn.assertIsDisplayed()
+        val _ = nextBtn.assertWidthIsAtLeast(48.dp)
+        val _ = nextBtn.assertHeightIsAtLeast(48.dp)
+        val _ = nextBtn.performSemanticsAction(SemanticsActions.RequestFocus)
+        composeRule.waitForIdle()
+        val _ = nextBtn.assertIsFocused()
+
+        val _ = nextBtn.performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, currentInterval)
     }
 
     @Test

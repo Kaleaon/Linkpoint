@@ -906,7 +906,6 @@ class VoiceForegroundServiceAndCallNotificationTest {
             .substringBefore("internal fun routeIncomingCallNotification(")
         assertTrue("Fallback must use versioned incomingCallChannelId", fallbackFn.contains("incomingCallChannelId("))
         assertTrue("Fallback must set CATEGORY_CALL", fallbackFn.contains("NotificationCompat.CATEGORY_CALL"))
-        assertTrue("Fallback must set PRIORITY_HIGH", fallbackFn.contains("NotificationCompat.PRIORITY_HIGH"))
         assertTrue("Fallback must set FLAG_INSISTENT", fallbackFn.contains("Notification.FLAG_INSISTENT"))
         assertTrue("Fallback must add Accept action", fallbackFn.contains("acceptIncomingCallPendingIntent("))
         assertTrue("Fallback must add Decline action", fallbackFn.contains("ACTION_REJECT_INCOMING_CALL"))

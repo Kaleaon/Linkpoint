@@ -983,12 +983,19 @@ class AndroidConnectivityObserverAndHandoverTest {
                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
             )
         val reconnectLockState = kotlinx.coroutines.flow.MutableStateFlow(false)
-        val stateCollector =
+        val wakeLockCollector =
             sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 var held = false
-                session.state.collect { st ->
-                    held = syncReconnectWakeLockForState(st, held, reconnectLocks)
+                kotlinx.coroutines.flow.combine(session.state, monitor.isOnline) { st, isOnline ->
+                    st to isOnline
+                }.collect { (st, isOnline) ->
+                    held = syncReconnectWakeLockForState(st, isOnline = isOnline, held, reconnectLocks)
                     reconnectLockState.value = held
+                }
+            }
+        val stateCollector =
+            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                session.state.collect { st ->
                     if (st == ConnectionState.DISCONNECTED && !monitor.isOnline.value) {
                         val _ =
                             autoReconnect.start(
@@ -1065,6 +1072,7 @@ class AndroidConnectivityObserverAndHandoverTest {
         } finally {
             handoverCoordinator.stop()
             autoReconnect.cancel()
+            wakeLockCollector.cancel()
             stateCollector.cancel()
             session.cancelConnection()
             grid.close()

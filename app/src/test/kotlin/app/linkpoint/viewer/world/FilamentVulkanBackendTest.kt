@@ -1,8 +1,13 @@
 package app.linkpoint.viewer.world
 
 import android.content.SharedPreferences
+import app.linkpoint.core.DeviceTier
+import app.linkpoint.core.scene.FilamentEngineArenaBudget
+import app.linkpoint.core.scene.FilamentEngineWorkload
+import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.data.PrefsKeyRegistry
+import com.google.android.filament.Engine
 import com.google.android.filament.Texture
 import com.google.android.filament.filamat.MaterialBuilder
 import org.junit.Assert.assertArrayEquals
@@ -628,5 +633,141 @@ class FilamentVulkanBackendTest {
     @Test
     fun `mobileMaterialCompiler filamentVersion matches pinned Filament 1_81_1 runtime`() {
         assertEquals("1.81.1", MobileMaterialCompiler.FILAMENT_VERSION)
+    }
+
+    @Test
+    fun `FilamentEngineConfigFactory maps FilamentEngineArenaBudget to Engine Config accurately`() {
+        val defaultProfile = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * 1024L * 1024L,
+            totalDeviceRamBytes = 8L * 1024L * 1024L * 1024L,
+            isLowRamDevice = false,
+        )
+        val baseline = Engine.Config()
+
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for (workload in FilamentEngineWorkload.entries) {
+                val budget = FilamentEngineConfigFactory.resolveArenaBudget(tier, defaultProfile, workload)
+                val cfg = FilamentEngineConfigFactory.createEngineConfig(budget)
+                assertEquals(baseline.resourceAllocatorCacheSizeMB, cfg.resourceAllocatorCacheSizeMB)
+                assertEquals(baseline.driverHandleArenaSizeMB, cfg.driverHandleArenaSizeMB)
+                assertEquals(baseline.commandBufferSizeMB, cfg.commandBufferSizeMB)
+                assertEquals(baseline.perRenderPassArenaSizeMB, cfg.perRenderPassArenaSizeMB)
+                assertEquals(baseline.perFrameCommandsSizeMB, cfg.perFrameCommandsSizeMB)
+                assertEquals(baseline.minCommandBufferSizeMB, cfg.minCommandBufferSizeMB)
+            }
+        }
+
+        val constrainedProfile = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 256L * 1024L * 1024L,
+            totalDeviceRamBytes = 2L * 1024L * 1024L * 1024L,
+            isLowRamDevice = true,
+        )
+        val worldCfg = FilamentEngineConfigFactory.createEngineConfig(
+            FilamentEngineConfigFactory.resolveArenaBudget(
+                deviceTier = DeviceTier.CONSTRAINED,
+                memoryBudgetProfile = constrainedProfile,
+                workload = FilamentEngineWorkload.WORLD,
+            ),
+        )
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD.resourceAllocatorCacheSizeMB, worldCfg.resourceAllocatorCacheSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD.driverHandleArenaSizeMB, worldCfg.driverHandleArenaSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD.commandBufferSizeMB, worldCfg.commandBufferSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD.perRenderPassArenaSizeMB, worldCfg.perRenderPassArenaSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_WORLD.perFrameCommandsSizeMB, worldCfg.perFrameCommandsSizeMB)
+        assertTrue(worldCfg.commandBufferSizeMB >= worldCfg.minCommandBufferSizeMB)
+
+        val planetCfg = FilamentEngineConfigFactory.createEngineConfig(
+            FilamentEngineConfigFactory.resolveArenaBudget(
+                deviceTier = DeviceTier.CONSTRAINED,
+                memoryBudgetProfile = constrainedProfile,
+                workload = FilamentEngineWorkload.PLANET,
+            ),
+        )
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET.resourceAllocatorCacheSizeMB, planetCfg.resourceAllocatorCacheSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET.driverHandleArenaSizeMB, planetCfg.driverHandleArenaSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET.commandBufferSizeMB, planetCfg.commandBufferSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET.perRenderPassArenaSizeMB, planetCfg.perRenderPassArenaSizeMB)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET.perFrameCommandsSizeMB, planetCfg.perFrameCommandsSizeMB)
+        assertTrue(planetCfg.resourceAllocatorCacheSizeMB < worldCfg.resourceAllocatorCacheSizeMB)
+        assertTrue(planetCfg.commandBufferSizeMB >= planetCfg.minCommandBufferSizeMB)
+    }
+
+    @Test
+    fun `FilamentEngineConfigFactory falls back to default Engine create if custom config or builder throws`() {
+        val constrainedProfile = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 256L * 1024L * 1024L,
+            totalDeviceRamBytes = 3L * 1024L * 1024L * 1024L,
+            isLowRamDevice = false,
+        )
+
+        // 1. Custom Engine.Config construction throws -> falls back to default Engine.create on same API.
+        var configFallbackError: Throwable? = null
+        val defaultAttempts = mutableListOf<FilamentBackendApi>()
+        val configErrorResult = FilamentEngineConfigFactory.createConfiguredEngineWithFallbackInternal(
+            requestedApi = FilamentBackendApi.VULKAN,
+            deviceTier = DeviceTier.CONSTRAINED,
+            memoryBudgetProfile = constrainedProfile,
+            workload = FilamentEngineWorkload.WORLD,
+            buildConfig = { throw IllegalStateException("Engine.Config unavailable") },
+            buildConfiguredEngine = { _, _ -> error("Should not call builder when buildConfig throws") },
+            createDefaultEngine = { api ->
+                defaultAttempts += api
+                "default-${api.name}"
+            },
+            onConfigFallback = { configFallbackError = it },
+        )
+        assertEquals("default-VULKAN", configErrorResult.engine)
+        assertEquals(FilamentBackendApi.VULKAN, configErrorResult.activeApi)
+        assertNull(configErrorResult.fallbackReason)
+        assertEquals(listOf(FilamentBackendApi.VULKAN), defaultAttempts)
+        assertNotNull(configFallbackError)
+
+        // 2. Engine.Builder.build() throws on Vulkan and default Vulkan also throws -> falls back to configured OpenGL ES with VulkanInitFailed.
+        val configuredApis = mutableListOf<Pair<FilamentBackendApi, Long>>()
+        defaultAttempts.clear()
+        var vulkanError: Throwable? = null
+        val vulkanFallback = FilamentEngineConfigFactory.createConfiguredEngineWithFallbackInternal(
+            requestedApi = FilamentBackendApi.VULKAN,
+            deviceTier = DeviceTier.CONSTRAINED,
+            memoryBudgetProfile = constrainedProfile,
+            workload = FilamentEngineWorkload.PLANET,
+            buildConfiguredEngine = { api, cfg ->
+                configuredApis += api to cfg.resourceAllocatorCacheSizeMB
+                if (api == FilamentBackendApi.VULKAN) {
+                    throw IllegalStateException("VK_ERROR_INITIALIZATION_FAILED")
+                }
+                "configured-${api.name}-${cfg.resourceAllocatorCacheSizeMB}"
+            },
+            createDefaultEngine = { api ->
+                defaultAttempts += api
+                if (api == FilamentBackendApi.VULKAN) {
+                    throw IllegalStateException("VK_ERROR_INCOMPATIBLE_DRIVER")
+                }
+                "default-${api.name}"
+            },
+            onVulkanInitFailed = { vulkanError = it },
+        )
+        assertEquals(
+            "configured-OPENGL_ES-${FilamentEngineArenaBudget.CONSTRAINED_PLANET.resourceAllocatorCacheSizeMB}",
+            vulkanFallback.engine,
+        )
+        assertEquals(FilamentBackendApi.OPENGL_ES, vulkanFallback.activeApi)
+        assertEquals(
+            RenderFallbackReason.VulkanInitFailed("VK_ERROR_INCOMPATIBLE_DRIVER"),
+            vulkanFallback.fallbackReason,
+        )
+        assertEquals(
+            listOf(
+                FilamentBackendApi.VULKAN to FilamentEngineArenaBudget.CONSTRAINED_PLANET.resourceAllocatorCacheSizeMB,
+                FilamentBackendApi.OPENGL_ES to FilamentEngineArenaBudget.CONSTRAINED_PLANET.resourceAllocatorCacheSizeMB,
+            ),
+            configuredApis,
+        )
+        assertEquals(listOf(FilamentBackendApi.VULKAN), defaultAttempts)
+        assertNotNull(vulkanError)
+
+        // 3. Backend enum mapping covers both APIs.
+        assertEquals(Engine.Backend.VULKAN, FilamentEngineConfigFactory.toFilamentBackend(FilamentBackendApi.VULKAN))
+        assertEquals(Engine.Backend.OPENGL, FilamentEngineConfigFactory.toFilamentBackend(FilamentBackendApi.OPENGL_ES))
     }
 }

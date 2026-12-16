@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Idempotently prunes already-merged remote branches under a given prefix
-# (default: origin/stitch/*) while strictly protecting main, master, and
-# stitch/pr-assets. Also supports opt-in stale unmerged PR-less branch pruning
+# (default: origin/stitch/*) while strictly protecting main, master,
+# stitch/pr-assets, import-build, and tests-only. Also supports opt-in stale unmerged PR-less branch pruning
 # via --prune-stale-without-pr --min-commits-behind 500.
 #
 # Delegates to tools/ci/prune_merged_branches.py.

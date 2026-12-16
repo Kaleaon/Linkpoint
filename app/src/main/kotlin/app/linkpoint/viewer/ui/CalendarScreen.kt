@@ -84,6 +84,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -254,9 +255,21 @@ internal fun validateCalendarForm(
 }
 
 @Composable
-internal fun CalendarScreen(host: ViewerHost? = null) {
+internal fun CalendarScreen(
+    host: ViewerHost? = null,
+    clock: () -> Long = System::currentTimeMillis,
+) {
     val ctx = LocalContext.current
-    val reminders by remember(ctx) { EventReminderStore.observe(ctx) }.collectAsState()
+    var nowMs by remember(clock) { mutableLongStateOf(clock()) }
+    val reminders by remember(ctx) { EventReminderStore.observe(ctx, nowMs = nowMs) }.collectAsState()
+    LaunchedEffect(ctx, clock) {
+        while (true) {
+            delay(60_000L)
+            val updatedNow = clock()
+            nowMs = updatedNow
+            val _ = EventReminderStore.pruneExpired(ctx, updatedNow)
+        }
+    }
     val scope = rememberCoroutineScope()
     val hostSnack = LocalSnackbarHostState.current
     var title by remember { mutableStateOf("") }
@@ -268,8 +281,10 @@ internal fun CalendarScreen(host: ViewerHost? = null) {
     var startError by remember { mutableStateOf<String?>(null) }
     var minutesError by remember { mutableStateOf<String?>(null) }
     var statusFeedback by remember { mutableStateOf<String?>(null) }
+    var showExactAlarmSettingsAction by remember { mutableStateOf(false) }
     var reminderDraft by remember { mutableStateOf<CalendarEventDraft?>(null) }
     val reminderScheduledLabel = stringResource(R.string.event_reminder_scheduled_feedback)
+    val reminderApproximateLabel = stringResource(R.string.event_reminder_scheduled_approximate_feedback)
     val reminderCanceledLabel = stringResource(R.string.event_reminder_canceled_feedback)
     val reminderPermissionDeniedLabel = stringResource(R.string.event_reminder_permission_denied_notice)
     var isExporting by remember { mutableStateOf(false) }
@@ -304,6 +319,7 @@ internal fun CalendarScreen(host: ViewerHost? = null) {
                 reminders.forEach { reminder ->
                     UpcomingReminderCard(
                         reminder = reminder,
+                        nowMs = nowMs,
                         onTeleportNow = {
                             if (reminder.slurl.isNotBlank()) {
                                 val routed = host?.handleExternalSlurl(reminder.slurl) ?: false
@@ -327,6 +343,7 @@ internal fun CalendarScreen(host: ViewerHost? = null) {
                         onCancel = {
                             EventReminderScheduler.cancelReminder(ctx, reminder.id)
                             statusFeedback = reminderCanceledLabel
+                            showExactAlarmSettingsAction = false
                         },
                     )
                 }
@@ -334,14 +351,30 @@ internal fun CalendarScreen(host: ViewerHost? = null) {
         }
 
         statusFeedback?.let { feedback ->
-            Text(
-                text = feedback,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .linkpointPoliteStatus()
-                    .testTag("calendar_status_feedback"),
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = feedback,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .linkpointPoliteStatus()
+                        .testTag("calendar_status_feedback"),
+                )
+                if (showExactAlarmSettingsAction) {
+                    ThemedButton(
+                        onClick = { val _ = EventReminderScheduler.openExactAlarmSettings(ctx) },
+                        variant = ThemedButtonVariant.OUTLINED,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("calendar_exact_alarm_settings_button"),
+                    ) {
+                        Text(stringResource(R.string.event_reminder_exact_alarm_settings_action))
+                    }
+                }
+            }
         }
 
         HorizontalDivider()
@@ -501,17 +534,22 @@ internal fun CalendarScreen(host: ViewerHost? = null) {
             existingReminder = existing,
             onSelectLeadTime = { lead ->
                 val reminder = ScheduledEventReminder.fromDraft(draft, lead)
-                val _ = EventReminderScheduler.scheduleReminder(ctx, reminder)
-                statusFeedback = if (EventReminderScheduler.hasNotificationPermission(ctx)) {
-                    reminderScheduledLabel
-                } else {
-                    reminderPermissionDeniedLabel
-                }
+                val usedExact = EventReminderScheduler.scheduleReminder(ctx, reminder)
+                val feedback = resolveReminderScheduleFeedback(
+                    usedExactAlarm = usedExact,
+                    hasNotificationPermission = EventReminderScheduler.hasNotificationPermission(ctx),
+                    exactScheduledMessage = reminderScheduledLabel,
+                    approximateScheduledMessage = reminderApproximateLabel,
+                    permissionDeniedMessage = reminderPermissionDeniedLabel,
+                )
+                statusFeedback = feedback.message
+                showExactAlarmSettingsAction = feedback.showExactAlarmSettingsAction
                 reminderDraft = null
             },
             onCancelReminder = {
                 EventReminderScheduler.cancelReminder(ctx, draft.id)
                 statusFeedback = reminderCanceledLabel
+                showExactAlarmSettingsAction = false
                 reminderDraft = null
             },
             onDismiss = { reminderDraft = null },
@@ -522,12 +560,13 @@ internal fun CalendarScreen(host: ViewerHost? = null) {
 @Composable
 private fun UpcomingReminderCard(
     reminder: ScheduledEventReminder,
+    nowMs: Long,
     onTeleportNow: () -> Unit,
     onSaveToCalendar: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val localStart = formatEventLocalDateTime(reminder.startTimeUtcMs)
-    val countdown = formatReminderCountdownLabel(reminder.startTimeUtcMs)
+    val countdown = formatReminderCountdownLabel(reminder.startTimeUtcMs, nowMs = nowMs)
     ThemedCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -568,11 +607,20 @@ private fun UpcomingReminderCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (reminder.regionName.isNotBlank()) {
+            val locationLabel = when {
+                reminder.regionName.isNotBlank() ->
+                    "${reminder.regionName} (${reminder.localX}, ${reminder.localY}, ${reminder.localZ})"
+
+                reminder.rawLocation.isNotBlank() -> reminder.rawLocation.trim()
+
+                else -> ""
+            }
+            if (locationLabel.isNotBlank()) {
                 Text(
-                    text = "${reminder.regionName} (${reminder.localX}, ${reminder.localY}, ${reminder.localZ})",
+                    text = locationLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("calendar_reminder_location_${reminder.id}"),
                 )
             }
             FlowRow(
@@ -633,6 +681,22 @@ internal fun buildCalendarShareIntent(
     }
 }
 
+private fun uniqueCalendarIcsFileName(name: String): String {
+    val withoutExt =
+        if (name.endsWith(".ics", ignoreCase = true)) {
+            name.dropLast(4)
+        } else {
+            name
+        }
+    val stem =
+        withoutExt
+            .replace(Regex("[^A-Za-z0-9._-]+"), "-")
+            .trim('-', '.')
+            .take(40)
+            .ifEmpty { "notice" }
+    return "$stem-${UUID.randomUUID()}.ics"
+}
+
 internal suspend fun shareCalendarIcs(
     ctx: Context,
     name: String,
@@ -643,7 +707,7 @@ internal suspend fun shareCalendarIcs(
             runCatching {
                 val dir = File(ctx.cacheDir, "shared").apply { val _ = mkdirs() }
                 val _ = app.linkpoint.viewer.diagnostics.AutoBugReporter.sweepExpiredSharedExports(dir)
-                val file = File(dir, name).apply { writeText(ics) }
+                val file = File(dir, uniqueCalendarIcsFileName(name)).apply { writeText(ics) }
                 FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
             }
         }

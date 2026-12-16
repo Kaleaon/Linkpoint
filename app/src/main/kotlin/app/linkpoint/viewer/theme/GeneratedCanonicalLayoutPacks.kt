@@ -26,6 +26,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BOX,
@@ -54,6 +55,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BOX,
@@ -82,6 +84,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMFORTABLE,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.RULE,
@@ -110,6 +113,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.NONE,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BOX,
@@ -138,6 +142,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BEVEL,
@@ -166,6 +171,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.PILLED,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.NONE,
         look = LayoutLook(
             head = HeadStyle.SWEEP,
             card = CardStyle.CAP,
@@ -194,6 +200,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.NONE,
         look = LayoutLook(
             head = HeadStyle.PIVOT,
             card = CardStyle.FLAT,
@@ -222,6 +229,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.COMFORTABLE,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.GLOSS,
@@ -250,6 +258,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.RULE,
             card = CardStyle.RULE,
@@ -278,6 +287,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.EDITORIAL,
             card = CardStyle.QUIET,
@@ -307,6 +317,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.COMFORTABLE,
         motionProfile = MotionProfile.EXPRESSIVE,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.FROSTED,
@@ -335,6 +346,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.ROUNDED,
         densityProfile = DensityProfile.COMFORTABLE,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.TONAL,
@@ -363,6 +375,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.COMPACT,
         motionProfile = MotionProfile.EXPRESSIVE,
+        shadowPolicy = ShadowPolicy.ELEVATED,
         look = LayoutLook(
             head = HeadStyle.SWEEP,
             card = CardStyle.CHAMFER,
@@ -391,6 +404,7 @@ object CanonicalLayoutPacks {
         cornerProfile = CornerProfile.SHARP,
         densityProfile = DensityProfile.STANDARD,
         motionProfile = MotionProfile.STANDARD,
+        shadowPolicy = ShadowPolicy.BEVEL,
         look = LayoutLook(
             head = HeadStyle.STACK,
             card = CardStyle.BOX,

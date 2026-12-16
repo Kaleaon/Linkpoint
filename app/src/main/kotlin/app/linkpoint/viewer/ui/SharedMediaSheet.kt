@@ -7,6 +7,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -32,7 +33,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -118,6 +118,7 @@ import app.linkpoint.viewer.data.GridWebViewStorageManager
 import app.linkpoint.viewer.media.MediaPlayerRole
 import app.linkpoint.viewer.net.ParcelMediaHttpGuard
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
@@ -139,12 +140,17 @@ import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.rememberHapticPerformer
 import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayInputStream
+import java.net.UnknownHostException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -259,10 +265,14 @@ object SharedMediaLogic {
         }
     }
 
-    /** True when [url] uses an HTTP or HTTPS scheme suitable for OkHttp HEAD probing or external browser launch. */
+    /** True when [url] is the literal `about:blank` document. */
+    fun isAboutBlank(url: String): Boolean = url.trim().equals("about:blank", ignoreCase = true)
+
+    /** True when [url] uses an `http://` or `https://` scheme suitable for OkHttp HEAD probing or external browser launch. */
     fun isHttpOrHttps(url: String): Boolean {
-        val scheme = url.substringBefore(':', missingDelimiterValue = "").lowercase(Locale.ROOT)
-        return scheme == "http" || scheme == "https"
+        val trimmed = url.trim()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
     }
 
     /**
@@ -329,10 +339,10 @@ object SharedMediaLogic {
     /** Display URL stripped of scheme prefix for compact address bar readouts. */
     fun formatDisplayUrl(url: String): String = url.removePrefix("https://").removePrefix("http://").ifBlank { "—" }
 
-    /** True if [url] uses an allowed WebView navigation scheme (blocks `file://`, `content://`, `intent://`). */
+    /** True if [url] uses an allowed WebView navigation scheme (`http://`, `https://`, or `about:blank`). */
     fun isAllowedWebViewScheme(url: String): Boolean {
-        val scheme = url.substringBefore(':', missingDelimiterValue = "").lowercase(Locale.ROOT)
-        return scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data"
+        val trimmed = url.trim()
+        return isHttpOrHttps(trimmed) || isAboutBlank(trimmed)
     }
 
     /**
@@ -350,8 +360,74 @@ object SharedMediaLogic {
 }
 
 /**
+ * SSRF guard for Shared Media (MOAP) WebView loads, navigations, bounce-backs, and subresource
+ * requests. Enforces `http://`/`https://` schemes, [StreamUrlResolver.isPlayableHttpUrl], and
+ * [ParcelMediaHttpGuard.PublicOnlyDns] resolution so private, loopback, link-local, CGNAT, ULA,
+ * and multicast targets cannot be reached from untrusted prim media.
+ */
+internal object SharedMediaWebViewGuard {
+    internal val defaultPublicOnlyDns: Dns = ParcelMediaHttpGuard.PublicOnlyDns()
+
+    /**
+     * Fast, non-blocking syntactic check for main-thread navigation / load guards: allows
+     * `about:blank` or HTTP(S) URLs that pass [StreamUrlResolver.isPlayableHttpUrl].
+     */
+    fun isSyntacticallyAllowedNavigationUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        if (SharedMediaLogic.isAboutBlank(trimmed)) return true
+        return SharedMediaLogic.isHttpOrHttps(trimmed) && StreamUrlResolver.isPlayableHttpUrl(trimmed)
+    }
+
+    /**
+     * Full SSRF check for HTTP(S) URLs: validates scheme, [StreamUrlResolver.isPlayableHttpUrl],
+     * and DNS resolution via [ParcelMediaHttpGuard.PublicOnlyDns]. Must be called off the UI thread.
+     */
+    fun isAllowedPublicHttpUrl(
+        url: String,
+        dns: Dns = defaultPublicOnlyDns,
+    ): Boolean {
+        val trimmed = url.trim()
+        if (!SharedMediaLogic.isHttpOrHttps(trimmed)) return false
+        if (!StreamUrlResolver.isPlayableHttpUrl(trimmed)) return false
+        val host = trimmed.toHttpUrlOrNull()?.host?.takeIf { it.isNotBlank() } ?: return false
+        return try {
+            dns.lookup(host).isNotEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Validates a `WebViewClient.shouldInterceptRequest` URL (main-frame or subresource).
+     * Rejects any non-`http`/`https` scheme (including `data:` and `file:`) and any host whose
+     * resolved addresses fail [ParcelMediaHttpGuard.PublicOnlyDns].
+     */
+    fun isAllowedInterceptRequestUrl(
+        url: String?,
+        dns: Dns = defaultPublicOnlyDns,
+    ): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return isAllowedPublicHttpUrl(trimmed, dns)
+    }
+
+    /** Empty HTTP 403 response returned by `shouldInterceptRequest` for blocked targets. */
+    fun blockedWebResourceResponse(): WebResourceResponse = WebResourceResponse(
+        "text/plain",
+        "UTF-8",
+        403,
+        "Forbidden",
+        emptyMap(),
+        ByteArrayInputStream(ByteArray(0)),
+    )
+}
+
+/**
  * Lightweight OkHttp `HEAD` prober for Shared Media HTTP/HTTPS URLs. Reuses [ParcelMediaHttpGuard]
- * so private/loopback SSRF targets are blocked before probing.
+ * so private/loopback SSRF targets and non-HTTP(S) schemes (`data:`, `file:`) are blocked before probing.
  */
 internal object SharedMediaProber {
     internal const val USER_AGENT = "Linkpoint-Android/2.0 (SecondLife; ExoPlayer/Media3)"
@@ -369,32 +445,43 @@ internal object SharedMediaProber {
         val blockedByGuard: Boolean = false,
     )
 
-    suspend fun probe(url: String): ProbeResult {
-        if (url.isBlank()) {
+    suspend fun probe(
+        url: String,
+        dns: Dns = SharedMediaWebViewGuard.defaultPublicOnlyDns,
+        httpClient: OkHttpClient = client,
+    ): ProbeResult {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
             return ProbeResult(contentType = null, plugin = MediaPlugin.UNKNOWN)
         }
-        if (!SharedMediaLogic.isHttpOrHttps(url)) {
-            val plugin = ObjectMediaPlayback.resolvePlugin(url, null)
-            return ProbeResult(contentType = null, plugin = plugin)
+        if (SharedMediaLogic.isAboutBlank(trimmed)) {
+            return ProbeResult(contentType = null, plugin = MediaPlugin.WEB)
         }
-        if (!StreamUrlResolver.isPlayableHttpUrl(url)) {
+        if (!SharedMediaLogic.isHttpOrHttps(trimmed) || !StreamUrlResolver.isPlayableHttpUrl(trimmed)) {
             return ProbeResult(contentType = null, plugin = MediaPlugin.UNKNOWN, blockedByGuard = true)
         }
         return withContext(Dispatchers.IO) {
+            if (!SharedMediaWebViewGuard.isAllowedPublicHttpUrl(trimmed, dns)) {
+                return@withContext ProbeResult(contentType = null, plugin = MediaPlugin.UNKNOWN, blockedByGuard = true)
+            }
             val req = Request.Builder()
-                .url(url)
+                .url(trimmed)
                 .head()
                 .header("User-Agent", USER_AGENT)
                 .build()
             var rawContentType: String? = null
             var blocked = false
             try {
-                client.newCall(req).execute().use { resp ->
+                httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful || resp.code in 300..399) {
                         rawContentType = resp.header("Content-Type")
                     }
                 }
-            } catch (e: app.linkpoint.viewer.net.BlockedMediaTargetException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: app.linkpoint.viewer.net.BlockedMediaTargetException) {
+                blocked = true
+            } catch (_: UnknownHostException) {
                 blocked = true
             } catch (_: Exception) {
                 // Fall back to extension/web heuristic when HEAD is rejected or unreachable.
@@ -402,7 +489,7 @@ internal object SharedMediaProber {
             if (blocked) {
                 ProbeResult(contentType = null, plugin = MediaPlugin.UNKNOWN, blockedByGuard = true)
             } else {
-                val (plugin, effectiveMime) = SharedMediaLogic.resolvePluginWithFallback(url, rawContentType)
+                val (plugin, effectiveMime) = SharedMediaLogic.resolvePluginWithFallback(trimmed, rawContentType)
                 ProbeResult(contentType = effectiveMime, plugin = plugin)
             }
         }
@@ -434,19 +521,20 @@ internal fun applySharedMediaWebViewMute(
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-private fun configureSharedMediaWebView(webView: WebView) {
+internal fun configureSharedMediaWebView(webView: WebView) {
     webView.settings.apply {
         javaScriptEnabled = true
         domStorageEnabled = true
         allowFileAccess = false
         allowContentAccess = false
+        setGeolocationEnabled(false)
         safeBrowsingEnabled = true
         loadWithOverviewMode = true
         useWideViewPort = true
         mediaPlaybackRequiresUserGesture = SharedMediaLogic.mediaPlaybackRequiresUserGesture(
             supportsNativeMute = isWebViewMuteAudioSupported(),
         )
-        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
     }
 }
 
@@ -624,6 +712,7 @@ fun SharedMediaSheet(
             resolvedPlugin = MediaPlugin.UNKNOWN
             isErrorStatus = true
             statusMessage = "Blocked non-public media address"
+            webViewRef?.stopLoading()
             return@LaunchedEffect
         }
         resolvedPlugin = probe.plugin
@@ -665,6 +754,49 @@ fun SharedMediaSheet(
         }
     }
 
+    fun handleBounceBack(bounceUrl: String) {
+        if (!SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl(bounceUrl)) {
+            lastBounceBackUrl = null
+            resolvedPlugin = MediaPlugin.UNKNOWN
+            isErrorStatus = true
+            statusMessage = "Blocked non-public media address"
+            stopAllPlayback()
+            refreshImpl()
+            return
+        }
+        if (SharedMediaLogic.isAboutBlank(bounceUrl)) {
+            lastBounceBackUrl = bounceUrl
+            isErrorStatus = true
+            statusMessage = "Navigation blocked by prim whitelist — returned to allowed page"
+            activeUrl = bounceUrl
+            urlInput = bounceUrl
+            webViewRef?.loadUrl(bounceUrl)
+            refreshImpl()
+            return
+        }
+        scope.launch {
+            val allowed = withContext(Dispatchers.IO) {
+                SharedMediaWebViewGuard.isAllowedPublicHttpUrl(bounceUrl)
+            }
+            if (!allowed) {
+                lastBounceBackUrl = null
+                resolvedPlugin = MediaPlugin.UNKNOWN
+                isErrorStatus = true
+                statusMessage = "Blocked non-public media address"
+                stopAllPlayback()
+                refreshImpl()
+            } else {
+                lastBounceBackUrl = bounceUrl
+                isErrorStatus = true
+                statusMessage = "Navigation blocked by prim whitelist — returned to allowed page"
+                activeUrl = bounceUrl
+                urlInput = bounceUrl
+                webViewRef?.loadUrl(bounceUrl)
+                refreshImpl()
+            }
+        }
+    }
+
     fun navigateFromControls(rawCandidate: String) {
         if (!canNavigate) {
             isErrorStatus = true
@@ -674,6 +806,16 @@ fun SharedMediaSheet(
         val normalized = SharedMediaLogic.normalizeUserUrl(rawCandidate)
         if (normalized.isEmpty()) return
         focusManager.clearFocus()
+        if (!SharedMediaLogic.isAllowedWebViewScheme(normalized)) {
+            isErrorStatus = true
+            statusMessage = "Blocked unsupported URL scheme"
+            return
+        }
+        if (!SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl(normalized)) {
+            isErrorStatus = true
+            statusMessage = "Blocked non-public media address"
+            return
+        }
         if (targetId != null) {
             when (val res = session.onMediaLocationChanged(targetId, activeFaceIndex, normalized, isOwner, isGroupMember)) {
                 ViewerSession.MediaNavigateResult.Allowed -> {
@@ -688,13 +830,7 @@ fun SharedMediaSheet(
                 }
 
                 is ViewerSession.MediaNavigateResult.BounceBack -> {
-                    lastBounceBackUrl = res.url
-                    isErrorStatus = true
-                    statusMessage = "Navigation blocked by prim whitelist — returned to allowed page"
-                    activeUrl = res.url
-                    urlInput = res.url
-                    webViewRef?.loadUrl(res.url)
-                    refreshImpl()
+                    handleBounceBack(res.url)
                 }
 
                 ViewerSession.MediaNavigateResult.Failed -> {
@@ -956,6 +1092,11 @@ fun SharedMediaSheet(
                                         statusMessage = "Blocked unsupported URL scheme"
                                         return@SharedMediaWebViewCanvas true
                                     }
+                                    if (!SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl(candidateUrl)) {
+                                        isErrorStatus = true
+                                        statusMessage = "Blocked non-public media address"
+                                        return@SharedMediaWebViewCanvas true
+                                    }
                                     if (candidateUrl == lastBounceBackUrl) {
                                         lastBounceBackUrl = null
                                         return@SharedMediaWebViewCanvas false
@@ -972,13 +1113,7 @@ fun SharedMediaSheet(
                                         }
 
                                         is ViewerSession.MediaNavigateResult.BounceBack -> {
-                                            lastBounceBackUrl = result.url
-                                            isErrorStatus = true
-                                            statusMessage = "Navigation blocked by prim whitelist — returned to allowed page"
-                                            activeUrl = result.url
-                                            urlInput = result.url
-                                            webViewRef?.loadUrl(result.url)
-                                            refreshImpl()
+                                            handleBounceBack(result.url)
                                             true
                                         }
 
@@ -1192,7 +1327,9 @@ fun SharedMediaSheet(
                                     }
                                 } else if (resolvedPlugin == MediaPlugin.WEB) {
                                     webViewRef?.onResume()
-                                    if (webViewRef?.url.isNullOrBlank() || webViewRef?.url == "about:blank") {
+                                    if ((webViewRef?.url.isNullOrBlank() || webViewRef?.url == "about:blank") &&
+                                        SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl(activeUrl)
+                                    ) {
                                         webViewRef?.loadUrl(activeUrl)
                                     }
                                 }
@@ -1202,7 +1339,7 @@ fun SharedMediaSheet(
                         enabled = canControl && activeUrl.isNotBlank(),
                         color = cs.primaryContainer,
                         contentColor = cs.onPrimaryContainer,
-                        shape = CircleShape,
+                        shape = LocalLinkpointLook.current.buttonShape,
                         modifier = Modifier
                             .defaultMinSize(minWidth = 72.dp, minHeight = 48.dp)
                             .testTag("shared_media_play_pause"),
@@ -1400,7 +1537,7 @@ private fun TransportCircleButton(
     ThemedClickableSurface(
         onClick = onClick,
         enabled = enabled,
-        shape = CircleShape,
+        shape = LocalLinkpointLook.current.buttonShape,
         color = if (enabled) cs.surfaceContainerHigh else cs.surfaceContainer,
         contentColor = if (enabled) cs.onSurface else cs.onSurfaceVariant.copy(alpha = 0.45f),
         border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = if (enabled) 1f else 0.4f)),
@@ -1427,6 +1564,71 @@ private fun TransportCircleButton(
                 modifier = Modifier.size(22.dp),
             )
         }
+    }
+}
+
+internal class SharedMediaWebViewClient(
+    private val dns: Dns = SharedMediaWebViewGuard.defaultPublicOnlyDns,
+    private val isMutedProvider: () -> Boolean = { false },
+    private val onNavStateChanged: (canGoBack: Boolean, canGoForward: Boolean, currentUrl: String) -> Unit = { _, _, _ -> },
+    private val onInterceptNavigation: (String) -> Boolean = { false },
+    private val onError: (String) -> Unit = {},
+    private val onRenderProcessGoneCallback: (WebView?) -> Unit = {},
+) : WebViewClient() {
+
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        val req = request ?: return false
+        val candidate = req.url?.toString() ?: return false
+        if (!SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl(candidate)) {
+            if (req.isForMainFrame) {
+                onError(
+                    if (!SharedMediaLogic.isAllowedWebViewScheme(candidate)) {
+                        "Blocked unsupported URL scheme"
+                    } else {
+                        "Blocked non-public media address"
+                    },
+                )
+            }
+            return true
+        }
+        if (!req.isForMainFrame) return false
+        return onInterceptNavigation(candidate)
+    }
+
+    override fun shouldInterceptRequest(
+        view: WebView?,
+        request: WebResourceRequest?,
+    ): WebResourceResponse? {
+        val url = request?.url?.toString()
+        if (!SharedMediaWebViewGuard.isAllowedInterceptRequestUrl(url, dns)) {
+            return SharedMediaWebViewGuard.blockedWebResourceResponse()
+        }
+        return null
+    }
+
+    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+        val wv = view ?: return
+        applySharedMediaWebViewMute(wv, isMutedProvider())
+        onNavStateChanged(wv.canGoBack(), wv.canGoForward(), finishedUrl.orEmpty())
+    }
+
+    override fun onReceivedError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        error: WebResourceError?,
+    ) {
+        if (request?.isForMainFrame == true) {
+            onError("Page failed to load: ${error?.description ?: "network error"}")
+        }
+    }
+
+    override fun onRenderProcessGone(
+        view: WebView?,
+        detail: RenderProcessGoneDetail?,
+    ): Boolean {
+        onRenderProcessGoneCallback(view)
+        onError("Web renderer closed — reload to recover")
+        return true
     }
 }
 
@@ -1477,34 +1679,12 @@ private fun SharedMediaWebViewCanvas(
                             onPageTitleChanged(title)
                         }
                     }
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            val req = request ?: return false
-                            if (!req.isForMainFrame) return false
-                            val candidate = req.url?.toString() ?: return false
-                            return onInterceptNavigation(candidate)
-                        }
-
-                        override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                            val wv = view ?: return
-                            applySharedMediaWebViewMute(wv, latestMuted)
-                            onNavStateChanged(wv.canGoBack(), wv.canGoForward(), finishedUrl.orEmpty())
-                        }
-
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: WebResourceError?,
-                        ) {
-                            if (request?.isForMainFrame == true) {
-                                onError("Page failed to load: ${error?.description ?: "network error"}")
-                            }
-                        }
-
-                        override fun onRenderProcessGone(
-                            view: WebView?,
-                            detail: RenderProcessGoneDetail?,
-                        ): Boolean {
+                    webViewClient = SharedMediaWebViewClient(
+                        isMutedProvider = { latestMuted },
+                        onNavStateChanged = onNavStateChanged,
+                        onInterceptNavigation = onInterceptNavigation,
+                        onError = onError,
+                        onRenderProcessGoneCallback = { view ->
                             if (view != null) {
                                 (view.parent as? ViewGroup)?.removeView(view)
                                 val _ = runCatching { view.destroy() }
@@ -1513,13 +1693,11 @@ private fun SharedMediaWebViewCanvas(
                             if (createdWebView === view) {
                                 createdWebView = null
                             }
-                            onError("Web renderer closed — reload to recover")
-                            return true
-                        }
-                    }
+                        },
+                    )
                     createdWebView = this
                     onWebViewReady(this)
-                    if (url.isNotBlank()) {
+                    if (url.isNotBlank() && SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl(url)) {
                         loadUrl(url)
                     }
                 }

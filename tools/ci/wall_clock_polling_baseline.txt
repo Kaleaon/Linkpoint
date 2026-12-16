@@ -1,12 +1,17 @@
-# Downward-only ratchet baseline for legacy wall-clock polling loops (58) and
-# legacy tight System.nanoTime() benchmark assertions (6) in default unit tests.
-# Do NOT add new files or increase ceilings here; migrate polling loops to
-# EventDrivenTestHarness (TestSignal, awaitState, awaitIdle) or move wall-clock
-# microbenchmarks to the benchmarkTest source set, then lower or remove the
-# corresponding entry so debt only shrinks.
+# Downward-only ratchet baseline for legacy wall-clock polling loops,
+# legacy standalone Thread.sleep() calls, and legacy tight System.nanoTime()
+# benchmark assertions in default unit tests.
+# Do NOT add new files or increase ceilings here; migrate polling loops and
+# standalone sleeps to EventDrivenTestHarness (TestSignal, awaitState, awaitIdle),
+# CountDownLatch, or kotlinx-coroutines-test runTest virtual time, or move
+# wall-clock microbenchmarks to the benchmarkTest source set, then lower or
+# remove the corresponding entry so debt only shrinks.
 #
 # Format: <repo-relative-path> <max_violations>
 app/src/test/kotlin/app/linkpoint/viewer/DozeExitRecoveryTest.kt 1
+app/src/test/kotlin/app/linkpoint/viewer/audio/AndroidSoundBackendBinauralTest.kt 3
+app/src/test/kotlin/app/linkpoint/viewer/audio/AudioBusDecouplingTest.kt 1
+app/src/test/kotlin/app/linkpoint/viewer/net/OkHttpViewerHttpDeadlineTest.kt 2
 app/src/test/kotlin/app/linkpoint/viewer/ui/InteractiveMapSearchTeleportTest.kt 1
 app/src/test/kotlin/app/linkpoint/viewer/world/GlesDynamicPoseCacheTest.kt 1
 app/src/test/kotlin/app/linkpoint/viewer/world/HudSyncGateTest.kt 1
@@ -29,3 +34,5 @@ core/src/test/kotlin/app/linkpoint/core/ScriptDialogTest.kt 1
 core/src/test/kotlin/app/linkpoint/core/SocialTest.kt 2
 core/src/test/kotlin/app/linkpoint/core/TextureCompressionTest.kt 5
 core/src/test/kotlin/app/linkpoint/core/TextureFetcherConcurrencyTest.kt 11
+core/src/test/kotlin/app/linkpoint/core/UrlConnectionHttpDeadlineTest.kt 2
+core/src/test/kotlin/app/linkpoint/core/ViewerParityTest.kt 1

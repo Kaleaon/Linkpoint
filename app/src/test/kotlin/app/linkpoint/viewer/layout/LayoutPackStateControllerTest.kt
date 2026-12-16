@@ -169,4 +169,108 @@ class LayoutPackStateControllerTest {
         assertEquals("true", Prefs(sp).layoutPackOverrides["layout.zen"])
         assertEquals("amber", Prefs(sp).layoutPackOverrides["layout.paletteKey"])
     }
+
+    @Test
+    fun nonBridgePacksPersistIsolatedOverridesWithoutMutatingPolished() {
+        val sp = LayoutTestSharedPreferences()
+        val prefs = Prefs(sp)
+        val viewport = LpViewport(1280, 800)
+
+        val controller = LayoutPackStateController(
+            initialPackKey = "polished",
+            initialPaletteKey = "ink",
+            loadOverrides = { prefs.layoutPackOverrides },
+            saveOverrides = { prefs.layoutPackOverrides = it },
+            initialViewport = viewport,
+        )
+
+        // Leave polished with default open panels (inventory closed, friends open, radar open).
+        assertFalse(controller.layoutState.value.panels["inventory"]?.open == true)
+        assertTrue(controller.layoutState.value.panels["friends"]?.open == true)
+
+        // Switch to orbital and open inventory.
+        val toOrbital = controller.switchPack("orbital", "ink")
+        assertTrue(toOrbital.switched)
+        assertEquals("orbital", controller.layoutState.value.packKey)
+        controller.setPanelVisible("inventory", true)
+        assertTrue(controller.layoutState.value.panels["inventory"]?.open == true)
+
+        // Switch to winamp and close friends.
+        val toWinamp = controller.switchPack("winamp", "ink")
+        assertTrue(toWinamp.switched)
+        assertEquals("winamp", controller.layoutState.value.packKey)
+        assertFalse(controller.layoutState.value.panels["inventory"]?.open == true)
+        controller.setPanelVisible("friends", false)
+        assertFalse(controller.layoutState.value.panels["friends"]?.open == true)
+
+        // Switch to compact and open map.
+        val toCompact = controller.switchPack("compact", "ink")
+        assertTrue(toCompact.switched)
+        assertEquals("compact", controller.layoutState.value.packKey)
+        controller.setPanelVisible("map", true)
+
+        // Switch to stargate and close radar.
+        val toStargate = controller.switchPack("stargate", "ink")
+        assertTrue(toStargate.switched)
+        assertEquals("stargate", controller.layoutState.value.packKey)
+        controller.setPanelVisible("radar", false)
+
+        // Verify orbital restores open inventory without affecting winamp or polished.
+        val backToOrbital = controller.switchPack("orbital", "ink")
+        assertTrue(backToOrbital.switched)
+        assertEquals("orbital", controller.layoutState.value.packKey)
+        assertTrue(controller.layoutState.value.panels["inventory"]?.open == true)
+        assertTrue(controller.layoutState.value.panels["friends"]?.open == true)
+        assertFalse(controller.layoutState.value.panels["map"]?.open == true)
+
+        // Verify polished overrides remain untouched.
+        val backToPolished = controller.switchPack("polished", "ink")
+        assertTrue(backToPolished.switched)
+        assertEquals("polished", controller.layoutState.value.packKey)
+        assertFalse(controller.layoutState.value.panels["inventory"]?.open == true)
+        assertTrue(controller.layoutState.value.panels["friends"]?.open == true)
+        assertTrue(controller.layoutState.value.panels["radar"]?.open == true)
+        assertFalse(controller.layoutState.value.panels["map"]?.open == true)
+
+        val stored = Prefs(sp).layoutPackOverrides
+        assertEquals("true", stored["layout.pack.orbital.panel.inventory.open"])
+        assertEquals("false", stored["layout.pack.winamp.panel.friends.open"])
+        assertEquals("true", stored["layout.pack.compact.panel.map.open"])
+        assertEquals("false", stored["layout.pack.stargate.panel.radar.open"])
+        assertEquals("false", stored["layout.pack.polished.panel.inventory.open"])
+        assertEquals("true", stored["layout.pack.polished.panel.friends.open"])
+    }
+
+    @Test
+    fun canonicalAliasResolvesToTargetPackNamespaceAndRestoresAcrossRestart() {
+        val sp = LayoutTestSharedPreferences()
+        val prefs = Prefs(sp)
+        val viewport = LpViewport(1280, 800)
+
+        val controller = LayoutPackStateController(
+            initialPackKey = "polished",
+            initialPaletteKey = "ink",
+            loadOverrides = { prefs.layoutPackOverrides },
+            saveOverrides = { prefs.layoutPackOverrides = it },
+            initialViewport = viewport,
+        )
+
+        val outcome = controller.switchPack("modern_glass", "ink")
+        assertTrue(outcome.switched)
+        assertEquals("liquid_glass", controller.layoutState.value.packKey)
+        assertFalse("Canonical alias must not report unknown fallback", outcome.note.contains("unknown pack"))
+
+        controller.setPanelVisible("inventory", true)
+        assertEquals("true", Prefs(sp).layoutPackOverrides["layout.pack.liquid_glass.panel.inventory.open"])
+
+        val restarted = LayoutPackStateController(
+            initialPackKey = "modern_glass",
+            initialPaletteKey = "ink",
+            loadOverrides = { Prefs(sp).layoutPackOverrides },
+            saveOverrides = { Prefs(sp).layoutPackOverrides = it },
+            initialViewport = viewport,
+        )
+        assertEquals("liquid_glass", restarted.layoutState.value.packKey)
+        assertTrue(restarted.layoutState.value.panels["inventory"]?.open == true)
+    }
 }

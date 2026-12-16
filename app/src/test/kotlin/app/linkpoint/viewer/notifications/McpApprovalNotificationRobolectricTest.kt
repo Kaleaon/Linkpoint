@@ -162,6 +162,10 @@ class McpApprovalNotificationRobolectricTest {
                 McpApprovalActionSecurity.processNonce,
                 shadowPi.savedIntent.getStringExtra(McpApprovalNotificationActions.EXTRA_ACTION_NONCE),
             )
+            assertEquals(
+                pending.sessionEpoch,
+                shadowPi.savedIntent.getLongExtra(McpApprovalNotificationActions.EXTRA_SESSION_EPOCH, -1L),
+            )
         }
 
         // When canExtend is false, Extend +45s is omitted and queue badge is omitted for single item
@@ -210,11 +214,22 @@ class McpApprovalNotificationRobolectricTest {
         receiver.onReceive(app, invalidIntent)
         assertEquals(1, policy.pendingApprovals.value.size)
 
-        // Valid nonce -> resolves APPROVE_ONCE
+        // Stale session epoch -> ignored safely even with valid nonce
+        val staleEpochIntent = McpApprovalNotificationActions.buildActionIntent(
+            context = app,
+            action = McpApprovalNotificationActions.ACTION_APPROVE,
+            requestId = pending.id,
+            sessionEpoch = pending.sessionEpoch + 1L,
+        )
+        receiver.onReceive(app, staleEpochIntent)
+        assertEquals(1, policy.pendingApprovals.value.size)
+
+        // Valid nonce + matching session epoch -> resolves APPROVE_ONCE
         val validIntent = McpApprovalNotificationActions.buildActionIntent(
             context = app,
             action = McpApprovalNotificationActions.ACTION_APPROVE,
             requestId = pending.id,
+            sessionEpoch = pending.sessionEpoch,
         )
         receiver.onReceive(app, validIntent)
         val result = withTimeout(2_000L) { call.await() }

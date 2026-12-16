@@ -6,16 +6,22 @@ import app.linkpoint.core.awaitState
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.net.HttpResponse
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Behavioral unit tests for [VoiceController]:
@@ -427,6 +433,419 @@ class VoiceControllerBehaviorTest {
             val _ = controller.audioFocusSuspended.awaitState(timeoutMs = 1_500L, what = "focus restored") { !it }
             assertTrue(controller.moderatorMuted.value)
             assertTrue(controller.microphoneMuted.value)
+        } finally {
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun multiagentRejoinRetriesTransientErrorsViaRecoveryLoopAndReconnects() = runBlocking {
+        val sc = newScope()
+        try {
+            val provisionBodies = CopyOnWriteArrayList<String>()
+            val provisionAttempt = AtomicInteger(0)
+            val http = FakeHttp { url, body ->
+                when {
+                    url == "https://sim/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("SimulatorFeatures" to mapOf("VoiceServerType" to "webrtc"))).toByteArray(),
+                    )
+
+                    url == "https://sim/provision" && body.contains("logout") ->
+                        HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    url == "https://sim/provision" -> {
+                        provisionBodies += body
+                        when (provisionAttempt.incrementAndGet()) {
+                            1 -> HttpResponse(200, Llsd.toXml(answerReply).toByteArray())
+                            2 -> HttpResponse(500, ByteArray(0))
+                            3 -> throw SocketTimeoutException("transient read timeout")
+                            else -> HttpResponse(200, Llsd.toXml(answerReply).toByteArray())
+                        }
+                    }
+
+                    url == "https://sim/signaling" -> HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+            val engine = FakeEngine()
+            val controller = VoiceController(
+                http = http,
+                scope = sc,
+                iceRetryBaseBackoffMs = 15L,
+                capabilities = { caps },
+            ).also { it.engine = engine }
+
+            controller.onRegionEntered("https://sim/seed")
+            controller.joinMultiagent("sip:group-retry", "group-retry-cred", callLabel = "Team Call")
+            assertEquals(VoiceSessionState.CONNECTED, controller.state.value)
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE after disconnect") { it == VoiceSessionState.IDLE }
+            assertTrue(controller.voiceContinuityActive.value)
+            assertTrue(controller.hasPendingMultiagentForRejoinForTesting())
+
+            val continuityValues = CopyOnWriteArrayList<Boolean>()
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                controller.voiceContinuityActive.collect { continuityValues += it }
+            }
+
+            controller.onRegionEntered("https://sim/seed")
+            assertFalse(
+                "pendingMultiagentForRejoin must be cleared once recovery is handed off",
+                controller.hasPendingMultiagentForRejoinForTesting(),
+            )
+            val _ = controller.state.awaitState(timeoutMs = 3_000L, what = "CONNECTED after transient recovery retries") {
+                it == VoiceSessionState.CONNECTED
+            }
+            assertEquals(4, provisionAttempt.get())
+            assertTrue(
+                "voiceContinuityActive must remain true across transient multiagent rejoin retries",
+                continuityValues.all { it },
+            )
+            assertTrue(controller.voiceContinuityActive.value)
+            assertTrue(provisionBodies.last().contains("multiagent"))
+            assertTrue(provisionBodies.last().contains("sip:group-retry"))
+
+            collector.cancel()
+            controller.leave()
+        } finally {
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun multiagentRejoinTerminatesContinuityOnNonRetryableErrorAndRetryExhaustion() = runBlocking {
+        val sc = newScope()
+        try {
+            val provisionAttempt = AtomicInteger(0)
+            var nextProvisionStatus = 200
+            val http = FakeHttp { url, body ->
+                when {
+                    url == "https://sim/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("SimulatorFeatures" to mapOf("VoiceServerType" to "webrtc"))).toByteArray(),
+                    )
+
+                    url == "https://sim/provision" && body.contains("logout") ->
+                        HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    url == "https://sim/provision" -> {
+                        provisionAttempt.incrementAndGet()
+                        if (nextProvisionStatus == 200) {
+                            HttpResponse(200, Llsd.toXml(answerReply).toByteArray())
+                        } else {
+                            HttpResponse(nextProvisionStatus, ByteArray(0))
+                        }
+                    }
+
+                    url == "https://sim/signaling" -> HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+            val engine = FakeEngine()
+            val controller = VoiceController(
+                http = http,
+                scope = sc,
+                iceRetryBaseBackoffMs = 15L,
+                capabilities = { caps },
+            ).also { it.engine = engine }
+
+            // 1. Non-retryable HTTP 403 terminates continuity immediately without scheduling retries.
+            controller.onRegionEntered("https://sim/seed")
+            controller.joinMultiagent("sip:group-403", "cred-403")
+            assertEquals(1, provisionAttempt.get())
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE after disconnect") { it == VoiceSessionState.IDLE }
+            assertTrue(controller.voiceContinuityActive.value)
+
+            nextProvisionStatus = 403
+            controller.onRegionEntered("https://sim/seed")
+            assertEquals(VoiceSessionState.FAILED, controller.state.value)
+            assertFalse(
+                "Non-retryable rejoin failure must clear voiceContinuityActive",
+                controller.voiceContinuityActive.value,
+            )
+            assertFalse(controller.hasPendingMultiagentForRejoinForTesting())
+            delay(80L)
+            assertEquals("Non-retryable HTTP 403 must not retry", 2, provisionAttempt.get())
+
+            // 2. Persistent transient HTTP 503 exhausts bounded retry budget and clears continuity.
+            nextProvisionStatus = 200
+            controller.joinMultiagent("sip:group-503", "cred-503")
+            val attemptsBeforeExhaustion = provisionAttempt.get()
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE before exhaustion") { it == VoiceSessionState.IDLE }
+
+            nextProvisionStatus = 503
+            controller.onRegionEntered("https://sim/seed")
+            val _ = controller.voiceContinuityActive.awaitState(
+                timeoutMs = 3_000L,
+                what = "continuity cleared after multiagent retry exhaustion",
+            ) { !it }
+            assertEquals(VoiceSessionState.FAILED, controller.state.value)
+            assertFalse(controller.voiceContinuityActive.value)
+            assertFalse(controller.hasPendingMultiagentForRejoinForTesting())
+            val expectedAttempts = attemptsBeforeExhaustion + 1 + VoiceController.MAX_ICE_REPROVISION_ATTEMPTS
+            assertEquals(expectedAttempts, provisionAttempt.get())
+            delay(80L)
+            assertEquals("No retries may run after budget exhaustion", expectedAttempts, provisionAttempt.get())
+        } finally {
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun multiagentRejoinParksOfflineAndResumesOnNetworkHandover() = runBlocking {
+        val sc = newScope()
+        try {
+            var online = true
+            var dropOfflineOnNextProvision = false
+            val provisionAttempt = AtomicInteger(0)
+            val http = FakeHttp { url, body ->
+                when {
+                    url == "https://sim/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("SimulatorFeatures" to mapOf("VoiceServerType" to "webrtc"))).toByteArray(),
+                    )
+
+                    url == "https://sim/provision" && body.contains("logout") ->
+                        HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    url == "https://sim/provision" -> {
+                        provisionAttempt.incrementAndGet()
+                        if (dropOfflineOnNextProvision) {
+                            dropOfflineOnNextProvision = false
+                            online = false
+                            throw IOException("Network is unreachable")
+                        }
+                        HttpResponse(200, Llsd.toXml(answerReply).toByteArray())
+                    }
+
+                    url == "https://sim/signaling" -> HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+            val engine = FakeEngine()
+            val controller = VoiceController(
+                http = http,
+                scope = sc,
+                isOnline = { online },
+                iceRetryBaseBackoffMs = 15L,
+                capabilities = { caps },
+            ).also { it.engine = engine }
+
+            // 1. Offline when onRegionEntered runs -> parks immediately without provisioning, resumes on handover.
+            controller.onRegionEntered("https://sim/seed")
+            controller.joinMultiagent("sip:group-offline-1", "cred-offline-1")
+            assertEquals(1, provisionAttempt.get())
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE after disconnect") { it == VoiceSessionState.IDLE }
+            online = false
+            controller.onRegionEntered(
+                seedUrl = "https://sim/seed",
+                prefetchedFeatures = mapOf("VoiceServerType" to "webrtc"),
+                seedAlreadyFetched = true,
+            )
+            assertFalse(controller.hasPendingMultiagentForRejoinForTesting())
+            assertTrue(controller.voiceContinuityActive.value)
+            delay(80L)
+            assertEquals("Offline region entry must park without provisioning", 1, provisionAttempt.get())
+
+            online = true
+            controller.onNetworkHandover()
+            val _ = controller.state.awaitState(timeoutMs = 2_000L, what = "CONNECTED after offline handover") {
+                it == VoiceSessionState.CONNECTED
+            }
+            assertEquals(2, provisionAttempt.get())
+            assertTrue(controller.voiceContinuityActive.value)
+
+            // 2. Connectivity drops mid-rejoin -> parks offline recovery without spinning, resumes on handover.
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE before mid-rejoin drop") { it == VoiceSessionState.IDLE }
+            dropOfflineOnNextProvision = true
+            controller.onRegionEntered("https://sim/seed")
+            assertEquals(VoiceSessionState.FAILED, controller.state.value)
+            assertTrue(controller.voiceContinuityActive.value)
+            assertFalse(controller.hasPendingMultiagentForRejoinForTesting())
+            delay(80L)
+            assertEquals("Mid-rejoin offline drop must not spin retries", 3, provisionAttempt.get())
+
+            online = true
+            controller.onNetworkHandover()
+            val _ = controller.state.awaitState(timeoutMs = 2_000L, what = "CONNECTED after mid-rejoin handover") {
+                it == VoiceSessionState.CONNECTED
+            }
+            assertEquals(4, provisionAttempt.get())
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.leave()
+        } finally {
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun regionEntryClearsContinuityWhenFeatureFetchExhaustsRetries() = runBlocking {
+        val sc = newScope()
+        try {
+            val featuresAttempts = AtomicInteger(0)
+            val provisionAttempt = AtomicInteger(0)
+            val http = FakeHttp { url, body ->
+                when {
+                    url == "https://sim/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("SimulatorFeatures" to mapOf("VoiceServerType" to "webrtc"))).toByteArray(),
+                    )
+
+                    url == "https://sim/features-down" -> {
+                        featuresAttempts.incrementAndGet()
+                        HttpResponse(503, ByteArray(0))
+                    }
+
+                    url == "https://sim/parcelvoice" -> HttpResponse(200, Llsd.toXml(parcelReply).toByteArray())
+
+                    url == "https://sim/provision" && body.contains("logout") ->
+                        HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    url == "https://sim/provision" -> {
+                        provisionAttempt.incrementAndGet()
+                        HttpResponse(200, Llsd.toXml(answerReply).toByteArray())
+                    }
+
+                    url == "https://sim/signaling" -> HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+            val engine = FakeEngine()
+            val controller = VoiceController(http, sc, capabilities = { caps }).also {
+                it.engine = engine
+                it.simulatorFeaturesRetryBaseBackoffMs = 5L
+            }
+
+            // 1. Multiagent call disconnected involuntarily; feature-fetch exhaustion clears continuity and pending rejoin.
+            controller.onRegionEntered("https://sim/seed")
+            controller.joinMultiagent("sip:group-feat-fail", "cred-feat-fail")
+            assertEquals(1, provisionAttempt.get())
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE after disconnect") { it == VoiceSessionState.IDLE }
+            assertTrue(controller.voiceContinuityActive.value)
+            assertTrue(controller.hasPendingMultiagentForRejoinForTesting())
+
+            controller.onRegionEntered(
+                seedUrl = "https://sim/seed2",
+                featuresCapUrl = "https://sim/features-down",
+                seedAlreadyFetched = true,
+            )
+            assertEquals(VoiceController.MAX_SIMULATOR_FEATURES_FETCH_ATTEMPTS, featuresAttempts.get())
+            assertEquals(VoiceAvailability.Unknown, controller.availability.value)
+            assertEquals(VoiceSessionState.IDLE, controller.state.value)
+            assertFalse(
+                "Exhausted SimulatorFeatures fetch must clear voiceContinuityActive",
+                controller.voiceContinuityActive.value,
+            )
+            assertFalse(
+                "Exhausted SimulatorFeatures fetch must clear pendingMultiagentForRejoin",
+                controller.hasPendingMultiagentForRejoinForTesting(),
+            )
+            assertEquals("No provision attempt should occur when features are null", 1, provisionAttempt.get())
+
+            // 2. Spatial voice crossing into a region whose feature fetch exhausts retries also clears continuity.
+            controller.onRegionEntered("https://sim/seed")
+            controller.joinLocal()
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onRegionEntered(
+                seedUrl = "https://sim/seed3",
+                featuresCapUrl = "https://sim/features-down",
+                seedAlreadyFetched = true,
+            )
+            assertEquals(VoiceSessionState.IDLE, controller.state.value)
+            assertFalse(
+                "Spatial region crossing with exhausted feature fetch must clear voiceContinuityActive",
+                controller.voiceContinuityActive.value,
+            )
+            assertFalse(controller.hasPendingParcelForRejoinForTesting())
+        } finally {
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun regionEntryClearsContinuityWhenAvailabilityResolvesToUnavailable() = runBlocking {
+        val sc = newScope()
+        try {
+            val provisionAttempt = AtomicInteger(0)
+            val http = FakeHttp { url, body ->
+                when {
+                    url == "https://sim/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("SimulatorFeatures" to mapOf("VoiceServerType" to "webrtc"))).toByteArray(),
+                    )
+
+                    url == "https://sim/provision" && body.contains("logout") ->
+                        HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    url == "https://sim/provision" -> {
+                        provisionAttempt.incrementAndGet()
+                        HttpResponse(200, Llsd.toXml(answerReply).toByteArray())
+                    }
+
+                    url == "https://sim/signaling" -> HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+            val engine = FakeEngine()
+            val controller = VoiceController(http, sc, capabilities = { caps }).also { it.engine = engine }
+
+            controller.onRegionEntered("https://sim/seed")
+            controller.joinMultiagent("sip:group-unavail", "cred-unavail")
+            assertEquals(1, provisionAttempt.get())
+            assertTrue(controller.voiceContinuityActive.value)
+
+            controller.onDisconnected(preserveIntent = true)
+            val _ = controller.state.awaitState(timeoutMs = 1_500L, what = "IDLE after disconnect") { it == VoiceSessionState.IDLE }
+            assertTrue(controller.voiceContinuityActive.value)
+            assertTrue(controller.hasPendingMultiagentForRejoinForTesting())
+
+            controller.resolveAvailability = { features ->
+                if (features?.get("VoiceServerType") == "vivox") {
+                    VoiceAvailability.Unavailable("Vivox-only region")
+                } else {
+                    VoiceAvailability.fromFeatures(features)
+                }
+            }
+            controller.onRegionEntered(
+                seedUrl = "https://sim/seed-vivox",
+                prefetchedFeatures = mapOf("VoiceServerType" to "vivox"),
+                seedAlreadyFetched = true,
+            )
+
+            assertEquals(VoiceAvailability.Unavailable("Vivox-only region"), controller.availability.value)
+            assertEquals(VoiceSessionState.IDLE, controller.state.value)
+            assertFalse(
+                "Unavailable/non-WebRTC region must clear voiceContinuityActive",
+                controller.voiceContinuityActive.value,
+            )
+            assertFalse(
+                "Unavailable/non-WebRTC region must clear pendingMultiagentForRejoin",
+                controller.hasPendingMultiagentForRejoinForTesting(),
+            )
+            assertEquals("No provision attempt should occur on an Unavailable region", 1, provisionAttempt.get())
         } finally {
             sc.cancel()
         }

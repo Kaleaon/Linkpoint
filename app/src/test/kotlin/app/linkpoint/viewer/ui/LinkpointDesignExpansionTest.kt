@@ -63,7 +63,7 @@ class LinkpointDesignExpansionTest {
         assertTrue("Theme must provide LocalCrtEffectsEnabled", theme.contains("val LocalCrtEffectsEnabled"))
 
         val root = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/Root.kt")
-        assertTrue("Root must collect host.crtEffectsEnabled", root.contains("host.crtEffectsEnabled.collectAsState()"))
+        assertTrue("Root must collect host.uiEffectsState", root.contains("host.uiEffectsState.collectAsState()"))
         assertTrue(
             "Root must route NavChrome.PIP_BOY",
             Regex("""NavChrome\.PIP_BOY\s*->\s*\{?\s*PipBoyConsoleShell\(""").containsMatchIn(root),

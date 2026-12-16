@@ -8,6 +8,7 @@ import app.linkpoint.core.model.AvatarName
 import app.linkpoint.core.model.SetDisplayNameResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -42,9 +43,11 @@ class DisplayNameCache(
         require(maxEntries > 0) { "maxEntries must be positive" }
     }
     private val entries = ConcurrentHashMap<UUID, AvatarName>()
-    private val inFlight = ConcurrentHashMap.newKeySet<UUID>()
+    private val inFlight = ConcurrentHashMap<UUID, Long>()
     private val backoffUntilMs = AtomicLong(0L)
     private val consecutiveThrottleCount = AtomicInteger(0)
+    private val generation = AtomicLong(0L)
+    private val activeJobs = ConcurrentHashMap.newKeySet<Job>()
 
     /** Return the cached [AvatarName] if present and not expired, else null. */
     fun get(agentId: UUID): AvatarName? {
@@ -63,12 +66,18 @@ class DisplayNameCache(
         entries.remove(agentId)
     }
 
-    /** Clear all cached entries and reset backoff state (on disconnect/session teardown). */
+    /** Clear all cached entries, cancel active batch fetches, and reset backoff state (on disconnect/session teardown). */
     fun clear() {
+        val _ = generation.incrementAndGet()
+        val jobs = ArrayList(activeJobs)
+        activeJobs.clear()
         entries.clear()
         inFlight.clear()
         backoffUntilMs.set(0L)
         consecutiveThrottleCount.set(0)
+        for (job in jobs) {
+            job.cancel()
+        }
     }
 
     /**
@@ -128,27 +137,56 @@ class DisplayNameCache(
      * Non-expired cached IDs and in-flight IDs are skipped.
      */
     fun request(ids: Collection<UUID>, scope: CoroutineScope) {
+        val requestGeneration = generation.get()
         val now = clock()
         val missing = ids.asSequence()
             .filter { it != Messages.NULL_UUID }
             .distinct()
             .filter { id ->
                 val cached = entries[id]
-                (cached == null || cached.isExpired(now)) && inFlight.add(id)
+                (cached == null || cached.isExpired(now)) && inFlight.putIfAbsent(id, requestGeneration) == null
             }
             .toList()
         if (missing.isEmpty()) return
 
+        if (generation.get() != requestGeneration) {
+            for (id in missing) {
+                val _ = inFlight.remove(id, requestGeneration)
+            }
+            return
+        }
+
         val cap = capabilityUrl()?.takeIf { it.isNotBlank() }
         if (cap == null) {
-            for (id in missing) inFlight.remove(id)
-            onFallbackUdp(missing)
+            for (id in missing) {
+                val _ = inFlight.remove(id, requestGeneration)
+            }
+            if (generation.get() == requestGeneration) {
+                onFallbackUdp(missing)
+            }
             return
         }
 
         for (batch in missing.chunked(MAX_BATCH_SIZE)) {
-            scope.launch {
-                fetchBatch(cap, batch)
+            if (generation.get() != requestGeneration) {
+                for (id in batch) {
+                    val _ = inFlight.remove(id, requestGeneration)
+                }
+                continue
+            }
+            val job = scope.launch {
+                fetchBatch(cap, batch, requestGeneration)
+            }
+            val _ = activeJobs.add(job)
+            val _ = job.invokeOnCompletion {
+                val _ = activeJobs.remove(job)
+            }
+            if (generation.get() != requestGeneration) {
+                val _ = activeJobs.remove(job)
+                job.cancel()
+                for (id in batch) {
+                    val _ = inFlight.remove(id, requestGeneration)
+                }
             }
         }
     }
@@ -156,16 +194,23 @@ class DisplayNameCache(
     /**
      * Direct suspending batch fetch (also used by unit tests for deterministic execution).
      */
-    suspend fun fetchBatch(capUrl: String, batch: List<UUID>) {
+    suspend fun fetchBatch(
+        capUrl: String,
+        batch: List<UUID>,
+        requestGeneration: Long = generation.get(),
+    ) {
         if (batch.isEmpty()) return
         try {
+            if (generation.get() != requestGeneration) return
             val queryUrl = buildQueryUrl(capUrl, batch)
             var attempt = 0
             while (attempt <= MAX_THROTTLE_RETRIES) {
+                if (generation.get() != requestGeneration) return
                 val now = clock()
                 val waitUntil = backoffUntilMs.get()
                 if (waitUntil > now) {
                     delayFn(waitUntil - now)
+                    if (generation.get() != requestGeneration) return
                 }
                 val response = try {
                     http.get(
@@ -177,24 +222,31 @@ class DisplayNameCache(
                 } catch (c: CancellationException) {
                     throw c
                 } catch (_: Exception) {
-                    onFallbackUdp(batch)
+                    if (generation.get() == requestGeneration) {
+                        onFallbackUdp(batch)
+                    }
                     return
                 }
+                if (generation.get() != requestGeneration) return
 
                 when {
                     response.ok -> {
+                        if (generation.get() != requestGeneration) return
                         consecutiveThrottleCount.set(0)
                         backoffUntilMs.set(0L)
                         val receivedNow = clock()
                         val expiresAtMs = parseExpirationMs(response.headers, receivedNow, defaultTtlMs)
                         val parsed = parseGetDisplayNamesResponse(response.body, expiresAtMs)
+                        if (generation.get() != requestGeneration) return
                         if (parsed.agents.isNotEmpty()) {
                             for ((id, avatarName) in parsed.agents) {
                                 entries[id] = avatarName
                             }
                             evictIfNeeded(receivedNow)
+                            if (generation.get() != requestGeneration) return
                             onUpdated(parsed.agents)
                         }
+                        if (generation.get() != requestGeneration) return
                         val unresolved = batch.filter { it !in parsed.agents && it !in parsed.badIds }
                         if (unresolved.isNotEmpty()) {
                             onFallbackUdp(unresolved)
@@ -203,26 +255,34 @@ class DisplayNameCache(
                     }
 
                     response.status == 429 || response.status == 503 -> {
+                        if (generation.get() != requestGeneration) return
                         val throttles = consecutiveThrottleCount.incrementAndGet()
                         val retryMs = computeBackoffMs(response.headers, throttles, clock())
                         backoffUntilMs.set(clock() + retryMs)
                         if (attempt < MAX_THROTTLE_RETRIES) {
                             attempt++
                             delayFn(retryMs)
+                            if (generation.get() != requestGeneration) return
                         } else {
-                            onFallbackUdp(batch)
+                            if (generation.get() == requestGeneration) {
+                                onFallbackUdp(batch)
+                            }
                             return
                         }
                     }
 
                     else -> {
-                        onFallbackUdp(batch)
+                        if (generation.get() == requestGeneration) {
+                            onFallbackUdp(batch)
+                        }
                         return
                     }
                 }
             }
         } finally {
-            for (id in batch) inFlight.remove(id)
+            for (id in batch) {
+                val _ = inFlight.remove(id, requestGeneration)
+            }
         }
     }
 

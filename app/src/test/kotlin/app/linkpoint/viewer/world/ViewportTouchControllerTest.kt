@@ -469,4 +469,119 @@ class ViewportTouchControllerTest {
         assertEquals(0, grabUpCount)
         assertEquals(1, grabCancelCount)
     }
+
+    @Test
+    fun doubleTapDefersAndSuppressesSingleTapPerformClick() {
+        val rig = CameraRig()
+        var fallbackTapCount = 0
+        val doubleTaps = ArrayList<Pair<Float, Float>>()
+        val scheduled = ArrayList<Pair<Long, Runnable>>()
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            tapMaxDurationMs = 300L,
+            doubleTapTimeoutMs = 300L,
+            doubleTapSlopPx = 80f,
+            isDoubleTapEnabled = { true },
+            onFallbackTap = { _, _, _ -> fallbackTapCount++ },
+            onFallbackDoubleTap = { _, x, y -> doubleTaps += x to y },
+            postDelayedAction = { _, delayMs, runnable -> scheduled += delayMs to runnable },
+            cancelDelayedAction = { _, runnable -> scheduled.removeAll { it.second === runnable } },
+        )
+        val view = RecordingView()
+
+        // Tap 1: single-tap confirmation must be deferred, not dispatched immediately.
+        controller.dispatchDown(view, pointerId = 0, x = 320f, y = 240f, eventTimeMs = 1_000L)
+        controller.dispatchUp(view, pointerId = 0, x = 322f, y = 241f, eventTimeMs = 1_060L)
+        assertEquals("First tap must be deferred while double-tap is enabled", 0, view.performClickCount)
+        assertEquals(0, fallbackTapCount)
+        assertEquals(1, scheduled.size)
+        assertEquals(300L, scheduled[0].first)
+
+        // Tap 2 within window: cancels pending single-tap and fires double-tap only.
+        controller.dispatchDown(view, pointerId = 0, x = 326f, y = 244f, eventTimeMs = 1_200L)
+        assertTrue("Second tap down must cancel pending single-tap runnable", scheduled.isEmpty())
+        controller.dispatchUp(view, pointerId = 0, x = 326f, y = 244f, eventTimeMs = 1_250L)
+        assertEquals("Single-tap performClick must NEVER fire during double-tap", 0, view.performClickCount)
+        assertEquals(0, fallbackTapCount)
+        assertEquals(1, doubleTaps.size)
+        assertEquals(326f, doubleTaps[0].first, 1e-4f)
+        assertEquals(244f, doubleTaps[0].second, 1e-4f)
+    }
+
+    @Test
+    fun singleTapConfirmsAfterDoubleTapTimeoutAndZeroDelayWhenDisabled() {
+        val rig = CameraRig()
+        var doubleTapEnabled = true
+        var fallbackTapCount = 0
+        var doubleTapCount = 0
+        val scheduled = ArrayList<Runnable>()
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            tapMaxDurationMs = 300L,
+            doubleTapTimeoutMs = 300L,
+            isDoubleTapEnabled = { doubleTapEnabled },
+            onFallbackTap = { _, _, _ -> fallbackTapCount++ },
+            onFallbackDoubleTap = { _, _, _ -> doubleTapCount++ },
+            postDelayedAction = { _, _, runnable -> scheduled += runnable },
+            cancelDelayedAction = { _, runnable -> scheduled.removeAll { it === runnable } },
+        )
+        val view = RecordingView()
+
+        // 1. With double-tap enabled, single tap fires once the timeout expires.
+        controller.dispatchDown(view, pointerId = 0, x = 150f, y = 250f, eventTimeMs = 1_000L)
+        controller.dispatchUp(view, pointerId = 0, x = 150f, y = 250f, eventTimeMs = 1_050L)
+        assertEquals(0, view.performClickCount)
+        assertEquals(1, scheduled.size)
+        scheduled.removeAt(0).run()
+        assertEquals(1, view.performClickCount)
+        assertEquals(1, fallbackTapCount)
+        assertEquals(0, doubleTapCount)
+
+        // 2. With double-tap disabled (DoubleTapLandAction.NONE), single tap fires immediately with zero delay.
+        doubleTapEnabled = false
+        controller.dispatchDown(view, pointerId = 0, x = 150f, y = 250f, eventTimeMs = 1_120L)
+        controller.dispatchUp(view, pointerId = 0, x = 150f, y = 250f, eventTimeMs = 1_160L)
+        assertTrue("No delayed runnable should be posted when double-tap is disabled", scheduled.isEmpty())
+        assertEquals(2, view.performClickCount)
+        assertEquals(2, fallbackTapCount)
+        assertEquals(0, doubleTapCount)
+    }
+
+    @Test
+    fun hudGrabBypassesDoubleTapDeferralAndCancelClearsPendingSingleTap() {
+        val rig = CameraRig()
+        var hudIntercept = false
+        var hudGrabUpCount = 0
+        var doubleTapCount = 0
+        val scheduled = ArrayList<Runnable>()
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            doubleTapTimeoutMs = 300L,
+            onHudGrabDown = { _, _, _ -> hudIntercept },
+            onHudGrabUp = { _, _, _ -> hudGrabUpCount++ },
+            isDoubleTapEnabled = { true },
+            onFallbackDoubleTap = { _, _, _ -> doubleTapCount++ },
+            postDelayedAction = { _, _, runnable -> scheduled += runnable },
+            cancelDelayedAction = { _, runnable -> scheduled.removeAll { it === runnable } },
+        )
+        val view = RecordingView()
+
+        // Single tap on world schedules deferred click; cancel clears it.
+        controller.dispatchDown(view, pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_000L)
+        controller.dispatchUp(view, pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_040L)
+        assertEquals(1, scheduled.size)
+        controller.dispatchCancel()
+        assertTrue("Cancel must clear pending deferred single tap", scheduled.isEmpty())
+
+        // HUD grab bypasses double-tap completely.
+        hudIntercept = true
+        controller.dispatchDown(view, pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_100L)
+        controller.dispatchUp(view, pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_140L)
+        assertEquals(1, hudGrabUpCount)
+        assertTrue(scheduled.isEmpty())
+        assertEquals(0, doubleTapCount)
+    }
 }

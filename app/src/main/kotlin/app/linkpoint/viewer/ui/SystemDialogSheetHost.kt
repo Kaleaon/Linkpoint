@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
@@ -73,9 +72,11 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDockedSheetSurface
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 import app.linkpoint.viewer.ui.components.linkpointHeading
 import kotlinx.coroutines.CancellationException
@@ -252,7 +253,7 @@ fun AutoPilotFloatingChip(
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .widthIn(max = 420.dp)
             .testTag("autopilot_status_banner"),
-        shape = CircleShape,
+        shape = LocalLinkpointLook.current.chipShape,
         color = cs.secondaryContainer.copy(alpha = 0.94f),
         contentColor = cs.onSecondaryContainer,
         border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.55f)),
@@ -617,7 +618,6 @@ private fun RegionRestartSheetContent(
         ) {
             ThemedButton(
                 onClick = onTeleportHome,
-                shape = CircleShape,
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("region_restart_teleport_home"),
@@ -627,7 +627,6 @@ private fun RegionRestartSheetContent(
             ThemedButton(
                 onClick = onStay,
                 variant = ThemedButtonVariant.OUTLINED,
-                shape = CircleShape,
                 border = BorderStroke(1.dp, cs.primary),
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -638,7 +637,6 @@ private fun RegionRestartSheetContent(
             ThemedButton(
                 onClick = onDismiss,
                 variant = ThemedButtonVariant.OUTLINED,
-                shape = CircleShape,
                 border = BorderStroke(1.dp, cs.outlineVariant),
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -1063,7 +1061,7 @@ private fun ScriptPermissionSheetContent(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ExperiencePermissionSheetContent(
+internal fun ExperiencePermissionSheetContent(
     host: ViewerHost,
     prompt: ExperiencePermissionPrompt,
     queueSize: Int,
@@ -1119,10 +1117,10 @@ private fun ExperiencePermissionSheetContent(
         if (!isConnected) {
             SimulatorReconnectingBanner(testTag = "experience_permission_reconnecting_banner")
         } else if (!inlineError.isNullOrBlank()) {
-            Text(
-                text = inlineError,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
+            ThemedInlineStatusBanner(
+                message = inlineError,
+                tone = StatusBadgeTone.ERROR,
+                liveRegionMode = LiveRegionMode.Assertive,
                 modifier = Modifier.testTag("experience_permission_error"),
             )
         }

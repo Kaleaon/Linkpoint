@@ -165,7 +165,12 @@
     <string name="transactions_daily_budget_title">Daily L$ Budget</string>
     <string name="transactions_export_csv">Export CSV</string>
     <string name="transactions_export_csv_failed">CSV export failed: %1$s</string>
-    <string name="transactions_export_csv_success" tools:ignore="PluralsCandidate">Exported %1$d transactions to CSV.</string>
+    <string name="transactions_export_csv_open_error">Unable to open CSV destination</string>
+    <plurals name="transactions_export_csv_success">
+        <item quantity="one">Exported %1$d transaction to CSV.</item>
+        <item quantity="other">Exported %1$d transactions to CSV.</item>
+    </plurals>
+    <string name="transactions_export_csv_unknown_error">Unknown error</string>
     <string name="transactions_guardrails_button">Spend Guardrails</string>
     <string name="transactions_guardrails_daily_cap_label">Daily spend cap (L$, 0 = off)</string>
     <string name="transactions_guardrails_duplicate_window_label">Duplicate-payment alert window (seconds, 0 = off)</string>

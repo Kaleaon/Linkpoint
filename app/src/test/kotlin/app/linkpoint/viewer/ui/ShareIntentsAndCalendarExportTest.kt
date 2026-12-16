@@ -6,7 +6,10 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import app.linkpoint.core.tools.Ics
 import app.linkpoint.viewer.TestLinkpointApp
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -127,14 +130,14 @@ class ShareIntentsAndCalendarExportTest {
     @Test
     fun shareCalendarIcsWritesFileAndLaunchesValidChooserIntent() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
-        val fileName = "event_ok_${System.nanoTime()}.ics"
+        val sharedDir = File(app.cacheDir, "shared")
+        val stem = "event_ok_${System.nanoTime()}"
+        val fileName = "$stem.ics"
         val icsBody = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
-        val expectedFile = File(File(app.cacheDir, "shared"), fileName)
+        var writtenFile: File? = null
         try {
             val result = shareCalendarIcs(app, fileName, icsBody)
             assertTrue("Expected shareCalendarIcs to succeed", result.isSuccess)
-            assertTrue("Expected .ics file to be written", expectedFile.isFile)
-            assertEquals(icsBody, expectedFile.readText())
 
             val started = shadowOf(app).nextStartedActivity
             assertNotNull("Expected chooser activity to be started", started)
@@ -151,20 +154,90 @@ class ShareIntentsAndCalendarExportTest {
             val streamUri = IntentCompat.getParcelableExtra(inner, Intent.EXTRA_STREAM, Uri::class.java)
             assertNotNull(streamUri)
             assertEquals(streamUri, inner.clipData?.getItemAt(0)?.uri)
+
+            val exportedName = streamUri!!.lastPathSegment
+            assertNotNull("Expected FileProvider URI to include exported file name", exportedName)
+            exportedName!!
+            assertTrue("Expected unique filename preserving stem", exportedName.startsWith("$stem-"))
+            assertTrue("Expected .ics extension", exportedName.endsWith(".ics"))
+            assertFalse("Expected unique per-export token in filename", exportedName == fileName)
+
+            writtenFile = File(sharedDir, exportedName)
+            assertEquals(sharedDir, writtenFile.parentFile)
+            assertTrue("Expected .ics file to be written", writtenFile.isFile)
+            assertEquals(icsBody, writtenFile.readText())
         } finally {
-            val _ = expectedFile.delete()
+            val _ = writtenFile?.delete()
+        }
+    }
+
+    @Test
+    fun shareCalendarIcsIsolatesConcurrentExportsWithSameFileName() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val sharedDir = File(app.cacheDir, "shared")
+        val sharedName = Ics.fileName("Weekly Club Night")
+        val stem = sharedName.removeSuffix(".ics")
+        val payloads =
+            (1..4).map { idx ->
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nSUMMARY:Weekly Club Night #$idx\r\nEND:VCALENDAR\r\n"
+            }
+        val createdFiles = mutableListOf<File>()
+        try {
+            val results =
+                payloads
+                    .map { body ->
+                        async {
+                            shareCalendarIcs(app, sharedName, body)
+                        }
+                    }.awaitAll()
+            results.forEach { result ->
+                assertTrue("Expected concurrent shareCalendarIcs to succeed", result.isSuccess)
+            }
+
+            val shadowApp = shadowOf(app)
+            val uris = mutableListOf<Uri>()
+            val observedPayloads = mutableSetOf<String>()
+            repeat(payloads.size) {
+                val started = shadowApp.nextStartedActivity
+                assertNotNull("Expected chooser activity for each concurrent export", started)
+                val inner = IntentCompat.getParcelableExtra(started, Intent.EXTRA_INTENT, Intent::class.java)
+                assertNotNull(inner)
+                val streamUri = IntentCompat.getParcelableExtra(inner!!, Intent.EXTRA_STREAM, Uri::class.java)
+                assertNotNull(streamUri)
+                streamUri!!
+                uris += streamUri
+
+                val exportedName = streamUri.lastPathSegment
+                assertNotNull(exportedName)
+                exportedName!!
+                assertTrue("Expected filename to preserve stem", exportedName.startsWith("$stem-"))
+                assertTrue("Expected .ics extension", exportedName.endsWith(".ics"))
+
+                val file = File(sharedDir, exportedName)
+                createdFiles += file
+                assertEquals(sharedDir, file.parentFile)
+                assertTrue("Expected exported file to exist", file.isFile)
+                observedPayloads += file.readText()
+            }
+
+            assertEquals("Expected distinct FileProvider URIs for concurrent exports", payloads.size, uris.toSet().size)
+            assertEquals("Expected distinct file names for concurrent exports", payloads.size, createdFiles.map { it.name }.toSet().size)
+            assertEquals("Expected all concurrent payloads to remain intact", payloads.toSet(), observedPayloads)
+        } finally {
+            createdFiles.forEach { file -> val _ = file.delete() }
         }
     }
 
     @Test
     fun shareCalendarIcsReturnsFailureWhenStartActivityThrowsActivityNotFound() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
+        val sharedDir = File(app.cacheDir, "shared")
         val throwingContext =
             object : ContextWrapper(app) {
                 override fun startActivity(intent: Intent?): Unit = throw ActivityNotFoundException("No calendar or share handler installed")
             }
-        val fileName = "event_missing_handler_${System.nanoTime()}.ics"
-        val expectedFile = File(File(app.cacheDir, "shared"), fileName)
+        val stem = "event_missing_handler_${System.nanoTime()}"
+        val fileName = "$stem.ics"
         try {
             val result = shareCalendarIcs(throwingContext, fileName, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
             assertTrue("Expected shareCalendarIcs to return failure Result", result.isFailure)
@@ -173,7 +246,11 @@ class ShareIntentsAndCalendarExportTest {
                 result.exceptionOrNull() is ActivityNotFoundException,
             )
         } finally {
-            val _ = expectedFile.delete()
+            sharedDir
+                .listFiles()
+                .orEmpty()
+                .filter { it.isFile && it.name.startsWith("$stem-") && it.name.endsWith(".ics") }
+                .forEach { file -> val _ = file.delete() }
         }
     }
 }

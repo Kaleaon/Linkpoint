@@ -169,6 +169,7 @@
     <string name="group_land_accounting_panel_title">Comptabilité L$ du groupe</string>
     <string name="group_land_accounting_period_current">Semaine en cours</string>
     <string name="group_land_accounting_period_weeks_ago">Il y a %1$d sem.</string>
+    <string name="group_land_accounting_planning_empty">Aucun résumé de planification chargé pour cette période.</string>
     <string name="group_land_accounting_prev_period_cd">Période précédente</string>
     <string name="group_land_accounting_projected_stipend">Part prévue</string>
     <string name="group_land_accounting_sales_empty">Aucune transaction pour cette période.</string>
@@ -181,10 +182,12 @@
     <string name="group_land_apply_button">Appliquer</string>
     <string name="group_land_area_sqm">%1$s m²</string>
     <string name="group_land_contribution_invalid">Saisissez un nombre entier de mètres carrés (0 ou plus).</string>
+    <string name="group_land_contribution_offline">Non connecté au simulateur. Reconnectez-vous avant de mettre à jour votre contribution.</string>
     <string name="group_land_contribution_saved">Mise à jour de la contribution envoyée au simulateur.</string>
     <string name="group_land_metric_available">Disponible</string>
     <string name="group_land_metric_contributed">Contribué</string>
     <string name="group_land_metric_in_use">Utilisé</string>
+    <string name="group_land_offline_error">Non connecté au simulateur. Reconnectez-vous et appuyez sur Actualiser pour réessayer.</string>
     <string name="group_land_parcels_empty">Ce groupe ne possède aucune parcelle.</string>
     <string name="group_land_parcels_loading">Chargement des parcelles du groupe…</string>
     <string name="group_land_parcels_panel_title">Parcelles du groupe</string>
@@ -286,12 +289,19 @@
     <string name="group_roles_panel_subtitle">Gérer les titres de rôle, descriptions et autorisations des membres</string>
     <string name="group_roles_panel_title">Rôles du groupe</string>
     <string name="group_roles_this_group">ce groupe</string>
+    <string name="group_search_clear_cd">Effacer la recherche de groupes</string>
+    <string name="group_search_empty_title">Aucun groupe ne correspond à « %1$s ».</string>
     <string name="group_search_members_generic">Membres de recherche…</string>
     <plurals name="group_search_members_hint">
         <item quantity="one">Rechercher un membre %1$d…</item>
         <item quantity="many">Rechercher les membres %1$d…</item>
         <item quantity="other">Rechercher les membres %1$d…</item>
     </plurals>
+    <string name="group_search_placeholder">Filtrer les groupes…</string>
+    <string name="group_search_reset_action">Effacer le filtre</string>
+    <string name="group_sort_alphabetical">Alphabétique</string>
+    <string name="group_sort_recent_activity">Activité récente</string>
+    <string name="group_sort_unread_first">Non lus en premier</string>
     <string name="group_tab_bans">Bannissements</string>
     <string name="group_tab_land_and_money">Terrain et L$</string>
     <string name="group_tab_members">Membres</string>
@@ -445,6 +455,7 @@
     <string name="inventory_multi_select_done">Mode de sélection de sortie</string>
     <string name="inventory_multi_select_select_all">Tout sélectionner</string>
     <string name="inventory_multi_select_toggle">Sélectionner des éléments</string>
+    <string name="inventory_picker_root_my_inventory">Mon inventaire</string>
     <string name="inventory_properties_acquired">Acquis</string>
     <string name="inventory_properties_asset_uuid">UUID de la ressource</string>
     <string name="inventory_properties_copied_uuid">%1$s copié dans le presse-papiers.</string>
@@ -703,6 +714,13 @@
     <string name="phototools_status_saved_2d">Enregistré %1$s sur Pictures/Linkpoint</string>
     <string name="phototools_status_snapshot_failed">Le snapshot a échoué</string>
     <string name="phototools_status_upload_failed">Impossible de télécharger : %1$s</string>
+    <string name="phototools_video_block_battery_saver">L\'enregistrement vidéo est désactivé lorsque l\'économiseur de batterie est actif</string>
+    <string name="phototools_video_block_conserve_budget">L\'enregistrement vidéo est désactivé lorsque le moteur de rendu est en mode économie</string>
+    <string name="phototools_video_block_constrained_device">L\'enregistrement vidéo est désactivé sur les appareils aux ressources limitées</string>
+    <string name="phototools_video_block_gpu_overloaded">L\'enregistrement vidéo est désactivé lorsque le GPU est surchargé</string>
+    <string name="phototools_video_block_insufficient_storage">Espace cache libre insuffisant pour démarrer l\'enregistrement vidéo</string>
+    <string name="phototools_video_block_low_graphics_preset">L\'enregistrement vidéo est désactivé avec le préréglage graphique Faible</string>
+    <string name="phototools_video_block_thermal_throttling">L\'enregistrement vidéo est désactivé pendant la limitation thermique de l\'appareil</string>
     <string name="phototools_video_fps_note">MP4 H.264 sans HUD · 30 ips max</string>
     <string name="phototools_video_record">Enregistrer un clip</string>
     <string name="phototools_video_share_chooser">Partager le clip vidéo</string>
@@ -748,6 +766,10 @@
     <string name="qs_tile_away_label">Linkpoint loin</string>
     <string name="qs_tile_busy_label">Linkpoint Occupé</string>
     <string name="qs_tile_content_description">%1$s, %2$s</string>
+    <string name="qs_tile_privacy_shield_label">Bouclier de confidentialité</string>
+    <string name="qs_tile_privacy_shield_off">Désactivé</string>
+    <string name="qs_tile_privacy_shield_on">Protégé</string>
+    <string name="qs_tile_privacy_shield_recording">Auto (Enregistrement)</string>
     <string name="qs_tile_voice_mic_live">Micro actif</string>
     <string name="qs_tile_voice_mute_label">Voix Linkpoint</string>
     <string name="qs_tile_voice_off">Voix désactivée</string>
@@ -845,6 +867,7 @@
         <item quantity="many">%1$d paramètres restaurés</item>
         <item quantity="other">%1$d paramètres restaurés</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">Le fichier de sauvegarde est trop volumineux (maximum %1$d Mo).</string>
     <string name="settings_backup_security_note">Les mots de passe enregistrés, empreintes d\'appareils MFA, jetons MCP, identifiants d\'appareil et indicateurs de CGU ne sont jamais exportés, écrasés ou réinitialisés.</string>
     <string name="settings_backup_select_all">Tout sélectionner</string>
     <string name="settings_backup_select_none">Tout désélectionner</string>

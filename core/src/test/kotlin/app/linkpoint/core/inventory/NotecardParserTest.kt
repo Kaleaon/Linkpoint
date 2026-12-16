@@ -441,4 +441,67 @@ class NotecardParserTest {
         assertEquals(2, reparsed.embeddedItemCount)
         assertArrayEquals(embeddedBlock.toByteArray(Charsets.UTF_8), reparsed.embeddedItemsBlock)
     }
+
+    @Test
+    fun encodeAndRestoreEmbeddedMarkersPreservesExactCodePointsAcrossEditsAndDeletions() {
+        val embeddedItems = listOf(
+            NotecardEmbeddedItem(
+                extCharIndex = 0,
+                itemId = UUID.fromString("11111111-2222-3333-4444-555555555555"),
+                name = "Gift Box",
+                assetType = 6,
+                invType = 6,
+            ),
+            NotecardEmbeddedItem(
+                extCharIndex = 1,
+                itemId = UUID.fromString("66666666-7777-8888-9999-aaaaaaaaaaaa"),
+                name = "Gift Box",
+                assetType = 6,
+                invType = 6,
+            ),
+            NotecardEmbeddedItem(
+                extCharIndex = 2,
+                itemId = UUID.fromString("bbbbbbbb-cccc-dddd-eeee-ffffffffffff"),
+                name = "Plaza]]\nLandmark",
+                assetType = 3,
+                invType = 3,
+            ),
+        )
+
+        // Plain body without markers passes through unchanged.
+        val plain = "No embedded items here."
+        assertEquals(plain, NotecardParser.encodeBodyForEditing(plain, embeddedItems))
+        assertEquals("Edited plain", NotecardParser.restoreEmbeddedMarkers("Edited plain", plain, embeddedItems))
+
+        // Markers encode to readable distinct tokens (even for duplicate names) and round-trip identically.
+        val original = "First: \uDBC0\uDC00\nSecond: \uDBC0\uDC01\nThird: \uDBC0\uDC02"
+        val editable = NotecardParser.encodeBodyForEditing(original, embeddedItems)
+        assertEquals(
+            "First: [[Embedded #0: Gift Box]]\nSecond: [[Embedded #1: Gift Box]]\nThird: [[Embedded #2: Plaza] Landmark]]",
+            editable,
+        )
+        assertEquals(
+            original,
+            NotecardParser.restoreEmbeddedMarkers(editable, original, embeddedItems),
+        )
+
+        // Editing surrounding text and reordering tokens preserves exact code points in their new positions.
+        val edited = "Intro\nMove third first: [[Embedded #2: Plaza] Landmark]]\nKeep [[Embedded #0: Gift Box]] and [[Embedded #1: Gift Box]]"
+        assertEquals(
+            "Intro\nMove third first: \uDBC0\uDC02\nKeep \uDBC0\uDC00 and \uDBC0\uDC01",
+            NotecardParser.restoreEmbeddedMarkers(edited, original, embeddedItems),
+        )
+
+        // Deleting a placeholder token re-appends the missing U+100000+ marker so LLEmbeddedItems never breaks.
+        val deletedOne = "Only keeping [[Embedded #1: Gift Box]] in the body"
+        val restoredAfterDelete = NotecardParser.restoreEmbeddedMarkers(deletedOne, original, embeddedItems)
+        assertEquals("Only keeping \uDBC0\uDC01 in the body\n\uDBC0\uDC00\uDBC0\uDC02", restoredAfterDelete)
+        assertTrue(restoredAfterDelete.contains("\uDBC0\uDC00"))
+        assertTrue(restoredAfterDelete.contains("\uDBC0\uDC01"))
+        assertTrue(restoredAfterDelete.contains("\uDBC0\uDC02"))
+
+        // Re-encoding and re-parsing the restored body keeps all markers intact.
+        val reencoded = NotecardParser.encodeLindenNotecard(restoredAfterDelete)
+        assertEquals(restoredAfterDelete, NotecardParser.parse(reencoded).bodyText)
+    }
 }

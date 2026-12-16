@@ -1,6 +1,9 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.net.Circuit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -46,10 +49,17 @@ internal class TransportRecoveryCoordinator {
     private var pendingTrigger: TransportRecoveryTrigger? = null
     private var pendingTargetCircuit: Circuit? = null
     private var interruptActiveProbe: Boolean = false
+    private val _interruptActiveProbe = MutableStateFlow(false)
 
     /** True while a single owner is currently running a transport recovery cycle. */
     val isActive: Boolean
         get() = active.get()
+
+    /**
+     * Reactive mirror of [shouldInterruptActiveProbe] so passive suspension waits can wake
+     * immediately when a higher-priority handover interrupts an active probe window.
+     */
+    val interruptActiveProbeFlow: StateFlow<Boolean> = _interruptActiveProbe.asStateFlow()
 
     /**
      * True when a pending network handover trigger arrived during the current probe window and
@@ -64,6 +74,7 @@ internal class TransportRecoveryCoordinator {
             pendingTrigger = null
             pendingTargetCircuit = null
             interruptActiveProbe = false
+            _interruptActiveProbe.value = false
         }
     }
 
@@ -90,6 +101,7 @@ internal class TransportRecoveryCoordinator {
             }
             if (active.get() && trigger == TransportRecoveryTrigger.HANDOVER) {
                 interruptActiveProbe = true
+                _interruptActiveProbe.value = true
             }
         }
     }
@@ -135,6 +147,7 @@ internal class TransportRecoveryCoordinator {
                             pendingTrigger = null
                             pendingTargetCircuit = null
                             interruptActiveProbe = false
+                            _interruptActiveProbe.value = false
                             chosenTrigger to chosenCircuit
                         }
                     } ?: break
@@ -153,6 +166,7 @@ internal class TransportRecoveryCoordinator {
                                 pendingTrigger = null
                                 pendingTargetCircuit = null
                                 interruptActiveProbe = false
+                                _interruptActiveProbe.value = false
                             }
                         }
                     }

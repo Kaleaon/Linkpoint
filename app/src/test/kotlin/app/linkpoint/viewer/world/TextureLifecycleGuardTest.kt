@@ -65,7 +65,7 @@ class TextureLifecycleGuardTest {
     fun worldRendererWiresCallbackUnbindsReflectionsFirstAndDestroysGpuTexturesAfterMaterials() {
         val src = worldFile("WorldRenderer.kt")
         assertTrue("WorldRenderer wires gpuTextures.onBeforeDestroyTexture", src.contains("gpuTextures.onBeforeDestroyTexture ="))
-        assertTrue("WorldRenderer forwards to materials.onBeforeDestroyTexture", src.contains("materials.onBeforeDestroyTexture(oldTexture, replacement)"))
+        assertTrue("WorldRenderer forwards to materials.onBeforeDestroyTexture", src.contains("materials.onBeforeDestroyTexture(oldTexture, replacement, replacementRequiresShaderSrgbDecode)"))
         assertTrue("WorldRenderer forwards to environmentRenderer.onBeforeDestroyTexture", src.contains("environmentRenderer.onBeforeDestroyTexture(oldTexture, replacement)"))
         assertTrue("WorldRenderer forwards to waterPrimRenderer.onBeforeDestroyTexture", src.contains("waterPrimRenderer.onBeforeDestroyTexture(oldTexture, replacement)"))
         assertTrue("WorldRenderer forwards to terrain.onBeforeDestroyTexture", src.contains("terrain.onBeforeDestroyTexture(oldTexture, replacement)"))

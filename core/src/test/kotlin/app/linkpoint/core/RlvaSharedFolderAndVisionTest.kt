@@ -7,10 +7,13 @@ import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.login.LoginRequest
 import app.linkpoint.core.mock.MockGrid
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.GroupParcelInfo
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.PendingOffer
+import app.linkpoint.core.model.TeleportHistoryEntry
+import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.model.WearableLayerOrderPlanner
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
@@ -24,10 +27,12 @@ import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.tools.RlvaEffect
 import app.linkpoint.core.tools.RlvaEngine
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1157,6 +1162,176 @@ class RlvaSharedFolderAndVisionTest {
                 val lastWorn = wornPackets.last()
                 assertTrue("Existing shape must be preserved in AgentIsNowWearing", existingShapeId to WearableType.SHAPE.code in lastWorn)
                 assertTrue("Attached shirt must be included in AgentIsNowWearing", shirtId to WearableType.SHIRT.code in lastWorn)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `viewer session blocks manual teleports and lures while seated under unsit restriction but allows force teleport`(): Unit = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "rlva-unsit-tp-test"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+                val _ = session.agentPosition.awaitStateValue(timeoutMs = 5_000L, what = "agent position") { it }
+                val regionHandle = session.region.awaitStateValue(timeoutMs = 5_000L, what = "region handle") {
+                    it?.handle?.takeIf { h -> h != 0L }
+                }
+
+                // Populate backStack with an unseated teleport so teleportBack() has a target.
+                assertTrue(session.teleportLocal(100f, 100f, 30f))
+                grid.awaitCondition(timeoutMs = 3_000L, what = "initial unseated teleport delivered") {
+                    it.packetsReceived.count { p -> p == Msg.TeleportLocationRequest } >= 1
+                }
+                assertTrue(session.teleportHistory.value.backStack.isNotEmpty())
+
+                val notices = java.util.concurrent.CopyOnWriteArrayList<ViewerNotice>()
+                val noticeCollector = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.notices.collect { notices += it }
+                }
+                try {
+                    // Sit down and activate @unsit=n without blocking tploc/tplm/tplure.
+                    assertTrue(session.sitOnGround())
+                    assertTrue(session.isSeated.value)
+                    val collarId = UUID.randomUUID()
+                    session.setRlvaEnabled(true)
+                    session.rlva.processCommand(collarId, "Collar", "@unsit=n")
+                    assertFalse(session.rlva.canUnsit())
+                    assertTrue(session.rlva.canTeleportLocation())
+                    assertTrue(session.rlva.canTeleportLandmark())
+                    assertTrue(session.rlva.canAcceptTeleportLure())
+
+                    val locBeforeBack = grid.packetsReceived.count { it == Msg.TeleportLocationRequest }
+                    val historyBeforeBack = session.teleportHistory.value
+                    notices.clear()
+                    assertFalse(session.teleportBack())
+                    delay(50)
+                    assertEquals(locBeforeBack, grid.packetsReceived.count { it == Msg.TeleportLocationRequest })
+                    assertEquals(historyBeforeBack, session.teleportHistory.value)
+                    assertEquals(
+                        1,
+                        notices.filterIsInstance<ViewerNotice.Error>()
+                            .count { it.text == "Teleporting while seated is restricted by RLVa" },
+                    )
+
+                    // Release @unsit=n, stand up, and navigate back once so forwardStack is populated.
+                    session.rlva.releaseObject(collarId)
+                    assertTrue(session.standUp())
+                    assertFalse(session.isSeated.value)
+                    assertTrue(session.teleportBack())
+                    grid.awaitCondition(timeoutMs = 3_000L, what = "unseated teleportBack delivered") {
+                        it.packetsReceived.count { p -> p == Msg.TeleportLocationRequest } > locBeforeBack
+                    }
+                    assertTrue(session.teleportHistory.value.forwardStack.isNotEmpty())
+
+                    // Sit down again and re-enable @unsit=n to test teleportForward() and every remaining manual teleport path.
+                    assertTrue(session.sitOnGround())
+                    assertTrue(session.isSeated.value)
+                    session.rlva.processCommand(collarId, "Collar", "@unsit=n")
+                    assertFalse(session.rlva.canUnsit())
+
+                    val locBefore = grid.packetsReceived.count { it == Msg.TeleportLocationRequest }
+                    val lmBefore = grid.packetsReceived.count { it == Msg.TeleportLandmarkRequest }
+                    val lurePacketsBefore = grid.packetsReceived.count { it == Msg.TeleportLureRequest }
+                    val luresBefore = grid.lureAccepted.size
+                    val historyBefore = session.teleportHistory.value
+                    notices.clear()
+
+                    // Every manual teleport entry point and lure acceptance must be blocked while seated under @unsit=n.
+                    assertFalse(session.teleportLocal(120f, 120f, 30f))
+                    assertFalse(session.teleportByRegionHandle(regionHandle + 1L, 128f, 128f, 30f))
+                    session.teleportToLandmark(UUID.randomUUID(), "Blocked Landmark")
+                    session.teleportHome()
+                    assertFalse(session.teleportForward())
+                    assertFalse(
+                        session.teleportToHistoryEntry(
+                            TeleportHistoryEntry("Mock", regionHandle, 120f, 120f, 30f, System.currentTimeMillis()),
+                        ),
+                    )
+                    session.teleport("OtherRegion", 128f, 128f, 30f)
+                    assertFalse(session.teleportToParcel(UUID.randomUUID()))
+                    assertFalse(
+                        session.teleportToParcel(
+                            GroupParcelInfo(
+                                ownerId = UUID.randomUUID(),
+                                name = "Blocked Parcel",
+                                globalX = 256000f + 64f,
+                                globalY = 256000f + 64f,
+                                globalZ = 30f,
+                                simName = "OtherRegion",
+                                parcelId = Messages.NULL_UUID,
+                            ),
+                        ),
+                    )
+                    val blockedLureId = UUID.randomUUID()
+                    session.acceptOffer(
+                        PendingOffer.Lure(
+                            id = blockedLureId,
+                            fromName = "Friend",
+                            text = "Come here",
+                            fromAgentId = UUID.randomUUID(),
+                        ),
+                    )
+
+                    delay(100)
+                    assertEquals(locBefore, grid.packetsReceived.count { it == Msg.TeleportLocationRequest })
+                    assertEquals(lmBefore, grid.packetsReceived.count { it == Msg.TeleportLandmarkRequest })
+                    assertEquals(lurePacketsBefore, grid.packetsReceived.count { it == Msg.TeleportLureRequest })
+                    assertEquals(luresBefore, grid.lureAccepted.size)
+                    assertEquals(historyBefore, session.teleportHistory.value)
+                    assertNull(session.teleportSession.value)
+
+                    val expectedError = "Teleporting while seated is restricted by RLVa"
+                    val seatedErrors = notices.filterIsInstance<ViewerNotice.Error>().filter { it.text == expectedError }
+                    assertEquals(10, seatedErrors.size)
+
+                    // Scripted RLVa ForceTeleport (@tpto:...=force) must still execute while seated under @unsit=n.
+                    grid.sendOwnerSay(collarId, "Collar", "@tpto:150/150/35=force")
+                    grid.awaitCondition(timeoutMs = 3_000L, what = "ForceTeleport allowed while seated under @unsit=n") {
+                        it.packetsReceived.count { p -> p == Msg.TeleportLocationRequest } > locBefore
+                    }
+
+                    // Stand up (after releasing @unsit=n), then re-apply @unsit=n while unseated: manual teleports and lures remain allowed.
+                    session.rlva.releaseObject(collarId)
+                    assertTrue(session.standUp())
+                    assertFalse(session.isSeated.value)
+                    session.rlva.processCommand(collarId, "Collar", "@unsit=n")
+                    assertFalse(session.rlva.canUnsit())
+
+                    val locBeforeUnseated = grid.packetsReceived.count { it == Msg.TeleportLocationRequest }
+                    assertTrue(session.teleportLocal(140f, 140f, 30f))
+                    grid.awaitCondition(timeoutMs = 3_000L, what = "unseated teleportLocal allowed under @unsit=n") {
+                        it.packetsReceived.count { p -> p == Msg.TeleportLocationRequest } > locBeforeUnseated
+                    }
+
+                    // Clear in-flight state from MockGrid's silent TeleportLocationRequest so acceptOffer(Lure) does not block in settleChildren().
+                    session.cancelTeleportSession()
+                    val allowedLureId = UUID.randomUUID()
+                    session.acceptOffer(
+                        PendingOffer.Lure(
+                            id = allowedLureId,
+                            fromName = "Friend",
+                            text = "Come here",
+                            fromAgentId = UUID.randomUUID(),
+                        ),
+                    )
+                    grid.awaitCondition(timeoutMs = 3_000L, what = "unseated lure allowed under @unsit=n") {
+                        allowedLureId in it.lureAccepted
+                    }
+                } finally {
+                    noticeCollector.cancel()
+                }
 
                 session.logout()
             } finally {

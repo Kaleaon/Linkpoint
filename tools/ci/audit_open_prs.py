@@ -515,12 +515,19 @@ def find_protected_paths(
     return _sensitive_paths.find_sensitive_paths(changed_files, resolved_policy)
 
 
-def _context_sort_key(ctx: dict[str, Any]) -> tuple[str, str]:
+def _context_sort_key(ctx: dict[str, Any]) -> tuple[int, str, str]:
     """Return a deterministic recency sort key for CheckRun / StatusContext nodes."""
     typename = ctx.get("__typename", "")
     if typename == "CheckRun":
-        return (str(ctx.get("completedAt") or ""), str(ctx.get("startedAt") or ""))
-    return (str(ctx.get("createdAt") or ""), "")
+        started_at = str(ctx.get("startedAt") or "")
+        completed_at = str(ctx.get("completedAt") or "")
+        status = str(ctx.get("status") or "").upper()
+        primary_ts = started_at or completed_at
+        is_unstarted_active = (
+            1 if (status and status != "COMPLETED" and not primary_ts) else 0
+        )
+        return (is_unstarted_active, primary_ts, completed_at)
+    return (0, str(ctx.get("createdAt") or ""), "")
 
 
 def evaluate_required_checks(
@@ -605,12 +612,14 @@ def detect_conflicting_files_git(
     base_sha: str,
     pr_number: int,
     head_sha: str,
+    base_ref: str | None = None,
 ) -> tuple[str, ...]:
     """Read-only conflict file detection using ``git merge-tree --write-tree``.
 
     Never creates or modifies local branches or rewrites history.
     """
-    if not base_sha or not head_sha:
+    normalized_base_ref = (base_ref or "").strip().removeprefix("refs/heads/")
+    if not head_sha or (not base_sha and not normalized_base_ref):
         return ()
     try:
         shallow_check = subprocess.run(
@@ -637,22 +646,54 @@ def detect_conflicting_files_git(
                 )
                 return ()
 
-        fetch_base = subprocess.run(
-            ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if fetch_base.returncode != 0:
-            subprocess.run(
-                ["git", "fetch", "--no-tags", "origin", base_sha],
+        target_base_sha = ""
+        if normalized_base_ref:
+            remote_ref = f"refs/remotes/origin/{normalized_base_ref}"
+            fetch_base_ref = subprocess.run(
+                [
+                    "git",
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/heads/{normalized_base_ref}:{remote_ref}",
+                ],
                 cwd=repo_root,
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=30,
             )
+            if fetch_base_ref.returncode == 0:
+                resolved_base = subprocess.run(
+                    ["git", "rev-parse", "--verify", f"{remote_ref}^{{commit}}"],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if resolved_base.returncode == 0 and resolved_base.stdout.strip():
+                    target_base_sha = resolved_base.stdout.strip()
+
+        if not target_base_sha:
+            if not base_sha:
+                return ()
+            target_base_sha = base_sha
+            fetch_base = subprocess.run(
+                ["git", "cat-file", "-e", f"{target_base_sha}^{{commit}}"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if fetch_base.returncode != 0:
+                subprocess.run(
+                    ["git", "fetch", "--no-tags", "origin", target_base_sha],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
 
         fetch_pr = subprocess.run(
             ["git", "fetch", "--no-tags", "origin", f"pull/{pr_number}/head"],
@@ -672,7 +713,7 @@ def detect_conflicting_files_git(
                 "--write-tree",
                 "--name-only",
                 "--no-messages",
-                base_sha,
+                target_base_sha,
                 "FETCH_HEAD",
             ],
             cwd=repo_root,
@@ -1473,6 +1514,7 @@ def audit_pull_requests(
                 base_sha=pr.base_ref_oid,
                 pr_number=pr.number,
                 head_sha=pr.head_ref_oid,
+                base_ref=pr.base_ref_name,
             )
             if conflict_files:
                 enriched = PullRequestSnapshot(

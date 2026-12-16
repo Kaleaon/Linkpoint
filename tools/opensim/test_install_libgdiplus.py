@@ -27,12 +27,23 @@ class InstallLibgdiplusTests(unittest.TestCase):
         ldconfig_after_install: bool = True,
         apt_behavior: str = "succeed",
         include_sudo: bool = True,
+        ubuntu_sources_content: str | None = None,
+        legacy_sources_content: str | None = None,
     ) -> tuple[Path, Path, dict[str, str]]:
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         fake_bin = tmpdir / "bin"
         fake_bin.mkdir()
         state_dir = tmpdir / "state"
         state_dir.mkdir()
+        apt_etc = tmpdir / "etc_apt"
+        apt_etc.mkdir()
+        ubuntu_sources = apt_etc / "ubuntu.sources"
+        legacy_sources = apt_etc / "sources.list"
+
+        if ubuntu_sources_content is not None:
+            ubuntu_sources.write_text(ubuntu_sources_content, encoding="utf-8")
+        if legacy_sources_content is not None:
+            legacy_sources.write_text(legacy_sources_content, encoding="utf-8")
 
         if initially_installed:
             (state_dir / "installed").write_text("1\n", encoding="utf-8")
@@ -136,6 +147,8 @@ class InstallLibgdiplusTests(unittest.TestCase):
 
         env = dict(os.environ)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["APT_UBUNTU_SOURCES_FILE"] = str(ubuntu_sources)
+        env["APT_LEGACY_SOURCES_FILE"] = str(legacy_sources)
         return fake_bin, state_dir, env
 
     def _run_script(self, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -226,6 +239,139 @@ class InstallLibgdiplusTests(unittest.TestCase):
         apt_calls = (state_dir / "apt.log").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(apt_calls), 2)
         self.assertTrue(all("DEBIAN_FRONTEND=noninteractive" in line for line in apt_calls))
+
+    def test_isolates_apt_get_update_to_deb822_ubuntu_sources(self) -> None:
+        _, state_dir, env = self._make_harness(
+            ubuntu_sources_content=(
+                "Types: deb\n"
+                "URIs: http://archive.ubuntu.com/ubuntu/\n"
+                "Suites: resolute resolute-updates\n"
+                "Components: main universe\n"
+            ),
+            legacy_sources_content="deb http://archive.ubuntu.com/ubuntu/ jammy main universe\n",
+        )
+        result = self._run_script(env)
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        ubuntu_sources = env["APT_UBUNTU_SOURCES_FILE"]
+        self.assertIn(f"Isolating apt-get update to {ubuntu_sources}", result.stdout)
+
+        apt_calls = (state_dir / "apt.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            apt_calls,
+            [
+                (
+                    "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 "
+                    f"-o Dir::Etc::sourcelist={ubuntu_sources} "
+                    "-o Dir::Etc::sourceparts=- "
+                    "-o APT::Get::List-Cleanup=0 update"
+                ),
+                "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 install -y --no-install-recommends --fix-missing libgdiplus",
+            ],
+        )
+
+    def test_isolates_apt_get_update_to_legacy_sources_list_when_ubuntu_sources_absent(self) -> None:
+        _, state_dir, env = self._make_harness(
+            legacy_sources_content=(
+                "# Official Ubuntu archive\n"
+                "deb-src http://archive.ubuntu.com/ubuntu/ jammy main\n"
+                "  deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu/ jammy main universe\n"
+            ),
+        )
+        result = self._run_script(env)
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        legacy_sources = env["APT_LEGACY_SOURCES_FILE"]
+        self.assertIn(f"Isolating apt-get update to {legacy_sources}", result.stdout)
+
+        apt_calls = (state_dir / "apt.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            apt_calls,
+            [
+                (
+                    "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 "
+                    f"-o Dir::Etc::sourcelist={legacy_sources} "
+                    "-o Dir::Etc::sourceparts=- "
+                    "-o APT::Get::List-Cleanup=0 update"
+                ),
+                "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 install -y --no-install-recommends --fix-missing libgdiplus",
+            ],
+        )
+
+    def test_falls_back_to_legacy_sources_list_when_ubuntu_sources_is_empty(self) -> None:
+        _, state_dir, env = self._make_harness(
+            ubuntu_sources_content="",
+            legacy_sources_content="deb http://archive.ubuntu.com/ubuntu/ jammy main universe\n",
+        )
+        result = self._run_script(env)
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        legacy_sources = env["APT_LEGACY_SOURCES_FILE"]
+        apt_calls = (state_dir / "apt.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            apt_calls[0],
+            (
+                "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 "
+                f"-o Dir::Etc::sourcelist={legacy_sources} "
+                "-o Dir::Etc::sourceparts=- "
+                "-o APT::Get::List-Cleanup=0 update"
+            ),
+        )
+
+    def test_falls_back_to_default_apt_sources_when_no_official_sources_are_valid(self) -> None:
+        cases = [
+            ("neither_file_exists", None, None),
+            (
+                "comment_and_deb_src_only_sources_list",
+                None,
+                "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n"
+                "deb-src http://archive.ubuntu.com/ubuntu/ noble main\n",
+            ),
+            ("empty_ubuntu_sources_and_missing_legacy", "", None),
+        ]
+        for label, ubuntu_content, legacy_content in cases:
+            with self.subTest(case=label):
+                _, state_dir, env = self._make_harness(
+                    ubuntu_sources_content=ubuntu_content,
+                    legacy_sources_content=legacy_content,
+                )
+                result = self._run_script(env)
+
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertIn("falling back to default apt-get sources", result.stdout)
+                apt_calls = (state_dir / "apt.log").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    apt_calls,
+                    [
+                        "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 update",
+                        "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 install -y --no-install-recommends --fix-missing libgdiplus",
+                    ],
+                )
+
+    def test_retries_preserve_isolated_apt_update_flags(self) -> None:
+        _, state_dir, env = self._make_harness(
+            apt_behavior="fail_first_update_100",
+            ubuntu_sources_content="Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: resolute\nComponents: main universe\n",
+        )
+        result = self._run_script(env)
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        ubuntu_sources = env["APT_UBUNTU_SOURCES_FILE"]
+        expected_update = (
+            "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 "
+            f"-o Dir::Etc::sourcelist={ubuntu_sources} "
+            "-o Dir::Etc::sourceparts=- "
+            "-o APT::Get::List-Cleanup=0 update"
+        )
+        apt_calls = (state_dir / "apt.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            apt_calls,
+            [
+                expected_update,
+                expected_update,
+                "apt-get [DEBIAN_FRONTEND=noninteractive] -o Acquire::Retries=3 install -y --no-install-recommends --fix-missing libgdiplus",
+            ],
+        )
 
 
 if __name__ == "__main__":

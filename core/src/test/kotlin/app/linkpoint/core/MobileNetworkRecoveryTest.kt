@@ -43,6 +43,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -2006,6 +2007,172 @@ class MobileNetworkRecoveryTest {
                     sc.cancel()
                 }
             }
+        }
+    }
+
+    @Test
+    fun watchdogOfflineWaitSuspendsPassivelyAndWakesImmediatelyOnConnectivityRestore(): Unit = runBlocking {
+        FakeSim("OfflineWatchdogRestoreSim").use { sim ->
+            val sc = scope()
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val recovery = ErrorRecoveryManager(monitor, sc)
+            val s =
+                ViewerSession(
+                    http = noHttp,
+                    scope = sc,
+                    silenceTimeoutMs = 30_000L,
+                    watchdogIntervalMs = 60L,
+                    pingIntervalMs = 80L,
+                    pingTimeoutMs = 80L,
+                    maxMissedPings = 2,
+                    reconnectProbeMs = 400L,
+                    networkMonitor = monitor,
+                    errorRecoveryManager = recovery,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                )
+            val notices = s.notices.recordIn(sc)
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                val _ = s.region.awaitState(timeoutMs = 5_000) { it?.name == "OfflineWatchdogRestoreSim" }
+                val activeCircuit = s.currentCircuit!!
+
+                // Drop connectivity and silence simulator so watchdog enters RECONNECTING while offline.
+                monitor.setOnlineStatus(false)
+                val _ = recovery.isOnline.awaitState(timeoutMs = 2_000, what = "recovery offline") { !it }
+                sim.silent = true
+
+                val _ = s.state.awaitState(timeoutMs = 5_000, what = "watchdog offline RECONNECTING") {
+                    it == ConnectionState.RECONNECTING
+                }
+
+                // No UDP rebind probe should run while offline.
+                assertTrue(
+                    "Watchdog must not launch UDP rebind probes while offline",
+                    recovery.telemetryLogs.value.none { it.code == "CIRCUIT_TIMEOUT_ATTEMPT" },
+                )
+
+                // Restoring connectivity must wake the 30s passive wait immediately and launch UDP rebind probes.
+                monitor.setOnlineStatus(true)
+                val _ = recovery.telemetryLogs.awaitState(timeoutMs = 5_000, what = "CIRCUIT_TIMEOUT_ATTEMPT after passive wake") { logs ->
+                    logs.any { it.code == "CIRCUIT_TIMEOUT_ATTEMPT" }
+                }
+                sim.silent = false
+                val _ = s.state.awaitState(timeoutMs = 5_000, what = "restored CONNECTED after offline wake") {
+                    it == ConnectionState.CONNECTED
+                }
+                val _ = recovery.telemetryLogs.awaitState(timeoutMs = 5_000, what = "CIRCUIT_TIMEOUT_SUCCESS telemetry") { logs ->
+                    logs.any { it.code == "CIRCUIT_TIMEOUT_SUCCESS" }
+                }
+                assertTrue(
+                    "Expected rebound socket to receive simulator traffic after connectivity restore",
+                    activeCircuit.lastReceivedOnCurrentSocketAt != 0L,
+                )
+                assertTrue(
+                    "Expected no Disconnected notice during brief offline recovery",
+                    notices.value.none { it is ViewerNotice.Disconnected },
+                )
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun watchdogOfflineWaitExpiresCleanlyWithoutOfflineProbesWhenConnectivityStaysDown(): Unit = runBlocking {
+        FakeSim("OfflineWatchdogTimeoutSim").use { sim ->
+            val sc = scope()
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val recovery = ErrorRecoveryManager(monitor, sc)
+            val s =
+                ViewerSession(
+                    http = noHttp,
+                    scope = sc,
+                    silenceTimeoutMs = 250L,
+                    watchdogIntervalMs = 50L,
+                    pingIntervalMs = 60L,
+                    pingTimeoutMs = 60L,
+                    maxMissedPings = 2,
+                    reconnectProbeMs = 200L,
+                    networkMonitor = monitor,
+                    errorRecoveryManager = recovery,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                )
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                val _ = s.region.awaitState(timeoutMs = 5_000) { it?.name == "OfflineWatchdogTimeoutSim" }
+
+                monitor.setOnlineStatus(false)
+                val _ = recovery.isOnline.awaitState(timeoutMs = 2_000, what = "recovery offline") { !it }
+                sim.silent = true
+
+                val _ = s.state.awaitState(timeoutMs = 5_000, what = "watchdog offline RECONNECTING") {
+                    it == ConnectionState.RECONNECTING
+                }
+                val _ = s.state.awaitState(timeoutMs = 5_000, what = "DISCONNECTED after offline timeout") {
+                    it == ConnectionState.DISCONNECTED
+                }
+                assertTrue(
+                    "Watchdog must not attempt UDP rebind probes while continuously offline",
+                    recovery.telemetryLogs.value.none { it.code == "CIRCUIT_TIMEOUT_ATTEMPT" },
+                )
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun transportRecoveryCoordinatorInterruptActiveProbeFlowWakesPassiveWait(): Unit = runBlocking {
+        val coordinator = TransportRecoveryCoordinator()
+        val sc = scope()
+        val watchdogStarted = CompletableDeferred<Unit>()
+        val handoverStarted = CompletableDeferred<Unit>()
+        val startedTriggers = CopyOnWriteArrayList<TransportRecoveryTrigger>()
+        assertFalse(coordinator.interruptActiveProbeFlow.value)
+
+        try {
+            val job =
+                sc.launch {
+                    coordinator.requestRecovery(TransportRecoveryTrigger.WATCHDOG) { trigger, _ ->
+                        startedTriggers += trigger
+                        when (trigger) {
+                            TransportRecoveryTrigger.WATCHDOG -> {
+                                val _ = watchdogStarted.complete(Unit)
+                                val _ = withTimeout(5_000) {
+                                    coordinator.interruptActiveProbeFlow.first { it }
+                                }
+                                assertTrue(coordinator.shouldInterruptActiveProbe())
+                                TransportRecoveryCycleResult.INTERRUPTED
+                            }
+
+                            TransportRecoveryTrigger.HANDOVER -> {
+                                assertFalse(
+                                    "interruptActiveProbeFlow must reset before starting coalesced handover cycle",
+                                    coordinator.interruptActiveProbeFlow.value,
+                                )
+                                val _ = handoverStarted.complete(Unit)
+                                TransportRecoveryCycleResult.RECOVERED
+                            }
+
+                            TransportRecoveryTrigger.MANUAL -> TransportRecoveryCycleResult.RECOVERED
+                        }
+                    }
+                }
+
+            withTimeout(2_000) { watchdogStarted.await() }
+            coordinator.enqueue(TransportRecoveryTrigger.HANDOVER)
+            withTimeout(2_000) { handoverStarted.await() }
+            withTimeout(2_000) { job.join() }
+
+            assertFalse(coordinator.interruptActiveProbeFlow.value)
+            assertEquals(
+                listOf(TransportRecoveryTrigger.WATCHDOG, TransportRecoveryTrigger.HANDOVER),
+                startedTriggers.toList(),
+            )
+        } finally {
+            sc.cancel()
         }
     }
 }

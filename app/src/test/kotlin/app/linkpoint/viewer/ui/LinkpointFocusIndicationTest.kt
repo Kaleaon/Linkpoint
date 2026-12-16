@@ -586,10 +586,12 @@ class LinkpointFocusIndicationTest {
         var menuItemCapturedShape: Shape? = null
         var surfaceChildCapturedShape: Shape? = null
         var expectedTileShape: Shape? = null
+        var expectedButtonShape: Shape? = null
 
         composeRule.setContent {
             LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.byKey("liquid_glass")) {
                 expectedTileShape = LocalLinkpointLook.current.tileShape
+                expectedButtonShape = LocalLinkpointLook.current.buttonShape
 
                 LaunchedEffect(iconSource) {
                     iconSource.interactions.collect { interaction ->
@@ -683,8 +685,8 @@ class LinkpointFocusIndicationTest {
         }
 
         // Verify expected LocalFocusRingShape per control geometry
-        assertEquals(CircleShape, iconCapturedShape)
-        assertEquals(CircleShape, tonalCapturedShape)
+        assertEquals(expectedButtonShape, iconCapturedShape)
+        assertEquals(expectedButtonShape, tonalCapturedShape)
         assertEquals(customTonalShape, customTonalCapturedShape)
         assertEquals(expectedTileShape, menuItemCapturedShape)
         assertEquals(expectedTileShape, surfaceChildCapturedShape)
@@ -733,6 +735,43 @@ class LinkpointFocusIndicationTest {
         val _ = composeRule.onNodeWithTag("wrapper_clickable_surface").assertIsFocused().performClick()
         assertEquals(1, surfaceFocusCount)
         assertEquals(1, surfaceClicks)
+    }
+
+    @Test
+    fun iconButtonWrappersUseRectangleShapeOnSharpZeroDpPacks() {
+        var activeLayoutKey by mutableStateOf("metro")
+        var iconCapturedShape: Shape? = null
+        var tonalCapturedShape: Shape? = null
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.byKey(activeLayoutKey)) {
+                Column {
+                    ThemedIconButton(
+                        onClick = {},
+                        modifier = Modifier.testTag("sharp_icon_btn"),
+                    ) {
+                        iconCapturedShape = LocalFocusRingShape.current
+                        Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                    }
+                    ThemedFilledTonalIconButton(
+                        onClick = {},
+                        modifier = Modifier.testTag("sharp_tonal_icon_btn"),
+                    ) {
+                        tonalCapturedShape = LocalFocusRingShape.current
+                        Icon(Icons.Filled.Close, contentDescription = "Close")
+                    }
+                }
+            }
+        }
+
+        for (sharpKey in listOf("metro", "swiss", "brutalist", "rule_rail", "win95", "winamp")) {
+            composeRule.runOnUiThread {
+                activeLayoutKey = sharpKey
+            }
+            composeRule.waitForIdle()
+            assertEquals("ThemedIconButton on $sharpKey must use RectangleShape", RectangleShape, iconCapturedShape)
+            assertEquals("ThemedFilledTonalIconButton on $sharpKey must use RectangleShape", RectangleShape, tonalCapturedShape)
+        }
     }
 
     @Test

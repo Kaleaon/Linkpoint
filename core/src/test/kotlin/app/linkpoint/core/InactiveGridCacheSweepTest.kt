@@ -492,7 +492,7 @@ class InactiveGridCacheSweepTest {
                 val _ = stressStart.await(5, TimeUnit.SECONDS)
                 val _ = manager.switchGrid(agniKey)
                 manager.clearGrid(osgridKey)
-                manager.configureLocation(relocatedDir, isExternal = true, clearOldLocation = true)
+                val _ = manager.configureLocation(relocatedDir, isExternal = true, clearOldLocation = true)
                 val _ = manager.switchGrid(aditiKey)
                 manager.clearGrid(agniKey)
             } catch (t: Throwable) {

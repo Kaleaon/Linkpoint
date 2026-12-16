@@ -39,6 +39,7 @@ import app.linkpoint.core.model.ObjectInspectInfo
 import app.linkpoint.core.model.ParcelAccessEntry
 import app.linkpoint.core.model.ParcelDirectoryInfo
 import app.linkpoint.core.model.ParcelObjectOwner
+import app.linkpoint.core.model.ParcelSelectionBounds
 import app.linkpoint.core.model.PaymentValidator
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
@@ -46,6 +47,7 @@ import app.linkpoint.core.scene.PrimParams
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.Vec4
 import app.linkpoint.core.scene.VisualParams
 import java.util.UUID
 
@@ -371,11 +373,30 @@ sealed class Incoming {
         val objectId: UUID,
     ) : Incoming()
 
+    /** CameraConstraint (High 22): simulator camera collide plane `(nx, ny, nz, d)` where `n · p + d >= 0`. */
+    data class CameraConstraint(
+        val plane: Vec4,
+    ) : Incoming()
+
     /** AlertMessage (Low 134): simulator broadcast or region alert with optional AlertInfo pairs. */
     data class AlertMessage(
         val message: String,
         val extraParams: List<Pair<String, String>> = emptyList(),
     ) : Incoming()
+
+    /** ParcelOverlay (High 24): one 1024-byte quadrant (SequenceID 0..3) of the region's 64x64 parcel overlay. */
+    data class ParcelOverlay(
+        val sequenceId: Int,
+        val data: ByteArray,
+    ) : Incoming() {
+        override fun equals(other: Any?): Boolean = this === other || (
+            other is ParcelOverlay &&
+                sequenceId == other.sequenceId &&
+                data.contentEquals(other.data)
+            )
+
+        override fun hashCode(): Int = 31 * sequenceId + data.contentHashCode()
+    }
 
     /** AgentAlertMessage (Low 135): targeted simulator alert for a specific agent, optionally modal. */
     data class AgentAlertMessage(
@@ -687,6 +708,33 @@ object MapItemType {
         POPULAR,
         CLASSIFIED,
     )
+
+    /**
+     * Resolves the ordered list of `MapItemRequest` item types for the active World Map overlay
+     * layers, including [LAND_FOR_SALE] (8) and [ADULT_LAND_FOR_SALE] (10) when land sales are
+     * enabled.
+     */
+    fun activeItemTypesForLayers(
+        showPeople: Boolean = true,
+        showInfohubs: Boolean = true,
+        showLandForSale: Boolean = true,
+        showGeneralEvents: Boolean = true,
+        showModerateEvents: Boolean = true,
+        showAdultEvents: Boolean = false,
+    ): List<Int> = buildList {
+        if (showPeople) add(AGENT_LOCATIONS)
+        if (showInfohubs) {
+            add(TELEHUB)
+            add(INFOHUB)
+        }
+        if (showLandForSale) {
+            add(LAND_FOR_SALE)
+            add(ADULT_LAND_FOR_SALE)
+        }
+        if (showGeneralEvents) add(PG_EVENT)
+        if (showModerateEvents) add(MATURE_EVENT)
+        if (showAdultEvents) add(ADULT_EVENT)
+    }
 
     fun label(itemType: Int): String = when (itemType) {
         TELEHUB -> "Telehub"
@@ -3484,6 +3532,76 @@ object Messages {
         true,
     )
 
+    /**
+     * Request parcel properties for a region rectangle (`ParcelPropertiesRequest`, Medium 11).
+     * Bounds are snapped to the 4m parcel grid (`0f..256f`).
+     */
+    fun parcelPropertiesRequest(
+        agentId: UUID,
+        sessionId: UUID,
+        sequenceId: Int,
+        west: Float,
+        south: Float,
+        east: Float,
+        north: Float,
+        snapSelection: Boolean = false,
+    ): Outgoing = Outgoing(
+        Msg.ParcelPropertiesRequest,
+        agentData(agentId, sessionId)
+            .s32(sequenceId)
+            .f32(ParcelSelectionBounds.snapCoordinate(west))
+            .f32(ParcelSelectionBounds.snapCoordinate(south))
+            .f32(ParcelSelectionBounds.snapCoordinate(east))
+            .f32(ParcelSelectionBounds.snapCoordinate(north))
+            .bool(snapSelection)
+            .toByteArray(),
+        true,
+    )
+
+    /**
+     * Subdivide an owned parcel along a 4m-aligned rectangle (`ParcelDivide`, Low 211).
+     * Bounds are snapped to the 4m parcel grid (`0f..256f`).
+     */
+    fun parcelDivide(
+        agentId: UUID,
+        sessionId: UUID,
+        west: Float,
+        south: Float,
+        east: Float,
+        north: Float,
+    ): Outgoing = Outgoing(
+        Msg.ParcelDivide,
+        agentData(agentId, sessionId)
+            .f32(ParcelSelectionBounds.snapCoordinate(west))
+            .f32(ParcelSelectionBounds.snapCoordinate(south))
+            .f32(ParcelSelectionBounds.snapCoordinate(east))
+            .f32(ParcelSelectionBounds.snapCoordinate(north))
+            .toByteArray(),
+        true,
+    )
+
+    /**
+     * Join adjacent same-owner parcels spanning a 4m-aligned rectangle (`ParcelJoin`, Low 210).
+     * Bounds are snapped to the 4m parcel grid (`0f..256f`).
+     */
+    fun parcelJoin(
+        agentId: UUID,
+        sessionId: UUID,
+        west: Float,
+        south: Float,
+        east: Float,
+        north: Float,
+    ): Outgoing = Outgoing(
+        Msg.ParcelJoin,
+        agentData(agentId, sessionId)
+            .f32(ParcelSelectionBounds.snapCoordinate(west))
+            .f32(ParcelSelectionBounds.snapCoordinate(south))
+            .f32(ParcelSelectionBounds.snapCoordinate(east))
+            .f32(ParcelSelectionBounds.snapCoordinate(north))
+            .toByteArray(),
+        true,
+    )
+
     fun estateCovenantRequest(agentId: UUID, sessionId: UUID): Outgoing = Outgoing(
         Msg.EstateCovenantRequest,
         agentData(agentId, sessionId).toByteArray(),
@@ -4241,6 +4359,8 @@ object Messages {
             }
 
             Msg.ParcelMediaCommandMessage -> Incoming.ParcelMediaCommand(r.u32(), r.u32(), r.f32())
+
+            Msg.ParcelOverlay -> Incoming.ParcelOverlay(sequenceId = r.s32(), data = r.bin2())
 
             Msg.ScriptDialog -> {
                 // Data block, then the variable Buttons block (one Variable 1 label each).
@@ -5715,6 +5835,19 @@ object Messages {
                     Incoming.Unhandled(id)
                 } else {
                     Incoming.ClearFollowCamProperties(objectId = r.uuid())
+                }
+            }
+
+            Msg.CameraConstraint -> {
+                if (r.remaining < 16) {
+                    Incoming.Unhandled(id)
+                } else {
+                    val v = r.vec4()
+                    if (v[0].isFinite() && v[1].isFinite() && v[2].isFinite() && v[3].isFinite()) {
+                        Incoming.CameraConstraint(Vec4(v[0], v[1], v[2], v[3]))
+                    } else {
+                        Incoming.Unhandled(id)
+                    }
                 }
             }
 

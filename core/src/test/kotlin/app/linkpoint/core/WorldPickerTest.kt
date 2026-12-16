@@ -659,4 +659,37 @@ class WorldPickerTest {
         assertNotNull(hit)
         assertEquals(88_888L, hit!!.obj.localId)
     }
+
+    @Test
+    fun pickWithIgnoreAvatarsSkipsAvatarsAndHitsPrimBehindThem() {
+        val avatar = SimObject(
+            localId = 501L,
+            fullId = UUID(0xAA01L, 501L),
+            pcode = PCode.AVATAR,
+            position = Vec3(20f, 25f, 25f),
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val primBehind = SimObject(
+            localId = 502L,
+            fullId = UUID(0xAA01L, 502L),
+            pcode = PCode.PRIM,
+            position = Vec3(20f, 32f, 25f),
+            scale = Vec3(3f, 1f, 3f),
+            params = PrimParams(),
+        )
+        val store = sceneOf(avatar, primBehind)
+        val ray = Ray3(origin = Vec3(20f, 20f, 25f), dir = Vec3(0f, 1f, 0f))
+
+        // Standard single-tap pick hits the closer avatar.
+        val defaultHit = WorldPicker.pick(ray, store)
+        assertNotNull(defaultHit)
+        assertEquals(501L, defaultHit!!.obj.localId)
+        assertTrue(defaultHit.isAvatar)
+
+        // Double-tap pick with ignoreAvatars = true skips the avatar and hits the prim behind them.
+        val landHit = WorldPicker.pick(ray, store, ignoreAvatars = true)
+        assertNotNull(landHit)
+        assertEquals(502L, landHit!!.obj.localId)
+        assertEquals(false, landHit.isAvatar)
+    }
 }

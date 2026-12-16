@@ -350,6 +350,8 @@ object EnvironmentSerializer {
         ambient: DoubleArray = base.ambient,
         blueHorizon: DoubleArray = base.blueHorizon,
         starBrightness: Double = base.starBrightness,
+        blueDensity: DoubleArray = base.blueDensity,
+        hazeHorizon: Double = base.hazeHorizon,
     ): Sky {
         val sunQ = Env.convertAzimuthAltitudeToQuat(Math.toRadians(azimuthDeg), Math.toRadians(elevationDeg))
         val moonQ = Env.convertAzimuthAltitudeToQuat(Math.toRadians(azimuthDeg + 180.0), Math.toRadians(-elevationDeg))
@@ -357,8 +359,8 @@ object EnvironmentSerializer {
             sunlightColor = sunlight,
             ambient = ambient,
             blueHorizon = blueHorizon,
-            blueDensity = base.blueDensity,
-            hazeHorizon = base.hazeHorizon,
+            blueDensity = blueDensity,
+            hazeHorizon = hazeHorizon,
             hazeDensity = base.hazeDensity,
             densityMultiplier = base.densityMultiplier,
             distanceMultiplier = base.distanceMultiplier,

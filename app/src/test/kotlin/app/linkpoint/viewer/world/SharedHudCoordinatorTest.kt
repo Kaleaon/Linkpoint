@@ -6,6 +6,7 @@ import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.AvatarTextureSlots
+import app.linkpoint.core.scene.ClickAction
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.HudLayout
 import app.linkpoint.core.scene.HudPick
@@ -30,6 +31,7 @@ import app.linkpoint.viewer.world.shared.SharedHudControlCoordinator
 import app.linkpoint.viewer.world.shared.SharedHudPassCoordinator
 import app.linkpoint.viewer.world.shared.SharedWorldPickingSupport
 import app.linkpoint.viewer.world.shared.SharedWornHudTracker
+import app.linkpoint.viewer.world.shared.resolveEffectiveHudClickAction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -2055,6 +2057,531 @@ class SharedHudCoordinatorTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `resolveEffectiveHudClickAction inherits non-avatar HUD root clickAction for TOUCH children without inheriting from wearing avatar`() {
+        val scene = SceneStore()
+        val avatar = SimObject(
+            localId = 1L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.AVATAR,
+            clickAction = ClickAction.PAY,
+        )
+        val touchHudRoot = SimObject(
+            localId = 700L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            clickAction = ClickAction.TOUCH,
+        )
+        val payHudRoot = SimObject(
+            localId = 710L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+            clickAction = ClickAction.PAY,
+        )
+        val inheritingChild = SimObject(
+            localId = 711L,
+            fullId = UUID.randomUUID(),
+            parentId = 710L,
+            pcode = PCode.PRIM,
+            clickAction = ClickAction.TOUCH,
+        )
+        val overrideChild = SimObject(
+            localId = 712L,
+            fullId = UUID.randomUUID(),
+            parentId = 710L,
+            pcode = PCode.PRIM,
+            clickAction = ClickAction.BUY,
+        )
+        val disabledChild = SimObject(
+            localId = 713L,
+            fullId = UUID.randomUUID(),
+            parentId = 710L,
+            pcode = PCode.PRIM,
+            clickAction = ClickAction.DISABLED,
+        )
+        val ignoredChild = SimObject(
+            localId = 714L,
+            fullId = UUID.randomUUID(),
+            parentId = 710L,
+            pcode = PCode.PRIM,
+            clickAction = ClickAction.IGNORE,
+        )
+        scene.putForTest(avatar)
+        scene.putForTest(touchHudRoot)
+        scene.putForTest(payHudRoot)
+        scene.putForTest(inheritingChild)
+        scene.putForTest(overrideChild)
+        scene.putForTest(disabledChild)
+        scene.putForTest(ignoredChild)
+
+        assertEquals(
+            "HUD root with TOUCH must never inherit wearing avatar clickAction",
+            ClickAction.TOUCH,
+            resolveEffectiveHudClickAction(touchHudRoot, scene),
+        )
+        assertEquals(ClickAction.PAY, resolveEffectiveHudClickAction(payHudRoot, scene))
+        assertEquals(
+            "HUD child with TOUCH must inherit HUD root clickAction",
+            ClickAction.PAY,
+            resolveEffectiveHudClickAction(inheritingChild, scene),
+        )
+        assertEquals(ClickAction.BUY, resolveEffectiveHudClickAction(overrideChild, scene))
+        assertEquals(ClickAction.DISABLED, resolveEffectiveHudClickAction(disabledChild, scene))
+        assertEquals(ClickAction.IGNORE, resolveEffectiveHudClickAction(ignoredChild, scene))
+    }
+
+    @Test
+    fun `pickHud skips ClickAction IGNORE overlays so active HUD buttons behind them remain clickable`() {
+        val scene = SceneStore()
+        val avatar = SimObject(localId = 1L, fullId = UUID.randomUUID(), pcode = PCode.AVATAR)
+        val backButton = SimObject(
+            localId = 720L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.4f, 0.4f),
+            clickAction = ClickAction.PAY,
+        )
+        val frontOverlayIgnored = SimObject(
+            localId = 721L,
+            fullId = UUID.randomUUID(),
+            parentId = 720L,
+            pcode = PCode.PRIM,
+            position = Vec3(-0.08f, 0f, 0f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.5f, 0.5f),
+            clickAction = ClickAction.IGNORE,
+        )
+        scene.putForTest(avatar)
+        scene.putForTest(backButton)
+        scene.putForTest(frontOverlayIgnored)
+
+        val touches = ArrayList<RecordedTouch>()
+        val clickActions = ArrayList<Pair<PickHit, Int>>()
+        val coordinator = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("touch", id, face, pos, uv, st, n, b)
+            },
+            requestMesh = {},
+            peekMesh = { _, _ -> null },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { it.params.hashCode() },
+            onHudClickActionProvider = { { hit, action -> clickActions += hit to action } },
+        )
+
+        // 1. With ClickAction.IGNORE overlay in front, pickHud passes through to the back button.
+        val passThroughHit = coordinator.pickHud(720L, HudLayoutTransform(), 500f, 500f, 1000, 1000)
+        assertNotNull("Expected pickHud to hit back button through IGNORE overlay", passThroughHit)
+        assertEquals(720L, passThroughHit!!.pick.localId)
+        assertTrue(coordinator.onTap(listOf(720L), { HudLayoutTransform() }, 500f, 500f, 1000, 1000))
+        assertEquals(1, clickActions.size)
+        assertEquals(720L, clickActions[0].first.obj.localId)
+        assertEquals(ClickAction.PAY, clickActions[0].second)
+        assertTrue(touches.isEmpty())
+
+        // 2. When the same front overlay is ClickAction.DISABLED, onTap returns false with no touch or click action.
+        clickActions.clear()
+        scene.putForTest(frontOverlayIgnored.copy(clickAction = ClickAction.DISABLED))
+        assertFalse(coordinator.onTap(listOf(720L), { HudLayoutTransform() }, 500f, 500f, 1000, 1000))
+        assertTrue(clickActions.isEmpty())
+        assertTrue(touches.isEmpty())
+
+        // 3. When the front overlay is ClickAction.TOUCH, it inherits backButton's ClickAction.PAY.
+        scene.putForTest(frontOverlayIgnored.copy(clickAction = ClickAction.TOUCH))
+        val frontHit = coordinator.pickHud(720L, HudLayoutTransform(), 500f, 500f, 1000, 1000)
+        assertNotNull(frontHit)
+        assertEquals(721L, frontHit!!.pick.localId)
+        assertTrue(coordinator.onTap(listOf(720L), { HudLayoutTransform() }, 500f, 500f, 1000, 1000))
+        assertEquals(1, clickActions.size)
+        assertEquals(721L, clickActions[0].first.obj.localId)
+        assertEquals(ClickAction.PAY, clickActions[0].second)
+        assertTrue(touches.isEmpty())
+    }
+
+    @Test
+    fun `onHudGrabDown routes PAY BUY OPEN PLAY OPEN_MEDIA suppresses DISABLED IGNORE SIT ZOOM and preserves media precedence and TOUCH grabs`() {
+        val scene = SceneStore()
+        val multiHudState = MultiHudState()
+        val touches = ArrayList<RecordedTouch>()
+        val haptics = ArrayList<HapticEffect>()
+        val mediaPicks = ArrayList<PickHit>()
+        val clickActions = ArrayList<Pair<PickHit, Int>>()
+        val hudCenterPoint = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
+
+        val avatar = SimObject(
+            localId = 1L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.AVATAR,
+            clickAction = ClickAction.PAY,
+        )
+        scene.putForTest(avatar)
+
+        var currentRootId = 730L
+        var currentLocalId = 730L
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, effect -> haptics += effect },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ ->
+                HudPickHit(
+                    hudRootId = currentRootId,
+                    point = hudCenterPoint,
+                    pick = HudPick(currentLocalId, 0, Vec3.ZERO, Vec3(0.5f, 0.5f, 0f), Vec3(0.5f, 0.5f, 0f), 0.1f),
+                    position = Vec3(0f, 0.1f, 0.2f),
+                )
+            },
+            pickHud = { _, _, _, _, _ -> null },
+            onTap = { _, _, _, _ -> false },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("begin", id, face, pos, uv, st, n, b)
+                true
+            },
+            updateTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("update", id, face, pos, uv, st, n, b)
+            },
+            endTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("end", id, face, pos, uv, st, n, b)
+            },
+            sceneObjectProvider = scene::get,
+            linksetRootProvider = scene::linksetRoot,
+            onHudMediaPickProvider = { { pick -> mediaPicks += pick } },
+            onHudClickActionProvider = { { pick, action -> clickActions += pick to action } },
+        )
+        controls.setHudVisible(730L, true)
+
+        // 1. Modal & media click actions route through onHudClickAction without beginTouchObject
+        val routedActions = listOf(
+            ClickAction.PAY,
+            ClickAction.BUY,
+            ClickAction.OPEN,
+            ClickAction.PLAY,
+            ClickAction.OPEN_MEDIA,
+        )
+        for (action in routedActions) {
+            touches.clear()
+            haptics.clear()
+            clickActions.clear()
+            scene.putForTest(
+                SimObject(
+                    localId = 730L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 1L,
+                    pcode = PCode.PRIM,
+                    attachmentPoint = AttachmentPoint.HUD_CENTER,
+                    clickAction = action,
+                ),
+            )
+            currentRootId = 730L
+            currentLocalId = 730L
+            assertTrue("Expected action $action to be handled", controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+            assertNull("Routed click action $action must not leave activeHudGrab", controls.activeHudGrab)
+            assertTrue("Routed click action $action must not emit beginTouchObject", touches.isEmpty())
+            assertEquals(listOf(HapticEffect.HUD_TAP), haptics)
+            assertEquals(1, clickActions.size)
+            assertEquals(action, clickActions[0].second)
+        }
+
+        // 2. Suppressed / HUD-inapplicable actions return false with zero packets and zero haptics
+        val suppressedActions = listOf(
+            ClickAction.DISABLED,
+            ClickAction.IGNORE,
+            ClickAction.SIT,
+            ClickAction.ZOOM,
+        )
+        for (action in suppressedActions) {
+            touches.clear()
+            haptics.clear()
+            clickActions.clear()
+            scene.putForTest(
+                SimObject(
+                    localId = 730L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 1L,
+                    pcode = PCode.PRIM,
+                    attachmentPoint = AttachmentPoint.HUD_CENTER,
+                    clickAction = action,
+                ),
+            )
+            currentRootId = 730L
+            currentLocalId = 730L
+            assertFalse("Expected action $action to return false", controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+            assertNull(controls.activeHudGrab)
+            assertTrue("Suppressed action $action must not emit touch packets", touches.isEmpty())
+            assertTrue("Suppressed action $action must not fire haptics", haptics.isEmpty())
+            assertTrue("Suppressed action $action must not invoke onHudClickAction", clickActions.isEmpty())
+        }
+
+        // 3. First-click Shared Media takes precedence over ClickAction.PAY
+        touches.clear()
+        haptics.clear()
+        mediaPicks.clear()
+        clickActions.clear()
+        val firstClickEntry = MediaEntry(
+            homeUrl = "https://example.com/hud-media",
+            currentUrl = "https://example.com/hud-media",
+            firstClickInteract = true,
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 730L,
+                fullId = UUID.randomUUID(),
+                parentId = 1L,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_CENTER,
+                clickAction = ClickAction.PAY,
+                mediaEntries = listOf(firstClickEntry),
+            ),
+        )
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertEquals(1, mediaPicks.size)
+        assertTrue("First-click Shared Media must take precedence over onHudClickAction", clickActions.isEmpty())
+        assertTrue(touches.isEmpty())
+        assertEquals(listOf(HapticEffect.HUD_TAP), haptics)
+
+        // 4. Child prim with TOUCH inherits root PAY; root with TOUCH never inherits avatar PAY
+        touches.clear()
+        haptics.clear()
+        clickActions.clear()
+        val payRoot = SimObject(
+            localId = 730L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            clickAction = ClickAction.PAY,
+        )
+        val childBtn = SimObject(
+            localId = 731L,
+            fullId = UUID.randomUUID(),
+            parentId = 730L,
+            pcode = PCode.PRIM,
+            clickAction = ClickAction.TOUCH,
+        )
+        scene.putForTest(payRoot)
+        scene.putForTest(childBtn)
+        currentRootId = 730L
+        currentLocalId = 731L
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertEquals(1, clickActions.size)
+        assertEquals(731L, clickActions[0].first.obj.localId)
+        assertEquals(ClickAction.PAY, clickActions[0].second)
+        assertTrue(touches.isEmpty())
+
+        // Root with TOUCH must start sustained grab (never inherit avatar's ClickAction.PAY)
+        touches.clear()
+        haptics.clear()
+        clickActions.clear()
+        scene.putForTest(payRoot.copy(clickAction = ClickAction.TOUCH))
+        currentRootId = 730L
+        currentLocalId = 730L
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertNotNull("TOUCH HUD root must establish activeHudGrab", controls.activeHudGrab)
+        assertTrue(clickActions.isEmpty())
+        assertEquals(listOf("begin"), touches.map { it.phase })
+        controls.onHudGrabMove(1000, 1000, 520f, 500f)
+        controls.onHudGrabUp(1000, 1000, 530f, 500f)
+        assertEquals(listOf("begin", "update", "end"), touches.map { it.phase })
+    }
+
+    @Test
+    fun `SharedHudPassCoordinator virtualNodes excludes DISABLED and IGNORE and activateVirtualPrim routes click actions`() {
+        val scene = SceneStore()
+        val avatar = SimObject(
+            localId = 1L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.AVATAR,
+            clickAction = ClickAction.PAY,
+        )
+        val meshId = UUID.randomUUID()
+        val hudRoot = SimObject(
+            localId = 740L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.3f, 0.3f),
+            clickAction = ClickAction.TOUCH,
+        )
+        val payChild = SimObject(
+            localId = 741L,
+            fullId = UUID.randomUUID(),
+            parentId = 740L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0.1f, 0f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.1f, 0.1f),
+            clickAction = ClickAction.PAY,
+        )
+        val openStreamingMeshChild = SimObject(
+            localId = 742L,
+            fullId = UUID.randomUUID(),
+            parentId = 740L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, -0.1f, 0f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.1f, 0.1f),
+            sculpt = SculptInfo(meshId, 5),
+            clickAction = ClickAction.OPEN,
+        )
+        val disabledChild = SimObject(
+            localId = 743L,
+            fullId = UUID.randomUUID(),
+            parentId = 740L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 0.1f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.1f, 0.1f),
+            clickAction = ClickAction.DISABLED,
+        )
+        val ignoredChild = SimObject(
+            localId = 744L,
+            fullId = UUID.randomUUID(),
+            parentId = 740L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, -0.1f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.1f, 0.1f),
+            clickAction = ClickAction.IGNORE,
+        )
+        val sitChild = SimObject(
+            localId = 745L,
+            fullId = UUID.randomUUID(),
+            parentId = 740L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0.15f, 0.1f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.1f, 0.1f),
+            clickAction = ClickAction.SIT,
+        )
+        val zoomChild = SimObject(
+            localId = 746L,
+            fullId = UUID.randomUUID(),
+            parentId = 740L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, -0.15f, -0.1f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.1f, 0.1f),
+            clickAction = ClickAction.ZOOM,
+        )
+        listOf(avatar, hudRoot, payChild, openStreamingMeshChild, disabledChild, ignoredChild, sitChild, zoomChild)
+            .forEach(scene::putForTest)
+
+        val touches = ArrayList<RecordedTouch>()
+        val clickActions = ArrayList<Pair<PickHit, Int>>()
+        val coordinator = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("touch", id, face, pos, uv, st, n, b)
+            },
+            requestMesh = {},
+            peekMesh = { _, _ -> null }, // Keep openStreamingMeshChild in streaming-mesh fallback
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { it.params.hashCode() },
+            onHudClickActionProvider = { { hit, action -> clickActions += hit to action } },
+        )
+
+        val nodes = coordinator.virtualNodes(listOf(740L), { HudLayoutTransform() }, 1000, 1000)
+        val nodeIds = nodes.map { it.localId }.toSet()
+        assertTrue(740L in nodeIds)
+        assertTrue(741L in nodeIds)
+        assertTrue(742L in nodeIds)
+        assertFalse("DISABLED prim must be excluded from virtualNodes", 743L in nodeIds)
+        assertFalse("IGNORE prim must be excluded from virtualNodes", 744L in nodeIds)
+
+        // Ray-picked PAY child routes through onHudClickAction without touchObject
+        val payNode = nodes.first { it.localId == 741L }
+        assertTrue(
+            coordinator.activateVirtualPrim(
+                listOf(740L),
+                { HudLayoutTransform() },
+                741L,
+                payNode.centerXPx,
+                payNode.centerYPx,
+                1000,
+                1000,
+            ),
+        )
+        assertEquals(1, clickActions.size)
+        assertEquals(741L, clickActions[0].first.obj.localId)
+        assertEquals(ClickAction.PAY, clickActions[0].second)
+        assertTrue(touches.isEmpty())
+
+        // Streaming-mesh OPEN child routes through onHudClickAction via fallback path
+        clickActions.clear()
+        val openNode = nodes.first { it.localId == 742L }
+        assertTrue(
+            coordinator.activateVirtualPrim(
+                listOf(740L),
+                { HudLayoutTransform() },
+                742L,
+                openNode.centerXPx,
+                openNode.centerYPx,
+                1000,
+                1000,
+            ),
+        )
+        assertEquals(1, clickActions.size)
+        assertEquals(742L, clickActions[0].first.obj.localId)
+        assertEquals(ClickAction.OPEN, clickActions[0].second)
+        assertTrue(touches.isEmpty())
+
+        // DISABLED, IGNORE, SIT, and ZOOM are suppressed on direct activateVirtualPrim calls
+        clickActions.clear()
+        for (suppressedId in listOf(743L, 744L, 745L, 746L)) {
+            assertFalse(
+                "Expected activateVirtualPrim to return false for $suppressedId",
+                coordinator.activateVirtualPrim(listOf(740L), { HudLayoutTransform() }, suppressedId, 500f, 500f, 1000, 1000),
+            )
+        }
+        assertTrue(clickActions.isEmpty())
+        assertTrue(touches.isEmpty())
+
+        // TOUCH root still triggers touchObject (never inherits wearing avatar's PAY)
+        val rootNode = nodes.first { it.localId == 740L }
+        assertTrue(
+            coordinator.activateVirtualPrim(
+                listOf(740L),
+                { HudLayoutTransform() },
+                740L,
+                rootNode.centerXPx,
+                rootNode.centerYPx,
+                1000,
+                1000,
+            ),
+        )
+        assertTrue(clickActions.isEmpty())
+        assertEquals(1, touches.size)
+        assertEquals(740L, touches[0].localId)
     }
 
     private fun SharedHudControlCoordinator.focusForEditForTest(id: Long) {

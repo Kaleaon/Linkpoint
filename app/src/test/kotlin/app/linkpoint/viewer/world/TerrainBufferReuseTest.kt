@@ -75,6 +75,69 @@ class TerrainBufferReuseTest {
     }
 
     @Test
+    fun sliceUploadBufferPoolIsolatesConcurrentUploadsAndRecyclesAfterCallback() {
+        val pool = TerrainSliceUploadBufferPool(maxPooledBuffers = 2)
+        val sliceSize = 64
+
+        // Concurrent in-flight leases (e.g. normal + metallic-roughness uploads on the same frame)
+        // must never alias the same underlying DirectByteBuffer memory.
+        val normalLease = pool.lease(sliceSize)
+        val mrLease = pool.lease(sliceSize)
+        val thirdLease = pool.lease(sliceSize)
+
+        assertTrue(normalLease.buffer.isDirect)
+        assertTrue(mrLease.buffer.isDirect)
+        assertEquals(ByteOrder.nativeOrder(), normalLease.buffer.order())
+        assertEquals(ByteOrder.nativeOrder(), mrLease.buffer.order())
+        assertNotSame(normalLease.buffer, mrLease.buffer)
+        assertNotSame(normalLease.buffer, thirdLease.buffer)
+        assertNotSame(mrLease.buffer, thirdLease.buffer)
+
+        // Writing MR bytes into mrLease must not corrupt normalLease while it is still in flight.
+        val normalBytes = ByteArray(sliceSize) { 0x11 }
+        val mrBytes = ByteArray(sliceSize) { 0x55 }
+        normalLease.buffer.put(normalBytes)
+        normalLease.buffer.flip()
+        mrLease.buffer.put(mrBytes)
+        mrLease.buffer.flip()
+
+        val observedNormal = ByteArray(sliceSize)
+        normalLease.buffer.duplicate().get(observedNormal)
+        assertArrayEquals(
+            "In-flight normal slice bytes must remain isolated from concurrent MR writes",
+            normalBytes,
+            observedNormal,
+        )
+
+        // Completing normalLease returns it to the pool; duplicate release must be idempotent.
+        normalLease.release.run()
+        normalLease.release.run()
+        val reused = pool.lease(sliceSize)
+        assertSame("Completed lease must be recycled once its callback runs", normalLease.buffer, reused.buffer)
+
+        // Pool respects maxPooledBuffers = 2 when three leases complete.
+        reused.release.run()
+        mrLease.release.run()
+        thirdLease.release.run()
+        val a = pool.lease(sliceSize)
+        val b = pool.lease(sliceSize)
+        val c = pool.lease(sliceSize)
+        assertNotSame(a.buffer, b.buffer)
+        assertNotSame(a.buffer, c.buffer)
+        assertNotSame(b.buffer, c.buffer)
+
+        // Late completion callbacks from before clear() must not repopulate the pool.
+        pool.clear()
+        a.release.run()
+        b.release.run()
+        c.release.run()
+        val postClear = pool.lease(sliceSize)
+        assertNotSame(a.buffer, postClear.buffer)
+        assertNotSame(b.buffer, postClear.buffer)
+        assertNotSame(c.buffer, postClear.buffer)
+    }
+
+    @Test
     fun glesTerrainGridPreservesEs3FullAndEs2SubsampledLayoutsAndInPlaceUpdates() {
         val n = Heightmap.SIZE
         val heights1 = FloatArray(n * n) { idx ->

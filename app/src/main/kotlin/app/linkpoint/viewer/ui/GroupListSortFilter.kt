@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
@@ -233,7 +232,6 @@ internal fun GroupSearchAndSortControls(
                 null
             },
             singleLine = true,
-            shape = CircleShape,
             modifier = Modifier
                 .fillMaxWidth()
                 .worldTextInputFocus(worldInput)

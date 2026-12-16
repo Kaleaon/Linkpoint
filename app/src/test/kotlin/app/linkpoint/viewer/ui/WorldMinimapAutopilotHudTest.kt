@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -16,6 +17,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.AutoPilotState
@@ -440,5 +443,221 @@ class WorldMinimapAutopilotHudTest {
             assertTrue("Expected masked resident name in $tag accessibilityLabel, got: $cd", cd.contains("A resident"))
             assertFalse("Real resident name must not leak into $tag accessibilityLabel: $cd", cd.contains("Maya Linden"))
         }
+
+        // Track button in callout also preserves 48dp target and masks resident name under RLVa @shownames=n.
+        val trackNode = composeRule.onNodeWithTag("minimap_callout_track_button")
+        val _ = trackNode
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val trackCd = trackNode.fetchSemanticsNode().config[SemanticsProperties.ContentDescription].joinToString(" ")
+        assertTrue("Expected masked resident name in track button accessibilityLabel, got: $trackCd", trackCd.contains("A resident"))
+        assertFalse("Real resident name must not leak into track button accessibilityLabel: $trackCd", trackCd.contains("Maya Linden"))
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapOverflowMenuTogglesRingsOverlaysAndTriggersShortcuts() {
+        var state by mutableStateOf(MiniMapState(visible = true))
+        var aboutLandClicked = 0
+        var worldMapClicked = 0
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = state,
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = emptyList(),
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                    onToggleChatRings = { state = state.copy(showChatRings = it) },
+                    onToggleWhisperRing = { state = state.copy(showWhisperRing = it) },
+                    onToggleChatRing = { state = state.copy(showChatRing = it) },
+                    onToggleShoutRing = { state = state.copy(showShoutRing = it) },
+                    onToggleAutoCenter = { state = state.copy(autoCenter = it) },
+                    onToggleShowObjects = { state = state.copy(showObjects = it) },
+                    onToggleShowPropertyLines = { state = state.copy(showPropertyLines = it) },
+                    onToggleShowParcelsForSale = { state = state.copy(showParcelsForSale = it) },
+                    onOpenAboutLand = { aboutLandClicked++ },
+                    onOpenWorldMap = { worldMapClicked++ },
+                )
+            }
+        }
+
+        val menuButton = composeRule.onNodeWithTag("minimap_menu_button")
+        val _ = menuButton
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        val _ = menuButton.performClick()
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_whisper_ring").performClick()
+        composeRule.waitForIdle()
+        assertFalse(state.showWhisperRing)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_chat_ring").performClick()
+        composeRule.waitForIdle()
+        assertFalse(state.showChatRing)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_shout_ring").performClick()
+        composeRule.waitForIdle()
+        assertFalse(state.showShoutRing)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_chat_rings").performClick()
+        composeRule.waitForIdle()
+        assertFalse(state.showChatRings)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_show_objects").performClick()
+        composeRule.waitForIdle()
+        assertTrue(state.showObjects)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_show_property_lines").performClick()
+        composeRule.waitForIdle()
+        assertFalse(state.showPropertyLines)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_show_parcels_for_sale").performClick()
+        composeRule.waitForIdle()
+        assertTrue(state.showParcelsForSale)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_about_land").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, aboutLandClicked)
+
+        val _ = menuButton.performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_menu_world_map").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, worldMapClicked)
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapDragPanningShows48dpRecenterChipAndResetsOffset() {
+        var state by mutableStateOf(MiniMapState(visible = true, rotateWithCamera = false))
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = state,
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = emptyList(),
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                    onPan = { px, py -> state = state.copy(panOffsetX = px, panOffsetY = py) },
+                    onRecenter = { state = state.copy(panOffsetX = 0f, panOffsetY = 0f) },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("minimap_recenter_button").assertDoesNotExist()
+
+        val _ = composeRule.onNodeWithTag("minimap_canvas").performTouchInput {
+            swipe(
+                start = center,
+                end = Offset(center.x + 48f, center.y + 32f),
+                durationMillis = 120L,
+            )
+        }
+        composeRule.waitForIdle()
+
+        assertTrue("Expected drag gesture to pan Mini-Map", state.isPanned)
+        val recenterBtn = composeRule.onNodeWithTag("minimap_recenter_button")
+        val _ = recenterBtn
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        val _ = recenterBtn.performClick()
+        composeRule.waitForIdle()
+
+        assertFalse("Re-center chip must reset pan offsets", state.isPanned)
+        assertEquals(0f, state.panOffsetX, 1e-4f)
+        assertEquals(0f, state.panOffsetY, 1e-4f)
+        composeRule.onNodeWithTag("minimap_recenter_button").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapStartAndStopTrackingSyncsCalloutMenuAndViewerHostBeacon() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val mayaId = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        val nearby = listOf(
+            NearbyAvatar(
+                id = mayaId,
+                name = "Maya Linden",
+                x = 152,
+                y = 144,
+                z = 26,
+                distance = 28.0,
+            ),
+        )
+        var state by mutableStateOf(MiniMapState(visible = true))
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = state,
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = nearby,
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    rlvaCanShowNames = true,
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                    onStartTracking = { pip ->
+                        state = state.copy(trackedAvatarId = pip.id)
+                        host.startTrackingMiniMapAvatar(pip.id, pip.name, Vec3(pip.x, pip.y, pip.z))
+                    },
+                    onStopTracking = {
+                        state = state.copy(trackedAvatarId = null)
+                        host.stopTrackingMiniMapAvatar()
+                    },
+                )
+            }
+        }
+
+        // Open callout via TalkBack custom action and start tracking.
+        val actions = composeRule.onNodeWithTag("minimap_canvas")
+            .fetchSemanticsNode()
+            .config[SemanticsActions.CustomActions]
+        val inspect = actions.first { it.label == "Inspect Maya Linden" }
+        composeRule.runOnUiThread { val _ = inspect.action() }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("minimap_callout_track_button").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(mayaId, state.trackedAvatarId)
+        assertEquals(mayaId, host.miniMapState.value.trackedAvatarId)
+        assertEquals("Maya Linden", host.activeBeacon.value?.label)
+
+        // Stop tracking from the overflow menu clears both MiniMapState and ViewerHost.activeBeacon.
+        val _ = composeRule.onNodeWithTag("minimap_menu_button").performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_menu_stop_tracking").performClick()
+        composeRule.waitForIdle()
+
+        assertNull(state.trackedAvatarId)
+        assertNull(host.miniMapState.value.trackedAvatarId)
+        assertNull(host.activeBeacon.value)
     }
 }

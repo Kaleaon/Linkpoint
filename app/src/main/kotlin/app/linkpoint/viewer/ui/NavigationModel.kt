@@ -163,6 +163,15 @@ enum class NavDestination(
         /** 6-item compact projection for phone bottom bars (`< 680.dp`). */
         val COMPACT_ITEMS: List<NavDestination> = entries.filter { it.isCompactPrimary }
 
+        /** 5-item canonical compact pivot projection (`compactPivotSections` in navigation-taxonomy.v1.json). */
+        val COMPACT_PIVOT_ITEMS: List<NavDestination> = listOf(
+            WORLD,
+            CHAT,
+            RADAR,
+            FRIENDS,
+            INVENTORY,
+        )
+
         /** Resolves both canonical 12-destination names and legacy telemetry / MCP route names. */
         fun fromRouteName(raw: String): NavDestination? {
             val normalized = raw.trim().uppercase()

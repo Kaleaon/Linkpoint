@@ -112,7 +112,7 @@ class FilamentTextureUploadUsageGuardTest {
     @Test
     fun attachmentOnlyRenderTargetPassesNeverInvokeCpuImageUploads() {
         val dir = worldDir()
-        for (fileName in listOf("ProjectorShadowPass.kt", "RefractionPass.kt")) {
+        for (fileName in listOf("ProjectorShadowPass.kt", "RefractionPass.kt", "OffscreenRenderTarget2D.kt")) {
             val src = stripComments(File(dir, fileName).readText())
             assertFalse(
                 "$fileName builds attachment-only textures without UPLOADABLE and must not call setImage/uploadImage",

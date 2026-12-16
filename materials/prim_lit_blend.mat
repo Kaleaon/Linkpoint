@@ -13,6 +13,9 @@ material {
     transparency : default,
     doubleSided : false,
     postLightingBlending : add,
+    specularAntiAliasing : true,
+    specularAmbientOcclusion : bentNormals,
+    multiBounceAmbientOcclusion : true,
     variantFilter : [ vsm, stereo ],
     parameters : [
 //!include pbr_water_fog_params.glsl

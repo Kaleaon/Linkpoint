@@ -208,8 +208,23 @@ class ProtectedPathExclusionTest(unittest.TestCase):
     def test_gradle_config_paths_are_protected(self) -> None:
         protected_samples = (
             "app/build.gradle.kts",
+            "build.gradle.kts",
+            "settings.gradle.kts",
+            "gradlew",
+            "gradlew.bat",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "core/build.gradle.kts",
+            "mockgrid/build.gradle.kts",
             "gradle.properties",
             "gradle/libs.versions.toml",
+            ".github/actions/setup-android-sdk/action.yml",
+            ".github/actions/setup-android-gmd/action.yml",
+            ".github/actions/setup-filament-matc/action.yml",
+            ".revyl/config.yaml",
+            "tools/opensim/install_libgdiplus.sh",
+            "tools/opensim/live.py",
+            "tools/compile_materials.sh",
         )
         for path in protected_samples:
             with self.subTest(path=path):
@@ -379,6 +394,98 @@ class ClassificationTest(unittest.TestCase):
 
         self.assertEqual(decision.classification, "queue-eligible")
         self.assertTrue(decision.should_enable_auto_merge)
+
+    def test_newer_in_progress_rerun_beats_older_completed_success(self) -> None:
+        older_success = {
+            "__typename": "CheckRun",
+            "name": "verify / Verify Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-16T19:00:00Z",
+            "completedAt": "2026-12-16T19:10:00Z",
+        }
+        newer_in_progress = {
+            "__typename": "CheckRun",
+            "name": "verify / Verify Gate",
+            "status": "IN_PROGRESS",
+            "conclusion": None,
+            "startedAt": "2026-12-16T20:00:00Z",
+            "completedAt": None,
+        }
+        for order_name, contexts in (
+            ("older_then_newer", (older_success, newer_in_progress)),
+            ("newer_then_older", (newer_in_progress, older_success)),
+        ):
+            with self.subTest(order=order_name):
+                passing, failing, pending = audit.evaluate_required_checks(
+                    ("verify / Verify Gate",),
+                    contexts,
+                )
+                self.assertEqual(passing, ())
+                self.assertEqual(failing, ())
+                self.assertEqual(pending, ("verify / Verify Gate",))
+
+    def test_newer_queued_rerun_without_timestamps_beats_older_completed_success(
+        self,
+    ) -> None:
+        older_success = {
+            "__typename": "CheckRun",
+            "name": "verify / Verify Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-16T19:00:00Z",
+            "completedAt": "2026-12-16T19:10:00Z",
+        }
+        newer_queued = {
+            "__typename": "CheckRun",
+            "name": "verify / Verify Gate",
+            "status": "QUEUED",
+            "conclusion": None,
+            "startedAt": None,
+            "completedAt": None,
+        }
+        for order_name, contexts in (
+            ("older_then_newer", (older_success, newer_queued)),
+            ("newer_then_older", (newer_queued, older_success)),
+        ):
+            with self.subTest(order=order_name):
+                passing, failing, pending = audit.evaluate_required_checks(
+                    ("verify / Verify Gate",),
+                    contexts,
+                )
+                self.assertEqual(passing, ())
+                self.assertEqual(failing, ())
+                self.assertEqual(pending, ("verify / Verify Gate",))
+
+    def test_same_started_at_prefers_completed_check_run(self) -> None:
+        in_progress = {
+            "__typename": "CheckRun",
+            "name": "verify / Verify Gate",
+            "status": "IN_PROGRESS",
+            "conclusion": None,
+            "startedAt": "2026-12-16T20:00:00Z",
+            "completedAt": None,
+        }
+        completed = {
+            "__typename": "CheckRun",
+            "name": "verify / Verify Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-16T20:00:00Z",
+            "completedAt": "2026-12-16T20:05:00Z",
+        }
+        for order_name, contexts in (
+            ("in_progress_then_completed", (in_progress, completed)),
+            ("completed_then_in_progress", (completed, in_progress)),
+        ):
+            with self.subTest(order=order_name):
+                passing, failing, pending = audit.evaluate_required_checks(
+                    ("verify / Verify Gate",),
+                    contexts,
+                )
+                self.assertEqual(passing, ("verify / Verify Gate",))
+                self.assertEqual(failing, ())
+                self.assertEqual(pending, ())
 
     def test_excluded_protocol_filament_security_paths_never_auto_merge(self) -> None:
         for rel_path in (
@@ -1810,6 +1917,149 @@ class GitMergeTreeConflictParserTest(unittest.TestCase):
             self.assertIn("100", stderr_output)
             self.assertIn("128", stderr_output)
             self.assertIn("fatal: unable to access origin: offline", stderr_output)
+
+    def test_detect_conflicting_files_git_uses_current_base_ref_tip_over_stale_base_sha(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bare_origin = tmp / "origin.git"
+            work = tmp / "work"
+            audit_clone = tmp / "audit_clone"
+
+            def git(cwd: Path, *args: str) -> str:
+                proc = subprocess.run(
+                    ["git", *args],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            git(tmp, "init", "--bare", "-b", "main", str(bare_origin))
+            git(tmp, "init", "-b", "main", str(work))
+            git(work, "config", "user.email", "ci@example.com")
+            git(work, "config", "user.name", "CI Test")
+            git(work, "remote", "add", "origin", str(bare_origin))
+
+            (work / "shared.txt").write_text("base\n", encoding="utf-8")
+            git(work, "add", "shared.txt")
+            git(work, "commit", "-m", "base")
+            stale_base_sha = git(work, "rev-parse", "HEAD")
+            git(work, "push", "origin", "main")
+
+            # Clone before main advances so local origin/main is also behind the remote tip.
+            git(tmp, "clone", bare_origin.as_uri(), str(audit_clone))
+
+            # Branch PR #1192 off the stale base commit.
+            git(work, "checkout", "-b", "pr-1192")
+            (work / "shared.txt").write_text("pr 1192 change\n", encoding="utf-8")
+            git(work, "commit", "-am", "pr 1192 change")
+            pr_head_sha = git(work, "rev-parse", "HEAD")
+            git(work, "push", "origin", "HEAD:refs/pull/1192/head")
+
+            # Advance origin/main with a conflicting change to shared.txt.
+            git(work, "checkout", "main")
+            (work / "shared.txt").write_text("main tip conflicting change\n", encoding="utf-8")
+            git(work, "commit", "-am", "main tip conflicting change")
+            git(work, "push", "origin", "main")
+
+            # Without base_ref, the stale base_sha yields zero conflicts.
+            stale_conflicts = audit.detect_conflicting_files_git(
+                repo_root=str(audit_clone),
+                base_sha=stale_base_sha,
+                pr_number=1192,
+                head_sha=pr_head_sha,
+            )
+            self.assertEqual(stale_conflicts, ())
+
+            # With base_ref="main", current origin/main tip is fetched and resolved.
+            tip_conflicts = audit.detect_conflicting_files_git(
+                repo_root=str(audit_clone),
+                base_sha=stale_base_sha,
+                pr_number=1192,
+                head_sha=pr_head_sha,
+                base_ref="main",
+            )
+            self.assertEqual(tip_conflicts, ("shared.txt",))
+
+            # End-to-end audit_pull_requests() passes pr.base_ref_name and renders the file.
+            client = RecordingClient()
+            pr = make_pr(
+                number=1192,
+                mergeable="CONFLICTING",
+                merge_state_status="DIRTY",
+                base_ref_name="main",
+                base_ref_oid=stale_base_sha,
+                head_ref_oid=pr_head_sha,
+            )
+            audit.audit_pull_requests(
+                client=client,
+                pull_requests=(pr,),
+                required_checks=audit.DEFAULT_REQUIRED_CHECKS,
+                merge_method="MERGE",
+                repo_root=str(audit_clone),
+                sensitive_policy={},
+            )
+            comment_calls = [c for c in client.calls if c[0] == "create_comment"]
+            self.assertEqual(len(comment_calls), 1)
+            self.assertIn("`shared.txt`", comment_calls[0][2])
+
+    def test_detect_conflicting_files_git_falls_back_to_base_sha_when_base_ref_unfetchable(
+        self,
+    ) -> None:
+        fallback_base = "a" * 40
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["git", "rev-parse", "--is-shallow-repository"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="false\n", stderr="")
+            if cmd[:4] == ["git", "fetch", "--no-tags", "origin"] and len(cmd) == 5:
+                if cmd[4].startswith("+refs/heads/"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        128,
+                        stdout="",
+                        stderr="fatal: couldn't find remote ref refs/heads/missing-branch\n",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["git", "cat-file", "-e"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:2] == ["git", "merge-tree"]:
+                self.assertEqual(cmd[-2], fallback_base)
+                self.assertEqual(cmd[-1], "FETCH_HEAD")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="deadbeef\nfallback_conflict.txt\n",
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch.object(audit.subprocess, "run", side_effect=fake_run):
+            conflicts = audit.detect_conflicting_files_git(
+                repo_root="/tmp/fake-repo",
+                base_sha=fallback_base,
+                pr_number=77,
+                head_sha="b" * 40,
+                base_ref="missing-branch",
+            )
+
+        self.assertEqual(conflicts, ("fallback_conflict.txt",))
+        self.assertTrue(
+            any(
+                cmd == [
+                    "git",
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    "+refs/heads/missing-branch:refs/remotes/origin/missing-branch",
+                ]
+                for cmd in calls
+            )
+        )
 
 
 class WorkflowConfigTest(unittest.TestCase):

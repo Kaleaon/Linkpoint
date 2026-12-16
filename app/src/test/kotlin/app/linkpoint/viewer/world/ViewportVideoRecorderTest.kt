@@ -15,11 +15,15 @@ import android.provider.MediaStore
 import androidx.core.content.IntentCompat
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.DeviceTier
+import app.linkpoint.core.scene.VideoPolicyBlockReason
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.ui.resolveVideoRecordingErrorReason
 import com.google.android.filament.Camera
 import com.google.android.filament.Renderer
 import com.google.android.filament.SwapChain
 import com.google.android.filament.View
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -1345,5 +1349,122 @@ class ViewportVideoRecorderTest {
             ViewportVideoRecorder.unregisterActiveTempFile(activeTracked)
             val _ = tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun startTracksActiveResolutionAndBitrateAndClearsPreviousBlockReason() {
+        val (context, _) = setupFakeMediaStore()
+        val tempFile = File.createTempFile("linkpoint_video_active_caps_", ".mp4")
+        val sharedState = MutableStateFlow(
+            VideoRecordingSnapshot(
+                state = VideoRecordingState.ERROR,
+                resolution = VideoResolution.HD_720P,
+                lastStopReason = VideoStopReason.POWER_OR_THERMAL_POLICY,
+                lastBlockReason = VideoPolicyBlockReason.BATTERY_SAVER,
+                errorMessage = VideoPolicyBlockReason.BATTERY_SAVER.statusMessage,
+            ),
+        )
+        val worker = newTestWorker()
+        val recorder = ViewportVideoRecorder(
+            context = context,
+            deviceTier = DeviceTier.STANDARD,
+            _state = sharedState,
+            backend = object : VideoRecordingBackend {
+                override fun createSession(
+                    resolution: VideoResolution,
+                    targetFps: Int,
+                    cacheDir: File,
+                    bitrateBps: Int,
+                ): VideoEncoderSession = VideoEncoderSession(
+                    codec = FakeCodecHandle(onDequeue = { MediaCodec.INFO_TRY_AGAIN_LATER }),
+                    surface = FakeSurfaceHandle(),
+                    swapChain = FakeSwapChainHandle(),
+                    muxer = FakeMuxerHandle(tempFile),
+                    tempFile = tempFile,
+                )
+            },
+            worker = worker,
+            freeDiskBytesProvider = { 1024L * 1024L * 1024L },
+        )
+
+        try {
+            assertEquals(VideoPolicyBlockReason.BATTERY_SAVER, recorder.state.value.lastBlockReason)
+
+            assertTrue(
+                recorder.start(
+                    resolution = VideoResolution.FHD_1080P,
+                    bitrateBps = 4_000_000,
+                ),
+            )
+            assertEquals(VideoResolution.FHD_1080P, recorder.activeResolution)
+            assertEquals(4_000_000, recorder.activeBitrateBps)
+            assertEquals(VideoRecordingState.RECORDING, recorder.state.value.state)
+            assertNull(
+                "Starting a recording must clear any prior policy block reason",
+                recorder.state.value.lastBlockReason,
+            )
+            assertNull(recorder.state.value.lastStopReason)
+            assertNull(recorder.state.value.errorMessage)
+        } finally {
+            recorder.destroy()
+            val _ = tempFile.delete()
+        }
+    }
+
+    @Test
+    fun resolveVideoRecordingErrorReasonLocalizesBlockReasonsAndFallsBackCleanly() {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val expectedBlockStrings = mapOf(
+            VideoPolicyBlockReason.CONSTRAINED_DEVICE to R.string.phototools_video_block_constrained_device,
+            VideoPolicyBlockReason.LOW_GRAPHICS_PRESET to R.string.phototools_video_block_low_graphics_preset,
+            VideoPolicyBlockReason.BATTERY_SAVER to R.string.phototools_video_block_battery_saver,
+            VideoPolicyBlockReason.THERMAL_THROTTLING to R.string.phototools_video_block_thermal_throttling,
+            VideoPolicyBlockReason.CONSERVE_BUDGET to R.string.phototools_video_block_conserve_budget,
+            VideoPolicyBlockReason.GPU_OVERLOADED to R.string.phototools_video_block_gpu_overloaded,
+            VideoPolicyBlockReason.INSUFFICIENT_STORAGE to R.string.phototools_video_block_insufficient_storage,
+        )
+        assertEquals(VideoPolicyBlockReason.entries.size, expectedBlockStrings.size)
+        for ((blockReason, resId) in expectedBlockStrings) {
+            val snapshot = VideoRecordingSnapshot(
+                state = VideoRecordingState.ERROR,
+                lastStopReason = blockReason.toVideoStopReason(),
+                lastBlockReason = blockReason,
+                errorMessage = "raw fallback should not override localized resource",
+            )
+            assertEquals(context.getString(resId), resolveVideoRecordingErrorReason(context, snapshot))
+        }
+
+        // Fallback to localized stop reason when lastBlockReason is null.
+        val policyStopSnapshot = VideoRecordingSnapshot(
+            state = VideoRecordingState.ERROR,
+            lastStopReason = VideoStopReason.POWER_OR_THERMAL_POLICY,
+            lastBlockReason = null,
+            errorMessage = "raw policy fallback",
+        )
+        assertEquals(
+            context.getString(R.string.phototools_video_status_stopped_policy),
+            resolveVideoRecordingErrorReason(context, policyStopSnapshot),
+        )
+
+        // Encoder failure with null lastBlockReason keeps raw errorMessage.
+        val encoderErrorSnapshot = VideoRecordingSnapshot(
+            state = VideoRecordingState.ERROR,
+            lastStopReason = VideoStopReason.ENCODER_ERROR,
+            lastBlockReason = null,
+            errorMessage = "Codec init failed",
+        )
+        assertEquals("Codec init failed", resolveVideoRecordingErrorReason(context, encoderErrorSnapshot))
+
+        // Blank errorMessage with null lastBlockReason falls back to unknown error resource.
+        val unknownErrorSnapshot = VideoRecordingSnapshot(
+            state = VideoRecordingState.ERROR,
+            lastStopReason = VideoStopReason.ENCODER_ERROR,
+            lastBlockReason = null,
+            errorMessage = "   ",
+        )
+        assertEquals(
+            context.getString(R.string.phototools_error_unknown),
+            resolveVideoRecordingErrorReason(context, unknownErrorSnapshot),
+        )
     }
 }

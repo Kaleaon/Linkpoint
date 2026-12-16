@@ -43,6 +43,7 @@ class AnimationPlayer {
         var startTimeSec: Float? = null,
         var assetResolved: Boolean = false,
         var stopTimeSec: Float? = null,
+        var stopSampleTimeSec: Float? = null,
         var syncGeneration: Int = 0,
         var autoStopped: Boolean = false,
         var completed: Boolean = false,
@@ -77,6 +78,11 @@ class AnimationPlayer {
     private var posWeight = FloatArray(INITIAL_POS_POOL_CAPACITY)
     private var posVec = FloatArray(INITIAL_POS_POOL_CAPACITY * 3)
     private var posNext = IntArray(INITIAL_POS_POOL_CAPACITY)
+
+    private var rotPoolSize = 0
+    private var rotTouchedCount = 0
+    private var posPoolSize = 0
+    private var posTouchedCount = 0
 
     private val quatScratch = FloatArray(4)
 
@@ -141,6 +147,7 @@ class AnimationPlayer {
                 if (existing.stopTimeSec != null && !existing.completed && !existing.autoStopped) {
                     // Re-triggered before ease-out finished: resume cleanly.
                     existing.stopTimeSec = null
+                    existing.stopSampleTimeSec = null
                 }
             }
         }
@@ -178,17 +185,20 @@ class AnimationPlayer {
                     existing.startTimeSec = nowSec
                     existing.assetResolved = false
                     existing.stopTimeSec = null
+                    existing.stopSampleTimeSec = null
                     existing.autoStopped = false
                     existing.completed = false
                 } else if (existing.stopTimeSec != null && !existing.completed && !existing.autoStopped) {
                     // Re-triggered before ease-out finished: resume cleanly.
                     existing.stopTimeSec = null
+                    existing.stopSampleTimeSec = null
                 }
             } else if (seqId > existing.sequenceId) {
                 existing.sequenceId = seqId
                 existing.startTimeSec = nowSec
                 existing.assetResolved = false
                 existing.stopTimeSec = null
+                existing.stopSampleTimeSec = null
                 existing.autoStopped = false
                 existing.completed = false
                 existing.removedFromSync = false
@@ -236,21 +246,37 @@ class AnimationPlayer {
             val elapsed = (nowSec - startAt).coerceAtLeast(0f)
 
             // Non-looping animations auto-stop once they reach their end.
-            if (!anim.loop && anim.duration > 0f && elapsed >= anim.duration && track.stopTimeSec == null) {
-                track.stopTimeSec = startAt + anim.duration
+            val safeDur = anim.safeDuration()
+            if (!anim.loop && safeDur > 0f && elapsed >= safeDur && track.stopTimeSec == null) {
+                track.stopTimeSec = startAt + safeDur
                 track.autoStopped = true
             }
 
-            val easeInW = if (anim.easeInDuration > 1e-4f) {
+            val easeInW = if (anim.easeInDuration.isFinite() && anim.easeInDuration > 1e-4f) {
                 (elapsed / anim.easeInDuration).coerceIn(0f, 1f)
             } else {
                 1f
             }
 
             val stopAt = track.stopTimeSec
-            val easeOutW = if (stopAt != null) {
+            val easeOutW: Float
+            val sampleTime: Float
+            if (stopAt != null) {
                 val sinceStop = (nowSec - stopAt).coerceAtLeast(0f)
-                if (anim.easeOutDuration <= 1e-4f || sinceStop >= anim.easeOutDuration) {
+                val stopSample = if (anim.hasLoopOutro()) {
+                    track.stopSampleTimeSec ?: anim.sampleTime((stopAt - startAt).coerceAtLeast(0f))
+                        .also { track.stopSampleTimeSec = it }
+                } else {
+                    null
+                }
+                val outroRemaining = if (stopSample != null) anim.loopOutroRemainingSec(stopSample) else 0f
+                val easeOutElapsed = sinceStop - outroRemaining
+                val safeEaseOut = if (anim.easeOutDuration.isFinite() && anim.easeOutDuration > 0f) {
+                    anim.easeOutDuration.coerceAtMost(KeyframeAnim.MAX_SAFE_OUTRO_SEC)
+                } else {
+                    0f
+                }
+                if (easeOutElapsed >= 0f && (safeEaseOut <= 1e-4f || easeOutElapsed >= safeEaseOut)) {
                     if (track.removedFromSync || !track.autoStopped) {
                         val _ = tracks.remove(track.id)
                         val _ = trackList.removeAt(idx)
@@ -260,9 +286,19 @@ class AnimationPlayer {
                     }
                     continue
                 }
-                (1f - sinceStop / anim.easeOutDuration).coerceIn(0f, 1f)
+                easeOutW = if (easeOutElapsed <= 0f || safeEaseOut <= 1e-4f) {
+                    1f
+                } else {
+                    (1f - easeOutElapsed / safeEaseOut).coerceIn(0f, 1f)
+                }
+                sampleTime = if (stopSample != null) {
+                    anim.sampleTime(elapsed, stopSampleTimeSec = stopSample, sinceStopSec = sinceStop)
+                } else {
+                    anim.sampleTime(elapsed)
+                }
             } else {
-                1f
+                easeOutW = 1f
+                sampleTime = anim.sampleTime(elapsed)
             }
 
             val weight = (easeInW * easeOutW).coerceIn(0f, 1f)
@@ -271,7 +307,7 @@ class AnimationPlayer {
                 continue
             }
 
-            onLive(anim, track.sequenceId, anim.sampleTime(elapsed), weight)
+            onLive(anim, track.sequenceId, sampleTime, weight)
             idx++
         }
     }
@@ -309,10 +345,10 @@ class AnimationPlayer {
 
         if (liveCount == 0) return false
 
-        var rotPoolSize = 0
-        var rotTouchedCount = 0
-        var posPoolSize = 0
-        var posTouchedCount = 0
+        rotPoolSize = 0
+        rotTouchedCount = 0
+        posPoolSize = 0
+        posTouchedCount = 0
 
         for (s in 0 until liveCount) {
             val anim = liveAnims[s]!!
@@ -330,63 +366,21 @@ class AnimationPlayer {
                 if (jt.rotations.isNotEmpty()) {
                     ensureRotPoolCapacity(rotPoolSize + 1)
                     if (anim.sampleRotationInto(jt, sampleTime, rotQuat, rotPoolSize * 4)) {
-                        val node = rotPoolSize++
-                        rotPri[node] = pri
-                        rotSeq[node] = seqId
-                        rotWeight[node] = weight
-                        val head = rotHead[jIdx]
-                        if (head == -1) {
-                            rotHead[jIdx] = node
-                            rotNext[node] = -1
-                            rotTouched[rotTouchedCount++] = jIdx
-                        } else {
-                            // Insert in stable descending `(priority, sequenceId)` order.
-                            var prev = -1
-                            var cur = head
-                            while (cur != -1 && (rotPri[cur] > pri || (rotPri[cur] == pri && rotSeq[cur] >= seqId))) {
-                                prev = cur
-                                cur = rotNext[cur]
-                            }
-                            rotNext[node] = cur
-                            if (prev == -1) {
-                                rotHead[jIdx] = node
-                            } else {
-                                rotNext[prev] = node
-                            }
-                        }
+                        linkRotPoolNode(jIdx, pri, seqId, weight)
                     }
                 }
 
                 if (jt.positions.isNotEmpty()) {
                     ensurePosPoolCapacity(posPoolSize + 1)
                     if (anim.samplePositionInto(jt, sampleTime, posVec, posPoolSize * 3)) {
-                        val node = posPoolSize++
-                        posPri[node] = pri
-                        posSeq[node] = seqId
-                        posWeight[node] = weight
-                        val head = posHead[jIdx]
-                        if (head == -1) {
-                            posHead[jIdx] = node
-                            posNext[node] = -1
-                            posTouched[posTouchedCount++] = jIdx
-                        } else {
-                            // Insert in stable descending `(priority, sequenceId)` order.
-                            var prev = -1
-                            var cur = head
-                            while (cur != -1 && (posPri[cur] > pri || (posPri[cur] == pri && posSeq[cur] >= seqId))) {
-                                prev = cur
-                                cur = posNext[cur]
-                            }
-                            posNext[node] = cur
-                            if (prev == -1) {
-                                posHead[jIdx] = node
-                            } else {
-                                posNext[prev] = node
-                            }
-                        }
+                        linkPosPoolNode(jIdx, pri, seqId, weight)
                     }
                 }
             }
+
+            val synthPri = synthesizedPriority(basePriority)
+            anim.resolvedHandPose?.let { addSynthesizedPoseIntoPools(it, synthPri, seqId, weight) }
+            anim.resolvedEmotePose?.let { addSynthesizedPoseIntoPools(it, synthPri, seqId, weight) }
         }
 
         var anyApplied = false
@@ -556,6 +550,93 @@ class AnimationPlayer {
         return anyApplied
     }
 
+    private fun linkRotPoolNode(jIdx: Int, pri: Int, seqId: Int, weight: Float) {
+        val node = rotPoolSize++
+        rotPri[node] = pri
+        rotSeq[node] = seqId
+        rotWeight[node] = weight
+        val head = rotHead[jIdx]
+        if (head == -1) {
+            rotHead[jIdx] = node
+            rotNext[node] = -1
+            rotTouched[rotTouchedCount++] = jIdx
+        } else {
+            // Insert in stable descending `(priority, sequenceId)` order.
+            var prev = -1
+            var cur = head
+            while (cur != -1 && (rotPri[cur] > pri || (rotPri[cur] == pri && rotSeq[cur] >= seqId))) {
+                prev = cur
+                cur = rotNext[cur]
+            }
+            rotNext[node] = cur
+            if (prev == -1) {
+                rotHead[jIdx] = node
+            } else {
+                rotNext[prev] = node
+            }
+        }
+    }
+
+    private fun linkPosPoolNode(jIdx: Int, pri: Int, seqId: Int, weight: Float) {
+        val node = posPoolSize++
+        posPri[node] = pri
+        posSeq[node] = seqId
+        posWeight[node] = weight
+        val head = posHead[jIdx]
+        if (head == -1) {
+            posHead[jIdx] = node
+            posNext[node] = -1
+            posTouched[posTouchedCount++] = jIdx
+        } else {
+            // Insert in stable descending `(priority, sequenceId)` order.
+            var prev = -1
+            var cur = head
+            while (cur != -1 && (posPri[cur] > pri || (posPri[cur] == pri && posSeq[cur] >= seqId))) {
+                prev = cur
+                cur = posNext[cur]
+            }
+            posNext[node] = cur
+            if (prev == -1) {
+                posHead[jIdx] = node
+            } else {
+                posNext[prev] = node
+            }
+        }
+    }
+
+    private fun addSynthesizedPoseIntoPools(
+        pose: SynthesizedPose,
+        pri: Int,
+        seqId: Int,
+        weight: Float,
+    ) {
+        val rotIndices = pose.rotJointIndices
+        val rotQuats = pose.rotQuats
+        for (i in rotIndices.indices) {
+            val jIdx = rotIndices[i]
+            ensureRotPoolCapacity(rotPoolSize + 1)
+            val dst = rotPoolSize * 4
+            val src = i * 4
+            rotQuat[dst] = rotQuats[src]
+            rotQuat[dst + 1] = rotQuats[src + 1]
+            rotQuat[dst + 2] = rotQuats[src + 2]
+            rotQuat[dst + 3] = rotQuats[src + 3]
+            linkRotPoolNode(jIdx, pri, seqId, weight)
+        }
+        val posIndices = pose.posJointIndices
+        val posVecs = pose.posVecs
+        for (i in posIndices.indices) {
+            val jIdx = posIndices[i]
+            ensurePosPoolCapacity(posPoolSize + 1)
+            val dst = posPoolSize * 3
+            val src = i * 3
+            posVec[dst] = posVecs[src]
+            posVec[dst + 1] = posVecs[src + 1]
+            posVec[dst + 2] = posVecs[src + 2]
+            linkPosPoolNode(jIdx, pri, seqId, weight)
+        }
+    }
+
     private fun ensureLiveCapacity(needed: Int) {
         if (needed <= liveAnims.size) return
         val newCap = maxOf(liveAnims.size * 2, needed)
@@ -634,6 +715,25 @@ class AnimationPlayer {
                         .add(JointPosContrib(pri, s.sequenceId, s.weight, p))
                 }
             }
+            val synthPri = synthesizedPriority(s.anim.basePriority)
+            fun appendSynth(pose: SynthesizedPose) {
+                val rotNames = pose.rotJointNames
+                val rotQuats = pose.rotQuats
+                for (i in rotNames.indices) {
+                    val o = i * 4
+                    rotContribs.getOrPut(rotNames[i]) { ArrayList(2) }
+                        .add(JointRotContrib(synthPri, s.sequenceId, s.weight, Quat(rotQuats[o], rotQuats[o + 1], rotQuats[o + 2], rotQuats[o + 3])))
+                }
+                val posNames = pose.posJointNames
+                val posVecs = pose.posVecs
+                for (i in posNames.indices) {
+                    val o = i * 3
+                    posContribs.getOrPut(posNames[i]) { ArrayList(2) }
+                        .add(JointPosContrib(synthPri, s.sequenceId, s.weight, Vec3(posVecs[o], posVecs[o + 1], posVecs[o + 2])))
+                }
+            }
+            s.anim.resolvedHandPose?.let(::appendSynth)
+            s.anim.resolvedEmotePose?.let(::appendSynth)
         }
 
         val finalRots = HashMap<String, Quat>(rotContribs.size)
@@ -758,5 +858,12 @@ class AnimationPlayer {
         private const val INITIAL_TRACK_CAPACITY = 8
         private const val INITIAL_ROT_POOL_CAPACITY = 128
         private const val INITIAL_POS_POOL_CAPACITY = 32
+        private const val SYNTH_PRIORITY_OFFSET = 1024
+
+        private fun synthesizedPriority(basePriority: Int): Int = if (basePriority > Int.MIN_VALUE + SYNTH_PRIORITY_OFFSET) {
+            basePriority - SYNTH_PRIORITY_OFFSET
+        } else {
+            Int.MIN_VALUE + 1
+        }
     }
 }

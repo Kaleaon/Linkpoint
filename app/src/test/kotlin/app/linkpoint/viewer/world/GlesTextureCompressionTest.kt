@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.image.TextureBlockCompressor
 import app.linkpoint.core.image.TextureCompressionProfile
 import app.linkpoint.core.image.TextureData
@@ -296,6 +297,39 @@ class GlesTextureCompressionTest {
             )
             assertEquals(etc2RgbBytes, cache.estimatedGlBytes(etc2RgbData))
             assertEquals(etc2RgbBytes, cache.estimatedGlBytes(etc2RgbData, allowCompactRgb565 = false))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun constrainedStartupGovernorSnapshotEnablesRgb565CompactionFromFrameZero() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = TextureFetcher(dummyHttp, scope, { null })
+            val cache = GlesTextureCache(
+                fetcher = fetcher,
+                isEs3 = true,
+                compressionProfile = TextureCompressionProfile.UNCOMPRESSED,
+                blockCompressor = null,
+            )
+            val opaque = makeUncompressedTextureData(256, 256, hasAlpha = false)
+
+            // CONSTRAINED startup snapshot (BALANCED) compacts opaque RGBA8 to RGB565 from frame zero.
+            val constrainedGov = AdaptiveFrameGovernor(deviceTier = DeviceTier.CONSTRAINED)
+            cache.beginFrame(constrainedGov.currentSnapshot)
+            assertEquals(TextureEviction.gpuBytesRgb565(opaque), cache.estimatedGlBytes(opaque))
+            assertEquals(
+                TextureEviction.gpuBytes(opaque),
+                cache.estimatedGlBytes(opaque, allowCompactRgb565 = false),
+            )
+
+            // STANDARD and HIGH_END startup snapshots keep full RGBA8 accounting.
+            for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+                val gov = AdaptiveFrameGovernor(deviceTier = tier)
+                cache.beginFrame(gov.currentSnapshot)
+                assertEquals(TextureEviction.gpuBytes(opaque), cache.estimatedGlBytes(opaque))
+            }
         } finally {
             scope.cancel()
         }

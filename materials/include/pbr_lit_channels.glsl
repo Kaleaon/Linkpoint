@@ -34,10 +34,16 @@
             material.ambientOcclusion = 1.0;
         }
         // Emissive (design §6, step 5): the resolved emissive factor times the
-        // hardware-decoded sRGB emissive texture sample; without the map the factor
-        // stands alone. Normal and metallic-roughness textures stay linear.
+        // sRGB emissive texture sample (hardware-decoded via SRGB8_A8 when
+        // uUseEmissiveMap == 1.0, or shader-decoded from compacted RGB565 when
+        // uUseEmissiveMap > 1.5); without the map the factor stands alone.
+        // Normal and metallic-roughness textures stay linear.
         vec3 emissive = materialParams.uEmissive;
         if (materialParams.uUseEmissiveMap > 0.5) {
             vec2 euv = khrUv(uv, materialParams.uKhrEmissiveXform, materialParams.uKhrEmissiveRotation);
-            emissive *= texture(materialParams_uEmissiveMap, euv).rgb;
+            vec3 emissiveTex = texture(materialParams_uEmissiveMap, euv).rgb;
+            if (materialParams.uUseEmissiveMap > 1.5) {
+                emissiveTex = srgbToLinear(emissiveTex);
+            }
+            emissive *= emissiveTex;
         }

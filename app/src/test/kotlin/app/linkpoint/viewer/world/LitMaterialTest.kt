@@ -684,4 +684,35 @@ class LitMaterialTest {
         assertTrue("prim_lit_blend.mat: underwater fog multiplies material.reflectance by sqrt(D)", blendSrc.contains("material.reflectance *= sqrt(D);"))
         assertFalse("prim_lit_blend.mat: underwater fog must not overwrite material.reflectance", blendSrc.contains("material.reflectance = 0.5 * sqrt(D);"))
     }
+
+    @Test
+    fun allLitMaterialsEnableSpecularAaBentNormalAoAndPreservePostLightingBlending() {
+        val expectedPostLightingBlending = mapOf(
+            "prim_lit.mat" to "transparent",
+            "prim_lit_mask.mat" to "transparent",
+            "prim_lit_blend.mat" to "add",
+            "terrain.mat" to "transparent",
+            "prim_mirror.mat" to "add",
+        )
+
+        for ((name, expectedPostBlend) in expectedPostLightingBlending) {
+            val parsed = MatFileParser.parse(mat(name))
+            assertEquals("$name must use lit shadingModel", "lit", parsed.shadingModel)
+            assertTrue("$name must enable specularAntiAliasing", parsed.specularAntiAliasing)
+            assertEquals("$name must use canonical bentNormals specularAmbientOcclusion", "bentNormals", parsed.specularAmbientOcclusion)
+            assertTrue("$name must enable multiBounceAmbientOcclusion", parsed.multiBounceAmbientOcclusion)
+            assertEquals("$name must preserve postLightingBlending", expectedPostBlend, parsed.postLightingBlending)
+        }
+
+        val allMatFiles = materialsDir().listFiles { f -> f.isFile && f.extension == "mat" }.orEmpty()
+        assertTrue("Expected at least 5 lit materials in materials/", allMatFiles.size >= expectedPostLightingBlending.size)
+        for (file in allMatFiles) {
+            if (file.name in expectedPostLightingBlending) continue
+            val parsed = MatFileParser.parse(mat(file.name))
+            assertNotEquals("${file.name} should not be an unlisted lit material", "lit", parsed.shadingModel)
+            assertFalse("${file.name} (unlit) must not enable specularAntiAliasing", parsed.specularAntiAliasing)
+            assertNull("${file.name} (unlit) must not declare specularAmbientOcclusion", parsed.specularAmbientOcclusion)
+            assertFalse("${file.name} (unlit) must not enable multiBounceAmbientOcclusion", parsed.multiBounceAmbientOcclusion)
+        }
+    }
 }

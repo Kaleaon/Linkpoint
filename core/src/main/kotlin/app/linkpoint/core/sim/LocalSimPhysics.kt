@@ -25,6 +25,7 @@ object LocalSimPhysics {
     const val STANDING_HALF_HEIGHT: Float = 1.0f
     const val CROUCH_HALF_HEIGHT: Float = 0.6f
     const val SIT_GROUND_HALF_HEIGHT: Float = 0.5f
+    const val DEFAULT_SIT_CLEARANCE: Float = 0.5f
 
     const val WALK_SPEED: Float = 3.2f
     const val RUN_SPEED: Float = 5.2f
@@ -78,6 +79,10 @@ object LocalSimPhysics {
         val standX: Float = x,
         val standY: Float = y,
         val standZ: Float = z,
+        val sitLocalX: Float = 0f,
+        val sitLocalY: Float = 0f,
+        val sitLocalZ: Float = 0f,
+        val supportHeight: Float = 0f,
     ) {
         val isSeated: Boolean get() = seatedOnLocalId != 0L || sittingOnGround
         val halfHeight: Float
@@ -114,25 +119,28 @@ object LocalSimPhysics {
         }
     }
 
+    /** Default parent-local Z offset placing a seated avatar on top of [prim]. */
+    fun defaultSitOffsetZ(prim: PrimCollider): Float = prim.sz * 0.5f + DEFAULT_SIT_CLEARANCE
+
     /** Transition an avatar into seated state parented to [prim]. */
     fun sitOnPrim(
         state: AvatarPhysicsState,
         prim: PrimCollider,
         offsetX: Float = 0f,
         offsetY: Float = 0f,
-        offsetZ: Float = 0.55f,
+        offsetZ: Float = 0f,
     ): AvatarPhysicsState {
         val hasCustomOffset = offsetX != 0f || offsetY != 0f || offsetZ != 0f
         val localX = if (hasCustomOffset) offsetX else 0f
         val localY = if (hasCustomOffset) offsetY else 0f
-        val localZ = if (hasCustomOffset) offsetZ else 0.55f
+        val localZ = if (hasCustomOffset) offsetZ else defaultSitOffsetZ(prim)
         val savedStandX = if (state.isSeated) state.standX else state.x
         val savedStandY = if (state.isSeated) state.standY else state.y
         val savedStandZ = if (state.isSeated) state.standZ else state.z
         return state.copy(
-            x = localX,
-            y = localY,
-            z = localZ,
+            x = prim.x + localX,
+            y = prim.y + localY,
+            z = prim.z + localZ,
             vx = 0f,
             vy = 0f,
             vz = 0f,
@@ -145,6 +153,10 @@ object LocalSimPhysics {
             standX = savedStandX,
             standY = savedStandY,
             standZ = savedStandZ,
+            sitLocalX = localX,
+            sitLocalY = localY,
+            sitLocalZ = localZ,
+            supportHeight = prim.maxZ,
         )
     }
 
@@ -184,6 +196,10 @@ object LocalSimPhysics {
                 standX = baseX,
                 standY = baseY,
                 standZ = baseZ,
+                sitLocalX = 0f,
+                sitLocalY = 0f,
+                sitLocalZ = 0f,
+                supportHeight = supportHeight,
             )
         }
 
@@ -210,6 +226,10 @@ object LocalSimPhysics {
                 standX = state.x,
                 standY = state.y,
                 standZ = max(state.z, supportHeight + STANDING_HALF_HEIGHT),
+                sitLocalX = 0f,
+                sitLocalY = 0f,
+                sitLocalZ = 0f,
+                supportHeight = supportHeight,
             )
         }
 
@@ -326,7 +346,8 @@ object LocalSimPhysics {
         }
 
         // 7. Vertical integration, prim-top support, and terrain landing.
-        val floorZ = computeSupportHeight(x, y, state.z, prevHalfH, terrainHeight, colliders) + halfH
+        val supportHeight = computeSupportHeight(x, y, state.z, prevHalfH, terrainHeight, colliders)
+        val floorZ = supportHeight + halfH
         var z: Float
         if (flying) {
             z = (state.z + vz * dt).coerceIn(floorZ, MAX_ALTITUDE)
@@ -378,6 +399,7 @@ object LocalSimPhysics {
             standX = x,
             standY = y,
             standZ = z,
+            supportHeight = supportHeight,
         )
     }
 

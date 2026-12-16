@@ -28,6 +28,7 @@ import app.linkpoint.core.model.DisplayNameValidationResult
 import app.linkpoint.core.model.DisplayNameValidator
 import app.linkpoint.core.model.GroupProfile
 import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.SetDisplayNameResult
 import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.R
@@ -38,12 +39,14 @@ import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.loadAsyncOrError
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -61,11 +64,100 @@ internal enum class ProfilePortraitSlot {
     FIRST_LIFE,
 }
 
-private data class PickerTextureEntry(
+internal data class PickerTextureEntry(
     val item: InventoryItem,
+    val displayName: String,
     val assetId: UUID,
     val folderName: String,
 )
+
+/**
+ * Selects the root folder to fetch for the profile texture picker:
+ * - For My Inventory (`useLibrary == false`), selects the personal Textures folder
+ *   (`typeDefault == 0 && !isLibraryFolder(id)`).
+ * - For Library (`useLibrary == true`), selects a Library Textures folder if present,
+ *   otherwise [InventoryState.libraryRootId] (or null when the grid has no Library).
+ */
+internal fun selectProfileTexturesRootFolderId(
+    inventory: InventoryState,
+    useLibrary: Boolean = false,
+): UUID? {
+    if (useLibrary) {
+        val libraryRootId = inventory.libraryRootId ?: return null
+        return inventory.folders.values.firstOrNull {
+            it.typeDefault == InventoryActionLogic.ASSET_TEXTURE && inventory.isLibraryFolder(it.id)
+        }?.id ?: libraryRootId
+    }
+    return inventory.folders.values.firstOrNull {
+        it.typeDefault == InventoryActionLogic.ASSET_TEXTURE && !inventory.isLibraryFolder(it.id)
+    }?.id
+}
+
+/**
+ * Returns the unloaded non-Trash folder IDs inside the active profile textures root subtree
+ * (My Inventory Textures or Library), ready to pass to [app.linkpoint.core.ViewerSession.fetchInventoryFolders].
+ */
+internal fun collectUnloadedProfileTextureFolderIds(
+    inventory: InventoryState,
+    useLibrary: Boolean = false,
+): List<UUID> {
+    val rootFolderId = selectProfileTexturesRootFolderId(inventory, useLibrary) ?: return emptyList()
+    val trashId = inventory.trashFolderId()
+    return inventory.subtreeFolderIds(rootFolderId).filter { folderId ->
+        folderId !in inventory.loaded &&
+            folderId != trashId &&
+            !inventory.isFolderInTrash(folderId)
+    }
+}
+
+/**
+ * Pure, JVM-testable texture collector for [InventoryTexturePickerDialog]:
+ * - Scopes results to My Inventory (`useLibrary == false`) or Library (`useLibrary == true`, when present).
+ * - Excludes Trash folders, trashed items, and `AT_LINK` items pointing into Trash.
+ * - Resolves `AT_LINK` targets through [InventoryState.resolveItem] and
+ *   [BuildStudioTextureLogic.resolvePickerAssetId] (dropping unresolved or NIL targets).
+ * - Searches and sorts by resolved target name (falling back to link name), description, or folder name.
+ */
+internal fun collectProfilePickerTextures(
+    inventory: InventoryState,
+    query: String = "",
+    useLibrary: Boolean = false,
+): List<PickerTextureEntry> {
+    val effectiveUseLibrary = useLibrary && inventory.libraryRootId != null
+    val trashId = inventory.trashFolderId()
+    val needle = query.trim().lowercase()
+    return buildList {
+        for ((folderId, items) in inventory.items) {
+            if (folderId == trashId || inventory.isFolderInTrash(folderId)) continue
+            if (inventory.isLibraryFolder(folderId) != effectiveUseLibrary) continue
+            val folderName = inventory.folders[folderId]?.name.orEmpty()
+            for (item in items) {
+                if (inventory.isLibraryItem(item) != effectiveUseLibrary) continue
+                if (inventory.isItemInTrash(item)) continue
+                val resolved = inventory.resolveItem(item)
+                if (inventory.isItemInTrash(resolved)) continue
+                if (inventory.effectiveAssetTypeForResolved(resolved) != InventoryActionLogic.ASSET_TEXTURE) continue
+                val assetId = BuildStudioTextureLogic.resolvePickerAssetId(inventory, item) ?: continue
+                val displayName = BuildStudioTextureLogic.resolvePickerDisplayName(inventory, item)
+                if (needle.isNotEmpty()) {
+                    val displayDescription = resolved.description.ifBlank { item.description }
+                    val matches = displayName.lowercase().contains(needle) ||
+                        folderName.lowercase().contains(needle) ||
+                        displayDescription.lowercase().contains(needle)
+                    if (!matches) continue
+                }
+                add(
+                    PickerTextureEntry(
+                        item = item,
+                        displayName = displayName,
+                        assetId = assetId,
+                        folderName = folderName,
+                    ),
+                )
+            }
+        }
+    }.sortedBy { it.displayName.lowercase() }
+}
 
 /**
  * Modal Inventory Texture Picker for choosing a Second Life portrait or First Life photo
@@ -82,45 +174,35 @@ internal fun InventoryTexturePickerDialog(
     val scope = rememberCoroutineScope()
     val inventory by host.session.inventory.collectAsState()
     var query by remember { mutableStateOf("") }
+    var useLibrary by remember { mutableStateOf(false) }
+    val effectiveUseLibrary = useLibrary && inventory.libraryRootId != null
     var loadingFolder by remember { mutableStateOf(false) }
+    var attemptedFolderIds by remember(effectiveUseLibrary) { mutableStateOf(emptySet<UUID>()) }
 
-    val texturesFolder = remember(inventory.folders) {
-        inventory.folders.values.firstOrNull { it.typeDefault == 0 }
+    val texturesRootFolderId = remember(inventory.folders, inventory.libraryRootId, effectiveUseLibrary) {
+        selectProfileTexturesRootFolderId(inventory, useLibrary = effectiveUseLibrary)
     }
 
-    LaunchedEffect(texturesFolder?.id, inventory.loaded) {
-        val folder = texturesFolder ?: return@LaunchedEffect
-        if (folder.id !in inventory.loaded) {
+    LaunchedEffect(texturesRootFolderId, effectiveUseLibrary, inventory.folders, inventory.loaded) {
+        val unloaded = collectUnloadedProfileTextureFolderIds(inventory, useLibrary = effectiveUseLibrary)
+            .filterNot { it in attemptedFolderIds }
+        if (unloaded.isNotEmpty()) {
+            attemptedFolderIds = attemptedFolderIds + unloaded
             loadingFolder = true
-            val _ = runCatching { host.session.fetchInventoryFolder(folder.id) }
-            loadingFolder = false
+            try {
+                host.session.fetchInventoryFolders(unloaded)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best-effort folder load; empty state remains actionable.
+            } finally {
+                loadingFolder = false
+            }
         }
     }
 
-    val allTextures = remember(inventory.items, inventory.folders) {
-        buildList {
-            for ((folderId, items) in inventory.items) {
-                val folderName = inventory.folders[folderId]?.name.orEmpty()
-                for (item in items) {
-                    val assetId = item.assetId?.takeUnless { it == Messages.NULL_UUID } ?: continue
-                    if (item.assetType == 0) {
-                        add(PickerTextureEntry(item = item, assetId = assetId, folderName = folderName))
-                    }
-                }
-            }
-        }.sortedBy { it.item.name.lowercase() }
-    }
-
-    val filteredTextures = remember(allTextures, query) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) {
-            allTextures
-        } else {
-            allTextures.filter { entry ->
-                entry.item.name.lowercase().contains(q) ||
-                    entry.folderName.lowercase().contains(q)
-            }
-        }
+    val filteredTextures = remember(inventory, query, effectiveUseLibrary) {
+        collectProfilePickerTextures(inventory, query = query, useLibrary = effectiveUseLibrary)
     }
 
     val title = stringResource(
@@ -163,6 +245,29 @@ internal fun InventoryTexturePickerDialog(
                 .testTag("profile_texture_picker_search"),
         )
 
+        if (inventory.libraryRootId != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("profile_texture_picker_scope_switcher"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ThemedChip(
+                    selected = !effectiveUseLibrary,
+                    onClick = { useLibrary = false },
+                    label = { Text(stringResource(R.string.inventory_picker_root_my_inventory)) },
+                    modifier = Modifier.testTag("profile_texture_picker_scope_personal"),
+                )
+                ThemedChip(
+                    selected = effectiveUseLibrary,
+                    onClick = { useLibrary = true },
+                    label = { Text(stringResource(R.string.inventory_tab_library)) },
+                    modifier = Modifier.testTag("profile_texture_picker_scope_library"),
+                )
+            }
+        }
+
         when {
             loadingFolder && filteredTextures.isEmpty() -> {
                 LinkpointLoadingState(
@@ -184,13 +289,29 @@ internal fun InventoryTexturePickerDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         color = cs.onSurfaceVariant,
                     )
-                    if (texturesFolder != null) {
+                    if (texturesRootFolderId != null) {
                         ThemedButton(
                             onClick = {
                                 scope.launch {
                                     loadingFolder = true
-                                    val _ = runCatching { host.session.fetchInventoryFolder(texturesFolder.id) }
-                                    loadingFolder = false
+                                    try {
+                                        val unloaded = collectUnloadedProfileTextureFolderIds(
+                                            inventory,
+                                            useLibrary = effectiveUseLibrary,
+                                        )
+                                        if (unloaded.isNotEmpty()) {
+                                            attemptedFolderIds = attemptedFolderIds + unloaded
+                                            host.session.fetchInventoryFolders(unloaded)
+                                        } else {
+                                            host.session.fetchInventoryFolder(texturesRootFolderId, force = true)
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        // Best-effort folder load; empty state remains actionable.
+                                    } finally {
+                                        loadingFolder = false
+                                    }
                                 }
                             },
                             variant = ThemedButtonVariant.OUTLINED,
@@ -238,7 +359,7 @@ internal fun InventoryTexturePickerDialog(
                                 ProfileTexturePreview(
                                     host = host,
                                     textureId = entry.assetId,
-                                    contentDescription = entry.item.name,
+                                    contentDescription = entry.displayName,
                                     isAvatarPortrait = false,
                                     modifier = Modifier.size(44.dp),
                                 )
@@ -247,7 +368,7 @@ internal fun InventoryTexturePickerDialog(
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = entry.item.name,
+                                        text = entry.displayName,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,

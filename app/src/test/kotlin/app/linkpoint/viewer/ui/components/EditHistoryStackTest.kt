@@ -161,12 +161,15 @@ class EditHistoryStackTest {
         controller.bindSelfId(avatarA, appearanceA)
         assertFalse(controller.canUndo.value)
 
-        // Drag height slider across 8 intermediate frames -> still 0 committed steps until release.
+        // Drag height slider across 8 intermediate frames -> still 0 committed steps until release,
+        // while canUndo reflects the active uncommitted drag.
         for (i in 1..8) {
             val _ = controller.onSliderChanged(heightSpec, 0.5f + i * 0.05f)
         }
-        assertFalse("Intermediate drag frames must not push history before release", controller.canUndo.value)
+        assertTrue("Intermediate drag frames must not push history before release", controller.state.value.undoStack.isEmpty())
+        assertTrue("Active drag should enable undo before release", controller.canUndo.value)
         controller.commitSliderEdit()
+        assertEquals(1, controller.state.value.undoStack.size)
         assertTrue(controller.canUndo.value)
         val heightAfterDrag = controller.state.value.params[VisualParams.IDX_HEIGHT]
 

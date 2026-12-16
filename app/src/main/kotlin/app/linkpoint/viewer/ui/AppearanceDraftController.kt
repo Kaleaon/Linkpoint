@@ -231,8 +231,8 @@ internal class AppearanceDraftController(
 
     private fun commitLocked(next: BodyShapeEditorState): BodyShapeEditorState {
         _state.value = next
-        _canUndo.value = next.hydrated && next.undoStack.isNotEmpty()
-        _canRedo.value = next.hydrated && next.redoStack.isNotEmpty()
+        _canUndo.value = next.canUndo
+        _canRedo.value = next.canRedo
         val nextDirtySlots: Set<WearableType> = buildSet {
             for ((slot, _) in next.dirtySlots) add(slot)
             if (next.dirty && isEmpty()) add(WearableType.SHAPE)

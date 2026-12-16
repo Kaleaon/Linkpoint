@@ -1,13 +1,18 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.env.Env
+import app.linkpoint.core.env.Water
+import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.FaceAppearance
+import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PrimMesh
 import app.linkpoint.core.scene.PrimParams
 import app.linkpoint.core.scene.PrimVolume
 import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SculptInfo
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
@@ -20,6 +25,8 @@ import app.linkpoint.viewer.world.gles.GlesDrawListPlanner
 import app.linkpoint.viewer.world.gles.GlesMeshBuffer
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
 import app.linkpoint.viewer.world.gles.GlesWaterPrimRenderer
+import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
+import app.linkpoint.viewer.world.shared.SharedWaterPrimSyncCache
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -482,5 +489,543 @@ class GlesWaterPrimRendererTest {
         assertEquals(2, harness.destroyedBuffers.size)
         assertTrue(harness.destroyedBuffers.contains(recoveredSurface))
         assertTrue(harness.destroyedBuffers.contains(recoveredWall))
+    }
+
+    private class CountingSyncCacheHarness(
+        includeDisplacers: Boolean = false,
+        computeUnderwater: Boolean = false,
+    ) {
+        var parametricBuilds = 0
+        var triangulateCalls = 0
+        var planCalls = 0
+        var footprintCalls = 0
+        var wallCalls = 0
+        var displacerCalls = 0
+        var rayParityCalls = 0
+
+        val cache = SharedWaterPrimSyncCache(
+            includeDisplacers = includeDisplacers,
+            computeUnderwater = computeUnderwater,
+            buildParametricMesh = { params ->
+                parametricBuilds++
+                PrimVolume.build(params)
+            },
+            triangulateMesh = { faces ->
+                triangulateCalls++
+                PrimMesh(faces).triangulated()
+            },
+            planWater = { obj, settings, mesh, eep, pos, rot ->
+                planCalls++
+                WaterPrimRender.planFor(obj, settings, mesh, eep, pos, rot)
+            },
+            buildSurfaceFootprint = { plan, mesh, pos, rot, scale ->
+                footprintCalls++
+                WaterPrimRender.surfaceFootprint(plan, mesh, pos, rot, scale)
+            },
+            buildWallGeometry = { plan, mesh, pos, rot, scale ->
+                wallCalls++
+                WaterPrimRender.wallGeometry(plan, mesh, pos, rot, scale)
+            },
+            buildDisplacerCut = { obj, settings, mesh, pos, rot, scale ->
+                displacerCalls++
+                WaterPrimRender.displacerCut(obj, settings, mesh, pos, rot, scale)
+            },
+            checkEyeInsideVolume = { mesh, eye, level, pos, rot, scale, aabb ->
+                rayParityCalls++
+                WaterPrimRender.isEyeInsideVolume(mesh, eye, level, pos, rot, scale, aabb)
+            },
+        )
+    }
+
+    private fun toGlesEntries(
+        updated: SharedWaterPrimSyncCache.ReconcileResult.Updated,
+    ): List<GlesWaterPrimRenderer.Entry> = updated.waterEntries.map { planned ->
+        GlesWaterPrimRenderer.Entry(
+            plan = planned.plan,
+            geometry = planned.geometry,
+            rotation = planned.rotation,
+            walls = planned.walls,
+        )
+    }
+
+    @Test
+    fun syncCacheReusesStaticPlansWithZeroCpuMeshOrGeometryRebuilds() {
+        val scene = SceneStore()
+        val boxId = UUID.randomUUID()
+        val meshId = UUID.randomUUID()
+        val boxObj = SimObject(
+            localId = 10L,
+            fullId = boxId,
+            pcode = PCode.PRIM,
+            position = Vec3(120f, 120f, 25f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(6f, 6f, 2f),
+            params = PrimParams(),
+        )
+        val meshObj = SimObject(
+            localId = 11L,
+            fullId = meshId,
+            pcode = PCode.PRIM,
+            position = Vec3(130f, 120f, 25f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(4f, 4f, 2f),
+            sculpt = SculptInfo(UUID.randomUUID(), 5),
+        )
+        scene.putForTest(boxObj)
+        scene.putForTest(meshObj)
+
+        val meshFaces = PrimVolume.build(PrimParams()).faces
+        val waterPrims = mapOf(
+            boxId to WaterPrim.parseDescription(""),
+            meshId to WaterPrim.parseDescription(""),
+        )
+        val counters = CountingSyncCacheHarness(includeDisplacers = true, computeUnderwater = true)
+        val gpu = FakeGpuHarness()
+        val renderer = gpu.renderer()
+        val eye = Vec3(110f, 120f, 28f)
+
+        val first = counters.cache.reconcile(
+            nowMs = 1_000L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 1L,
+            sculptDecodeVersion = 1L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = eye,
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.HIGH_END,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> meshFaces },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+
+        assertEquals(2, first.waterEntries.size)
+        assertEquals(setOf(10L, 11L), first.hiddenLocalIds)
+        assertEquals(1, counters.parametricBuilds)
+        assertEquals(1, counters.triangulateCalls)
+        assertEquals(2, counters.footprintCalls)
+        assertEquals(2, counters.wallCalls)
+        // Eye is outside both world AABBs -> zero Möller-Trumbore ray-parity calls.
+        assertEquals(0, counters.rayParityCalls)
+
+        renderer.sync(toGlesEntries(first), isEs3 = true)
+        val initialBufferCount = gpu.createdBuffers.size
+
+        // Repeated unthrottled sync ticks with static scene state must do zero rebuilds.
+        var nowMs = 2_000L
+        repeat(20) {
+            val next = counters.cache.reconcile(
+                nowMs = nowMs,
+                waterPrims = waterPrims,
+                scene = scene,
+                structuralVersion = scene.structuralVersion,
+                meshDecodeVersion = 1L,
+                sculptDecodeVersion = 1L,
+                eepWater = Env.DEFAULT_WATER,
+                eye = eye,
+                drawDistanceMeters = 128f,
+                frustumCuller = null,
+                lodFactor = 1.5f,
+                deviceTier = DeviceTier.HIGH_END,
+                budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+                batterySaver = false,
+                resolveAssetFaces = { _, _ -> meshFaces },
+            ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+            assertEquals(2, next.waterEntries.size)
+            assertSame(first.waterEntries[0].geometry, next.waterEntries[0].geometry)
+            assertSame(first.waterEntries[1].geometry, next.waterEntries[1].geometry)
+            renderer.sync(toGlesEntries(next), isEs3 = true)
+            nowMs += 500L
+        }
+
+        assertEquals(1, counters.parametricBuilds)
+        assertEquals(1, counters.triangulateCalls)
+        assertEquals(2, counters.footprintCalls)
+        assertEquals(2, counters.wallCalls)
+        assertEquals(0, counters.rayParityCalls)
+        assertEquals(initialBufferCount, gpu.createdBuffers.size)
+        assertEquals(0, gpu.destroyedBuffers.size)
+    }
+
+    @Test
+    fun syncCacheInvalidatesOnlyAffectedEntryOnMoveLinksetMoveDescriptionOrEepWaterChange() {
+        val scene = SceneStore()
+        val parentId = UUID.randomUUID()
+        val childWaterId = UUID.randomUUID()
+        val otherWaterId = UUID.randomUUID()
+        val displacerId = UUID.randomUUID()
+
+        val parentObj = SimObject(
+            localId = 100L,
+            fullId = parentId,
+            pcode = PCode.PRIM,
+            position = Vec3(100f, 100f, 20f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(2f, 2f, 2f),
+        )
+        val childWaterObj = SimObject(
+            localId = 101L,
+            fullId = childWaterId,
+            parentId = 100L,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 2f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(4f, 4f, 1f),
+        )
+        val otherWaterObj = SimObject(
+            localId = 102L,
+            fullId = otherWaterId,
+            pcode = PCode.PRIM,
+            position = Vec3(120f, 100f, 22f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(4f, 4f, 1f),
+        )
+        val displacerObj = SimObject(
+            localId = 103L,
+            fullId = displacerId,
+            pcode = PCode.PRIM,
+            position = Vec3(100f, 100f, 22f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(2f, 2f, 2f),
+        )
+        scene.putForTest(parentObj)
+        scene.putForTest(childWaterObj)
+        scene.putForTest(otherWaterObj)
+        scene.putForTest(displacerObj)
+
+        var waterPrims = mapOf(
+            childWaterId to WaterPrim.parseDescription(""),
+            otherWaterId to WaterPrim.parseDescription(""),
+            displacerId to WaterPrim.parseDescription("d k2"),
+        )
+        val counters = CountingSyncCacheHarness(includeDisplacers = true, computeUnderwater = false)
+        val eye = Vec3(90f, 100f, 25f)
+
+        fun runSync(nowMs: Long, eep: Water = Env.DEFAULT_WATER): SharedWaterPrimSyncCache.ReconcileResult.Updated = counters.cache.reconcile(
+            nowMs = nowMs,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = eep,
+            eye = eye,
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.STANDARD,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> null },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+
+        val r0 = runSync(1_000L)
+        assertEquals(3, counters.parametricBuilds)
+        val initialOtherGeo = r0.waterEntries.first { it.plan.objectId == otherWaterId }.geometry
+
+        // 1. Move parent prim in linkset -> only child water prim rebuilds (immediate via noteMotionDirty).
+        scene.putForTest(parentObj.copy(position = Vec3(105f, 100f, 20f)))
+        counters.cache.noteMotionDirty(longArrayOf(100L), overflowed = false)
+        val r1 = runSync(1_010L)
+        assertEquals(4, counters.parametricBuilds)
+        assertSame(initialOtherGeo, r1.waterEntries.first { it.plan.objectId == otherWaterId }.geometry)
+
+        // 2. Edit description of childWaterId -> only childWaterId rebuilds.
+        waterPrims = waterPrims + (childWaterId to WaterPrim.parseDescription("S0.5 C2.0"))
+        val r2 = runSync(1_020L)
+        assertEquals(5, counters.parametricBuilds)
+        assertSame(initialOtherGeo, r2.waterEntries.first { it.plan.objectId == otherWaterId }.geometry)
+
+        // 3. Change EEP water -> both water prims rebuild with updated params, displacer stays cached.
+        val updatedEep = Water(
+            fogColor = Env.DEFAULT_WATER.fogColor,
+            fogDensity = Env.DEFAULT_WATER.fogDensity,
+            fogMod = 3.5,
+            fresnelOffset = Env.DEFAULT_WATER.fresnelOffset,
+            fresnelScale = Env.DEFAULT_WATER.fresnelScale,
+            blurMultiplier = Env.DEFAULT_WATER.blurMultiplier,
+            normalScale = Env.DEFAULT_WATER.normalScale,
+            scaleAbove = Env.DEFAULT_WATER.scaleAbove,
+            scaleBelow = Env.DEFAULT_WATER.scaleBelow,
+            wave1Direction = Env.DEFAULT_WATER.wave1Direction,
+            wave2Direction = Env.DEFAULT_WATER.wave2Direction,
+            normalMap = Env.DEFAULT_WATER.normalMap,
+            transparentTexture = Env.DEFAULT_WATER.transparentTexture,
+        )
+        val r3 = runSync(1_030L, eep = updatedEep)
+        assertEquals(7, counters.parametricBuilds)
+        assertEquals(1, counters.displacerCalls)
+        assertEquals(3.5f, r3.waterEntries.first { it.plan.objectId == otherWaterId }.plan.params.fogModifier, 1e-4f)
+    }
+
+    @Test
+    fun glesModeSkipsDisplacersWithZeroMeshBuilds() {
+        val scene = SceneStore()
+        val displacerId = UUID.randomUUID()
+        val waterId = UUID.randomUUID()
+        scene.putForTest(
+            SimObject(
+                localId = 200L,
+                fullId = displacerId,
+                pcode = PCode.PRIM,
+                position = Vec3(100f, 100f, 20f),
+                scale = Vec3(4f, 4f, 2f),
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 201L,
+                fullId = waterId,
+                pcode = PCode.PRIM,
+                position = Vec3(106f, 100f, 20f),
+                scale = Vec3(4f, 4f, 2f),
+            ),
+        )
+        val counters = CountingSyncCacheHarness(includeDisplacers = false, computeUnderwater = false)
+        val updated = counters.cache.reconcile(
+            nowMs = 1_000L,
+            waterPrims = mapOf(
+                displacerId to WaterPrim.parseDescription("d xr k3"),
+                waterId to WaterPrim.parseDescription(""),
+            ),
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = Vec3(95f, 100f, 22f),
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.BALANCED,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> null },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+
+        assertEquals(1, counters.parametricBuilds)
+        assertEquals(0, counters.displacerCalls)
+        assertTrue(updated.displacers.isEmpty())
+        assertEquals(1, updated.waterEntries.size)
+        assertEquals(waterId, updated.waterEntries.single().plan.objectId)
+        assertEquals(setOf(201L), updated.hiddenLocalIds)
+    }
+
+    @Test
+    fun syncCacheCullsDistantAndOffFrustumPrimsWhileKeepingHiddenIdsAndNearExemption() {
+        val scene = SceneStore()
+        val distantId = UUID.randomUUID()
+        val behindFarId = UUID.randomUUID()
+        val behindNearId = UUID.randomUUID()
+        val visibleId = UUID.randomUUID()
+
+        // Camera at (100, 100, 22) looking toward +X (120, 100, 22).
+        val eye = Vec3(100f, 100f, 22f)
+        val culler = FrustumCuller.fromCamera(
+            pose = CameraPose(eye = eye, center = Vec3(120f, 100f, 22f), up = Vec3(0f, 0f, 1f), fovYDegrees = 60f),
+            aspect = 16f / 9f,
+            near = 0.25f,
+            far = 128f,
+        )
+
+        scene.putForTest(SimObject(localId = 301L, fullId = distantId, position = Vec3(240f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 302L, fullId = behindFarId, position = Vec3(60f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 303L, fullId = behindNearId, position = Vec3(95f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 304L, fullId = visibleId, position = Vec3(120f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+
+        val waterPrims = mapOf(
+            distantId to WaterPrim.parseDescription(""),
+            behindFarId to WaterPrim.parseDescription(""),
+            behindNearId to WaterPrim.parseDescription(""),
+            visibleId to WaterPrim.parseDescription(""),
+        )
+        val counters = CountingSyncCacheHarness(includeDisplacers = true, computeUnderwater = true)
+        val updated = counters.cache.reconcile(
+            nowMs = 1_000L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = eye,
+            drawDistanceMeters = 64f,
+            frustumCuller = culler,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.STANDARD,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> null },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+
+        // Only visibleId and behindNearId (within camera proximity guard) should build meshes.
+        assertEquals(2, counters.parametricBuilds)
+        assertEquals(setOf(behindNearId, visibleId), updated.waterEntries.mapNotNull { it.plan.objectId }.toSet())
+        // All four non-displacer water prims stay hidden from regular prim rendering so culled prims never flash.
+        assertEquals(setOf(301L, 302L, 303L, 304L), updated.hiddenLocalIds)
+    }
+
+    @Test
+    fun syncCacheEvictsOnRemovalAndAssetDecodeAndBypassesThrottleOnCameraAabbEntry() {
+        assertEquals(
+            SharedWaterPrimSyncCache.INTERVAL_HIGH_END_MS,
+            SharedWaterPrimSyncCache.resolveReconcileIntervalMs(DeviceTier.HIGH_END, AdaptiveFrameGovernor.BudgetTier.FULL),
+        )
+        assertEquals(
+            SharedWaterPrimSyncCache.INTERVAL_STANDARD_MS,
+            SharedWaterPrimSyncCache.resolveReconcileIntervalMs(DeviceTier.STANDARD, AdaptiveFrameGovernor.BudgetTier.FULL),
+        )
+        assertEquals(
+            SharedWaterPrimSyncCache.INTERVAL_CONSTRAINED_OR_BALANCED_MS,
+            SharedWaterPrimSyncCache.resolveReconcileIntervalMs(DeviceTier.CONSTRAINED, AdaptiveFrameGovernor.BudgetTier.FULL),
+        )
+        assertEquals(
+            SharedWaterPrimSyncCache.INTERVAL_CONSERVE_OR_BATTERY_SAVER_MS,
+            SharedWaterPrimSyncCache.resolveReconcileIntervalMs(DeviceTier.HIGH_END, AdaptiveFrameGovernor.BudgetTier.CONSERVE),
+        )
+        assertEquals(
+            SharedWaterPrimSyncCache.INTERVAL_CONSERVE_OR_BATTERY_SAVER_MS,
+            SharedWaterPrimSyncCache.resolveReconcileIntervalMs(DeviceTier.HIGH_END, AdaptiveFrameGovernor.BudgetTier.FULL, batterySaver = true),
+        )
+
+        val scene = SceneStore()
+        val poolId = UUID.randomUUID()
+        val sculptId = UUID.randomUUID()
+        scene.putForTest(
+            SimObject(
+                localId = 401L,
+                fullId = poolId,
+                position = Vec3(100f, 100f, 20f),
+                scale = Vec3(8f, 8f, 4f),
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 402L,
+                fullId = sculptId,
+                position = Vec3(115f, 100f, 20f),
+                scale = Vec3(4f, 4f, 2f),
+                sculpt = SculptInfo(UUID.randomUUID(), 1),
+            ),
+        )
+        val sculptFaces = PrimVolume.build(PrimParams()).faces
+        var waterPrims = mapOf(
+            poolId to WaterPrim.parseDescription(""),
+            sculptId to WaterPrim.parseDescription(""),
+        )
+        val counters = CountingSyncCacheHarness(includeDisplacers = true, computeUnderwater = true)
+
+        // Initial reconcile with camera outside pool AABB (z = 25 > top 22).
+        val r0 = counters.cache.reconcile(
+            nowMs = 1_000L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 1L,
+            sculptDecodeVersion = 1L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = Vec3(100f, 100f, 25f),
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> sculptFaces },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+        assertEquals(2, counters.cache.cachedCount)
+        assertFalse(r0.waterEntries.first { it.plan.objectId == poolId }.underwater)
+        assertEquals(0, counters.rayParityCalls)
+
+        // Non-structural tick 50ms later while still outside AABB -> throttled under CONSERVE (1000ms).
+        val throttled = counters.cache.reconcile(
+            nowMs = 1_050L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 1L,
+            sculptDecodeVersion = 1L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = Vec3(100f, 100f, 25f),
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> sculptFaces },
+        )
+        assertSame(SharedWaterPrimSyncCache.ReconcileResult.Throttled, throttled)
+
+        // Camera dives into cached pool AABB (z = 20 < top 22) only 10ms later -> bypasses throttle immediately!
+        val submerged = counters.cache.reconcile(
+            nowMs = 1_060L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 1L,
+            sculptDecodeVersion = 1L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = Vec3(100f, 100f, 20f),
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> sculptFaces },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+        assertTrue(submerged.waterEntries.first { it.plan.objectId == poolId }.underwater)
+        assertEquals(1, counters.rayParityCalls)
+        // Zero mesh rebuilds when diving into cached pool.
+        assertEquals(1, counters.parametricBuilds)
+        assertEquals(1, counters.triangulateCalls)
+
+        // Sculpt decode completes -> immediately evicts and rebuilds sculpt entry only (not parametric pool).
+        val afterSculptDecode = counters.cache.reconcile(
+            nowMs = 1_070L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 1L,
+            sculptDecodeVersion = 2L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = Vec3(100f, 100f, 25f),
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> sculptFaces },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+        assertEquals(1, counters.parametricBuilds)
+        assertEquals(2, counters.triangulateCalls)
+        assertFalse(afterSculptDecode.waterEntries.first { it.plan.objectId == poolId }.underwater)
+
+        // Removing sculptId from waterPrims evicts it immediately.
+        waterPrims = mapOf(poolId to WaterPrim.parseDescription(""))
+        val afterRemove = counters.cache.reconcile(
+            nowMs = 1_080L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 1L,
+            sculptDecodeVersion = 2L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = Vec3(100f, 100f, 25f),
+            drawDistanceMeters = 128f,
+            frustumCuller = null,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = false,
+            resolveAssetFaces = { _, _ -> sculptFaces },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+        assertEquals(1, counters.cache.cachedCount)
+        assertEquals(setOf(401L), afterRemove.hiddenLocalIds)
     }
 }

@@ -19,6 +19,7 @@ import app.linkpoint.viewer.world.DevicePowerDisplayMonitor
 import app.linkpoint.viewer.world.DevicePowerState
 import app.linkpoint.viewer.world.DisplayPowerTelemetry
 import app.linkpoint.viewer.world.GeneratedPlanetMeshes
+import app.linkpoint.viewer.world.PendingDeviceTierSignal
 import app.linkpoint.viewer.world.PendingTrimSignal
 import app.linkpoint.viewer.world.PlanetMeshLoader
 import app.linkpoint.viewer.world.PlanetRenderProfile
@@ -41,6 +42,7 @@ import java.nio.ByteOrder
 internal interface GlesPlanetContext {
     val isInitialized: Boolean
     val hasWindowSurface: Boolean
+    val supportsPresentationTime: Boolean
     val lastError: String?
 
     fun initialize(): Boolean
@@ -59,7 +61,9 @@ internal interface GlesPlanetContext {
 
     fun makeCurrentOffscreen(): Boolean
 
-    fun swapBuffersStatus(): GlesEglStatus
+    fun setSwapInterval(interval: Int): Boolean
+
+    fun swapBuffersStatus(presentationTimeNanos: Long? = null): GlesEglStatus
 
     fun destroy()
 }
@@ -69,6 +73,7 @@ private class GlesContextManagerAdapter(
 ) : GlesPlanetContext {
     override val isInitialized: Boolean get() = delegate.isInitialized
     override val hasWindowSurface: Boolean get() = delegate.hasWindowSurface
+    override val supportsPresentationTime: Boolean get() = delegate.supportsPresentationTime
     override val lastError: String? get() = delegate.lastError
 
     override fun initialize(): Boolean = delegate.initialize()
@@ -87,7 +92,9 @@ private class GlesContextManagerAdapter(
 
     override fun makeCurrentOffscreen(): Boolean = delegate.makeCurrentOffscreen()
 
-    override fun swapBuffersStatus(): GlesEglStatus = delegate.swapBuffersStatus()
+    override fun setSwapInterval(interval: Int): Boolean = delegate.setSwapInterval(interval)
+
+    override fun swapBuffersStatus(presentationTimeNanos: Long?): GlesEglStatus = delegate.swapBuffersStatus(presentationTimeNanos)
 
     override fun destroy() = delegate.destroy()
 }
@@ -193,7 +200,7 @@ class GlesPlanetRenderer internal constructor(
     context: Context,
     private val session: WorldSession,
     settings: PlanetRenderSettings = PlanetRenderSettings.DEFAULT,
-    private val deviceTier: DeviceTier = DeviceTier.STANDARD,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
     /** Current control intent, read each frame; pads write, renderer consumes. */
     val input: () -> MoveInput,
     private val glContext: GlesPlanetContext,
@@ -218,11 +225,16 @@ class GlesPlanetRenderer internal constructor(
         autoLoadMeshes = true,
     )
 
+    @Volatile
+    private var deviceTier: DeviceTier = deviceTier
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingTrim = PendingTrimSignal()
+    private val pendingDeviceTier = PendingDeviceTierSignal()
     private val displayPowerMonitor = DevicePowerDisplayMonitor(context)
     private val vsyncController = AdaptiveVSyncController()
     private val surfaceFrameRateApplier = SharedSurfaceFrameRateApplier()
+    private val presentationPacing = GlesPresentationPacingPolicy()
     private val surfaceScaleState = GlesSurfaceScaleState()
 
     private var attachedHolder: SurfaceHolder? = null
@@ -350,6 +362,7 @@ class GlesPlanetRenderer internal constructor(
         displayPowerMonitor.updateAppBatterySaver(settings.batterySaverEnabled)
         if (vsyncChanged) {
             vsyncController.resetLoadState()
+            presentationPacing.reset()
             vsyncDirty = true
         }
         if (scaleChanged) {
@@ -411,6 +424,7 @@ class GlesPlanetRenderer internal constructor(
                 ensureGlResourcesLocked()
                 uploadRetainedMeshesIfNeededLocked()
                 surfaceFrameRateApplier.reset()
+                presentationPacing.reset()
                 vsyncDirty = true
                 surfaceScaleDirty = true
             }
@@ -466,14 +480,30 @@ class GlesPlanetRenderer internal constructor(
         Choreographer.getInstance().removeFrameCallback(this)
         surfaceScaleState.reset()
         surfaceFrameRateApplier.reset()
+        presentationPacing.reset()
         attachedHolder = null
         glContext.detachWindowSurface()
         trimDispatcher.onStopped()
     }
 
+    override fun applyDeviceTier(tier: DeviceTier) {
+        if (destroyed) return
+        pendingDeviceTier.request(tier)
+    }
+
+    private fun drainPendingDeviceTier() {
+        val nextTier = pendingDeviceTier.consume() ?: return
+        if (nextTier == deviceTier) return
+        deviceTier = nextTier
+        surfaceScaleDirty = true
+        vsyncController.resetLoadState()
+        vsyncDirty = true
+    }
+
     override fun doFrame(frameTimeNs: Long) {
         if (destroyed) return
         Choreographer.getInstance().postFrameCallback(this)
+        drainPendingDeviceTier()
         syncVSyncAndDisplayInfo()
         if (!AdaptiveVSyncController.shouldRenderFrame(
                 frameTimeNanos = frameTimeNs,
@@ -492,7 +522,10 @@ class GlesPlanetRenderer internal constructor(
                 return
             }
 
-            GlesEglStatus.SURFACE_ERROR, GlesEglStatus.NOT_READY -> return
+            GlesEglStatus.SURFACE_ERROR, GlesEglStatus.NOT_READY -> {
+                presentationPacing.reset()
+                return
+            }
         }
         if (pendingTrim.isPending) {
             drainPendingTrim(fromStoppedHandler = false)
@@ -592,8 +625,22 @@ class GlesPlanetRenderer internal constructor(
             GLES20.glDisable(GLES20.GL_BLEND)
         }
 
-        if (glContext.swapBuffersStatus() == GlesEglStatus.CONTEXT_LOST) {
-            handleContextLost()
+        val telemetry = appliedDisplayTelemetry ?: displayPowerMonitor.telemetry.value
+        val presentationTimeNanos = if (glContext.supportsPresentationTime) {
+            presentationPacing.computePresentationTimeNanos(
+                frameTimeNanos = frameTimeNs,
+                decision = currentVSyncDecision,
+                telemetry = telemetry,
+                capturingCubemap = false,
+            )
+        } else {
+            presentationPacing.reset()
+            null
+        }
+        when (glContext.swapBuffersStatus(presentationTimeNanos)) {
+            GlesEglStatus.OK -> Unit
+            GlesEglStatus.CONTEXT_LOST -> handleContextLost()
+            GlesEglStatus.SURFACE_ERROR, GlesEglStatus.NOT_READY -> presentationPacing.reset()
         }
     }
 
@@ -607,6 +654,7 @@ class GlesPlanetRenderer internal constructor(
         displayPowerMonitor.stop()
         surfaceScaleState.reset()
         surfaceFrameRateApplier.reset()
+        presentationPacing.reset()
         Choreographer.getInstance().removeFrameCallback(this)
         attachedHolder?.removeCallback(this)
         attachedHolder = null
@@ -631,6 +679,7 @@ class GlesPlanetRenderer internal constructor(
      */
     internal fun handleContextLost(recoverySurface: Surface? = attachedHolder?.surface) {
         if (destroyed) return
+        presentationPacing.reset()
         resetGlHandles()
         glContext.destroy()
         val surface =
@@ -715,6 +764,13 @@ class GlesPlanetRenderer internal constructor(
         vsyncDirty = false
         if (decisionChanged) {
             currentVSyncDecision = decision
+            presentationPacing.onVSyncDecisionChanged(decision)
+            val _ = glContext.setSwapInterval(
+                GlesPresentationPacingPolicy.resolveFallbackSwapInterval(
+                    decision = decision,
+                    supportsPresentationTime = glContext.supportsPresentationTime,
+                ),
+            )
             surfaceFrameRateApplier.apply(attachedHolder?.surface, decision)
         }
     }

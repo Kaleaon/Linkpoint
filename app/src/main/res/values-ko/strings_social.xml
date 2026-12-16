@@ -55,6 +55,14 @@
     <string name="chat_queued_failed">전송 실패</string>
     <string name="chat_queued_sending">전송 중…</string>
     <string name="chat_queued_will_send_on_reconnect">대기 중 · 다시 연결되면 전송됩니다</string>
+    <string name="inventory_action_new_notecard">새 노트카드</string>
+    <string name="inventory_action_upload_local_asset">로컬 에셋 업로드</string>
+    <string name="inventory_filter_more_types_helper">추가 유형을 선택하면 카테고리 필터가 초기화됩니다.</string>
+    <string name="inventory_filter_section_category">카테고리 (단일 선택)</string>
+    <string name="inventory_filter_section_more_types">추가 유형 (다중 선택)</string>
+    <string name="inventory_filter_section_permissions">권한 (다중 선택)</string>
+    <string name="inventory_filter_section_scope">범위</string>
+    <string name="inventory_filters_active_cd">필터, %1$d개 활성화됨</string>
     <string name="inventory_preview_animation_action">애니메이션 미리 보기</string>
     <string name="inventory_preview_animation_action_desc">아바타에서 로컬 또는 인월드로 미리 보기</string>
     <string name="inventory_preview_animation_sheet_title">애니메이션 재생 제어</string>
@@ -270,6 +278,7 @@
     <string name="social_chat_reply_translate_close_cd">번역 미리 보기 닫기</string>
     <string name="social_chat_reply_translate_toggle_cd">보내는 답장 번역 전환</string>
     <string name="social_chat_roster">로스터</string>
+    <string name="social_chat_send_im">IM 보내기</string>
     <string name="social_chat_show_original">원문 보기</string>
     <string name="social_chat_show_translation">번역 보기</string>
     <string name="social_chat_teleport_offer">Teleport 제안</string>
@@ -295,7 +304,7 @@
     <string name="social_info_add_layer">층을 추가</string>
     <string name="social_info_add_stack">추가 (Stack)</string>
     <string name="social_info_add_stack_desc">같은 시점에서 기존 아이템을 교체하지 않고 첨부</string>
-    <string name="social_info_add_to_client_side_ao">Client-Side AO에 추가 …</string>
+    <string name="social_info_add_to_client_side_ao">클라이언트 AO에 추가…</string>
     <string name="social_info_add_to_outfit">추가하기 Outfit</string>
     <string name="social_info_add_to_outfit_desc">현재 복장을 제거하지 않고 착용할 수 있는 부착물 추가</string>
     <string name="social_info_all">의 모든 것</string>
@@ -415,7 +424,7 @@
     <string name="social_people_locate_on_map">오시는 길</string>
     <string name="social_people_look_at">더 보기</string>
     <string name="social_people_map_location">본문 바로가기</string>
-    <string name="social_people_message">의 의</string>
+    <string name="social_people_message">메시지</string>
     <string name="social_people_modify_objects">개체 수정</string>
     <string name="social_people_my_profile">내 프로필</string>
     <string name="social_people_offer_teleport">텔레포트(Teleport)</string>
@@ -482,16 +491,27 @@
     <string name="social_profile_extras_private_grid_notes_1023">개인 그리드 노트 (%1$s/1023)</string>
     <string name="social_profile_extras_save_notes">자주 묻는 질문</string>
     <string name="social_profile_extras_save_profile">회사 소개</string>
-    <string name="social_profile_extras_second_life_portrait_uuid_optional">(선택) Second Life Portrait UUID</string>
+    <string name="social_profile_extras_second_life_portrait_uuid_optional">Second Life 프로필 사진 UUID (선택)</string>
     <string name="social_profile_extras_teleport_to_listing">Teleport 에 목록</string>
     <string name="social_profile_extras_teleport_to_pick">픽업 서비스</string>
     <string name="social_profile_extras_web">웹: %1$s</string>
     <string name="social_profile_extras_web_url">웹 URL</string>
     <string name="social_profile_extras_weekly_listing_fee_l">주간 목록 요금 (L$)</string>
+    <string name="social_profile_find_on_map">지도에서 찾기</string>
+    <string name="social_profile_friend_controls">친구 관리</string>
+    <string name="social_profile_friend_permissions_failed">친구 권한을 업데이트할 수 없습니다.</string>
+    <string name="social_profile_friend_permissions_updated">%1$s님의 친구 권한을 업데이트했습니다.</string>
+    <string name="social_profile_friend_remove_failed">친구를 삭제할 수 없습니다.</string>
+    <string name="social_profile_friend_removed">%1$s님을 친구 목록에서 삭제했습니다.</string>
     <string name="social_profile_group_charter_empty">제공된 그룹 전세 없음.</string>
     <string name="social_profile_group_fee">요금: L$%1$d</string>
     <string name="social_profile_group_free">무료 다운로드</string>
+    <string name="social_profile_group_invite_empty">멤버를 초대할 권한이 있는 그룹이 없습니다.</string>
+    <string name="social_profile_group_invite_failed">그룹 초대를 보낼 수 없습니다.</string>
     <string name="social_profile_group_invite_only">Invite 만</string>
+    <string name="social_profile_group_invite_select_group">그룹 선택</string>
+    <string name="social_profile_group_invite_sent">%1$s님을 %2$s에 초대했습니다.</string>
+    <string name="social_profile_group_invite_title">%1$s님을 그룹에 초대</string>
     <string name="social_profile_group_loading">로딩 그룹 프로필 …</string>
     <plurals name="social_profile_group_members">
         <item quantity="other">%1$d 회원</item>
@@ -505,6 +525,7 @@
     <string name="social_profile_groups_empty">공개 그룹이 없습니다.</string>
     <string name="social_profile_groups_header">퍼블릭 그룹 (%1$d)</string>
     <string name="social_profile_groups_tap_to_inspect">그룹을 검사하는 탭</string>
+    <string name="social_profile_invite_to_group">그룹 초대</string>
     <string name="social_profile_portrait_advanced_uuid_hide">수동 UUID 숨기기</string>
     <string name="social_profile_portrait_advanced_uuid_show">진보된: 수동 UUID</string>
     <string name="social_profile_portrait_change">Portrait 변경</string>
@@ -514,6 +535,9 @@
     <string name="social_profile_portrait_pick_from_inventory">Inventory에서 선택</string>
     <string name="social_profile_portrait_second_life">Second Life</string>
     <string name="social_profile_portraits_title">프로필 Portraits</string>
+    <string name="social_profile_request_tp">TP 요청</string>
+    <string name="social_profile_request_tp_failed">텔레포트 요청을 보낼 수 없습니다.</string>
+    <string name="social_profile_request_tp_sent">%1$s님에게 텔레포트를 요청했습니다.</string>
     <string name="social_profile_resident_profile">주거 단면도</string>
     <string name="social_profile_tab_about">이란?</string>
     <string name="social_profile_tab_classifieds">분류 된</string>
@@ -552,6 +576,7 @@
     <string name="social_voice_captions_copied">대화 기록이 복사되었습니다</string>
     <string name="social_voice_captions_copy_action">대화 기록 복사</string>
     <string name="social_voice_captions_copy_cd">음성 대화 기록 복사</string>
+    <string name="social_voice_captions_cycle_position_cd">실시간 자막 위치 전환</string>
     <string name="social_voice_captions_drag_cd">실시간 자막 오버레이 드래그</string>
     <string name="social_voice_captions_error_audio_interrupted">음성 자막 오디오 스트림이 중단되었습니다.</string>
     <string name="social_voice_captions_error_language_unavailable">기기 내 음성 언어 팩을 사용할 수 없습니다.</string>
@@ -559,6 +584,12 @@
     <string name="social_voice_captions_error_unavailable">실시간 자막을 일시적으로 사용할 수 없습니다.</string>
     <string name="social_voice_captions_hide_cd">실시간 자막 숨기기</string>
     <string name="social_voice_captions_listening">수신 음성을 듣는 중…</string>
+    <string name="social_voice_captions_move_down">자막 아래로 이동</string>
+    <string name="social_voice_captions_move_up">자막 위로 이동</string>
+    <string name="social_voice_captions_position_bottom">하단 위치</string>
+    <string name="social_voice_captions_position_default">기본 위치</string>
+    <string name="social_voice_captions_position_middle">중간 위치</string>
+    <string name="social_voice_captions_position_top">상단 위치</string>
     <string name="social_voice_captions_reset_position">자막 위치 초기화</string>
     <string name="social_voice_captions_save_action">대화 기록 저장</string>
     <string name="social_voice_captions_save_cd">음성 대화 기록 저장</string>
@@ -646,7 +677,7 @@
     <string name="social_voice_status_ready_spatial">음성 준비 (공간 소포 채널)</string>
     <string name="social_voice_status_ready_webrtc">지역 지원 WebRTC Voice</string>
     <plurals name="social_voice_status_spatial_connected">
-        <item quantity="other">Spatial Voice Connected · %1$d 활성</item>
+        <item quantity="other">공간 음성 연결됨 · %1$d명 활성</item>
     </plurals>
     <string name="social_voice_status_suffix_listen_only">· 듣기 전용</string>
     <string name="social_voice_status_suffix_mod_muted">· 모더레이터 뮤트</string>

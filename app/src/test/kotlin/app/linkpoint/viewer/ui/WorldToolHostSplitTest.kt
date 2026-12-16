@@ -37,6 +37,7 @@ class WorldToolHostSplitTest {
             ActiveWorldTool.PHOTOTOOLS,
             ActiveWorldTool.EEP_EDITOR,
             ActiveWorldTool.POSER,
+            ActiveWorldTool.PLACES,
             ActiveWorldTool.BUILD_STUDIO,
         )
         val modalTools = setOf(
@@ -186,7 +187,7 @@ class WorldToolHostSplitTest {
                 dockedBlock.contains("testTag(\"world_cam_bottom_sheet\")") &&
                 dockedBlock.contains("testTag(\"world_camera_controls_panel\")"),
         )
-        for (tool in listOf("QUICK_PREFS", "AO", "PHOTOTOOLS", "EEP_EDITOR", "POSER", "BODY_SHAPE", "OUTFITS", "BUILD_STUDIO")) {
+        for (tool in listOf("QUICK_PREFS", "AO", "PHOTOTOOLS", "EEP_EDITOR", "POSER", "PLACES", "BODY_SHAPE", "OUTFITS", "BUILD_STUDIO")) {
             assertTrue("Docked host must route ActiveWorldTool.$tool", dockedBlock.contains("ActiveWorldTool.$tool"))
         }
 

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import app.linkpoint.core.AvatarHealthSnapshot
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
@@ -70,6 +72,10 @@ fun AvatarHealthSheet(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     embeddedInSheet: Boolean = false,
+    onOpenExperiences: () -> Unit = {
+        onClose()
+        host.requestAppNavigation(tab = "MORE", moreScreen = "EXPERIENCES")
+    },
 ) {
     val cs = MaterialTheme.colorScheme
     val connState by host.session.state.collectAsState()
@@ -77,7 +83,7 @@ fun AvatarHealthSheet(
     val appearanceRevision by host.session.scene.appearanceRevision.collectAsState()
     val scriptControls by host.session.scriptControls.collectAsState()
     val snapshot = remember(appearanceRevision, scriptControls, connState) {
-        host.session.avatarHealthSnapshot()
+        if (isConnected) host.session.avatarHealthSnapshot() else AvatarHealthSnapshot()
     }
     val skeletonResetStatus = stringResource(R.string.world_avatar_health_skeleton_reset_status)
     val offlineHint = stringResource(R.string.world_avatar_health_offline_hint)
@@ -213,6 +219,14 @@ fun AvatarHealthSheet(
                     statusMessage = result.message
                 },
                 modifier = Modifier.testTag("avatar_health_force_appearance"),
+            )
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            AvatarHealthActionRow(
+                icon = Icons.Filled.Security,
+                title = stringResource(R.string.world_avatar_health_experiences_title),
+                subtitle = stringResource(R.string.world_avatar_health_experiences_subtitle),
+                onClick = onOpenExperiences,
+                modifier = Modifier.testTag("avatar_health_open_experiences"),
             )
         }
 

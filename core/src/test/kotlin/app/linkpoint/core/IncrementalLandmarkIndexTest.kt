@@ -64,8 +64,10 @@ class IncrementalLandmarkIndexTest {
         val seenAssetIds = HashSet<UUID>()
         val seenNameDesc = HashSet<Pair<String, String>>()
         for ((folderId, items) in inv.items) {
-            if (folderId == trashId || folderId == favId) continue
+            if (folderId == trashId || folderId == favId || inv.isFolderInTrash(folderId) || inv.isLibraryFolder(folderId)) continue
+            val checkOrphanLibrary = folderId !in inv.folders
             for (item in items) {
+                if (checkOrphanLibrary && inv.isLibraryItem(item)) continue
                 if (inv.effectiveAssetType(item) != ViewerSession.FT_LANDMARK) continue
                 primary += item
                 inv.resolveItem(item).assetId?.let { seenAssetIds += it }
@@ -101,6 +103,8 @@ class IncrementalLandmarkIndexTest {
             folders = incremental.folders,
             items = incremental.items,
             loaded = incremental.loaded,
+            libraryRootId = incremental.libraryRootId,
+            libraryOwnerId = incremental.libraryOwnerId,
         )
         val refFav = referenceExtractFavoriteLandmarks(refState)
         val refAll = referenceExtractAllLandmarks(refState)
@@ -477,6 +481,178 @@ class IncrementalLandmarkIndexTest {
         assertEquals(listOf("Direct Target"), session.favoriteLandmarks.value.map { it.name })
         assertEquals(listOf("Direct Target"), session.allLandmarks.value.map { it.name })
         assertFalse(direct.isItemByIdInitialized())
+        scope.cancel()
+    }
+
+    @Test
+    fun excludesTrashedSubfoldersLibraryFoldersAndOrphanLibraryItemsWithoutInitializingItemById() {
+        val rootId = UUID.randomUUID()
+        val favId = UUID.randomUUID()
+        val lmId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val trashSubId = UUID.randomUUID()
+        val trashNestedId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libLandmarksId = UUID.randomUUID()
+        val orphanLibFolderId = UUID.randomUUID()
+        val orphanPersonalFolderId = UUID.randomUUID()
+        val libOwnerId = UUID.randomUUID()
+        val personalOwnerId = UUID.randomUUID()
+
+        val activeLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = lmId,
+            name = "Active Harbor",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = personalOwnerId,
+        )
+        val trashSubLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = trashSubId,
+            name = "Trashed Subfolder Spot",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = personalOwnerId,
+        )
+        val trashNestedLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = trashNestedId,
+            name = "Deeply Trashed Spot",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = personalOwnerId,
+        )
+        val libLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = libLandmarksId,
+            name = "Library Welcome",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = libOwnerId,
+        )
+        val orphanLibLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = orphanLibFolderId,
+            name = "Orphan Library Welcome",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = libOwnerId,
+        )
+        val orphanPersonalLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = orphanPersonalFolderId,
+            name = "Orphan Personal Spot",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = personalOwnerId,
+        )
+
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                favId to InventoryFolder(favId, rootId, "Favorites", ViewerSession.FT_FAVORITES, 1),
+                lmId to InventoryFolder(lmId, rootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+                trashId to InventoryFolder(trashId, rootId, "Trash", 14, 1),
+                trashSubId to InventoryFolder(trashSubId, trashId, "Old Places", -1, 1),
+                trashNestedId to InventoryFolder(trashNestedId, trashSubId, "Archive", -1, 1),
+                libRootId to InventoryFolder(libRootId, null, "Library", 8, 1),
+                libLandmarksId to InventoryFolder(libLandmarksId, libRootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+            ),
+            items = mapOf(
+                lmId to listOf(activeLm),
+                trashSubId to listOf(trashSubLm),
+                trashNestedId to listOf(trashNestedLm),
+                libLandmarksId to listOf(libLm),
+                orphanLibFolderId to listOf(orphanLibLm),
+                orphanPersonalFolderId to listOf(orphanPersonalLm),
+            ),
+            loaded = setOf(rootId, favId, lmId, trashId, trashSubId, trashNestedId, libRootId, libLandmarksId),
+            libraryRootId = libRootId,
+            libraryOwnerId = libOwnerId,
+        )
+
+        assertParityWithReference(state)
+        assertEquals(
+            listOf("Active Harbor", "Orphan Personal Spot"),
+            ViewerSession.extractAllLandmarks(state).map { it.name },
+        )
+        assertFalse(state.isItemByIdInitialized())
+    }
+
+    @Test
+    fun movingFolderIntoAndOutOfTrashRefreshesDerivedAllLandmarksWhenIndexUnchanged() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootId = UUID.randomUUID()
+        val favId = UUID.randomUUID()
+        val lmId = UUID.randomUUID()
+        val customId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val folders = listOf(
+            InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            InventoryFolder(favId, rootId, "Favorites", ViewerSession.FT_FAVORITES, 1),
+            InventoryFolder(lmId, rootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+            InventoryFolder(customId, rootId, "Trip Spots", -1, 1),
+            InventoryFolder(trashId, rootId, "Trash", 14, 1),
+        )
+        val activeLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = lmId,
+            name = "Home Plaza",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+        val folderLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = customId,
+            name = "Beach Cove",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+
+        FakeSim(regionName = "FolderTrashRefresh").use { sim ->
+            val session = ViewerSession(fakeHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            session.connect(makeLogin(sim, folders = folders, rootId = rootId))
+
+            @Suppress("UNCHECKED_CAST")
+            val invFlow = ViewerSession::class.java.getDeclaredField("_inventory").apply { isAccessible = true }
+                .get(session) as MutableStateFlow<InventoryState>
+            invFlow.value = session.inventory.value.copy(
+                items = mapOf(
+                    lmId to listOf(activeLm),
+                    customId to listOf(folderLm),
+                ),
+                loaded = setOf(rootId, favId, lmId, customId, trashId),
+            )
+            assertEquals(listOf("Beach Cove", "Home Plaza"), session.allLandmarks.value.map { it.name })
+
+            // Moving the folder into Trash preserves items/landmarkIndex while changing folders.
+            session.trashInventoryFolderAsync(customId)
+            assertEquals(listOf("Home Plaza"), session.allLandmarks.value.map { it.name })
+
+            // Restoring the folder out of Trash restores its landmarks in allLandmarks.
+            session.moveInventoryFolderAsync(customId, rootId)
+            assertEquals(listOf("Beach Cove", "Home Plaza"), session.allLandmarks.value.map { it.name })
+
+            session.logout()
+        }
         scope.cancel()
     }
 }

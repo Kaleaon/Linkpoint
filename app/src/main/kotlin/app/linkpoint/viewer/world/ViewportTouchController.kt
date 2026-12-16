@@ -1,11 +1,13 @@
 package app.linkpoint.viewer.world
 
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.LinkpointHaptics
+import kotlin.math.hypot
 
 /**
  * Shared 3D viewport touch controller used by both Filament (`WorldRenderer`) and
@@ -25,6 +27,8 @@ class ViewportTouchController(
     private val cameraRig: CameraRig,
     touchSlopPx: Float = ViewportTapDetector.DEFAULT_TOUCH_SLOP_PX,
     tapMaxDurationMs: Long = ViewportTapDetector.DEFAULT_TAP_MAX_DURATION_MS,
+    doubleTapTimeoutMs: Long = ViewportTapDetector.DEFAULT_DOUBLE_TAP_TIMEOUT_MS,
+    doubleTapSlopPx: Float = ViewportTapDetector.DEFAULT_DOUBLE_TAP_SLOP_PX,
     private val isHudEditActive: () -> Boolean = { false },
     private val onHudPinch: (pinchRatio: Float) -> Unit = {},
     private val onHudPan: (panDx: Float, panDy: Float, viewHeight: Int) -> Unit = { _, _, _ -> },
@@ -33,12 +37,32 @@ class ViewportTouchController(
     private val onHudGrabUp: (view: View, x: Float, y: Float) -> Unit = { _, _, _ -> },
     private val onHudGrabCancel: () -> Unit = {},
     private val isHapticsEnabled: () -> Boolean = { true },
+    private val isDoubleTapEnabled: () -> Boolean = { false },
     private val onFallbackTap: (view: View, x: Float, y: Float) -> Unit = { _, _, _ -> },
+    private val onFallbackDoubleTap: (view: View, x: Float, y: Float) -> Unit = { _, _, _ -> },
+    private val postDelayedAction: (view: View, delayMs: Long, action: Runnable) -> Unit = { view, delayMs, action ->
+        val _ = view.postDelayed(action, delayMs)
+    },
+    private val cancelDelayedAction: (view: View, action: Runnable) -> Unit = { view, action ->
+        val _ = view.removeCallbacks(action)
+    },
+    private val onSecondaryClick: (view: View, x: Float, y: Float) -> Unit = { _, _, _ -> },
+    private val onAltPrimaryFocusDown: (view: View, x: Float, y: Float) -> Boolean = { _, _, _ -> false },
 ) : View.OnTouchListener {
+    private enum class ActiveMouseGesture {
+        NONE,
+        SECONDARY_CLICK,
+        TERTIARY_PAN,
+        ALT_PRIMARY_FOCUS_ORBIT,
+    }
+
+    private val touchSlopPx: Float = touchSlopPx.coerceAtLeast(1f)
     private val tapDetector =
         ViewportTapDetector(
             touchSlopPx = touchSlopPx,
             tapMaxDurationMs = tapMaxDurationMs,
+            doubleTapTimeoutMs = doubleTapTimeoutMs,
+            doubleTapSlopPx = doubleTapSlopPx,
         )
 
     private var lastDownTimeMs = 0L
@@ -47,6 +71,21 @@ class ViewportTouchController(
     private var twoFingerPanAccumY = 0f
     private var twoFingerPanEngaged = false
     private var hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
+    private var pendingSingleTapView: View? = null
+    private var pendingSingleTapRunnable: Runnable? = null
+    private var activeMouseGesture = ActiveMouseGesture.NONE
+    private var mousePointerId = MotionEvent.INVALID_POINTER_ID
+    private var mouseDownX = 0f
+    private var mouseDownY = 0f
+    private var mouseLastX = 0f
+    private var mouseLastY = 0f
+    private var mouseMovedBeyondSlop = false
+
+    /** True while an active drag, pinch, HUD grab, or mouse-button drag is in progress. */
+    val isPointerGestureActive: Boolean
+        get() = hudGrabPointerId != MotionEvent.INVALID_POINTER_ID ||
+            activeMouseGesture != ActiveMouseGesture.NONE ||
+            tapDetector.ownedPointerCount > 0
 
     override fun onTouch(
         v: View,
@@ -55,10 +94,16 @@ class ViewportTouchController(
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val idx = e.actionIndex
-                dispatchDown(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime)
+                val pointerId = e.getPointerId(idx)
+                val x = e.getX(idx)
+                val y = e.getY(idx)
+                if (!dispatchMouseDown(v, pointerId, x, y, e.buttonState, e.metaState)) {
+                    dispatchDown(v, pointerId, x, y, e.eventTime)
+                }
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (activeMouseGesture != ActiveMouseGesture.NONE) return true
                 val idx = e.actionIndex
                 dispatchPointerDown(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime) {
                     syncOwnedPointerCoords(e)
@@ -66,6 +111,13 @@ class ViewportTouchController(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (activeMouseGesture != ActiveMouseGesture.NONE) {
+                    val idx = e.findPointerIndex(mousePointerId)
+                    if (idx >= 0) {
+                        dispatchMouseMove(e.getX(idx), e.getY(idx))
+                    }
+                    return true
+                }
                 dispatchMove(v, viewHeight = v.height.coerceAtLeast(1)) { pid ->
                     val idx = e.findPointerIndex(pid)
                     if (idx >= 0) e.getX(idx) to e.getY(idx) else null
@@ -73,6 +125,7 @@ class ViewportTouchController(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
+                if (activeMouseGesture != ActiveMouseGesture.NONE) return true
                 val idx = e.actionIndex
                 dispatchPointerUp(
                     v = v,
@@ -92,12 +145,117 @@ class ViewportTouchController(
 
             MotionEvent.ACTION_UP -> {
                 val idx = e.actionIndex
-                dispatchUp(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime) {
+                val pointerId = e.getPointerId(idx)
+                val x = e.getX(idx)
+                val y = e.getY(idx)
+                if (activeMouseGesture != ActiveMouseGesture.NONE) {
+                    dispatchMouseUp(v, pointerId, x, y)
+                    return true
+                }
+                dispatchUp(v, pointerId, x, y, e.eventTime) {
                     v.performClick()
                 }
             }
         }
         return true
+    }
+
+    /**
+     * Pure JVM-testable mouse button gesture starter. Returns `true` if a desktop mouse-button
+     * gesture (`BUTTON_SECONDARY`, `BUTTON_TERTIARY`, or `Alt + BUTTON_PRIMARY`) claimed the press.
+     */
+    internal fun dispatchMouseDown(
+        v: View,
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int,
+        metaState: Int,
+    ): Boolean {
+        val gesture = resolveMouseGesture(buttonState, metaState) ?: return false
+        cancelPendingSingleTap()
+        tapDetector.clearDoubleTapHistory()
+        activeMouseGesture = gesture
+        mousePointerId = pointerId
+        mouseDownX = x
+        mouseDownY = y
+        mouseLastX = x
+        mouseLastY = y
+        mouseMovedBeyondSlop = false
+        (v as? WorldSurfaceView)?.onViewportTouchDown?.invoke()
+        if (gesture == ActiveMouseGesture.ALT_PRIMARY_FOCUS_ORBIT) {
+            if (!onAltPrimaryFocusDown(v, x, y) && cameraRig.mode != CameraMode.FOCUS) {
+                cameraRig.enterCameraOnlyOrbit()
+            }
+        }
+        return true
+    }
+
+    /** Pure JVM-testable mouse button drag handler for active desktop mouse gestures. */
+    internal fun dispatchMouseMove(x: Float, y: Float) {
+        val gesture = activeMouseGesture
+        if (gesture == ActiveMouseGesture.NONE) return
+        val dx = x - mouseLastX
+        val dy = y - mouseLastY
+        mouseLastX = x
+        mouseLastY = y
+        if (!mouseMovedBeyondSlop && hypot((x - mouseDownX).toDouble(), (y - mouseDownY).toDouble()).toFloat() > touchSlopPx) {
+            mouseMovedBeyondSlop = true
+        }
+        when (gesture) {
+            ActiveMouseGesture.SECONDARY_CLICK -> Unit
+
+            ActiveMouseGesture.TERTIARY_PAN -> {
+                cameraRig.handleTwoFingerPan(dx, dy)
+            }
+
+            ActiveMouseGesture.ALT_PRIMARY_FOCUS_ORBIT -> {
+                if (cameraRig.mode != CameraMode.FOCUS && !cameraRig.isMouselookForced()) {
+                    cameraRig.enterCameraOnlyOrbit()
+                }
+                cameraRig.handleTouchDrag(dx, dy)
+            }
+
+            ActiveMouseGesture.NONE -> Unit
+        }
+    }
+
+    /** Pure JVM-testable mouse button release handler for active desktop mouse gestures. */
+    internal fun dispatchMouseUp(
+        v: View,
+        pointerId: Int,
+        x: Float,
+        y: Float,
+    ) {
+        val gesture = activeMouseGesture
+        val movedBeyondSlop = mouseMovedBeyondSlop ||
+            hypot((x - mouseDownX).toDouble(), (y - mouseDownY).toDouble()).toFloat() > touchSlopPx
+        val matchesPointer = mousePointerId == pointerId || mousePointerId == MotionEvent.INVALID_POINTER_ID
+        resetMouseGestureState()
+        if (gesture == ActiveMouseGesture.SECONDARY_CLICK && matchesPointer && !movedBeyondSlop) {
+            onSecondaryClick(v, x, y)
+        }
+    }
+
+    private fun resolveMouseGesture(buttonState: Int, metaState: Int): ActiveMouseGesture? = when {
+        (buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> ActiveMouseGesture.SECONDARY_CLICK
+
+        (buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> ActiveMouseGesture.TERTIARY_PAN
+
+        (buttonState and MotionEvent.BUTTON_PRIMARY) != 0 && (metaState and KeyEvent.META_ALT_ON) != 0 ->
+            ActiveMouseGesture.ALT_PRIMARY_FOCUS_ORBIT
+
+        else -> null
+    }
+
+    private fun resetMouseGestureState() {
+        activeMouseGesture = ActiveMouseGesture.NONE
+        mousePointerId = MotionEvent.INVALID_POINTER_ID
+        mouseDownX = 0f
+        mouseDownY = 0f
+        mouseLastX = 0f
+        mouseLastY = 0f
+        mouseMovedBeyondSlop = false
     }
 
     internal fun dispatchDown(
@@ -107,8 +265,10 @@ class ViewportTouchController(
         y: Float,
         eventTimeMs: Long,
     ) {
+        cancelPendingSingleTap()
         val worldSv = v as? WorldSurfaceView
         if (onHudGrabDown(v, x, y)) {
+            tapDetector.clearDoubleTapHistory()
             hudGrabPointerId = pointerId
             worldSv?.onViewportTouchDown?.invoke()
             return
@@ -129,6 +289,7 @@ class ViewportTouchController(
         syncOwned: () -> Unit = {},
     ) {
         if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) return
+        cancelPendingSingleTap()
         val worldSv = v as? WorldSurfaceView
         if (onHudGrabDown(v, x, y)) {
             handleCancel()
@@ -184,6 +345,7 @@ class ViewportTouchController(
     }
 
     internal fun dispatchCancel() {
+        resetMouseGestureState()
         if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
             hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
             onHudGrabCancel()
@@ -260,26 +422,46 @@ class ViewportTouchController(
         return move
     }
 
+    /** Pure JVM-testable entry point for pointer-up events returning full [ViewportTapDetector.TapOutcome]. */
+    internal fun handlePointerUpWithOutcome(
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+    ): ViewportTapDetector.TapOutcome {
+        val outcome = tapDetector.onPointerUpWithOutcome(pointerId, x, y, eventTimeMs)
+        if (tapDetector.ownedPointerCount < 2) {
+            mouselookExitAccumMeters = 0f
+            resetTwoFingerPanState()
+        }
+        return outcome
+    }
+
     /** Pure JVM-testable entry point for pointer-up events. Returns true iff a short tap occurred. */
     internal fun handlePointerUp(
         pointerId: Int,
         x: Float,
         y: Float,
         eventTimeMs: Long,
-    ): Boolean {
-        val tapped = tapDetector.onPointerUp(pointerId, x, y, eventTimeMs)
-        if (tapDetector.ownedPointerCount < 2) {
-            mouselookExitAccumMeters = 0f
-            resetTwoFingerPanState()
-        }
-        return tapped
-    }
+    ): Boolean = handlePointerUpWithOutcome(pointerId, x, y, eventTimeMs) != ViewportTapDetector.TapOutcome.NONE
 
     /** Pure JVM-testable entry point for gesture cancellation. */
     internal fun handleCancel() {
+        cancelPendingSingleTap()
         tapDetector.onCancel()
         mouselookExitAccumMeters = 0f
         resetTwoFingerPanState()
+    }
+
+    /** Cancel any deferred single-tap confirmation callback (e.g. on view detach, stop, or second tap). */
+    internal fun cancelPendingSingleTap() {
+        val view = pendingSingleTapView
+        val runnable = pendingSingleTapRunnable
+        pendingSingleTapView = null
+        pendingSingleTapRunnable = null
+        if (view != null && runnable != null) {
+            cancelDelayedAction(view, runnable)
+        }
     }
 
     /** Refresh an already-owned pointer's coordinates prior to secondary down/up handoff. */
@@ -346,6 +528,10 @@ class ViewportTouchController(
     /**
      * Complete a pointer-up event against [v], invoking [View.performClick] (via [invokePerformClick])
      * iff [tapDetector] recognizes a single-finger tap.
+     *
+     * When [isDoubleTapEnabled] is true (and neither TalkBack touch exploration nor HUD layout
+     * edit mode is active), single-tap confirmation is deferred by [ViewportTapDetector.doubleTapTimeoutMs]
+     * so a second tap within the window triggers double-tap without firing single-tap `performClick`.
      */
     internal fun finishPointerUp(
         v: View,
@@ -358,15 +544,51 @@ class ViewportTouchController(
         val worldSv = v as? WorldSurfaceView
         val touchExploration = worldSv?.isTouchExplorationEnabled() == true
         val upTimeMs = if (touchExploration) lastDownTimeMs else eventTimeMs
-        if (!handlePointerUp(pointerId, x, y, upTimeMs)) {
-            return false
+        val doubleTapActive = isDoubleTapEnabled() && !touchExploration && !isHudEditActive()
+        if (!doubleTapActive) {
+            cancelPendingSingleTap()
+            tapDetector.clearDoubleTapHistory()
+            if (!handlePointerUp(pointerId, x, y, upTimeMs)) {
+                return false
+            }
+            worldSv?.recordTapPosition(x, y)
+            invokePerformClick()
+            if (worldSv == null) {
+                onFallbackTap(v, x, y)
+            }
+            return true
         }
-        worldSv?.recordTapPosition(x, y)
-        invokePerformClick()
-        if (worldSv == null) {
-            onFallbackTap(v, x, y)
+
+        return when (handlePointerUpWithOutcome(pointerId, x, y, upTimeMs)) {
+            ViewportTapDetector.TapOutcome.NONE -> false
+
+            ViewportTapDetector.TapOutcome.DOUBLE_TAP -> {
+                cancelPendingSingleTap()
+                if (worldSv != null) {
+                    val _ = worldSv.dispatchSurfaceDoubleTap(x, y)
+                } else {
+                    onFallbackDoubleTap(v, x, y)
+                }
+                true
+            }
+
+            ViewportTapDetector.TapOutcome.SINGLE_TAP -> {
+                cancelPendingSingleTap()
+                val runnable = Runnable {
+                    pendingSingleTapView = null
+                    pendingSingleTapRunnable = null
+                    worldSv?.recordTapPosition(x, y)
+                    invokePerformClick()
+                    if (worldSv == null) {
+                        onFallbackTap(v, x, y)
+                    }
+                }
+                pendingSingleTapView = v
+                pendingSingleTapRunnable = runnable
+                postDelayedAction(v, tapDetector.doubleTapTimeoutMs, runnable)
+                true
+            }
         }
-        return true
     }
 
     companion object {

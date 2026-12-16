@@ -3,8 +3,7 @@ package app.linkpoint.viewer.ui.components
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -22,6 +21,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import app.linkpoint.viewer.theme.LocalLinkpointMotion
+import app.linkpoint.viewer.theme.MotionResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -190,6 +191,7 @@ class PredictiveBackPreviewState(
     fun onCancelled(
         reducedMotion: Boolean,
         previewEnabled: Boolean = true,
+        animationSpec: FiniteAnimationSpec<Float> = MotionResolver.default().settleSpec(),
         onProgressChanged: ((Float) -> Unit)? = null,
     ) {
         resetJob?.cancel()
@@ -200,10 +202,7 @@ class PredictiveBackPreviewState(
             } else {
                 val _ = progressAnimatable.animateTo(
                     targetValue = 0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
+                    animationSpec = animationSpec,
                 ) {
                     onProgressChanged?.invoke(value)
                 }
@@ -265,7 +264,8 @@ fun PredictiveBackDrawerContainer(
     onProgressChanged: ((Float) -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val reducedMotion = rememberReducedMotionEnabled()
+    val motion = LocalLinkpointMotion.current
+    val reducedMotion = rememberReducedMotionEnabled() || motion.isMotionCollapsed
     val previewState = rememberPredictiveBackPreviewState()
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
@@ -290,6 +290,7 @@ fun PredictiveBackDrawerContainer(
         } catch (e: CancellationException) {
             previewState.onCancelled(
                 reducedMotion = reducedMotion,
+                animationSpec = motion.settleSpec(),
                 onProgressChanged = currentOnProgressChanged,
             )
             throw e
@@ -354,7 +355,8 @@ fun PredictiveBackSheetContainer(
     onProgressChanged: ((Float) -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val reducedMotion = rememberReducedMotionEnabled()
+    val motion = LocalLinkpointMotion.current
+    val reducedMotion = rememberReducedMotionEnabled() || motion.isMotionCollapsed
     val previewState = rememberPredictiveBackPreviewState()
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
@@ -379,6 +381,7 @@ fun PredictiveBackSheetContainer(
         } catch (e: CancellationException) {
             previewState.onCancelled(
                 reducedMotion = reducedMotion,
+                animationSpec = motion.settleSpec(),
                 onProgressChanged = currentOnProgressChanged,
             )
             throw e
@@ -406,7 +409,8 @@ fun PredictiveBackContentHost(
     previewEnabled: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val reducedMotion = rememberReducedMotionEnabled()
+    val motion = LocalLinkpointMotion.current
+    val reducedMotion = rememberReducedMotionEnabled() || motion.isMotionCollapsed
     val previewState = rememberPredictiveBackPreviewState()
     val currentOnBack by rememberUpdatedState(onBack)
 
@@ -431,6 +435,7 @@ fun PredictiveBackContentHost(
             previewState.onCancelled(
                 reducedMotion = reducedMotion,
                 previewEnabled = previewEnabled,
+                animationSpec = motion.settleSpec(),
             )
             throw e
         }

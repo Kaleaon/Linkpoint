@@ -5,18 +5,27 @@ import app.linkpoint.core.mcp.McpLocalServer
 import app.linkpoint.core.mcp.McpRelayFrameOutcome
 import app.linkpoint.core.mcp.McpRelayProtocol
 import app.linkpoint.core.mcp.McpUrlValidation
+import app.linkpoint.core.net.EndpointBlockedException
+import app.linkpoint.core.net.EndpointPolicy
+import okhttp3.Dns
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.Closeable
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
 
 /** Live connection state for Linkpoint's outbound Internet WSS MCP Relay client. */
 data class McpRelayConnectionState(
@@ -31,7 +40,10 @@ data class McpRelayConnectionState(
  * from the internet through Linkpoint's [McpLocalServer] without needing router port-forwarding.
  *
  * Security invariants:
- * - Validates relay URL via [McpRelayProtocol.validateRelayUrl] (requires `wss://` except loopback)
+ * - Validates relay URL via [McpRelayProtocol.validateRelayUrl] with [endpointPolicy]
+ *   (requires `wss://` and globally routable hosts under [EndpointPolicy.PUBLIC_ONLY])
+ * - Disables automatic HTTP/SSL redirects and enforces [endpointPolicy] via DNS pinning
+ *   and connected peer-IP validation in [defaultClient]
  * - Authenticates WebSocket handshake with a dedicated [relayRegistrationToken] (never `mcpBearerToken`)
  *   without ever logging credentials
  * - Enforces per-frame authenticated envelopes (`allowUnenvelopedOnAuthenticatedSocket = false`)
@@ -43,7 +55,8 @@ class McpOkHttpRelayClient(
     private val relayRegistrationToken: String,
     private val mcpServer: McpLocalServer,
     private val onStateChanged: (McpRelayConnectionState) -> Unit,
-    private val webSocketFactory: WebSocket.Factory = defaultClient(),
+    private val endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
+    private val webSocketFactory: WebSocket.Factory = defaultClient(endpointPolicy),
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
@@ -84,7 +97,7 @@ class McpOkHttpRelayClient(
             )
             throw IllegalArgumentException(reason)
         }
-        when (val validation = McpRelayProtocol.validateRelayUrl(rawRelayUrl)) {
+        when (val validation = McpRelayProtocol.validateRelayUrl(rawRelayUrl, endpointPolicy)) {
             is McpUrlValidation.Invalid -> {
                 onStateChanged(
                     McpRelayConnectionState(
@@ -227,11 +240,80 @@ class McpOkHttpRelayClient(
     companion object {
         private const val TAG = "McpOkHttpRelay"
 
-        private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(25, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        internal fun defaultClient(endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY): OkHttpClient {
+            val policyDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = endpointPolicy.resolveAndValidate(hostname)
+            }
+            val peerIpInterceptor = Interceptor { chain ->
+                val peerAddress = chain.connection()?.route()?.socketAddress?.address
+                    ?: throw EndpointBlockedException("Missing peer socket address for ${chain.request().url.host}")
+                endpointPolicy.validateAddress(peerAddress, chain.request().url.host)
+                chain.proceed(chain.request())
+            }
+            val policySocketFactory = object : SocketFactory() {
+                override fun createSocket(): Socket = PolicyValidatingSocket(endpointPolicy)
+
+                override fun createSocket(host: String, port: Int): Socket {
+                    val address = endpointPolicy.resolveAndValidate(host).first()
+                    return PolicyValidatingSocket(endpointPolicy).apply {
+                        connect(InetSocketAddress(address, port))
+                    }
+                }
+
+                override fun createSocket(host: String, port: Int, localHost: InetAddress?, localPort: Int): Socket {
+                    val address = endpointPolicy.resolveAndValidate(host).first()
+                    return PolicyValidatingSocket(endpointPolicy).apply {
+                        bind(InetSocketAddress(localHost, localPort))
+                        connect(InetSocketAddress(address, port))
+                    }
+                }
+
+                override fun createSocket(host: InetAddress, port: Int): Socket {
+                    endpointPolicy.validateAddress(host)
+                    return PolicyValidatingSocket(endpointPolicy).apply {
+                        connect(InetSocketAddress(host, port))
+                    }
+                }
+
+                override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress?, localPort: Int): Socket {
+                    endpointPolicy.validateAddress(address)
+                    return PolicyValidatingSocket(endpointPolicy).apply {
+                        bind(InetSocketAddress(localAddress, localPort))
+                        connect(InetSocketAddress(address, port))
+                    }
+                }
+            }
+            return OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .dns(policyDns)
+                .socketFactory(policySocketFactory)
+                .addNetworkInterceptor(peerIpInterceptor)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .pingInterval(25, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+    }
+
+    private class PolicyValidatingSocket(
+        private val endpointPolicy: EndpointPolicy,
+    ) : Socket() {
+        override fun connect(endpoint: SocketAddress?) {
+            validateEndpoint(endpoint)
+            super.connect(endpoint)
+        }
+
+        override fun connect(endpoint: SocketAddress?, timeout: Int) {
+            validateEndpoint(endpoint)
+            super.connect(endpoint, timeout)
+        }
+
+        private fun validateEndpoint(endpoint: SocketAddress?) {
+            val inetAddress = (endpoint as? InetSocketAddress)?.address
+                ?: throw EndpointBlockedException("Missing peer socket address for $endpoint")
+            endpointPolicy.validateAddress(inetAddress, inetAddress.hostAddress.orEmpty())
+        }
     }
 }

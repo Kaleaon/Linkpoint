@@ -55,6 +55,7 @@ class MainActivity :
     }
     private lateinit var host: ViewerHost
     private var inputManager: InputManager? = null
+    private var screenCaptureProtectionBridge: ScreenCaptureProtectionBridge? = null
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocaleController.wrapContext(newBase))
@@ -66,6 +67,11 @@ class MainActivity :
         setTheme(R.style.Theme_Linkpoint)
         enableEdgeToEdge()
         host = (application as app.linkpoint.viewer.LinkpointApp).host
+        screenCaptureProtectionBridge = ScreenCaptureProtectionBridge(
+            activity = this,
+            onScreenCaptured = host::onScreenCaptured,
+            onScreenRecordingStateChanged = host::onScreenRecordingStateChanged,
+        )
         val notificationPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -105,6 +111,7 @@ class MainActivity :
 
     override fun onStart() {
         super.onStart()
+        screenCaptureProtectionBridge?.register()
         if (::host.isInitialized) {
             updateWindowColorMode(host.batterySaverEnabled.value)
             host.onActivityStarted()
@@ -117,6 +124,7 @@ class MainActivity :
     }
 
     override fun onStop() {
+        screenCaptureProtectionBridge?.unregister()
         // Session stays alive in ViewerService; IMs/groups/local chat/alerts notify from there and
         // AgentPause throttles background simulator traffic after ~10s with no visible activities.
         if (::host.isInitialized) host.onActivityStopped()
@@ -160,6 +168,8 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        screenCaptureProtectionBridge?.unregister()
+        screenCaptureProtectionBridge = null
         if (::host.isInitialized) {
             host.setPictureInPictureMode(false)
         }
@@ -334,13 +344,44 @@ class MainActivity :
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (::host.isInitialized) handleWindowFocusChanged(hasFocus, host.worldInput, host.worldHaptics)
+        if (::host.isInitialized) {
+            handleWindowFocusChanged(
+                hasFocus = hasFocus,
+                worldInput = host.worldInput,
+                worldHaptics = host.worldHaptics,
+                releasePointerCapture = ::releaseWindowPointerCapture,
+            )
+        }
+    }
+
+    private fun releaseWindowPointerCapture() {
+        val focused = currentFocus
+        if (focused != null && focused.hasPointerCapture()) {
+            focused.releasePointerCapture()
+        }
+        val decor = window?.decorView
+        if (decor != null && decor.hasPointerCapture()) {
+            decor.releasePointerCapture()
+        }
     }
 
     private fun installKeyInterceptingWindowCallback() {
         val baseCallback = window.callback ?: return
-        window.callback = wrapKeyInterceptingWindowCallback(baseCallback) { event ->
+        window.callback = wrapKeyInterceptingWindowCallback(
+            baseCallback = baseCallback,
+            onPointerCaptureChanged = { hasCapture ->
+                if (::host.isInitialized) {
+                    host.worldInput.setPointerCaptured(hasCapture)
+                }
+            },
+        ) { event ->
             if (!::host.isInitialized) return@wrapKeyInterceptingWindowCallback false
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+                host.worldInput.pointerCaptured.value
+            ) {
+                releaseWindowPointerCapture()
+            }
             if (host.worldInput.onKeyEvent(event)) return@wrapKeyInterceptingWindowCallback true
             host.worldInput.tryConsumeGlobalAction(
                 event = event,
@@ -348,6 +389,17 @@ class MainActivity :
                 onTriggered = host::toggleMasterMute,
             )
         }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (::host.isInitialized) {
+            handleActivityTouchEvent(
+                actionMasked = ev.actionMasked,
+                source = ev.source,
+                worldInput = host.worldInput,
+            )
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
@@ -582,6 +634,16 @@ internal fun shouldAutoRequestNotificationPermission(
     alreadyRequested: Boolean,
 ): Boolean = sdkInt >= Build.VERSION_CODES.TIRAMISU && !isGranted && !alreadyRequested
 
+internal fun handleActivityTouchEvent(
+    actionMasked: Int,
+    source: Int,
+    worldInput: app.linkpoint.viewer.input.WorldInputController,
+) {
+    if (actionMasked == MotionEvent.ACTION_DOWN) {
+        worldInput.onTouchInteraction(source)
+    }
+}
+
 internal fun handleActivityPaused(
     worldInput: app.linkpoint.viewer.input.WorldInputController,
     worldHaptics: app.linkpoint.viewer.ui.components.WorldHapticEngine? = null,
@@ -607,8 +669,11 @@ internal fun handleWindowFocusChanged(
     hasFocus: Boolean,
     worldInput: app.linkpoint.viewer.input.WorldInputController,
     worldHaptics: app.linkpoint.viewer.ui.components.WorldHapticEngine? = null,
+    releasePointerCapture: () -> Unit = {},
 ) {
+    worldInput.setWindowHasFocus(hasFocus)
     if (!hasFocus) {
+        releasePointerCapture()
         worldInput.clearHeld()
         worldHaptics?.cancelAll()
     }
@@ -617,6 +682,7 @@ internal fun handleWindowFocusChanged(
 internal fun wrapKeyInterceptingWindowCallback(
     baseCallback: Window.Callback,
     onGenericMotionEvent: (MotionEvent) -> Boolean = { false },
+    onPointerCaptureChanged: (Boolean) -> Unit = {},
     onKeyEvent: (KeyEvent) -> Boolean,
 ): Window.Callback = object : Window.Callback by baseCallback {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -630,6 +696,7 @@ internal fun wrapKeyInterceptingWindowCallback(
     }
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        onPointerCaptureChanged(hasCapture)
         baseCallback.onPointerCaptureChanged(hasCapture)
     }
 

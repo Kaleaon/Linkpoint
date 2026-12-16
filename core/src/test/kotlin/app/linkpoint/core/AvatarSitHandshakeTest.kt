@@ -7,6 +7,7 @@ import app.linkpoint.core.mock.MockGrid
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.ViewerNotice
+import app.linkpoint.core.net.AgentControl
 import app.linkpoint.core.net.Incoming
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
@@ -1147,6 +1148,190 @@ class AvatarSitHandshakeTest {
                     it.agentSitCount.get() == 1
                 }
                 assertEquals(AutoPilotState.Idle, session.autoPilot.value)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun passiveCameraHeadingUpdatesKeepPendingSitIntactWhileExplicitTurnCancelsIt() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Cam Drag", "pw", deviceId = "sit-cam-drag"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val benchObj = session.scene.awaitObject(1L)
+                val (benchWorldPos, benchWorldRot) = session.scene.worldTransform(benchObj)!!
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+                val localOffset = Vec3(0.25f, -0.5f, 0.55f)
+                val expectedWorldTarget = benchWorldPos + benchWorldRot.rotate(localOffset)
+                val benchId = UUID(0x1234, 1L)
+
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = true,
+                        sitPosition = localOffset,
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                // 1. Start walk-to-sit Auto-Pilot and dispatch passive camera heading updates (Follow & Mouselook).
+                assertTrue(session.sitOn(benchId))
+                val _ = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot active") { state ->
+                    state as? AutoPilotState.WalkingTo
+                }
+
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = 0.85f,
+                    turn = 0,
+                    mouselook = false,
+                    cameraHeadingOnly = true,
+                )
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = 1.25f,
+                    turn = 0,
+                    mouselook = true,
+                    cameraHeadingOnly = true,
+                )
+                assertTrue(
+                    "Passive camera heading drags must not cancel walk-to-sit Auto-Pilot",
+                    session.autoPilot.value is AutoPilotState.WalkingTo,
+                )
+
+                // Arrival still completes the pending object sit cleanly.
+                session.setAgentPositionForTest(expectedWorldTarget)
+                session.stepAutoPilot()
+                grid.awaitCondition(what = "AgentSit sent after passive camera drags") { it.agentSitCount.get() == 1 }
+                val _ = session.isSeated.awaitState(what = "avatar seated after passive camera drags") { it }
+
+                // 2. Stand up, start a second walk-to-sit, and confirm explicit turn != 0 cancels it.
+                assertTrue(session.standUp())
+                val _ = session.isSeated.awaitState(what = "avatar standing") { !it }
+                val _ = session.scene.awaitSceneValue(what = "avatar unparented") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId == 0L }
+                }
+                val farPos = Vec3(expectedWorldTarget.x - 10f, expectedWorldTarget.y, expectedWorldTarget.z)
+                session.setAgentPositionForTest(farPos)
+
+                assertTrue(session.sitOn(benchId))
+                val _ = session.autoPilot.awaitStateValue(what = "second walk-to-sit autopilot active") { state ->
+                    state as? AutoPilotState.WalkingTo
+                }
+                session.setMovement(forward = 0, strafe = 0, yaw = 0.3f, turn = 1, cameraHeadingOnly = false)
+                assertEquals("Explicit turn must cancel walk-to-sit Auto-Pilot", AutoPilotState.Idle, session.autoPilot.value)
+                session.setMovement(forward = 0, strafe = 0, yaw = 0.3f, turn = 0, cameraHeadingOnly = false)
+                delay(120)
+                assertEquals("Cancelled sit must not send AgentSit", 1, grid.agentSitCount.get())
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun seatedAndMouselookCameraHeadingUpdatesEmitZeroYawControlFlags() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Vehicle Cam", "pw", deviceId = "vehicle-cam"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+
+                val benchId = UUID(0x1234, 1L)
+                assertTrue(session.sitOn(benchId))
+                val _ = session.isSeated.awaitState(what = "avatar seated on vehicle") { it }
+
+                val yawControlMask = AgentControl.YAW_POS or
+                    AgentControl.YAW_NEG or
+                    AgentControl.TURN_LEFT or
+                    AgentControl.TURN_RIGHT
+
+                // Clear earlier packets and drag camera in Follow mode while seated (flags == 0L, so MockGrid records no non-zero flags).
+                grid.controlFlagsReceived.clear()
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = 0.9f,
+                    turn = 0,
+                    mouselook = false,
+                    cameraHeadingOnly = true,
+                )
+                delay(150)
+                assertEquals(0.9f, session.bodyYawRadians, 1e-4f)
+                assertTrue(
+                    "Seated Follow camera drag must emit zero yaw/turn flags",
+                    grid.controlFlagsReceived.none { flags -> (flags and yawControlMask) != 0L },
+                )
+
+                // Drag camera in Mouselook mode while seated: MOUSELOOK is set, yaw/turn bits stay zero.
+                grid.controlFlagsReceived.clear()
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = -0.6f,
+                    turn = 0,
+                    mouselook = true,
+                    cameraHeadingOnly = true,
+                )
+                grid.awaitCondition(what = "Mouselook camera heading AgentUpdate received") {
+                    it.controlFlagsReceived.any { flags -> (flags and AgentControl.MOUSELOOK) != 0L }
+                }
+                assertEquals(-0.6f, session.bodyYawRadians, 1e-4f)
+                assertTrue(
+                    "Seated Mouselook camera drag must emit zero yaw/turn flags",
+                    grid.controlFlagsReceived.none { flags -> (flags and yawControlMask) != 0L },
+                )
+
+                // Explicit turn control while seated MUST still emit YAW_POS / YAW_NEG to steer the vehicle.
+                grid.controlFlagsReceived.clear()
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = -0.2f,
+                    turn = 1,
+                    mouselook = false,
+                    cameraHeadingOnly = false,
+                )
+                grid.awaitCondition(what = "Explicit turn YAW_POS received") {
+                    it.controlFlagsReceived.any { flags -> (flags and AgentControl.YAW_POS) != 0L }
+                }
+
+                grid.controlFlagsReceived.clear()
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = -0.8f,
+                    turn = -1,
+                    mouselook = false,
+                    cameraHeadingOnly = false,
+                )
+                grid.awaitCondition(what = "Explicit turn YAW_NEG received") {
+                    it.controlFlagsReceived.any { flags -> (flags and AgentControl.YAW_NEG) != 0L }
+                }
 
                 session.logout()
             } finally {

@@ -45,7 +45,7 @@ class UnlitPbrMaterialTest {
         }
     }
 
-    private val unlitMatNames = listOf("prim.mat", "prim_blend.mat")
+    private val unlitMatNames = listOf("prim.mat", "prim_mask.mat", "prim_blend.mat")
 
     @Test
     fun unlitShadersDeclarePbrBaseColorAndKhrUniforms() {
@@ -134,5 +134,18 @@ class UnlitPbrMaterialTest {
         val khrKey = UnlitMaterialKey.of(face, textureNative = 7L, blend = false, pbr = tintedPbr, khrBase = atlasKhr)
         assertEquals(atlasKhr, khrKey.khrBase)
         assertNotEquals(UnlitMaterialKey.of(face, textureNative = 7L, blend = false, pbr = tintedPbr), khrKey)
+
+        // Masked unlit keys differentiate by masked flag and cutoff, while non-masked keys normalize cutoff to 0f.
+        val maskKey42 = UnlitMaterialKey.of(face, textureNative = 7L, blend = false, masked = true, cutoff = 0.42f)
+        val maskKey75 = UnlitMaterialKey.of(face, textureNative = 7L, blend = false, masked = true, cutoff = 0.75f)
+        assertTrue(maskKey42.masked)
+        assertFalse(maskKey42.blend)
+        assertEquals(0.42f, maskKey42.cutoff)
+        assertNotEquals(defaultKey, maskKey42)
+        assertNotEquals(maskKey42, maskKey75)
+        assertEquals(
+            defaultKey,
+            UnlitMaterialKey.of(face, textureNative = 7L, blend = false, masked = false, cutoff = 0.75f),
+        )
     }
 }

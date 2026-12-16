@@ -924,4 +924,71 @@ class IncomingCallRingtoneAndRoutingTest {
         job.cancel()
         ringtoneController.stop()
     }
+
+    @Test
+    fun `external transient focus loss stops foreground ringtone and defers parcel media restore until gain`() {
+        val focusBridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(focusBridge)
+        val ringtoneBridge = FakeRingtoneBridge()
+        val controller = IncomingCallRingtoneController(
+            audioFocusCoordinator = coordinator,
+            bridge = ringtoneBridge,
+        )
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, focusBridge.mediaRequestCount)
+
+        controller.start("call-transient-loss")
+        assertTrue(controller.isRinging.value)
+        assertEquals(MediaFocusState.DUCKED, coordinator.mediaFocusState.value)
+
+        // External AUDIOFOCUS_LOSS_TRANSIENT stops ringtone without stealing media focus back.
+        focusBridge.dispatchRingtoneFocusLoss(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertFalse(controller.isRinging.value)
+        assertFalse(coordinator.isRingtoneFocusActive)
+        assertFalse(coordinator.isMediaFocusHeld)
+        assertEquals(1, ringtoneBridge.stopCalls)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(1, focusBridge.mediaRequestCount)
+        assertEquals(0, focusBridge.ringtoneAbandonCount)
+
+        // Delayed AUDIOFOCUS_GAIN abandons the parked ringtone token and restores parcel media.
+        focusBridge.dispatchRingtoneFocusLoss(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(1, focusBridge.ringtoneAbandonCount)
+        assertTrue(coordinator.isMediaFocusHeld)
+        assertEquals(2, focusBridge.mediaRequestCount)
+        assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
+        assertFalse(controller.isRinging.value)
+    }
+
+    @Test
+    fun `external transient focus loss escalating to permanent loss keeps parcel media paused until recovery`() {
+        val focusBridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(focusBridge)
+        val ringtoneBridge = FakeRingtoneBridge()
+        val controller = IncomingCallRingtoneController(
+            audioFocusCoordinator = coordinator,
+            bridge = ringtoneBridge,
+        )
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        controller.start("call-transient-to-perm")
+        assertTrue(controller.isRinging.value)
+
+        focusBridge.dispatchRingtoneFocusLoss(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertFalse(controller.isRinging.value)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(0, focusBridge.ringtoneAbandonCount)
+
+        // Escalation to AUDIOFOCUS_LOSS abandons parked token and requires explicit recovery.
+        focusBridge.dispatchRingtoneFocusLoss(AudioManager.AUDIOFOCUS_LOSS)
+        assertEquals(1, focusBridge.ringtoneAbandonCount)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(MediaFocusState.PAUSED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, focusBridge.mediaRequestCount)
+
+        assertEquals(MediaFocusState.GAINED, coordinator.requestMediaFocusRecovery())
+        assertEquals(2, focusBridge.mediaRequestCount)
+        assertTrue(coordinator.isMediaFocusHeld)
+    }
 }

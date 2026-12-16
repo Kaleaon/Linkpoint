@@ -203,6 +203,9 @@
     <string name="settings_cellular_data_saver_title">모바일 데이터 절약</string>
     <string name="settings_cellular_data_saver_usage_label">세션 종량제 사용량: %1$s MB</string>
     <string name="settings_cellular_data_saver_usage_reset">초기화</string>
+    <string name="settings_chat_bar_command_line_summary_off">채팅 명령에 앞 슬래시를 요구하고 일반 단어는 로컬 채팅으로 전송합니다</string>
+    <string name="settings_chat_bar_command_line_summary_on">앞에 슬래시 없이 Firestorm 명령(gth, gtp, flr, tp2cam, dd, cao, calc)을 실행합니다</string>
+    <string name="settings_chat_bar_command_line_title">채팅바 명령줄</string>
     <string name="settings_chat_translation_downloaded_packs_header">다운로드된 오프라인 팩</string>
     <string name="settings_chat_translation_local_auto_summary">수신된 외국어 로컬 채팅 메시지를 기기에서 자동으로 인라인 번역합니다</string>
     <string name="settings_chat_translation_local_auto_title">로컬 채팅 자동 번역</string>
@@ -287,7 +290,7 @@
     <string name="settings_estate_tools_buy_pass">패스를 구입 · L$ %1$s (%2$s)</string>
     <string name="settings_estate_tools_buy_pass_body">L$ %2$s (%3$s)의 \"%1$s\"에 임시 액세스를 구입합니까? 현재 균형 : %4$s.</string>
     <string name="settings_estate_tools_buy_pass_sent">L$ %1$s에 대 한 소포 액세스 패스.</string>
-    <string name="settings_estate_tools_buy_pass_title">Parcel Access Pass를 구매하세요</string>
+    <string name="settings_estate_tools_buy_pass_title">구획 출입 패스 구매</string>
     <string name="settings_estate_tools_cancel_restart">자주 묻는 질문</string>
     <string name="settings_estate_tools_confirm">확인</string>
     <string name="settings_estate_tools_covenant_updated">언젠가 업데이트 됨: %1$s</string>
@@ -396,7 +399,7 @@
     <string name="settings_graphics_ssr_summary_battery_saver">배터리 Saver는 프레임 패싱을 보호하기 위해 활성</string>
     <string name="settings_graphics_ssr_summary_constrained">GPU 프레임 시간을 예산 내로 유지하기 위해 제한 기기에서는 비활성화됨</string>
     <string name="settings_graphics_ssr_summary_gles">스크린 공간 반사는 Filament PBR 엔진을 요구합니다</string>
-    <string name="settings_graphics_ssr_summary_needs_ibl">SSR을 활성화하기 위해 대기 / Dynamic Sky Lighting을 사용 가능</string>
+    <string name="settings_graphics_ssr_summary_needs_ibl">SSR을 활성화하려면 대기 / 동적 하늘 조명을 켜세요</string>
     <string name="settings_graphics_ssr_summary_off">오프 - 스카이 IBL 반사 만 사용 (모바일 GPU에서 빠른)</string>
     <string name="settings_graphics_ssr_summary_on">Active - 광택 PBR 바닥과 물에 가까운 표면을 반영합니다.</string>
     <string name="settings_graphics_ssr_title">스크린 공간 반사 (SSR)</string>
@@ -465,8 +468,8 @@
     <string name="settings_lovense_paired_toy_item">%1$s · %2$s · 배터리 : %3$s</string>
     <string name="settings_lovense_paired_toys_header">페어링 장난감 (%1$d)</string>
     <string name="settings_lovense_panel_title">Lovense Haptics (표준 API)</string>
-    <string name="settings_lovense_panic_stop_action">1-Tap PANIC STOP 모든 장난감</string>
-    <string name="settings_lovense_panic_stop_engaged">PANIC STOP ENGAGED (원 스톱 이동)</string>
+    <string name="settings_lovense_panic_stop_action">원탭 긴급 정지 (모든 기기)</string>
+    <string name="settings_lovense_panic_stop_engaged">긴급 정지 작동 중 (탭하여 다시 정지)</string>
     <string name="settings_lovense_resume_action">Resume 증기 산출</string>
     <string name="settings_lovense_revoke">팟캐스트</string>
     <string name="settings_lovense_save_endpoint">Endpoint를 저장하십시오</string>
@@ -541,7 +544,7 @@
     <string name="settings_mcp_control_center_no_agent_tool_calls_recorded">외장 MCP 클라이언트가 로컬 또는 인터넷을 통해 연결되면, 모든 읽기, 프롬프트, 도구 호출이 나타납니다.</string>
     <string name="settings_mcp_control_center_public_https_url_tunnel_reverse">공공 HTTPS URL (Tunnel / 역 프록시)</string>
     <string name="settings_mcp_control_center_quick_permission_profiles">빠른 권한 프로필</string>
-    <string name="settings_mcp_control_center_re_arm_mcp_server">Re-Arm MCP 서버</string>
+    <string name="settings_mcp_control_center_re_arm_mcp_server">MCP 서버 재활성화</string>
     <string name="settings_mcp_control_center_relay_registration_token">릴레이 등록 토큰 (WSS Handshake)</string>
     <string name="settings_mcp_control_center_relay_token_separation_note">wss:// 릴레이 핸디케이크 중에만 전송합니다. 클라이언트 봉투 내부에서 검증 된 per-frame 인 로컬 MCP Bearer 토큰과 분리하십시오.</string>
     <string name="settings_mcp_control_center_rotate_relay_token">회전 릴레이 토큰</string>
@@ -555,7 +558,7 @@
     <string name="settings_mcp_hud_deny">거부</string>
     <string name="settings_mcp_hud_extend">+45초 연장</string>
     <string name="settings_mcp_hud_kill_switch">킬 스위치</string>
-    <string name="settings_mcp_hud_untrusted_relay_identity">Relay-supplied client name은 unverified — 동작과 인수를 주의 깊게 확인합니다.</string>
+    <string name="settings_mcp_hud_untrusted_relay_identity">릴레이에서 제공한 클라이언트 이름이 확인되지 않았습니다 — 동작과 인수를 주의 깊게 확인하세요.</string>
     <string name="settings_mcp_hud_wants_to_run">%1$s는 %2$s (%3$s)를 실행하려는</string>
     <string name="settings_notification_channel_shortcut">Android 채널 설정 (%1$s)</string>
     <string name="settings_notification_drawer_settings_cd">알림 설정</string>
@@ -580,7 +583,7 @@
     <string name="settings_notify_incoming_voice_calls_title">수신 음성 통화 알림</string>
     <string name="settings_outfit_bom_dialogs_close">닫기</string>
     <string name="settings_outfit_bom_dialogs_links_all_currently_worn_body">현재 착용된 본체 부품, 착용할 수 있는, BoM 레이어 및 첨부 파일에 My Outfits의 새로운 폴더에 연결됩니다.</string>
-    <string name="settings_outfit_bom_dialogs_open_shape_studio">Body Shape Studio에서 편집하기</string>
+    <string name="settings_outfit_bom_dialogs_open_shape_studio">체형 스튜디오에서 편집</string>
     <string name="settings_outfit_bom_dialogs_outfit_name">제품 이름</string>
     <string name="settings_outfit_bom_dialogs_rebake">리베이크</string>
     <string name="settings_outfit_bom_dialogs_rebaking">다시 굽는 중…</string>
@@ -627,7 +630,7 @@
     <string name="settings_outfits_appearance_live_shape_subtitle">locally &amp; syncs VisualParams를 그리드에 장착된 메쉬 충돌 볼륨</string>
     <string name="settings_outfits_appearance_loading_wearable">적재 착용 가능 …</string>
     <string name="settings_outfits_appearance_no_inventory_textures">재고가 아직로드되지 않았습니다. Textures 폴더를 열고 아래 텍스처 UUID를 붙여넣으십시오.</string>
-    <string name="settings_outfits_appearance_no_modify_hint">No-modify 아이템 — Save As Copy를 사용하세요</string>
+    <string name="settings_outfits_appearance_no_modify_hint">수정 불가 아이템 — 사본으로 저장을 사용하세요</string>
     <string name="settings_outfits_appearance_outfits">의상</string>
     <string name="settings_outfits_appearance_pick">기타 제품</string>
     <string name="settings_outfits_appearance_pick_texture_title">%1$s를 선택하십시오</string>
@@ -668,7 +671,7 @@
     <plurals name="settings_outfits_appearance_shape_search_placeholder">
         <item quantity="other">%1$d 모양 슬라이더를 검색 …</item>
     </plurals>
-    <string name="settings_outfits_appearance_shape_uploading">Uploading Shape Wearable 과 requesting grid bake …</string>
+    <string name="settings_outfits_appearance_shape_uploading">체형 웨어러블을 업로드하고 그리드 베이크를 요청하는 중…</string>
     <string name="settings_outfits_appearance_showing_current_edits">현재 체형 편집 표시 중</string>
     <string name="settings_outfits_appearance_showing_female_sliders">여성 슬라이더</string>
     <string name="settings_outfits_appearance_showing_male_sliders">전시 남성 슬라이더</string>
@@ -698,7 +701,7 @@
     <string name="settings_parcel_admin_add_allowed">자주 묻는 질문</string>
     <string name="settings_parcel_admin_advanced_enter_uuid">진보된: UUID를 입력하십시오</string>
     <string name="settings_parcel_admin_allowed">허용 (%1$s)</string>
-    <string name="settings_parcel_admin_applies_a_second_life_modifyland">Second Life ModifyLand terrain 브러시는 현재 소포 좌표에 집중했습니다.</string>
+    <string name="settings_parcel_admin_applies_a_second_life_modifyland">아바타의 현재 구획 좌표를 중심으로 Second Life ModifyLand 지형 브러시를 적용합니다.</string>
     <string name="settings_parcel_admin_apply_brush_here">%1$s 브러시를 적용하십시오.</string>
     <string name="settings_parcel_admin_apply_permissions">제출하기</string>
     <string name="settings_parcel_admin_auto_return_apply">적용</string>
@@ -740,6 +743,15 @@
     <string name="settings_parcel_admin_parcel_media_url">Parcel 미디어 URL</string>
     <string name="settings_parcel_admin_parcel_music_stream_url">Parcel 음악 스트림 URL</string>
     <string name="settings_parcel_admin_parcel_name">파스텔 이름</string>
+    <string name="settings_parcel_admin_pass_apply">입장권 설정 적용</string>
+    <string name="settings_parcel_admin_pass_confirmed">토지 입장권 설정이 업데이트되었습니다(시뮬레이터 확인됨).</string>
+    <string name="settings_parcel_admin_pass_hours_invalid">양수 시간 값을 입력하세요(예: 1 또는 2.5).</string>
+    <string name="settings_parcel_admin_pass_hours_label">입장권 유효 시간(시간)</string>
+    <string name="settings_parcel_admin_pass_price_invalid">0 L$보다 큰 정수를 입력하세요.</string>
+    <string name="settings_parcel_admin_pass_price_label">입장권 가격(L$)</string>
+    <string name="settings_parcel_admin_pass_sell_summary">방문객이 입장료를 지불하고 이 토지에 일정 시간 출입할 수 있도록 허용합니다.</string>
+    <string name="settings_parcel_admin_pass_sell_switch">입장권 판매</string>
+    <string name="settings_parcel_admin_pass_title">입장권</string>
     <string name="settings_parcel_admin_permissions_confirmed">적용 소포 허가 ( simulator에 의해 확인).</string>
     <string name="settings_parcel_admin_readonly_notice">읽기 전용 : 소포 소유자 또는 공인 그룹 임원은 소포 설정 또는 반환 개체를 수정할 수 있습니다.</string>
     <string name="settings_parcel_admin_refresh_owners">새로고침</string>
@@ -848,6 +860,8 @@
     <string name="settings_world_haptics_title">월드 이벤트 햅틱</string>
     <string name="sound_metered_audio_paused_notice">모바일 데이터 절약 기능으로 인해 구획 오디오가 일시 중지되었습니다.</string>
     <string name="sound_metered_audio_play_anyway">그래도 재생</string>
+    <string name="sound_notif_channel_app_updates_desc">설치 준비가 완료된 앱 업데이트 알림</string>
+    <string name="sound_notif_channel_app_updates_title">앱 업데이트</string>
     <string name="sound_notif_channel_group_chat_desc">그룹 채팅 및 공지</string>
     <string name="sound_notif_channel_group_chat_title">그룹 채팅 및 공지</string>
     <string name="sound_notif_channel_inventory_offers_desc">항목 및 랜드마크 제안</string>
@@ -863,6 +877,8 @@
     <string name="sound_notif_channel_summary_with_tone">%1$s · 알림음: %2$s</string>
     <string name="sound_notif_channel_voice_incoming_call_desc">수신 음성 통화 벨소리(앱 내 및 백그라운드)</string>
     <string name="sound_notif_channel_voice_incoming_call_title">수신 음성 통화</string>
+    <string name="sound_notif_channel_voice_missed_call_desc">백그라운드에서 부재중 음성 통화 알림</string>
+    <string name="sound_notif_channel_voice_missed_call_title">부재중 음성 통화</string>
     <string name="sound_notif_channel_world_alerts_desc">텔레포트 초대, 친구 요청, 대화 상자</string>
     <string name="sound_notif_channel_world_alerts_title">월드 알림</string>
     <string name="sound_notif_choose_tone">알림음 선택</string>
@@ -916,9 +932,16 @@
     <string name="theme_studio_contrast_ink2_bg">배경 위의 흐린 텍스트</string>
     <string name="theme_studio_contrast_ink2_surf">표면 위의 흐린 텍스트</string>
     <string name="theme_studio_contrast_ink2_surf2">강조 표면 위의 흐린 텍스트</string>
+    <string name="theme_studio_contrast_ink2_surface_container">표면 컨테이너 위의 흐린 텍스트</string>
+    <string name="theme_studio_contrast_ink2_surface_container_high">높은 표면 컨테이너 위의 흐린 텍스트</string>
+    <string name="theme_studio_contrast_ink2_surface_container_low">낮은 표면 컨테이너 위의 흐린 텍스트</string>
     <string name="theme_studio_contrast_ink_bg">배경 위의 텍스트</string>
+    <string name="theme_studio_contrast_ink_pric">기본 컨테이너 위의 텍스트</string>
     <string name="theme_studio_contrast_ink_surf">표면 위의 텍스트</string>
     <string name="theme_studio_contrast_ink_surf2">강조 표면 위의 텍스트</string>
+    <string name="theme_studio_contrast_ink_surface_container">표면 컨테이너 위의 텍스트</string>
+    <string name="theme_studio_contrast_ink_surface_container_high">높은 표면 컨테이너 위의 텍스트</string>
+    <string name="theme_studio_contrast_ink_surface_container_low">낮은 표면 컨테이너 위의 텍스트</string>
     <string name="theme_studio_contrast_muted_bg">배경 위의 타임스탬프 텍스트</string>
     <string name="theme_studio_contrast_muted_surf">표면 위의 타임스탬프 텍스트</string>
     <string name="theme_studio_contrast_muted_surf2">강조 표면 위의 타임스탬프 텍스트</string>

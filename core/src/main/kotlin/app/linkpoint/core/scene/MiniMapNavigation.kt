@@ -1,8 +1,13 @@
 package app.linkpoint.core.scene
 
 import app.linkpoint.core.model.NearbyAvatar
+import app.linkpoint.core.model.ParcelOverlayFlags
+import app.linkpoint.core.model.ParcelOverlayGrid
+import app.linkpoint.core.model.ParcelSelectionBounds
+import app.linkpoint.core.net.GridServerLimits
 import java.util.UUID
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -23,6 +28,52 @@ enum class AltitudeRelation { ABOVE, LEVEL, BELOW }
 
 /** Social relationship classification for avatar pips on the floating Mini-Map. */
 enum class MiniMapRelationshipKind { FRIEND, BLOCKED, RESIDENT }
+
+/** Resolved whisper, local chat (say), and shout distances in region meters. */
+data class MiniMapChatRanges(
+    val whisperMeters: Float = MiniMapNavigation.DEFAULT_WHISPER_RANGE_METERS,
+    val sayMeters: Float = MiniMapNavigation.DEFAULT_SAY_RANGE_METERS,
+    val shoutMeters: Float = MiniMapNavigation.DEFAULT_SHOUT_RANGE_METERS,
+)
+
+/** One 2D parcel boundary line segment in region meter coordinates (`0f..256f`). */
+data class MiniMapParcelSegment(
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float,
+)
+
+/** One 4m×4m for-sale or auction parcel cell in region meter coordinates (`0f..256f`). */
+data class MiniMapParcelCell(
+    val westX: Float,
+    val southY: Float,
+    val eastX: Float,
+    val northY: Float,
+    val isAuction: Boolean,
+)
+
+/** Precomputed 2D parcel overlay geometry cached per [ParcelOverlayGrid.revision]. */
+data class MiniMapParcelGeometry(
+    val revision: Long,
+    val boundarySegments: List<MiniMapParcelSegment>,
+    val forSaleCells: List<MiniMapParcelCell>,
+) {
+    companion object {
+        val EMPTY = MiniMapParcelGeometry(
+            revision = 0L,
+            boundarySegments = emptyList(),
+            forSaleCells = emptyList(),
+        )
+    }
+}
+
+/** Lightweight 2D scene object marker projected on the Mini-Map when Show Objects is enabled. */
+data class MiniMapObjectDot(
+    val localId: Long,
+    val x: Float,
+    val y: Float,
+)
 
 /** One avatar pip projected on the floating Mini-Map. */
 data class MiniMapAvatarPip(
@@ -60,7 +111,22 @@ data class MiniMapState(
     val zoom: MiniMapZoom = MiniMapZoom.STANDARD_128M,
     val rotateWithCamera: Boolean = true,
     val activeWaypoint: WaypointTarget? = null,
-)
+    val panOffsetX: Float = 0f,
+    val panOffsetY: Float = 0f,
+    val autoCenter: Boolean = true,
+    val trackedAvatarId: UUID? = null,
+    val showChatRings: Boolean = true,
+    val showWhisperRing: Boolean = true,
+    val showChatRing: Boolean = true,
+    val showShoutRing: Boolean = true,
+    val showObjects: Boolean = false,
+    val showPropertyLines: Boolean = true,
+    val showParcelsForSale: Boolean = false,
+) {
+    /** True when the Mini-Map viewport has been panned away from the user's avatar. */
+    val isPanned: Boolean
+        get() = abs(panOffsetX) > 0.25f || abs(panOffsetY) > 0.25f
+}
 
 /** Single-step autopilot steering output toward a [WaypointTarget]. */
 data class AutopilotStep(
@@ -79,6 +145,221 @@ data class AutopilotStep(
  */
 object MiniMapNavigation {
     const val REGION_SIZE_METERS = 256f
+    const val DEFAULT_WHISPER_RANGE_METERS = 10f
+    const val DEFAULT_SAY_RANGE_METERS = 20f
+    const val DEFAULT_SHOUT_RANGE_METERS = 100f
+    const val DEFAULT_MAX_OBJECT_DOTS = 512
+
+    /**
+     * Resolve whisper, chat (say), and shout distances from simulator [GridServerLimits],
+     * falling back to standard Second Life defaults (`10m`, `20m`, `100m`) when absent or invalid.
+     */
+    fun resolveChatRanges(limits: GridServerLimits?): MiniMapChatRanges = MiniMapChatRanges(
+        whisperMeters = limits?.whisperRange?.takeIf { it.isFinite() && it > 0f }
+            ?: DEFAULT_WHISPER_RANGE_METERS,
+        sayMeters = limits?.sayRange?.takeIf { it.isFinite() && it > 0f }
+            ?: DEFAULT_SAY_RANGE_METERS,
+        shoutMeters = limits?.shoutRange?.takeIf { it.isFinite() && it > 0f }
+            ?: DEFAULT_SHOUT_RANGE_METERS,
+    )
+
+    /** Convert a distance in region [meters] into canvas pixels for [canvasSizePx] and [zoom]. */
+    fun metersToPixels(
+        meters: Float,
+        canvasSizePx: Float,
+        zoom: MiniMapZoom,
+    ): Float {
+        if (!meters.isFinite() || meters <= 0f || !canvasSizePx.isFinite() || canvasSizePx <= 0f) {
+            return 0f
+        }
+        return (meters / zoom.spanMeters) * canvasSizePx
+    }
+
+    /**
+     * Compute the active Mini-Map viewport center in region meters (`0f..256f`) by applying
+     * [panOffsetX] and [panOffsetY] to [selfPos] and clamping to region bounds.
+     */
+    fun viewportCenter(
+        selfPos: Vec3,
+        panOffsetX: Float,
+        panOffsetY: Float,
+    ): Pair<Float, Float> {
+        val safePanX = if (panOffsetX.isFinite()) panOffsetX else 0f
+        val safePanY = if (panOffsetY.isFinite()) panOffsetY else 0f
+        return (selfPos.x + safePanX).coerceIn(0f, REGION_SIZE_METERS) to
+            (selfPos.y + safePanY).coerceIn(0f, REGION_SIZE_METERS)
+    }
+
+    /**
+     * Convert a screen drag delta ([dragDeltaPxX], [dragDeltaPxY]) on a canvas of size
+     * ([canvasWidthPx], [canvasHeightPx]) into updated region pan offsets relative to [selfPos],
+     * accounting for [rotateWithCamera] and [cameraYawRad], and clamping the resulting viewport
+     * center to `[0f, REGION_SIZE_METERS]`.
+     */
+    fun applyDragPan(
+        selfPos: Vec3,
+        currentPanOffsetX: Float,
+        currentPanOffsetY: Float,
+        dragDeltaPxX: Float,
+        dragDeltaPxY: Float,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float,
+        zoom: MiniMapZoom,
+        rotateWithCamera: Boolean,
+        cameraYawRad: Float,
+    ): Pair<Float, Float> {
+        if (
+            !canvasWidthPx.isFinite() || canvasWidthPx <= 0f ||
+            !canvasHeightPx.isFinite() || canvasHeightPx <= 0f ||
+            !dragDeltaPxX.isFinite() || !dragDeltaPxY.isFinite()
+        ) {
+            return currentPanOffsetX to currentPanOffsetY
+        }
+        val rx = (-dragDeltaPxX / canvasWidthPx) * zoom.spanMeters
+        val ry = (dragDeltaPxY / canvasHeightPx) * zoom.spanMeters
+        val dx: Float
+        val dy: Float
+        if (rotateWithCamera) {
+            val fX = cos(cameraYawRad)
+            val fY = sin(cameraYawRad)
+            val rX = fY
+            val rY = -fX
+            dx = rx * rX + ry * fX
+            dy = rx * rY + ry * fY
+        } else {
+            dx = rx
+            dy = ry
+        }
+        val clampedCenterX = (selfPos.x + currentPanOffsetX + dx).coerceIn(0f, REGION_SIZE_METERS)
+        val clampedCenterY = (selfPos.y + currentPanOffsetY + dy).coerceIn(0f, REGION_SIZE_METERS)
+        return (clampedCenterX - selfPos.x) to (clampedCenterY - selfPos.y)
+    }
+
+    /**
+     * Precompute 2D parcel boundary line segments and for-sale/auction cells from a 64×64
+     * [ParcelOverlayGrid]. Callers should cache the result keyed on [ParcelOverlayGrid.revision].
+     */
+    fun buildParcelGeometry(grid: ParcelOverlayGrid): MiniMapParcelGeometry {
+        if (!grid.hasAnyData) {
+            return MiniMapParcelGeometry(
+                revision = grid.revision,
+                boundarySegments = emptyList(),
+                forSaleCells = emptyList(),
+            )
+        }
+        val step = ParcelSelectionBounds.GRID_STEP_METERS
+        val segments = ArrayList<MiniMapParcelSegment>()
+        val forSale = ArrayList<MiniMapParcelCell>()
+
+        for (cy in 0 until ParcelOverlayGrid.GRID_SIZE) {
+            val southY = cy * step
+            val northY = southY + step
+            var runStartX = -1
+            for (cx in 0 until ParcelOverlayGrid.GRID_SIZE) {
+                val westX = cx * step
+                val eastX = westX + step
+
+                // Merge contiguous horizontal south borders along this row to minimize draw calls.
+                if (grid.hasSouthBorder(cx, cy)) {
+                    if (runStartX < 0) runStartX = cx
+                } else if (runStartX >= 0) {
+                    segments.add(
+                        MiniMapParcelSegment(
+                            x1 = runStartX * step,
+                            y1 = southY,
+                            x2 = westX,
+                            y2 = southY,
+                        ),
+                    )
+                    runStartX = -1
+                }
+
+                val ownership = grid.ownershipAt(cx, cy)
+                if (ownership == ParcelOverlayFlags.OWNERSHIP_FOR_SALE ||
+                    ownership == ParcelOverlayFlags.OWNERSHIP_AUCTION
+                ) {
+                    forSale.add(
+                        MiniMapParcelCell(
+                            westX = westX,
+                            southY = southY,
+                            eastX = eastX,
+                            northY = northY,
+                            isAuction = ownership == ParcelOverlayFlags.OWNERSHIP_AUCTION,
+                        ),
+                    )
+                }
+            }
+            if (runStartX >= 0) {
+                segments.add(
+                    MiniMapParcelSegment(
+                        x1 = runStartX * step,
+                        y1 = southY,
+                        x2 = ParcelOverlayGrid.GRID_SIZE * step,
+                        y2 = southY,
+                    ),
+                )
+            }
+        }
+
+        // Merge contiguous vertical west borders along each column to minimize draw calls.
+        for (cx in 0 until ParcelOverlayGrid.GRID_SIZE) {
+            val westX = cx * step
+            var runStartY = -1
+            for (cy in 0 until ParcelOverlayGrid.GRID_SIZE) {
+                if (grid.hasWestBorder(cx, cy)) {
+                    if (runStartY < 0) runStartY = cy
+                } else if (runStartY >= 0) {
+                    segments.add(
+                        MiniMapParcelSegment(
+                            x1 = westX,
+                            y1 = runStartY * step,
+                            x2 = westX,
+                            y2 = cy * step,
+                        ),
+                    )
+                    runStartY = -1
+                }
+            }
+            if (runStartY >= 0) {
+                segments.add(
+                    MiniMapParcelSegment(
+                        x1 = westX,
+                        y1 = runStartY * step,
+                        x2 = westX,
+                        y2 = ParcelOverlayGrid.GRID_SIZE * step,
+                    ),
+                )
+            }
+        }
+
+        return MiniMapParcelGeometry(
+            revision = grid.revision,
+            boundarySegments = segments,
+            forSaleCells = forSale,
+        )
+    }
+
+    /**
+     * Extract lightweight 2D dots for non-avatar, non-HUD root objects from a [SceneStore.snapshot].
+     */
+    fun extractSceneObjectDots(
+        objects: List<SimObject>,
+        maxObjects: Int = DEFAULT_MAX_OBJECT_DOTS,
+    ): List<MiniMapObjectDot> {
+        if (objects.isEmpty() || maxObjects <= 0) return emptyList()
+        val out = ArrayList<MiniMapObjectDot>(minOf(objects.size, maxObjects))
+        for (obj in objects) {
+            if (obj.isAvatar) continue
+            if (obj.parentId != 0L) continue
+            if (AttachmentPoint.isHud(obj.attachmentPoint)) continue
+            val pos = obj.position
+            if (!pos.x.isFinite() || !pos.y.isFinite()) continue
+            if (pos.x !in 0f..REGION_SIZE_METERS || pos.y !in 0f..REGION_SIZE_METERS) continue
+            out.add(MiniMapObjectDot(localId = obj.localId, x = pos.x, y = pos.y))
+            if (out.size >= maxObjects) break
+        }
+        return out
+    }
 
     /**
      * Project a region coordinate ([worldX], [worldY]) onto normalized mini-map coordinates

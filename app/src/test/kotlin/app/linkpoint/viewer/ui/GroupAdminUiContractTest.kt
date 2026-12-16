@@ -40,7 +40,7 @@ class GroupAdminUiContractTest {
         assertTrue(adminSource.contains("GroupPowers.ROLE_CHANGE_ACTIONS"))
         assertTrue(adminSource.contains("GroupPowers.GROUP_CHANGE_IDENTITY"))
         assertTrue(adminSource.contains("ThemedButton("))
-        assertTrue(adminSource.contains("ThemedSwitch("))
+        assertTrue(adminSource.contains("ThemedSwitchRow("))
         assertTrue(adminSource.contains("ThemedTextField("))
         assertTrue(adminSource.contains("ThemedToolPanel("))
         assertTrue(adminSource.contains("ThemedHudChip("))

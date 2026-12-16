@@ -5,6 +5,7 @@ import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireWriter
 import app.linkpoint.core.scene.AnimConstraints
+import app.linkpoint.core.scene.AnimDecoder
 import app.linkpoint.core.scene.AnimationPlayer
 import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarPoseWorkspace
@@ -699,5 +700,361 @@ class AnimationPriorityPipelineTest {
         stepAndVerify("replay-completed", seq2, 2.30f)
         stepAndVerify("removed-from-sync", emptyList(), 2.50f)
         stepAndVerify("readded-after-removal", seq2, 2.70f)
+    }
+
+    @Test
+    fun synthesizedHandPoseAndEmoteNamePoseBentoJointsWithEvaluateAndEvaluateIntoParity() {
+        val raw = KeyframeAnim(
+            version = 1,
+            subVersion = 0,
+            basePriority = 4,
+            duration = 2.0f,
+            emoteName = "express_smile",
+            loopInPoint = 0f,
+            loopOutPoint = 2.0f,
+            loop = true,
+            easeInDuration = 0f,
+            easeOutDuration = 0f,
+            handPose = 3, // HAND_POSE_FIST
+            joints = emptyList(),
+        )
+        val decoded = AnimDecoder.decode(AnimDecoder.encode(raw))
+        assertEquals("express_smile", decoded.emoteName)
+        assertEquals(3, decoded.handPose)
+
+        val clipId = UUID.randomUUID()
+        val legacyPlayer = AnimationPlayer()
+        val flatPlayer = AnimationPlayer()
+        legacyPlayer.syncActiveSequenced(listOf(clipId to 1), nowSec = 0f)
+        flatPlayer.syncActiveSequenced(listOf(clipId to 1), nowSec = 0f)
+
+        val blended = legacyPlayer.evaluate(nowSec = 0.5f) { if (it == clipId) decoded else null }
+        assertTrue("Synthesized handPose/emoteName must activate pose", blended.hasActiveKeyframeTracks)
+
+        val handRot = blended.rotations["mHandIndex1Left"]
+        assertNotNull("Fist handPose must pose mHandIndex1Left", handRot)
+        assertTrue("mHandIndex1Left rotation must be non-identity", abs(handRot!!.w) < 0.999f)
+
+        val rightHandRot = blended.rotations["mHandIndex1Right"]
+        assertNotNull("Fist handPose must pose mHandIndex1Right", rightHandRot)
+        assertTrue("mHandIndex1Right rotation must be non-identity", abs(rightHandRot!!.w) < 0.999f)
+
+        val faceRot = blended.rotations["mFaceLipCornerLeft"]
+        assertNotNull("express_smile must rotate mFaceLipCornerLeft", faceRot)
+        assertTrue("mFaceLipCornerLeft rotation must be non-identity", abs(faceRot!!.w) < 0.9999f)
+
+        val facePos = blended.positions["mFaceCheekUpperLeft"]
+        assertNotNull("express_smile must offset mFaceCheekUpperLeft", facePos)
+        assertTrue("mFaceCheekUpperLeft offset must be non-zero", abs(facePos!!.z) > 1e-4f)
+
+        val workspace = AvatarPoseWorkspace()
+        AvatarRig.resetWorkspaceLocalRotationsToIdentity(workspace)
+        val applied = flatPlayer.evaluateInto(0.5f, workspace) { if (it == clipId) decoded else null }
+        assertTrue("evaluateInto must report applied=true for synthesized poses", applied)
+
+        // Verify parity between evaluate and evaluateInto across all synthesized rotations and positions.
+        for ((jointName, expectedQ) in blended.rotations) {
+            val jIdx = AvatarRig.JOINT_INDEX.getValue(jointName)
+            val j4 = jIdx * 4
+            val dot = abs(
+                expectedQ.x * workspace.localRot[j4] +
+                    expectedQ.y * workspace.localRot[j4 + 1] +
+                    expectedQ.z * workspace.localRot[j4 + 2] +
+                    expectedQ.w * workspace.localRot[j4 + 3],
+            )
+            assertEquals("Rotation parity for $jointName", 1f, dot, 1e-4f)
+        }
+        assertEquals("Position override count parity", blended.positions.size, workspace.animPosCount)
+        for (i in 0 until workspace.animPosCount) {
+            val jIdx = workspace.animPosJointIndices[i]
+            val name = AvatarRig.JOINTS[jIdx].name
+            val expectedP = blended.positions[name]
+            assertNotNull("Unexpected workspace pos joint $name", expectedP)
+            val k3 = i * 3
+            assertEquals(expectedP!!.x, workspace.animPos[k3], 1e-5f)
+            assertEquals(expectedP.y, workspace.animPos[k3 + 1], 1e-5f)
+            assertEquals(expectedP.z, workspace.animPos[k3 + 2], 1e-5f)
+        }
+
+        // Verify all standard emotes produce non-identity face overrides and unknown/neutral values are ignored.
+        val standardEmotes = listOf(
+            "express_smile",
+            "express_frown",
+            "express_laugh_short",
+            "express_surprise_emote",
+            "express_wink_emote",
+            "express_sad_emote",
+            "express_anger_emote",
+            "express_afraid_emote",
+        )
+        for (emote in standardEmotes) {
+            val emoteAnim = raw.copy(emoteName = emote, handPose = 0)
+            val p = AnimationPlayer()
+            p.syncActiveSequenced(listOf(clipId to 1), nowSec = 0f)
+            val pose = p.evaluate(0.1f) { emoteAnim }
+            assertTrue("$emote must produce active face overrides", pose.hasActiveKeyframeTracks)
+            assertTrue("$emote must touch at least one mFace* joint", pose.rotations.keys.any { it.startsWith("mFace") })
+        }
+
+        // Neutral handPose (0), out-of-range handPose (-1, 99), and unknown emoteName must be safely ignored.
+        for (badHand in listOf(0, -1, 99)) {
+            val noopAnim = raw.copy(emoteName = "express_unknown_emote", handPose = badHand)
+            val p = AnimationPlayer()
+            p.syncActiveSequenced(listOf(clipId to 1), nowSec = 0f)
+            val pose = p.evaluate(0.1f) { noopAnim }
+            assertFalse("Unknown emote and handPose=$badHand must produce no overrides", pose.hasActiveKeyframeTracks)
+            assertTrue(pose.rotations.isEmpty())
+            assertTrue(pose.positions.isEmpty())
+        }
+    }
+
+    @Test
+    fun explicitBentoKeyframesOverrideSynthesizedHandPoseAndEmote() {
+        val classicId = UUID.randomUUID()
+        val bentoId = UUID.randomUUID()
+
+        val explicitFingerRot = Quat.fromAxisAngle(Vec3(0f, 0f, 1f), (Math.PI / 3.0).toFloat())
+        val explicitJawRot = Quat.fromAxisAngle(Vec3(0f, 1f, 0f), 0.35f)
+
+        val classicAnim = KeyframeAnim(
+            version = 1,
+            subVersion = 0,
+            basePriority = 4,
+            duration = 1f,
+            emoteName = "express_smile",
+            loopInPoint = 0f,
+            loopOutPoint = 1f,
+            loop = true,
+            easeInDuration = 0f,
+            easeOutDuration = 0f,
+            handPose = 3, // Fist
+            joints = emptyList(),
+        )
+        // Explicit Bento track at equal priority (4) and lower sequenceId (1 < 10) must still win over synthesized metadata.
+        val bentoAnim = KeyframeAnim(
+            version = 1,
+            subVersion = 0,
+            basePriority = 4,
+            duration = 1f,
+            emoteName = "",
+            loopInPoint = 0f,
+            loopOutPoint = 1f,
+            loop = true,
+            easeInDuration = 0f,
+            easeOutDuration = 0f,
+            handPose = 0,
+            joints = listOf(
+                KeyframeAnim.JointTrack(
+                    name = "mHandIndex1Left",
+                    priority = 4,
+                    rotations = listOf(KeyframeAnim.RotKey(0f, explicitFingerRot)),
+                    positions = emptyList(),
+                ),
+                KeyframeAnim.JointTrack(
+                    name = "mFaceJaw",
+                    priority = 4,
+                    rotations = listOf(KeyframeAnim.RotKey(0f, explicitJawRot)),
+                    positions = emptyList(),
+                ),
+            ),
+        )
+
+        val resolve: (UUID) -> KeyframeAnim? = { id ->
+            when (id) {
+                classicId -> classicAnim
+                bentoId -> bentoAnim
+                else -> null
+            }
+        }
+
+        val legacyPlayer = AnimationPlayer()
+        val flatPlayer = AnimationPlayer()
+        legacyPlayer.syncActiveSequenced(listOf(classicId to 10, bentoId to 1), nowSec = 0f)
+        flatPlayer.syncActiveSequenced(listOf(classicId to 10, bentoId to 1), nowSec = 0f)
+
+        val pose = legacyPlayer.evaluate(nowSec = 0.25f, resolve = resolve)
+        val actualFinger = pose.rotations["mHandIndex1Left"]!!
+        val actualJaw = pose.rotations["mFaceJaw"]!!
+        val fingerDot = abs(
+            actualFinger.x * explicitFingerRot.x +
+                actualFinger.y * explicitFingerRot.y +
+                actualFinger.z * explicitFingerRot.z +
+                actualFinger.w * explicitFingerRot.w,
+        )
+        val jawDot = abs(
+            actualJaw.x * explicitJawRot.x +
+                actualJaw.y * explicitJawRot.y +
+                actualJaw.z * explicitJawRot.z +
+                actualJaw.w * explicitJawRot.w,
+        )
+        assertEquals("Explicit Bento finger keyframe must override synthesized handPose", 1f, fingerDot, 1e-4f)
+        assertEquals("Explicit Bento face keyframe must override synthesized emoteName", 1f, jawDot, 1e-4f)
+        // Untouched finger joint still gets the synthesized fist pose.
+        assertNotNull(pose.rotations["mHandMiddle1Left"])
+
+        val workspace = AvatarPoseWorkspace()
+        AvatarRig.resetWorkspaceLocalRotationsToIdentity(workspace)
+        assertTrue(flatPlayer.evaluateInto(0.25f, workspace, resolve))
+        val f4 = AvatarRig.JOINT_INDEX.getValue("mHandIndex1Left") * 4
+        val flatFingerDot = abs(
+            workspace.localRot[f4] * explicitFingerRot.x +
+                workspace.localRot[f4 + 1] * explicitFingerRot.y +
+                workspace.localRot[f4 + 2] * explicitFingerRot.z +
+                workspace.localRot[f4 + 3] * explicitFingerRot.w,
+        )
+        assertEquals("evaluateInto explicit Bento finger must override synthesized handPose", 1f, flatFingerDot, 1e-4f)
+    }
+
+    @Test
+    fun stoppedLoopingClipPlaysOutroTailBeforeEaseOutAndClampsMalformedDurations() {
+        val loopId = UUID.randomUUID()
+        val rampKeys = listOf(
+            KeyframeAnim.RotKey(0.0f, Quat.IDENTITY),
+            KeyframeAnim.RotKey(4.0f, Quat.fromAxisAngle(Vec3(0f, 0f, 1f), (Math.PI / 2.0).toFloat())),
+        )
+        val loopWithOutro = KeyframeAnim(
+            version = 1,
+            subVersion = 0,
+            basePriority = 4,
+            duration = 4.0f,
+            emoteName = "",
+            loopInPoint = 1.0f,
+            loopOutPoint = 3.0f,
+            loop = true,
+            easeInDuration = 0f,
+            easeOutDuration = 0.5f,
+            handPose = 0,
+            joints = listOf(
+                KeyframeAnim.JointTrack(
+                    name = "mHead",
+                    priority = 4,
+                    rotations = rampKeys,
+                    positions = emptyList(),
+                ),
+            ),
+        )
+
+        // Direct sampleTime check: stopping at sampleTime=1.5 advances monotonically through [3.0, 4.0].
+        assertEquals(1.5f, loopWithOutro.sampleTime(5.5f), 1e-4f)
+        assertEquals(3.0f, loopWithOutro.sampleTime(7.0f, stopSampleTimeSec = 1.5f, sinceStopSec = 1.5f), 1e-4f)
+        assertEquals(3.5f, loopWithOutro.sampleTime(7.5f, stopSampleTimeSec = 1.5f, sinceStopSec = 2.0f), 1e-4f)
+        assertEquals(4.0f, loopWithOutro.sampleTime(8.5f, stopSampleTimeSec = 1.5f, sinceStopSec = 3.0f), 1e-4f)
+
+        val player = AnimationPlayer()
+        player.syncActiveSequenced(listOf(loopId to 1), nowSec = 0f)
+        // Evaluate while looping so assetResolved = true.
+        val activeAtLoop = player.evaluate(nowSec = 5.5f) { loopWithOutro }
+        assertTrue(activeAtLoop.hasActiveKeyframeTracks)
+
+        // Stop at t = 5.5s (stopSampleTime = 1.5s; outro reaches duration = 4.0s at t = 8.0s; ease-out finishes at t = 8.5s).
+        player.syncActiveSequenced(emptyList(), nowSec = 5.5f)
+        val atLoopOut = player.evaluate(nowSec = 7.0f) { loopWithOutro }
+        val atMidOutro = player.evaluate(nowSec = 7.5f) { loopWithOutro }
+        val atEndOutro = player.evaluate(nowSec = 8.0f) { loopWithOutro }
+        assertTrue(atLoopOut.hasActiveKeyframeTracks)
+        assertTrue(atMidOutro.hasActiveKeyframeTracks)
+        assertTrue(atEndOutro.hasActiveKeyframeTracks)
+        // Rotation Z component increases monotonically from t=3.0 -> t=3.5 -> t=4.0 at full weight.
+        assertTrue(atMidOutro.rotations["mHead"]!!.z > atLoopOut.rotations["mHead"]!!.z + 0.05f)
+        assertTrue(atEndOutro.rotations["mHead"]!!.z > atMidOutro.rotations["mHead"]!!.z + 0.05f)
+        assertEquals(1f, atEndOutro.jointWeights["mHead"] ?: 0f, 1e-4f)
+
+        // Halfway through ease-out (t = 8.25s -> weight = 0.5).
+        val midEaseOut = player.evaluate(nowSec = 8.25f) { loopWithOutro }
+        assertEquals(0.5f, midEaseOut.jointWeights["mHead"] ?: 0f, 1e-3f)
+
+        // Past ease-out (t = 8.55s -> expired and pruned).
+        val finished = player.evaluate(nowSec = 8.55f) { loopWithOutro }
+        assertFalse(finished.hasActiveKeyframeTracks)
+        assertFalse(player.hasTracks())
+
+        // Clip with loopOutPoint >= duration eases out immediately upon stop.
+        val loopNoOutro = loopWithOutro.copy(loopOutPoint = 4.0f)
+        val noOutroPlayer = AnimationPlayer()
+        noOutroPlayer.syncActiveSequenced(listOf(loopId to 1), nowSec = 0f)
+        assertTrue(noOutroPlayer.evaluate(nowSec = 2.0f) { loopNoOutro }.hasActiveKeyframeTracks)
+        noOutroPlayer.syncActiveSequenced(emptyList(), nowSec = 2.0f)
+        val immediateMidEase = noOutroPlayer.evaluate(nowSec = 2.25f) { loopNoOutro }
+        assertEquals(0.5f, immediateMidEase.jointWeights["mHead"] ?: 0f, 1e-3f)
+        assertFalse(noOutroPlayer.evaluate(nowSec = 2.55f) { loopNoOutro }.hasActiveKeyframeTracks)
+
+        // Malformed asset with extreme duration and easeOutDuration is capped and expires cleanly.
+        val malformed = loopWithOutro.copy(duration = 1_000_000f, loopOutPoint = 1.0f, easeOutDuration = 1_000_000f)
+        val malformedPlayer = AnimationPlayer()
+        malformedPlayer.syncActiveSequenced(listOf(loopId to 1), nowSec = 0f)
+        assertTrue(malformedPlayer.evaluate(nowSec = 1.0f) { malformed }.hasActiveKeyframeTracks)
+        malformedPlayer.syncActiveSequenced(emptyList(), nowSec = 1.0f)
+        val cappedTotal = KeyframeAnim.MAX_SAFE_OUTRO_SEC * 2f + 1f
+        assertFalse(
+            "Malformed stopped looping clip must expire within capped outro+easeOut budget",
+            malformedPlayer.evaluate(nowSec = 1.0f + cappedTotal) { malformed }.hasActiveKeyframeTracks,
+        )
+    }
+
+    @Test
+    fun localPreviewTrackDoesNotRestartOnUnrelatedServerUpdatesAndRestartsOnRetrigger() {
+        val store = SceneStore()
+        val avatarId = UUID.randomUUID()
+        val standId = UUID.randomUUID()
+        val blinkId = UUID.randomUUID()
+        val previewId = UUID.randomUUID()
+
+        val previewAnim = KeyframeAnim(
+            version = 1,
+            subVersion = 0,
+            basePriority = 4,
+            duration = 1.0f,
+            emoteName = "",
+            loopInPoint = 0f,
+            loopOutPoint = 1.0f,
+            loop = false,
+            easeInDuration = 0f,
+            easeOutDuration = 0f,
+            handPose = 0,
+            joints = listOf(
+                KeyframeAnim.JointTrack(
+                    name = "mHead",
+                    priority = 4,
+                    rotations = listOf(
+                        KeyframeAnim.RotKey(0f, Quat.IDENTITY),
+                        KeyframeAnim.RotKey(1.0f, Quat.fromAxisAngle(Vec3(0f, 0f, 1f), (Math.PI / 2.0).toFloat())),
+                    ),
+                    positions = emptyList(),
+                ),
+            ),
+        )
+        val resolve: (UUID) -> KeyframeAnim? = { if (it == previewId) previewAnim else null }
+
+        store.applyAvatarAnimation(
+            avatarId = avatarId,
+            animations = listOf(standId),
+            animationSequences = listOf(standId to 10),
+        )
+        store.setLocalPreviewAnimation(avatarId, previewId)
+
+        val player = AnimationPlayer()
+        player.syncActiveSequenced(store.avatarAppearance(avatarId)!!.animationSequences, nowSec = 0.0f)
+        val at0 = player.evaluate(nowSec = 0.0f, resolve = resolve).rotations["mHead"]!!
+        assertEquals(0f, at0.z, 1e-4f)
+
+        // Unrelated server blink packet arrives at t = 0.5s with a higher server sequence ID (50).
+        store.applyAvatarAnimation(
+            avatarId = avatarId,
+            animations = listOf(standId, blinkId),
+            animationSequences = listOf(standId to 10, blinkId to 50),
+        )
+        player.syncActiveSequenced(store.avatarAppearance(avatarId)!!.animationSequences, nowSec = 0.5f)
+
+        // At t = 0.6s, preview must be at elapsed = 0.6s (not restarted to 0.1s).
+        val expectedAt06 = Quat.fromAxisAngle(Vec3(0f, 0f, 1f), (0.6 * Math.PI / 2.0).toFloat())
+        val actualAt06 = player.evaluate(nowSec = 0.6f, resolve = resolve).rotations["mHead"]!!
+        assertEquals("Preview must not reset on unrelated server packet", expectedAt06.z, actualAt06.z, 1e-3f)
+
+        // Re-triggering preview explicitly at t = 0.7s must advance sequence ID and reset playback to t = 0.
+        store.setLocalPreviewAnimation(avatarId, previewId)
+        player.syncActiveSequenced(store.avatarAppearance(avatarId)!!.animationSequences, nowSec = 0.7f)
+        val expectedAt01 = Quat.fromAxisAngle(Vec3(0f, 0f, 1f), (0.1 * Math.PI / 2.0).toFloat())
+        val actualAfterRetrigger = player.evaluate(nowSec = 0.8f, resolve = resolve).rotations["mHead"]!!
+        assertEquals("Explicit re-trigger must reset preview to t=0", expectedAt01.z, actualAfterRetrigger.z, 1e-3f)
     }
 }

@@ -615,6 +615,7 @@ fun PlanetScreen(
                                     session = session,
                                     settings = renderSettings,
                                     deviceTier = host.deviceTier,
+                                    memoryBudgetProfile = host.memoryBudgetProfile,
                                 ) { inputController.consumeForTick() }
                                 renderer.updatePictureInPictureMode(isInPip)
                                 host.registerActiveRenderEngine(renderer)

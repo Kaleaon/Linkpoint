@@ -81,26 +81,13 @@ class TestViewerSessionGuardrailTest {
     @Test
     fun noNewLocalFakeSimsOmitLogoutRequest() {
         val testRoot = WallClockPollingScanner.resolveModuleTestRoot("core")
-        val violationsByFile = scanDirectory(testRoot)
+        val violations = scanDirectory(testRoot)
             .filter { it.kind == Violation.Kind.FAKE_SIM_MISSING_LOGOUT_REQUEST }
-            .groupBy { it.filePath }
-
-        val unlisted = violationsByFile
-            .filterKeys { it !in LEGACY_SIM_MISSING_LOGOUT_ALLOWLIST }
-            .values
-            .flatten()
 
         assertTrue(
-            "New local fake UDP simulators in :core tests must handle Msg.LogoutRequest with Msg.LogoutReply:\n" +
-                unlisted.joinToString("\n"),
-            unlisted.isEmpty(),
-        )
-
-        val stale = LEGACY_SIM_MISSING_LOGOUT_ALLOWLIST.filter { it !in violationsByFile }
-        assertTrue(
-            "Stale entries in LEGACY_SIM_MISSING_LOGOUT_ALLOWLIST (remove fixed files to ratchet downward):\n" +
-                stale.joinToString("\n"),
-            stale.isEmpty(),
+            "Local fake UDP simulators in :core tests must handle Msg.LogoutRequest with Msg.LogoutReply:\n" +
+                violations.joinToString("\n"),
+            violations.isEmpty(),
         )
     }
 
@@ -174,6 +161,25 @@ class TestViewerSessionGuardrailTest {
 
         val violations = scanSource("app/linkpoint/core/SampleGoodTest.kt", sample)
         assertTrue("Expected no violations for valid test setup, got: $violations", violations.isEmpty())
+    }
+
+    @Test
+    fun ignoresRawDatagramSocketPeerSendingCompleteAgentMovementWithoutSimHandler() {
+        val sample =
+            """
+            package app.linkpoint.core
+            class RawCircuitPeerTest {
+                fun rebindTest() {
+                    val peer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+                    val payload = Outgoing(Msg.CompleteAgentMovement, ByteArray(0), reliable = true)
+                    assertEquals(Msg.CompleteAgentMovement, firstDecoded.messageId)
+                    peer.close()
+                }
+            }
+            """.trimIndent()
+
+        val violations = scanSource("app/linkpoint/core/RawCircuitPeerTest.kt", sample)
+        assertTrue("Expected raw DatagramSocket peer not to be flagged as fake sim, got: $violations", violations.isEmpty())
     }
 
     @Test
@@ -312,6 +318,8 @@ class TestViewerSessionGuardrailTest {
     companion object {
         private val DIRECT_VIEWER_SESSION_REGEX = Regex("""(?<![A-Za-z0-9_])ViewerSession\s*\(""")
         private val LOGOUT_TIMEOUT_ARG_REGEX = Regex("""\blogoutTimeoutMs\s*=""")
+        private val FAKE_SIM_COMPLETE_MOVEMENT_REGEX =
+            Regex("""(?:Msg\.CompleteAgentMovement\s*->|==\s*Msg\.CompleteAgentMovement|Msg\.CompleteAgentMovement\s*==)""")
 
         private val EXEMPT_FILES: Set<String> =
             WallClockPollingScanner.DEFAULT_EXEMPT_FILES +
@@ -320,13 +328,6 @@ class TestViewerSessionGuardrailTest {
                     "TestViewerSessionFactory.kt",
                     "TestViewerSessionGuardrailTest.kt",
                 )
-
-        private val LEGACY_SIM_MISSING_LOGOUT_ALLOWLIST: Set<String> =
-            setOf(
-                "app/linkpoint/core/GroupAdminControllerTest.kt",
-                "app/linkpoint/core/LibraryAutoCopyBeforeWearTest.kt",
-                "app/linkpoint/core/MobileNetworkRecoveryTest.kt",
-            )
 
         private val LEGACY_DIRECT_VIEWER_SESSION_ALLOWLIST: Set<String> =
             setOf(
@@ -339,7 +340,6 @@ class TestViewerSessionGuardrailTest {
                 "app/linkpoint/core/AreaPrefetchAndResidentLookupTest.kt",
                 "app/linkpoint/core/AssetUploadFlowTest.kt",
                 "app/linkpoint/core/AttachmentProtocolAndNameValueTest.kt",
-                "app/linkpoint/core/AutoPilotStepTest.kt",
                 "app/linkpoint/core/AvatarNameFanoutCoalescingTest.kt",
                 "app/linkpoint/core/AvatarSitHandshakeTest.kt",
                 "app/linkpoint/core/BackgroundPowerProfileTest.kt",
@@ -359,8 +359,6 @@ class TestViewerSessionGuardrailTest {
                 "app/linkpoint/core/GridCapabilityIsolationTest.kt",
                 "app/linkpoint/core/GridSearchDirectoryTest.kt",
                 "app/linkpoint/core/GridSearchTimeoutTest.kt",
-                "app/linkpoint/core/GroundSitTest.kt",
-                "app/linkpoint/core/GroupAdminControllerTest.kt",
                 "app/linkpoint/core/GroupAndOffersTest.kt",
                 "app/linkpoint/core/GroupManagementProtocolTest.kt",
                 "app/linkpoint/core/GroupRosterCoalescingTest.kt",
@@ -379,7 +377,6 @@ class TestViewerSessionGuardrailTest {
                 "app/linkpoint/core/KillObjectSeatedAvatarTest.kt",
                 "app/linkpoint/core/LLWearableCodecAndUploadTest.kt",
                 "app/linkpoint/core/LandmarkResolutionTest.kt",
-                "app/linkpoint/core/LibraryAutoCopyBeforeWearTest.kt",
                 "app/linkpoint/core/LindenPaymentTest.kt",
                 "app/linkpoint/core/LocalGridServerTest.kt",
                 "app/linkpoint/core/LogoutAckAndMovementRetryTest.kt",
@@ -392,7 +389,6 @@ class TestViewerSessionGuardrailTest {
                 "app/linkpoint/core/MockGridTest.kt",
                 "app/linkpoint/core/MonotonicCircuitAndPauseTest.kt",
                 "app/linkpoint/core/MultiLayerBomWearablesTest.kt",
-                "app/linkpoint/core/NavigationBoundsAndAreaSearchTest.kt",
                 "app/linkpoint/core/NotecardSafetyAndInventoryActionsTest.kt",
                 "app/linkpoint/core/NotificationCenterAndLoadUrlTest.kt",
                 "app/linkpoint/core/ObjectPropertiesFamilyCoalescingTest.kt",
@@ -416,7 +412,6 @@ class TestViewerSessionGuardrailTest {
                 "app/linkpoint/core/ServerSideAppearanceTest.kt",
                 "app/linkpoint/core/SessionAlwaysRunSyncTest.kt",
                 "app/linkpoint/core/SessionChatBudgetsTest.kt",
-                "app/linkpoint/core/SessionFlightStateTest.kt",
                 "app/linkpoint/core/SessionRobustnessTest.kt",
                 "app/linkpoint/core/SessionTest.kt",
                 "app/linkpoint/core/ShapeSaveSessionTest.kt",
@@ -425,12 +420,10 @@ class TestViewerSessionGuardrailTest {
                 "app/linkpoint/core/SoundProtocolTest.kt",
                 "app/linkpoint/core/StackedWearablesTest.kt",
                 "app/linkpoint/core/TeleportEventQueueRecoveryTest.kt",
-                "app/linkpoint/core/TeleportFailureClassificationTest.kt",
                 "app/linkpoint/core/TeleportSessionLifecycleTest.kt",
                 "app/linkpoint/core/UdpAssetUploadAndWearableSaveTest.kt",
                 "app/linkpoint/core/UnreadAndPeerNameTest.kt",
                 "app/linkpoint/core/UuidNamesBatchingTest.kt",
-                "app/linkpoint/core/ViewerParityTest.kt",
                 "app/linkpoint/core/ViewerSessionResetTest.kt",
                 "app/linkpoint/core/ViewerSessionRetainedChatTest.kt",
                 "app/linkpoint/core/WearableUdpPersistenceTest.kt",
@@ -491,7 +484,7 @@ class TestViewerSessionGuardrailTest {
 
             val strippedAll = strippedLines.joinToString("\n")
             if ("DatagramSocket(" in strippedAll &&
-                "Msg.CompleteAgentMovement" in strippedAll &&
+                FAKE_SIM_COMPLETE_MOVEMENT_REGEX.containsMatchIn(strippedAll) &&
                 "Msg.LogoutRequest" !in strippedAll
             ) {
                 val simLineIndex = strippedLines.indexOfFirst { "DatagramSocket(" in it }.coerceAtLeast(0)

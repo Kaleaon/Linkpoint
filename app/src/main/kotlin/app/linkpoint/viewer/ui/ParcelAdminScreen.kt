@@ -2,13 +2,17 @@ package app.linkpoint.viewer.ui
 
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,13 +23,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,19 +54,33 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.NotificationKind
 import app.linkpoint.core.model.ParcelAccessEntry
+import app.linkpoint.core.model.ParcelBoundaryOpResult
 import app.linkpoint.core.model.ParcelFlags
 import app.linkpoint.core.model.ParcelInfo
 import app.linkpoint.core.model.ParcelLandingType
 import app.linkpoint.core.model.ParcelObjectOwner
+import app.linkpoint.core.model.ParcelOverlayFlags
+import app.linkpoint.core.model.ParcelOverlayGrid
+import app.linkpoint.core.model.ParcelSelectionBounds
 import app.linkpoint.core.model.ParcelUpdateFlags
 import app.linkpoint.core.model.TerraformAction
 import app.linkpoint.core.net.Messages
@@ -87,11 +109,15 @@ import app.linkpoint.viewer.ui.components.linkpointFieldError
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 // Uses ResidentPicker.kt helpers (resolveResidentDisplayName falls back to "Loading resident...").
 
@@ -105,6 +131,21 @@ private enum class ParcelAdminTab(
     ACCESS("Access & Return"),
     TERRAFORM("Terraform"),
     ESTATE("Land & Estate"),
+}
+
+private enum class ParcelLandToolMode {
+    PARCEL_BOUNDS,
+    TERRAFORM_BRUSH,
+}
+
+private enum class ParcelGridDragMode {
+    SELECT,
+    PAN,
+}
+
+private enum class ParcelBoundaryAction {
+    SUBDIVIDE,
+    JOIN,
 }
 
 internal data class ParcelAccessValidation(
@@ -131,6 +172,55 @@ internal fun validateParcelAccessInput(
             searchError = "Search and select a resident first.",
         )
     }
+}
+
+internal data class ParcelPassValidation(
+    val passPrice: Int = 0,
+    val passHours: Float = 0f,
+    val priceErrorRes: Int? = null,
+    val hoursErrorRes: Int? = null,
+) {
+    val isValid: Boolean
+        get() = priceErrorRes == null && hoursErrorRes == null
+}
+
+internal fun formatParcelPassHoursInput(passHours: Float): String {
+    if (!passHours.isFinite() || passHours <= 0f) return "0"
+    return if (passHours % 1f == 0f) {
+        passHours.toInt().toString()
+    } else {
+        passHours.toString()
+    }
+}
+
+internal fun validateParcelPassInput(
+    sellPasses: Boolean,
+    priceText: String,
+    hoursText: String,
+    fallbackPrice: Int = 0,
+    fallbackHours: Float = 0f,
+): ParcelPassValidation {
+    val parsedPrice = priceText.trim().toIntOrNull()
+    val parsedHours = hoursText.trim().toFloatOrNull()?.takeIf { it.isFinite() }
+    if (!sellPasses) {
+        val safePrice = parsedPrice?.takeIf { it >= 0 } ?: fallbackPrice.coerceAtLeast(0)
+        val safeHours =
+            parsedHours?.takeIf { it >= 0f }
+                ?: fallbackHours.takeIf { it.isFinite() && it >= 0f }
+                ?: 0f
+        return ParcelPassValidation(
+            passPrice = safePrice,
+            passHours = safeHours,
+        )
+    }
+    val validPrice = parsedPrice?.takeIf { it > 0 }
+    val validHours = parsedHours?.takeIf { it > 0f }
+    return ParcelPassValidation(
+        passPrice = validPrice ?: 0,
+        passHours = validHours ?: 0f,
+        priceErrorRes = if (validPrice == null) R.string.settings_parcel_admin_pass_price_invalid else null,
+        hoursErrorRes = if (validHours == null) R.string.settings_parcel_admin_pass_hours_invalid else null,
+    )
 }
 
 /**
@@ -189,6 +279,14 @@ fun ParcelAdminScreen(host: ViewerHost) {
         mutableStateOf((p?.otherCleanTime ?: 0).toString())
     }
     var autoReturnError by remember { mutableStateOf<String?>(null) }
+    var passPriceText by remember(p?.localId, p?.passPrice) {
+        mutableStateOf((p?.passPrice ?: 0).toString())
+    }
+    var passHoursText by remember(p?.localId, p?.passHours) {
+        mutableStateOf(formatParcelPassHoursInput(p?.passHours ?: 0f))
+    }
+    var passPriceErrorRes by remember(p?.localId) { mutableStateOf<Int?>(null) }
+    var passHoursErrorRes by remember(p?.localId) { mutableStateOf<Int?>(null) }
     var selectedOwnerIds by remember(p?.localId) { mutableStateOf<Set<UUID>>(emptySet()) }
     var residentQuery by remember { mutableStateOf("") }
     var addUuidText by remember { mutableStateOf("") }
@@ -201,6 +299,7 @@ fun ParcelAdminScreen(host: ViewerHost) {
     var pendingReturnType by remember { mutableStateOf<Long?>(null) }
     var pendingReturnSelectedIds by remember { mutableStateOf<List<UUID>?>(null) }
 
+    var landToolMode by remember { mutableStateOf(ParcelLandToolMode.PARCEL_BOUNDS) }
     var terraformAction by remember { mutableStateOf(TerraformAction.FLATTEN) }
     var brushSize by remember { mutableIntStateOf(1) }
     var brushRadius by remember { mutableFloatStateOf(4f) }
@@ -237,6 +336,8 @@ fun ParcelAdminScreen(host: ViewerHost) {
         overrideLandingLocation: Vec3 = p?.userLocation ?: Vec3.ZERO,
         overrideLandingLookAt: Vec3 = p?.userLookAt ?: Vec3(1f, 0f, 0f),
         overrideLandingType: Int = p?.landingType ?: 0,
+        overridePassPrice: Int = p?.passPrice ?: 0,
+        overridePassHours: Float = p?.passHours ?: 0f,
     ) {
         if (!canManage) {
             statusText = ctx.getString(R.string.settings_parcel_admin_not_authorized)
@@ -250,6 +351,8 @@ fun ParcelAdminScreen(host: ViewerHost) {
                 musicUrl = musicUrl,
                 mediaUrl = mediaUrl,
                 parcelFlags = flags,
+                passPrice = overridePassPrice,
+                passHours = overridePassHours,
                 updateFlags = updateFlags,
                 userLocation = overrideLandingLocation,
                 userLookAt = overrideLandingLookAt,
@@ -916,6 +1019,119 @@ fun ParcelAdminScreen(host: ViewerHost) {
                     }
 
                     ParcelAdminTab.ACCESS -> {
+                        val cs = MaterialTheme.colorScheme
+                        val sellPasses = (flags and ParcelFlags.USE_PASS_LIST) != 0L
+                        val passPriceErrorText = passPriceErrorRes?.let { stringResource(it) }
+                        val passHoursErrorText = passHoursErrorRes?.let { stringResource(it) }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = cs.surfaceContainerLow,
+                            border = BorderStroke(1.dp, cs.outlineVariant),
+                            modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .testTag("parcel_pass_card"),
+                        ) {
+                            Column(
+                                modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ThemedSectionTitle(stringResource(R.string.settings_parcel_admin_pass_title))
+                                ThemedSwitchRow(
+                                    title = stringResource(R.string.settings_parcel_admin_pass_sell_switch),
+                                    summary = stringResource(R.string.settings_parcel_admin_pass_sell_summary),
+                                    checked = sellPasses,
+                                    onCheckedChange = { on ->
+                                        if (canManage) {
+                                            flags =
+                                                if (on) {
+                                                    flags or ParcelFlags.USE_PASS_LIST
+                                                } else {
+                                                    flags and ParcelFlags.USE_PASS_LIST.inv()
+                                                }
+                                            passPriceErrorRes = null
+                                            passHoursErrorRes = null
+                                        }
+                                    },
+                                    enabled = canManage,
+                                    modifier = Modifier.testTag("parcel_pass_sell_switch"),
+                                )
+                                ThemedTextField(
+                                    value = passPriceText,
+                                    onValueChange = {
+                                        if (canManage) {
+                                            passPriceText = it
+                                            passPriceErrorRes = null
+                                        }
+                                    },
+                                    readOnly = !canManage,
+                                    label = { Text(stringResource(R.string.settings_parcel_admin_pass_price_label)) },
+                                    isError = passPriceErrorText != null,
+                                    supportingText = passPriceErrorText?.let { err -> { Text(err) } },
+                                    singleLine = true,
+                                    modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .worldTextInputFocus(host.worldInput)
+                                        .linkpointFieldError(passPriceErrorText)
+                                        .testTag("parcel_pass_price_input"),
+                                )
+                                ThemedTextField(
+                                    value = passHoursText,
+                                    onValueChange = {
+                                        if (canManage) {
+                                            passHoursText = it
+                                            passHoursErrorRes = null
+                                        }
+                                    },
+                                    readOnly = !canManage,
+                                    label = { Text(stringResource(R.string.settings_parcel_admin_pass_hours_label)) },
+                                    isError = passHoursErrorText != null,
+                                    supportingText = passHoursErrorText?.let { err -> { Text(err) } },
+                                    singleLine = true,
+                                    modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .worldTextInputFocus(host.worldInput)
+                                        .linkpointFieldError(passHoursErrorText)
+                                        .testTag("parcel_pass_hours_input"),
+                                )
+                                ThemedButton(
+                                    onClick = {
+                                        val validation =
+                                            validateParcelPassInput(
+                                                sellPasses = sellPasses,
+                                                priceText = passPriceText,
+                                                hoursText = passHoursText,
+                                                fallbackPrice = p.passPrice,
+                                                fallbackHours = p.passHours,
+                                            )
+                                        passPriceErrorRes = validation.priceErrorRes
+                                        passHoursErrorRes = validation.hoursErrorRes
+                                        if (validation.isValid) {
+                                            saveParcelProperties(
+                                                updateFlags = ParcelUpdateFlags.PASS,
+                                                confirmedMessageRes = R.string.settings_parcel_admin_pass_confirmed,
+                                                overridePassPrice = validation.passPrice,
+                                                overridePassHours = validation.passHours,
+                                            )
+                                        }
+                                    },
+                                    enabled = canManage && !saving,
+                                    modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("parcel_pass_apply"),
+                                ) {
+                                    Text(stringResource(R.string.settings_parcel_admin_pass_apply))
+                                }
+                            }
+                        }
+
                         ThemedSectionTitle("Allowed & Banned Residents")
                         ThemedTextField(
                             value = residentQuery,
@@ -1213,76 +1429,104 @@ fun ParcelAdminScreen(host: ViewerHost) {
                     }
 
                     ParcelAdminTab.TERRAFORM -> {
-                        ThemedSectionTitle("Terraform Brush (Around Avatar)")
-                        Text(
-                            stringResource(R.string.settings_parcel_admin_applies_a_second_life_modifyland),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                         Row(
-                            modifier =
-                            Modifier
+                            modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
                                 .selectableGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            for (act in TerraformAction.entries) {
-                                ThemedChip(
-                                    selected = terraformAction == act,
-                                    onClick = { terraformAction = act },
-                                    label = { Text(act.label) },
-                                )
-                            }
-                        }
-                        Text(
-                            stringResource(
-                                R.string.settings_parcel_admin_brush_size,
-                                when (brushSize) {
-                                    0 -> "Small"
-                                    1 -> "Medium"
-                                    else -> "Large"
-                                },
-                            ),
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        Row(
-                            modifier = Modifier.selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            listOf(0 to "Small", 1 to "Medium", 2 to "Large").forEach { (sz, lbl) ->
-                                ThemedChip(
-                                    selected = brushSize == sz,
-                                    onClick = { brushSize = sz },
-                                    label = { Text(lbl) },
-                                )
-                            }
+                            ThemedChip(
+                                selected = landToolMode == ParcelLandToolMode.PARCEL_BOUNDS,
+                                onClick = { landToolMode = ParcelLandToolMode.PARCEL_BOUNDS },
+                                label = { Text(stringResource(R.string.settings_parcel_bounds_mode_tab)) },
+                                modifier = Modifier.testTag("parcel_land_mode_bounds"),
+                            )
+                            ThemedChip(
+                                selected = landToolMode == ParcelLandToolMode.TERRAFORM_BRUSH,
+                                onClick = { landToolMode = ParcelLandToolMode.TERRAFORM_BRUSH },
+                                label = { Text(stringResource(R.string.settings_parcel_terraform_mode_tab)) },
+                                modifier = Modifier.testTag("parcel_land_mode_terraform"),
+                            )
                         }
-                        ThemedLabeledSlider(
-                            label = "Brush Radius",
-                            value = brushRadius,
-                            onValueChange = { brushRadius = it },
-                            valueRange = 2f..12f,
-                            unit = SliderValueUnit.METERS,
-                        )
-                        ThemedButton(
-                            onClick = {
-                                host.session.terraformLand(
-                                    terraformAction,
-                                    brushSize = brushSize,
-                                    radiusMeters = brushRadius,
-                                )
-                                statusText = "Applied ${terraformAction.label} brush around avatar."
-                            },
-                            enabled = canManage,
-                            modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(
-                                    minHeight = 48.dp,
-                                ).testTag("parcel_terraform_apply"),
-                        ) {
-                            Text(stringResource(R.string.settings_parcel_admin_apply_brush_here, terraformAction.label))
+
+                        if (landToolMode == ParcelLandToolMode.PARCEL_BOUNDS) {
+                            ParcelBoundsSelectorSection(
+                                host = host,
+                                parcel = p,
+                                onStatus = { statusText = it },
+                            )
+                        } else {
+                            ThemedSectionTitle("Terraform Brush (Around Avatar)")
+                            Text(
+                                stringResource(R.string.settings_parcel_admin_applies_a_second_life_modifyland),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                for (act in TerraformAction.entries) {
+                                    ThemedChip(
+                                        selected = terraformAction == act,
+                                        onClick = { terraformAction = act },
+                                        label = { Text(act.label) },
+                                    )
+                                }
+                            }
+                            Text(
+                                stringResource(
+                                    R.string.settings_parcel_admin_brush_size,
+                                    when (brushSize) {
+                                        0 -> "Small"
+                                        1 -> "Medium"
+                                        else -> "Large"
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            Row(
+                                modifier = Modifier.selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(0 to "Small", 1 to "Medium", 2 to "Large").forEach { (sz, lbl) ->
+                                    ThemedChip(
+                                        selected = brushSize == sz,
+                                        onClick = { brushSize = sz },
+                                        label = { Text(lbl) },
+                                    )
+                                }
+                            }
+                            ThemedLabeledSlider(
+                                label = "Brush Radius",
+                                value = brushRadius,
+                                onValueChange = { brushRadius = it },
+                                valueRange = 2f..12f,
+                                unit = SliderValueUnit.METERS,
+                            )
+                            ThemedButton(
+                                onClick = {
+                                    host.session.terraformLand(
+                                        terraformAction,
+                                        brushSize = brushSize,
+                                        radiusMeters = brushRadius,
+                                    )
+                                    statusText = "Applied ${terraformAction.label} brush around avatar."
+                                },
+                                enabled = canManage,
+                                modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(
+                                        minHeight = 48.dp,
+                                    ).testTag("parcel_terraform_apply"),
+                            ) {
+                                Text(stringResource(R.string.settings_parcel_admin_apply_brush_here, terraformAction.label))
+                            }
                         }
                     }
 
@@ -1557,5 +1801,683 @@ private fun ParcelObjectsSection(
                 .testTag("parcel_return_group"),
             variant = ThemedButtonVariant.OUTLINED,
         ) { Text(stringResource(R.string.settings_parcel_admin_return_group)) }
+    }
+}
+
+private const val PARCEL_GRID_MIN_ZOOM = 1f
+private const val PARCEL_GRID_MAX_ZOOM = 4f
+private const val PARCEL_GRID_ZOOM_STEP = 0.5f
+
+internal fun parcelCanvasPointToRegionMeters(
+    point: Offset,
+    canvasWidth: Float,
+    canvasHeight: Float,
+    viewWest: Float,
+    viewSouth: Float,
+    visibleSpan: Float,
+): Pair<Float, Float> {
+    if (canvasWidth <= 0f || canvasHeight <= 0f) return 0f to 0f
+    val rx = (viewWest + (point.x / canvasWidth) * visibleSpan)
+        .coerceIn(0f, ParcelSelectionBounds.REGION_SIZE_METERS)
+    val ry = (viewSouth + (1f - point.y / canvasHeight) * visibleSpan)
+        .coerceIn(0f, ParcelSelectionBounds.REGION_SIZE_METERS)
+    return rx to ry
+}
+
+@Composable
+internal fun ParcelBoundsSelectorSection(
+    host: ViewerHost,
+    parcel: ParcelInfo,
+    onStatus: (String) -> Unit,
+    initialSelection: ParcelSelectionBounds? = null,
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val cs = MaterialTheme.colorScheme
+    val sessionState by host.session.state.collectAsState()
+    val isConnected = sessionState == ConnectionState.CONNECTED
+    val groups by host.session.groups.collectAsState()
+    val estateCovenant by host.session.estateCovenant.collectAsState()
+    val parcelOverlay by host.session.parcelOverlay.collectAsState()
+    val terrainTile by host.terrainTileBitmap.collectAsState()
+    val agentPosition by host.session.agentPosition.collectAsState()
+    val canDivideOrJoin = remember(parcel, groups, estateCovenant, host.session.selfId) {
+        host.session.canDivideOrJoinParcel(parcel)
+    }
+
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var centerX by remember { mutableFloatStateOf(128f) }
+    var centerY by remember { mutableFloatStateOf(128f) }
+    var dragMode by remember { mutableStateOf(ParcelGridDragMode.SELECT) }
+    var selectedBounds by remember { mutableStateOf(initialSelection) }
+    var pendingAction by remember { mutableStateOf<ParcelBoundaryAction?>(null) }
+    var opInFlight by remember { mutableStateOf(false) }
+
+    val visibleSpan = ParcelSelectionBounds.REGION_SIZE_METERS / zoom
+    val halfSpan = visibleSpan * 0.5f
+    val clampedCenterX = centerX.coerceIn(halfSpan, ParcelSelectionBounds.REGION_SIZE_METERS - halfSpan)
+    val clampedCenterY = centerY.coerceIn(halfSpan, ParcelSelectionBounds.REGION_SIZE_METERS - halfSpan)
+    val viewWest = clampedCenterX - halfSpan
+    val viewSouth = clampedCenterY - halfSpan
+    val viewNorth = clampedCenterY + halfSpan
+
+    fun executeBoundaryAction(
+        action: ParcelBoundaryAction,
+        bounds: ParcelSelectionBounds,
+    ) {
+        val revBefore = host.session.parcelPropertiesRevision.value
+        val result = when (action) {
+            ParcelBoundaryAction.SUBDIVIDE ->
+                host.session.divideParcel(bounds.west, bounds.south, bounds.east, bounds.north)
+
+            ParcelBoundaryAction.JOIN ->
+                host.session.joinParcel(bounds.west, bounds.south, bounds.east, bounds.north)
+        }
+        when (result) {
+            ParcelBoundaryOpResult.Disconnected -> {
+                onStatus(ctx.getString(R.string.shell_reconnecting_action_unavailable))
+            }
+
+            ParcelBoundaryOpResult.InvalidBounds -> {
+                onStatus(ctx.getString(R.string.settings_parcel_bounds_invalid))
+            }
+
+            ParcelBoundaryOpResult.NotAuthorized -> {
+                onStatus(ctx.getString(R.string.settings_parcel_bounds_unauthorized))
+            }
+
+            is ParcelBoundaryOpResult.Sent -> {
+                opInFlight = true
+                onStatus(
+                    ctx.getString(
+                        if (action == ParcelBoundaryAction.SUBDIVIDE) {
+                            R.string.settings_parcel_bounds_subdividing
+                        } else {
+                            R.string.settings_parcel_bounds_joining
+                        },
+                    ),
+                )
+                scope.launch {
+                    try {
+                        val outcome = withTimeoutOrNull(5_000L) {
+                            val revDeferred = async {
+                                val _ = host.session.parcelPropertiesRevision.first { it > revBefore }
+                                null as String?
+                            }
+                            val alertDeferred = async {
+                                host.session.liveNotifications
+                                    .first { it.kind == NotificationKind.SIMULATOR_ALERT && it.body.isNotBlank() }
+                                    .body
+                            }
+                            try {
+                                select<Pair<Boolean, String?>> {
+                                    revDeferred.onAwait { true to null }
+                                    alertDeferred.onAwait { alertBody -> false to alertBody }
+                                }
+                            } finally {
+                                revDeferred.cancel()
+                                alertDeferred.cancel()
+                            }
+                        }
+                        when {
+                            outcome == null -> {
+                                onStatus(ctx.getString(R.string.settings_parcel_bounds_timeout))
+                            }
+
+                            !outcome.first && !outcome.second.isNullOrBlank() -> {
+                                selectedBounds = null
+                                onStatus(outcome.second!!)
+                            }
+
+                            else -> {
+                                selectedBounds = null
+                                onStatus(
+                                    ctx.getString(
+                                        if (action == ParcelBoundaryAction.SUBDIVIDE) {
+                                            R.string.settings_parcel_bounds_subdivide_confirmed
+                                        } else {
+                                            R.string.settings_parcel_bounds_join_confirmed
+                                        },
+                                    ),
+                                )
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } finally {
+                        opInFlight = false
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("parcel_bounds_selector_section"),
+    ) {
+        if (!isConnected) {
+            SimulatorReconnectingBanner(testTag = "parcel_bounds_reconnecting_banner")
+        }
+
+        ThemedSectionTitle(stringResource(R.string.settings_parcel_bounds_title))
+        Text(
+            text = stringResource(R.string.settings_parcel_bounds_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = cs.onSurfaceVariant,
+        )
+
+        if (isConnected && !canDivideOrJoin) {
+            Surface(
+                color = cs.secondaryContainer,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("parcel_bounds_unauthorized_notice"),
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_parcel_bounds_unauthorized),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSecondaryContainer,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+
+        // Interaction mode & zoom/reset controls (all >= 48dp touch targets)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ThemedButton(
+                onClick = { dragMode = ParcelGridDragMode.SELECT },
+                variant = if (dragMode == ParcelGridDragMode.SELECT) {
+                    ThemedButtonVariant.PRIMARY
+                } else {
+                    ThemedButtonVariant.OUTLINED
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_grid_mode_select"),
+            ) {
+                Text(stringResource(R.string.settings_parcel_bounds_select_mode))
+            }
+            ThemedButton(
+                onClick = { dragMode = ParcelGridDragMode.PAN },
+                variant = if (dragMode == ParcelGridDragMode.PAN) {
+                    ThemedButtonVariant.PRIMARY
+                } else {
+                    ThemedButtonVariant.OUTLINED
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_grid_mode_pan"),
+            ) {
+                Text(stringResource(R.string.settings_parcel_bounds_pan_mode))
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ThemedButton(
+                onClick = { zoom = (zoom - PARCEL_GRID_ZOOM_STEP).coerceAtLeast(PARCEL_GRID_MIN_ZOOM) },
+                enabled = zoom > PARCEL_GRID_MIN_ZOOM,
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_grid_zoom_out"),
+            ) {
+                Icon(Icons.Filled.Remove, contentDescription = stringResource(R.string.settings_parcel_bounds_zoom_out))
+            }
+            Text(
+                text = stringResource(
+                    R.string.settings_parcel_bounds_zoom_level,
+                    String.format(Locale.US, "%.1f", zoom),
+                ),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .testTag("parcel_grid_zoom_label"),
+            )
+            ThemedButton(
+                onClick = { zoom = (zoom + PARCEL_GRID_ZOOM_STEP).coerceAtMost(PARCEL_GRID_MAX_ZOOM) },
+                enabled = zoom < PARCEL_GRID_MAX_ZOOM,
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_grid_zoom_in"),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.settings_parcel_bounds_zoom_in))
+            }
+            ThemedButton(
+                onClick = {
+                    zoom = 1f
+                    centerX = 128f
+                    centerY = 128f
+                    selectedBounds = null
+                    dragMode = ParcelGridDragMode.SELECT
+                },
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_grid_reset"),
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.settings_parcel_bounds_reset), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        // 256m x 256m interactive 2D parcel grid canvas
+        val selfColor = cs.primary.copy(alpha = 0.28f)
+        val groupColor = cs.tertiary.copy(alpha = 0.28f)
+        val otherColor = cs.secondary.copy(alpha = 0.24f)
+        val forSaleColor = Color(0xFFFFC107).copy(alpha = 0.30f)
+        val auctionColor = Color(0xFF9C27B0).copy(alpha = 0.30f)
+        val borderColor = cs.onSurface.copy(alpha = 0.85f)
+        val gridLineColor = cs.outlineVariant.copy(alpha = 0.35f)
+        val selectionFill = cs.primary.copy(alpha = 0.35f)
+        val selectionStroke = cs.primary
+        val avatarColor = cs.error
+        val avatarHalo = cs.surface
+
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = cs.surfaceContainerHigh,
+            border = BorderStroke(1.dp, cs.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(MaterialTheme.shapes.medium),
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("parcel_grid_canvas")
+                        .pointerInput(dragMode, zoom, clampedCenterX, clampedCenterY, isConnected) {
+                            var anchorMeters: Pair<Float, Float>? = null
+                            detectDragGestures(
+                                onDragStart = { startOffset ->
+                                    if (dragMode == ParcelGridDragMode.SELECT) {
+                                        val start = parcelCanvasPointToRegionMeters(
+                                            point = startOffset,
+                                            canvasWidth = size.width.toFloat(),
+                                            canvasHeight = size.height.toFloat(),
+                                            viewWest = viewWest,
+                                            viewSouth = viewSouth,
+                                            visibleSpan = visibleSpan,
+                                        )
+                                        anchorMeters = start
+                                        selectedBounds = ParcelSelectionBounds.fromDragPoints(
+                                            start.first,
+                                            start.second,
+                                            start.first,
+                                            start.second,
+                                        )
+                                    }
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    if (dragMode == ParcelGridDragMode.PAN) {
+                                        if (size.width > 0 && size.height > 0) {
+                                            val dxMeters = -(dragAmount.x / size.width.toFloat()) * visibleSpan
+                                            val dyMeters = (dragAmount.y / size.height.toFloat()) * visibleSpan
+                                            centerX = (centerX + dxMeters)
+                                                .coerceIn(halfSpan, ParcelSelectionBounds.REGION_SIZE_METERS - halfSpan)
+                                            centerY = (centerY + dyMeters)
+                                                .coerceIn(halfSpan, ParcelSelectionBounds.REGION_SIZE_METERS - halfSpan)
+                                        }
+                                    } else {
+                                        val anchor = anchorMeters ?: return@detectDragGestures
+                                        val current = parcelCanvasPointToRegionMeters(
+                                            point = change.position,
+                                            canvasWidth = size.width.toFloat(),
+                                            canvasHeight = size.height.toFloat(),
+                                            viewWest = viewWest,
+                                            viewSouth = viewSouth,
+                                            visibleSpan = visibleSpan,
+                                        )
+                                        selectedBounds = ParcelSelectionBounds.fromDragPoints(
+                                            anchor.first,
+                                            anchor.second,
+                                            current.first,
+                                            current.second,
+                                        )
+                                    }
+                                },
+                                onDragEnd = {
+                                    anchorMeters = null
+                                    val finalBounds = selectedBounds
+                                    if (dragMode == ParcelGridDragMode.SELECT && isConnected && finalBounds != null) {
+                                        val _ = host.session.requestParcelProperties(
+                                            west = finalBounds.west,
+                                            south = finalBounds.south,
+                                            east = finalBounds.east,
+                                            north = finalBounds.north,
+                                            snapSelection = false,
+                                        )
+                                    }
+                                },
+                                onDragCancel = {
+                                    anchorMeters = null
+                                },
+                            )
+                        },
+                ) {
+                    val canvasW = size.width
+                    val canvasH = size.height
+                    if (canvasW <= 0f || canvasH <= 0f) return@Canvas
+
+                    // 1. Terrain tile background
+                    val bmp = terrainTile
+                    if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                        val srcLeft = ((viewWest / ParcelSelectionBounds.REGION_SIZE_METERS) * bmp.width)
+                            .roundToInt().coerceIn(0, bmp.width - 1)
+                        val srcTop = (((ParcelSelectionBounds.REGION_SIZE_METERS - viewNorth) / ParcelSelectionBounds.REGION_SIZE_METERS) * bmp.height)
+                            .roundToInt().coerceIn(0, bmp.height - 1)
+                        val srcW = ((visibleSpan / ParcelSelectionBounds.REGION_SIZE_METERS) * bmp.width)
+                            .roundToInt().coerceIn(1, bmp.width - srcLeft)
+                        val srcH = ((visibleSpan / ParcelSelectionBounds.REGION_SIZE_METERS) * bmp.height)
+                            .roundToInt().coerceIn(1, bmp.height - srcTop)
+                        drawImage(
+                            image = bmp,
+                            srcOffset = IntOffset(srcLeft, srcTop),
+                            srcSize = IntSize(srcW, srcH),
+                            dstOffset = IntOffset.Zero,
+                            dstSize = IntSize(canvasW.roundToInt().coerceAtLeast(1), canvasH.roundToInt().coerceAtLeast(1)),
+                        )
+                    }
+
+                    fun regionXToPx(rx: Float): Float = ((rx - viewWest) / visibleSpan) * canvasW
+                    fun regionYToPx(ry: Float): Float = (1f - (ry - viewSouth) / visibleSpan) * canvasH
+
+                    // 2. Subtle 16m reference grid lines (or 4m lines when zoomed in >= 2x)
+                    val gridStep = if (zoom >= 2f) 4f else 16f
+                    var gx = 0f
+                    while (gx <= ParcelSelectionBounds.REGION_SIZE_METERS) {
+                        val xPx = regionXToPx(gx)
+                        if (xPx in 0f..canvasW) {
+                            drawLine(gridLineColor, Offset(xPx, 0f), Offset(xPx, canvasH), strokeWidth = 1f)
+                        }
+                        val yPx = regionYToPx(gx)
+                        if (yPx in 0f..canvasH) {
+                            drawLine(gridLineColor, Offset(0f, yPx), Offset(canvasW, yPx), strokeWidth = 1f)
+                        }
+                        gx += gridStep
+                    }
+
+                    // 3. Live 64x64 ParcelOverlay cells and borders
+                    if (parcelOverlay.hasAnyData) {
+                        val minCellX = (viewWest / ParcelSelectionBounds.GRID_STEP_METERS)
+                            .toInt().coerceIn(0, ParcelOverlayGrid.GRID_SIZE - 1)
+                        val maxCellX = ((viewWest + visibleSpan) / ParcelSelectionBounds.GRID_STEP_METERS)
+                            .toInt().coerceIn(0, ParcelOverlayGrid.GRID_SIZE - 1)
+                        val minCellY = (viewSouth / ParcelSelectionBounds.GRID_STEP_METERS)
+                            .toInt().coerceIn(0, ParcelOverlayGrid.GRID_SIZE - 1)
+                        val maxCellY = ((viewSouth + visibleSpan) / ParcelSelectionBounds.GRID_STEP_METERS)
+                            .toInt().coerceIn(0, ParcelOverlayGrid.GRID_SIZE - 1)
+
+                        for (cy in minCellY..maxCellY) {
+                            val cellSouthY = cy * ParcelSelectionBounds.GRID_STEP_METERS
+                            val cellNorthY = cellSouthY + ParcelSelectionBounds.GRID_STEP_METERS
+                            val topPx = regionYToPx(cellNorthY)
+                            val bottomPx = regionYToPx(cellSouthY)
+                            val cellH = (bottomPx - topPx).coerceAtLeast(1f)
+                            for (cx in minCellX..maxCellX) {
+                                val cellWestX = cx * ParcelSelectionBounds.GRID_STEP_METERS
+                                val cellEastX = cellWestX + ParcelSelectionBounds.GRID_STEP_METERS
+                                val leftPx = regionXToPx(cellWestX)
+                                val rightPx = regionXToPx(cellEastX)
+                                val cellW = (rightPx - leftPx).coerceAtLeast(1f)
+
+                                val tint = when (parcelOverlay.ownershipAt(cx, cy)) {
+                                    ParcelOverlayFlags.OWNERSHIP_SELF -> selfColor
+                                    ParcelOverlayFlags.OWNERSHIP_GROUP -> groupColor
+                                    ParcelOverlayFlags.OWNERSHIP_OWNED -> otherColor
+                                    ParcelOverlayFlags.OWNERSHIP_FOR_SALE -> forSaleColor
+                                    ParcelOverlayFlags.OWNERSHIP_AUCTION -> auctionColor
+                                    else -> null
+                                }
+                                if (tint != null) {
+                                    drawRect(
+                                        color = tint,
+                                        topLeft = Offset(leftPx, topPx),
+                                        size = Size(cellW, cellH),
+                                    )
+                                }
+                                if (parcelOverlay.hasWestBorder(cx, cy)) {
+                                    drawLine(
+                                        color = borderColor,
+                                        start = Offset(leftPx, topPx),
+                                        end = Offset(leftPx, bottomPx),
+                                        strokeWidth = 2f,
+                                    )
+                                }
+                                if (parcelOverlay.hasSouthBorder(cx, cy)) {
+                                    drawLine(
+                                        color = borderColor,
+                                        start = Offset(leftPx, bottomPx),
+                                        end = Offset(rightPx, bottomPx),
+                                        strokeWidth = 2f,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Avatar position marker
+                    val pos = agentPosition
+                    if (pos != null) {
+                        val avX = regionXToPx(pos.x.coerceIn(0f, ParcelSelectionBounds.REGION_SIZE_METERS))
+                        val avY = regionYToPx(pos.y.coerceIn(0f, ParcelSelectionBounds.REGION_SIZE_METERS))
+                        if (avX in -12f..(canvasW + 12f) && avY in -12f..(canvasH + 12f)) {
+                            drawCircle(color = avatarHalo, radius = 7.dp.toPx(), center = Offset(avX, avY))
+                            drawCircle(color = avatarColor, radius = 4.5.dp.toPx(), center = Offset(avX, avY))
+                        }
+                    }
+
+                    // 5. Selected 4m-snapped rectangle
+                    val sel = selectedBounds
+                    if (sel != null) {
+                        val left = regionXToPx(sel.west)
+                        val right = regionXToPx(sel.east)
+                        val top = regionYToPx(sel.north)
+                        val bottom = regionYToPx(sel.south)
+                        drawRect(
+                            color = selectionFill,
+                            topLeft = Offset(left, top),
+                            size = Size((right - left).coerceAtLeast(2f), (bottom - top).coerceAtLeast(2f)),
+                        )
+                        drawRect(
+                            color = selectionStroke,
+                            topLeft = Offset(left, top),
+                            size = Size((right - left).coerceAtLeast(2f), (bottom - top).coerceAtLeast(2f)),
+                            style = Stroke(width = 2.5.dp.toPx()),
+                        )
+                    }
+                }
+
+                // North indicator badge
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(6.dp),
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = cs.inverseSurface.copy(alpha = 0.82f),
+                ) {
+                    Text(
+                        text = stringResource(R.string.world_map_mini_north),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = cs.inverseOnSurface,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        // Compact legend row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ParcelLegendDot(color = cs.primary, label = stringResource(R.string.settings_parcel_bounds_legend_self))
+            ParcelLegendDot(color = cs.tertiary, label = stringResource(R.string.settings_parcel_bounds_legend_group))
+            ParcelLegendDot(color = cs.secondary, label = stringResource(R.string.settings_parcel_bounds_legend_other))
+            ParcelLegendDot(color = cs.error, label = stringResource(R.string.settings_parcel_bounds_legend_avatar))
+        }
+
+        // Selected bounds and area readout
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = cs.surfaceContainerLow,
+            border = BorderStroke(1.dp, cs.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("parcel_selection_summary"),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val sel = selectedBounds
+                Text(
+                    text = if (sel != null) {
+                        stringResource(
+                            R.string.settings_parcel_bounds_coords,
+                            sel.west.toInt(),
+                            sel.south.toInt(),
+                            sel.east.toInt(),
+                            sel.north.toInt(),
+                        )
+                    } else {
+                        stringResource(R.string.settings_parcel_bounds_no_selection)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.testTag("parcel_selection_bounds_text"),
+                )
+                Text(
+                    text = if (sel != null) {
+                        stringResource(
+                            R.string.settings_parcel_bounds_area,
+                            BuyLandModalDefaults.formatWholeNumber(sel.areaSqm),
+                        )
+                    } else {
+                        stringResource(R.string.settings_parcel_bounds_area_none)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("parcel_selection_area_text"),
+                )
+            }
+        }
+
+        // Subdivide & Join action buttons (all >= 48dp)
+        val actionsEnabled = isConnected && canDivideOrJoin && selectedBounds != null && !opInFlight
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ThemedButton(
+                onClick = { pendingAction = ParcelBoundaryAction.SUBDIVIDE },
+                enabled = actionsEnabled,
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_subdivide_btn"),
+            ) {
+                Text(stringResource(R.string.settings_parcel_bounds_subdivide))
+            }
+            ThemedButton(
+                onClick = { pendingAction = ParcelBoundaryAction.JOIN },
+                enabled = actionsEnabled,
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("parcel_join_btn"),
+            ) {
+                Text(stringResource(R.string.settings_parcel_bounds_join))
+            }
+        }
+    }
+
+    val actionToConfirm = pendingAction
+    val boundsToConfirm = selectedBounds
+    if (actionToConfirm != null && boundsToConfirm != null) {
+        val formattedArea = BuyLandModalDefaults.formatWholeNumber(boundsToConfirm.areaSqm)
+        val isSubdivide = actionToConfirm == ParcelBoundaryAction.SUBDIVIDE
+        ConfirmDestructiveDialog(
+            title = stringResource(
+                if (isSubdivide) {
+                    R.string.settings_parcel_bounds_confirm_subdivide_title
+                } else {
+                    R.string.settings_parcel_bounds_confirm_join_title
+                },
+            ),
+            message = stringResource(
+                if (isSubdivide) {
+                    R.string.settings_parcel_bounds_confirm_subdivide_message
+                } else {
+                    R.string.settings_parcel_bounds_confirm_join_message
+                },
+                formattedArea,
+                boundsToConfirm.west.toInt(),
+                boundsToConfirm.south.toInt(),
+                boundsToConfirm.east.toInt(),
+                boundsToConfirm.north.toInt(),
+            ),
+            confirmLabel = stringResource(
+                if (isSubdivide) {
+                    R.string.settings_parcel_bounds_subdivide
+                } else {
+                    R.string.settings_parcel_bounds_join
+                },
+            ),
+            onConfirm = {
+                pendingAction = null
+                executeBoundaryAction(actionToConfirm, boundsToConfirm)
+            },
+            onDismiss = { pendingAction = null },
+            confirmTestTag = if (isSubdivide) "parcel_confirm_subdivide" else "parcel_confirm_join",
+        )
+    }
+}
+
+@Composable
+private fun ParcelLegendDot(
+    color: Color,
+    label: String,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(color),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

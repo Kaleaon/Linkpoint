@@ -169,6 +169,7 @@
     <string name="group_land_accounting_panel_title">Contabilidade de L$ do grupo</string>
     <string name="group_land_accounting_period_current">Semana atual</string>
     <string name="group_land_accounting_period_weeks_ago">Há %1$d sem.</string>
+    <string name="group_land_accounting_planning_empty">Nenhum resumo de planejamento carregado para este período.</string>
     <string name="group_land_accounting_prev_period_cd">Período anterior</string>
     <string name="group_land_accounting_projected_stipend">Repasse previsto</string>
     <string name="group_land_accounting_sales_empty">Nenhuma transação neste período.</string>
@@ -181,10 +182,12 @@
     <string name="group_land_apply_button">Aplicar</string>
     <string name="group_land_area_sqm">%1$s m²</string>
     <string name="group_land_contribution_invalid">Informe um número inteiro de metros quadrados (0 ou mais).</string>
+    <string name="group_land_contribution_offline">Não conectado ao simulador. Reconecte antes de atualizar sua contribuição.</string>
     <string name="group_land_contribution_saved">Atualização de contribuição enviada ao simulador.</string>
     <string name="group_land_metric_available">Disponível</string>
     <string name="group_land_metric_contributed">Contribuído</string>
     <string name="group_land_metric_in_use">Em uso</string>
+    <string name="group_land_offline_error">Não conectado ao simulador. Reconecte e toque em Atualizar para tentar novamente.</string>
     <string name="group_land_parcels_empty">Este grupo não possui terrenos.</string>
     <string name="group_land_parcels_loading">Carregando terrenos do grupo…</string>
     <string name="group_land_parcels_panel_title">Terrenos do grupo</string>
@@ -286,12 +289,19 @@
     <string name="group_roles_panel_subtitle">Gerencie títulos de função, descrições e permissões de membros</string>
     <string name="group_roles_panel_title">Funções do grupo</string>
     <string name="group_roles_this_group">este grupo</string>
+    <string name="group_search_clear_cd">Limpar busca de grupos</string>
+    <string name="group_search_empty_title">Nenhum grupo corresponde a “%1$s”.</string>
     <string name="group_search_members_generic">Buscar membros…</string>
     <plurals name="group_search_members_hint">
         <item quantity="one">Procure pelo membro do %1$d…</item>
         <item quantity="many">Pesquise os membros do %1$d…</item>
         <item quantity="other">Pesquise os membros do %1$d…</item>
     </plurals>
+    <string name="group_search_placeholder">Filtrar grupos…</string>
+    <string name="group_search_reset_action">Limpar filtro</string>
+    <string name="group_sort_alphabetical">Alfabética</string>
+    <string name="group_sort_recent_activity">Atividade recente</string>
+    <string name="group_sort_unread_first">Não lidas primeiro</string>
     <string name="group_tab_bans">Banimentos</string>
     <string name="group_tab_land_and_money">Terreno e L$</string>
     <string name="group_tab_members">Membros</string>
@@ -445,6 +455,7 @@
     <string name="inventory_multi_select_done">Modo de seleção de saída</string>
     <string name="inventory_multi_select_select_all">Selecionar tudo</string>
     <string name="inventory_multi_select_toggle">Selecione os itens</string>
+    <string name="inventory_picker_root_my_inventory">Meu inventário</string>
     <string name="inventory_properties_acquired">Adquirido</string>
     <string name="inventory_properties_asset_uuid">UUID do recurso</string>
     <string name="inventory_properties_copied_uuid">%1$s copiado para a área de transferência.</string>
@@ -703,6 +714,13 @@
     <string name="phototools_status_saved_2d">Salvado %1$s para imagens / Linkpoint</string>
     <string name="phototools_status_snapshot_failed">O snapshot falhou</string>
     <string name="phototools_status_upload_failed">O carregamento falhou: %1$s</string>
+    <string name="phototools_video_block_battery_saver">A gravação de vídeo está desativada enquanto a Economia de bateria está ativa</string>
+    <string name="phototools_video_block_conserve_budget">A gravação de vídeo está desativada enquanto o renderizador está no modo de economia</string>
+    <string name="phototools_video_block_constrained_device">A gravação de vídeo está desativada em dispositivos com recursos limitados</string>
+    <string name="phototools_video_block_gpu_overloaded">A gravação de vídeo está desativada enquanto a GPU está sobrecarregada</string>
+    <string name="phototools_video_block_insufficient_storage">Espaço livre insuficiente no cache para iniciar a gravação de vídeo</string>
+    <string name="phototools_video_block_low_graphics_preset">A gravação de vídeo está desativada na predefinição gráfica Baixa</string>
+    <string name="phototools_video_block_thermal_throttling">A gravação de vídeo está desativada enquanto o dispositivo limita o desempenho por calor</string>
     <string name="phototools_video_fps_note">MP4 H.264 sem HUD · máx. 30 fps</string>
     <string name="phototools_video_record">Gravar clipe</string>
     <string name="phototools_video_share_chooser">Compartilhar clipe de vídeo</string>
@@ -748,6 +766,10 @@
     <string name="qs_tile_away_label">Ausente no Linkpoint</string>
     <string name="qs_tile_busy_label">Linkpoint Ocupado</string>
     <string name="qs_tile_content_description">%1$s, %2$s</string>
+    <string name="qs_tile_privacy_shield_label">Escudo de privacidade</string>
+    <string name="qs_tile_privacy_shield_off">Desativado</string>
+    <string name="qs_tile_privacy_shield_on">Protegido</string>
+    <string name="qs_tile_privacy_shield_recording">Auto (Gravando)</string>
     <string name="qs_tile_voice_mic_live">Mic ativo</string>
     <string name="qs_tile_voice_mute_label">Voz do Linkpoint</string>
     <string name="qs_tile_voice_off">Voz desativada</string>
@@ -845,6 +867,7 @@
         <item quantity="many">%1$d configurações restauradas</item>
         <item quantity="other">%1$d configurações restauradas</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">O arquivo de backup é muito grande (máximo de %1$d MB).</string>
     <string name="settings_backup_security_note">Senhas salvas, hashes de dispositivos MFA, tokens MCP, IDs de dispositivo e sinalizadores de TdS nunca são exportados, sobrescritos ou redefinidos.</string>
     <string name="settings_backup_select_all">Selecionar tudo</string>
     <string name="settings_backup_select_none">Desmarcar tudo</string>

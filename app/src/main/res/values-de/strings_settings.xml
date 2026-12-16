@@ -209,6 +209,9 @@
     <string name="settings_cellular_data_saver_title">Mobiler Datensparmodus</string>
     <string name="settings_cellular_data_saver_usage_label">Getakteter Sitzungsverbrauch: %1$s MB</string>
     <string name="settings_cellular_data_saver_usage_reset">Zurücksetzen</string>
+    <string name="settings_chat_bar_command_line_summary_off">Führenden Schrägstrich für Chatbefehle verlangen; normale Wörter gehen in den lokalen Chat</string>
+    <string name="settings_chat_bar_command_line_summary_on">Firestorm-Befehle (gth, gtp, flr, tp2cam, dd, cao, calc) ohne führenden Schrägstrich ausführen</string>
+    <string name="settings_chat_bar_command_line_title">Chatzeilen-Befehlszeile</string>
     <string name="settings_chat_translation_downloaded_packs_header">Heruntergeladene Offline-Pakete</string>
     <string name="settings_chat_translation_local_auto_summary">Eingehende fremdsprachige Chatnachrichten in der Nähe automatisch direkt auf dem Gerät übersetzen</string>
     <string name="settings_chat_translation_local_auto_title">Lokalen Chat automatisch übersetzen</string>
@@ -496,7 +499,7 @@
     <string name="settings_lovense_status_connected">Verbunden</string>
     <string name="settings_lovense_status_offline">Offline</string>
     <string name="settings_lovense_status_online">Online</string>
-    <string name="settings_lovense_subtitle_disabled">Disabled (Opt-in)</string>
+    <string name="settings_lovense_subtitle_disabled">Deaktiviert (optional)</string>
     <string name="settings_lovense_subtitle_enabled">Aktiviert · %1$s · Cap %2$d/20</string>
     <string name="settings_lovense_subtitle_paused">Angehalten · Panikstopp aktiv</string>
     <plurals name="settings_lovense_subtitle_toys">
@@ -595,7 +598,7 @@
     <string name="settings_notify_incoming_voice_calls_title">Hinweise für eingehende Sprachanrufe</string>
     <string name="settings_outfit_bom_dialogs_close">Schließen</string>
     <string name="settings_outfit_bom_dialogs_links_all_currently_worn_body">Verknüpft alle aktuell getragenen Körperteile, Wearables, BoM-Layer und Anhänge in einem neuen Ordner in My Outfits.</string>
-    <string name="settings_outfit_bom_dialogs_open_shape_studio">Bearbeiten in Body Shape Studio</string>
+    <string name="settings_outfit_bom_dialogs_open_shape_studio">Im Körperform-Studio bearbeiten</string>
     <string name="settings_outfit_bom_dialogs_outfit_name">Name des Ausrüstungsteils</string>
     <string name="settings_outfit_bom_dialogs_rebake">Rückruf</string>
     <string name="settings_outfit_bom_dialogs_rebaking">Rückbacken…</string>
@@ -631,7 +634,7 @@
     <string name="settings_outfits_appearance_discard">Rückwurf</string>
     <string name="settings_outfits_appearance_edit_slider_value_cd">Wert für %1$s bearbeiten</string>
     <string name="settings_outfits_appearance_editable_title">%1$s (Bearbeitbar)</string>
-    <string name="settings_outfits_appearance_expand_sheet">Expand Shape Sheet</string>
+    <string name="settings_outfits_appearance_expand_sheet">Form-Übersicht erweitern</string>
     <string name="settings_outfits_appearance_hydrating_shape">Warten auf Avatar-Erscheinung…</string>
     <plurals name="settings_outfits_appearance_layers_active_count">
         <item quantity="one">%1$d aktiv</item>
@@ -757,6 +760,15 @@
     <string name="settings_parcel_admin_parcel_media_url">Parzellen-Medien-URL</string>
     <string name="settings_parcel_admin_parcel_music_stream_url">Parzellen-Musikstream-URL</string>
     <string name="settings_parcel_admin_parcel_name">Name des Pakets</string>
+    <string name="settings_parcel_admin_pass_apply">Pass-Einstellungen anwenden</string>
+    <string name="settings_parcel_admin_pass_confirmed">Parzellen-Pass-Einstellungen aktualisiert (vom Simulator bestätigt).</string>
+    <string name="settings_parcel_admin_pass_hours_invalid">Gib eine positive Dauer in Stunden ein (z. B. 1 oder 2.5).</string>
+    <string name="settings_parcel_admin_pass_hours_label">Pass-Dauer (Stunden)</string>
+    <string name="settings_parcel_admin_pass_price_invalid">Gib eine ganze Zahl größer als 0 L$ ein.</string>
+    <string name="settings_parcel_admin_pass_price_label">Pass-Preis (L$)</string>
+    <string name="settings_parcel_admin_pass_sell_summary">Besuchern erlauben, eine Eintrittsgebühr für zeitlich begrenzten Zugang zu dieser Parzelle zu zahlen.</string>
+    <string name="settings_parcel_admin_pass_sell_switch">Eintrittspässe verkaufen</string>
+    <string name="settings_parcel_admin_pass_title">Eintrittspässe</string>
     <string name="settings_parcel_admin_permissions_confirmed">Angewandte Paketberechtigungen (bestätigt vom Simulator).</string>
     <string name="settings_parcel_admin_readonly_notice">Read-only: Nur der Paketbesitzer oder autorisierte Gruppenoffiziere können Paketeinstellungen ändern oder Objekte zurückgeben.</string>
     <string name="settings_parcel_admin_refresh_owners">Aktualisieren</string>
@@ -865,6 +877,8 @@
     <string name="settings_world_haptics_title">Weltereignis-Haptik</string>
     <string name="sound_metered_audio_paused_notice">Parzellen-Audio wird vom mobilen Datensparmodus pausiert, um dein Datenvolumen zu schonen.</string>
     <string name="sound_metered_audio_play_anyway">Trotzdem abspielen</string>
+    <string name="sound_notif_channel_app_updates_desc">Heruntergeladene App-Updates bereit zur Installation</string>
+    <string name="sound_notif_channel_app_updates_title">App-Updates</string>
     <string name="sound_notif_channel_group_chat_desc">Gruppenchat und Mitteilungen</string>
     <string name="sound_notif_channel_group_chat_title">Gruppenchat &amp; Mitteilungen</string>
     <string name="sound_notif_channel_inventory_offers_desc">Objekt- und Landmarken-Angebote</string>
@@ -880,6 +894,8 @@
     <string name="sound_notif_channel_summary_with_tone">%1$s · Ton: %2$s</string>
     <string name="sound_notif_channel_voice_incoming_call_desc">Klingelton für eingehende Sprachanrufe (in der App und im Hintergrund)</string>
     <string name="sound_notif_channel_voice_incoming_call_title">Eingehende Sprachanrufe</string>
+    <string name="sound_notif_channel_voice_missed_call_desc">Hinweise zu verpassten Sprachanrufen im Hintergrund</string>
+    <string name="sound_notif_channel_voice_missed_call_title">Verpasste Sprachanrufe</string>
     <string name="sound_notif_channel_world_alerts_desc">Einladungen, Freundschaftsanfragen, Dialoge</string>
     <string name="sound_notif_channel_world_alerts_title">Welt-Hinweise</string>
     <string name="sound_notif_choose_tone">Ton wählen</string>
@@ -933,9 +949,16 @@
     <string name="theme_studio_contrast_ink2_bg">Gedämpfter Text auf Hintergrund</string>
     <string name="theme_studio_contrast_ink2_surf">Gedämpfter Text auf Oberfläche</string>
     <string name="theme_studio_contrast_ink2_surf2">Gedämpfter Text auf erhöhter Oberfläche</string>
+    <string name="theme_studio_contrast_ink2_surface_container">Gedämpfter Text auf Oberflächencontainer</string>
+    <string name="theme_studio_contrast_ink2_surface_container_high">Gedämpfter Text auf hohem Oberflächencontainer</string>
+    <string name="theme_studio_contrast_ink2_surface_container_low">Gedämpfter Text auf niedrigem Oberflächencontainer</string>
     <string name="theme_studio_contrast_ink_bg">Text auf Hintergrund</string>
+    <string name="theme_studio_contrast_ink_pric">Text auf Primärcontainer</string>
     <string name="theme_studio_contrast_ink_surf">Text auf Oberfläche</string>
     <string name="theme_studio_contrast_ink_surf2">Text auf erhöhter Oberfläche</string>
+    <string name="theme_studio_contrast_ink_surface_container">Text auf Oberflächencontainer</string>
+    <string name="theme_studio_contrast_ink_surface_container_high">Text auf hohem Oberflächencontainer</string>
+    <string name="theme_studio_contrast_ink_surface_container_low">Text auf niedrigem Oberflächencontainer</string>
     <string name="theme_studio_contrast_muted_bg">Zeitstempel-Text auf Hintergrund</string>
     <string name="theme_studio_contrast_muted_surf">Zeitstempel-Text auf Oberfläche</string>
     <string name="theme_studio_contrast_muted_surf2">Zeitstempel-Text auf erhöhter Oberfläche</string>

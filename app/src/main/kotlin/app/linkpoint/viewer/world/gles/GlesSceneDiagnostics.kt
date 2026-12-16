@@ -26,7 +26,8 @@ internal class GlesDrawnObject(
     val isAnimesh: Boolean = false,
     val animeshRootLocalId: Long? = null,
     val ownerAvatarLocalId: Long? = null,
-    val riggedDecoded: LlMesh.Decoded? = null,
+    val riggedSkin: LlMesh.MeshSkin? = null,
+    val cpuSkinningFaces: List<MeshFace?>? = null,
     val baseFlexMesh: List<MeshFace>? = null,
     val isGpuSkinned: Boolean = false,
     val boneCount: Int = 0,
@@ -81,7 +82,7 @@ internal object GlesSceneDiagnostics {
                 d.appliedJellyDoll -> "JellyDoll"
                 d.geometryKind == "AvatarBody" && d.isGpuSkinned -> "AvatarGPU"
                 d.isGpuSkinned -> "GLES_GPU"
-                d.isRiggedAttachment || (d.isAnimesh && d.riggedDecoded != null) -> "GLES_CPU"
+                d.isRiggedAttachment || (d.isAnimesh && d.riggedSkin != null) -> "GLES_CPU"
                 d.geometryKind == "AvatarBody" -> "AvatarCPU"
                 else -> "Static"
             }

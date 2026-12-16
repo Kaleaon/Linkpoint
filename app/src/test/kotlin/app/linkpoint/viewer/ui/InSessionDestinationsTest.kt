@@ -150,16 +150,22 @@ class InSessionDestinationsTest {
         assertTrue(confirmFn.contains("ConnectionState.CONNECTED"))
         assertTrue(confirmFn.contains("session.rlva.canTeleportLocation()"))
 
-        assertTrue(placesSrc.contains("places_tab_destinations"))
-        assertTrue(placesSrc.contains("places_destinations_webview"))
-        assertTrue(placesSrc.contains("places_destinations_open_fullscreen"))
-        assertTrue(placesSrc.contains("host.pendingTeleportPrompt.value = dest"))
+        listOf(
+            "places_tab_destinations",
+            "places_destinations_pane",
+            "places_destinations_empty_state",
+            "places_destinations_webview",
+            "places_destinations_open_fullscreen",
+            "places_destinations_empty_open_search",
+            "places_destinations_empty_focus_slurl",
+            "host.pendingTeleportPrompt.value = dest",
+        ).forEach { expected ->
+            assertTrue("Missing $expected in PlacesDrawer.kt", placesSrc.contains(expected))
+        }
 
         assertTrue(moreSrc.contains("DESTINATIONS("))
         assertTrue(moreSrc.contains("host.openPlacesDrawer(PlacesTab.DESTINATIONS)"))
-        assertTrue(placesSrc.contains("places_destinations_empty_open_search"))
-        assertTrue(placesSrc.contains("places_destinations_empty_focus_slurl"))
-        assertTrue(moreSrc.contains("more_destinations_webview"))
+        assertFalse(moreSrc.contains("DestinationsGuideScreen"))
 
         val dialogFn = rootSrc.substringAfter("private fun ExternalTeleportConfirmDialog(")
             .substringBefore("internal fun shouldCollapseHeaderActions(")

@@ -499,4 +499,91 @@ class PrefsCustomGridTest {
         assertEquals(rotatedBearer, separatePrefs.mcpBearerToken)
         assertEquals(rotatedRelay, separatePrefs.mcpRelayToken)
     }
+
+    @Test
+    fun removeCustomGridPurgesOnlyTargetGridSpendGuardrails() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+
+        val grid1 = Grid(
+            key = LoginClient.customGridKey("http://craft.example.org:8002/", "craft"),
+            label = "Craft World",
+            loginUrl = "http://craft.example.org:8002/",
+        )
+        val grid2 = Grid(
+            key = LoginClient.customGridKey("http://metro.example.org:8002/", "metro"),
+            label = "Metropolis",
+            loginUrl = "http://metro.example.org:8002/",
+        )
+        prefs.addCustomGrid(grid1)
+        prefs.addCustomGrid(grid2)
+
+        val grid1AliceScope = prefs.canonicalAccountScope(grid1.key, "Alice Resident")
+        val grid1BobScope = prefs.canonicalAccountScope(grid1.key, "Bob Resident")
+        val grid2AliceScope = prefs.canonicalAccountScope(grid2.key, "Alice Resident")
+        val agniAliceScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Alice Resident")
+
+        val grid1Config = LindenSpendGuardrailConfig(dailyCapLinden = 250, mode = SpendGuardrailMode.HARD_BLOCK)
+        val grid2Config = LindenSpendGuardrailConfig(dailyCapLinden = 500, mode = SpendGuardrailMode.SOFT_WARNING)
+        val agniConfig = LindenSpendGuardrailConfig(dailyCapLinden = 1000, mode = SpendGuardrailMode.HARD_BLOCK)
+
+        prefs.saveLindenSpendGuardrails(grid1AliceScope, grid1Config)
+        prefs.saveLindenSpendGuardrails(grid1BobScope, grid1Config)
+        prefs.saveLindenSpendGuardrails(grid2AliceScope, grid2Config)
+        prefs.saveLindenSpendGuardrails(agniAliceScope, agniConfig)
+
+        prefs.removeCustomGrid(grid1.key)
+
+        assertFalse(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$grid1AliceScope"))
+        assertFalse(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$grid1BobScope"))
+        assertEquals(LindenSpendGuardrailConfig(), prefs.loadLindenSpendGuardrails(grid1AliceScope))
+        assertEquals(LindenSpendGuardrailConfig(), prefs.loadLindenSpendGuardrails(grid1BobScope))
+
+        assertTrue(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$grid2AliceScope"))
+        assertTrue(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$agniAliceScope"))
+        assertEquals(grid2Config, prefs.loadLindenSpendGuardrails(grid2AliceScope))
+        assertEquals(agniConfig, prefs.loadLindenSpendGuardrails(agniAliceScope))
+    }
+
+    @Test
+    fun removeSavedAccountPurgesOnlyTargetAccountSpendGuardrails() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+
+        val customGrid = Grid(
+            key = LoginClient.customGridKey("http://craft.example.org:8002/", "craft"),
+            label = "Craft World",
+            loginUrl = "http://craft.example.org:8002/",
+        )
+        prefs.addCustomGrid(customGrid)
+
+        prefs.upsertSavedAccount(SavedAccountProfile(Grid.AGNI.key, Grid.AGNI.label, "Alice Resident"))
+        prefs.upsertSavedAccount(SavedAccountProfile(Grid.AGNI.key, Grid.AGNI.label, "Bob Resident"))
+        prefs.upsertSavedAccount(SavedAccountProfile(customGrid.key, customGrid.label, "Alice Resident"))
+
+        val agniAliceScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Alice Resident")
+        val agniBobScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Bob Resident")
+        val customAliceScope = prefs.canonicalAccountScope(customGrid.key, "Alice Resident")
+
+        val aliceAgniConfig = LindenSpendGuardrailConfig(dailyCapLinden = 300, mode = SpendGuardrailMode.HARD_BLOCK)
+        val bobAgniConfig = LindenSpendGuardrailConfig(dailyCapLinden = 600, mode = SpendGuardrailMode.SOFT_WARNING)
+        val aliceCustomConfig = LindenSpendGuardrailConfig(dailyCapLinden = 900, mode = SpendGuardrailMode.HARD_BLOCK)
+
+        prefs.saveLindenSpendGuardrails(agniAliceScope, aliceAgniConfig)
+        prefs.saveLindenSpendGuardrails(agniBobScope, bobAgniConfig)
+        prefs.saveLindenSpendGuardrails(customAliceScope, aliceCustomConfig)
+
+        prefs.removeSavedAccount(Grid.AGNI.key, "Alice Resident")
+
+        assertFalse(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$agniAliceScope"))
+        assertEquals(LindenSpendGuardrailConfig(), prefs.loadLindenSpendGuardrails(agniAliceScope))
+        assertEquals(bobAgniConfig, prefs.loadLindenSpendGuardrails(agniBobScope))
+        assertEquals(aliceCustomConfig, prefs.loadLindenSpendGuardrails(customAliceScope))
+
+        prefs.removeSavedAccount(customGrid.key, "Alice Resident")
+
+        assertFalse(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$customAliceScope"))
+        assertEquals(LindenSpendGuardrailConfig(), prefs.loadLindenSpendGuardrails(customAliceScope))
+        assertEquals(bobAgniConfig, prefs.loadLindenSpendGuardrails(agniBobScope))
+    }
 }

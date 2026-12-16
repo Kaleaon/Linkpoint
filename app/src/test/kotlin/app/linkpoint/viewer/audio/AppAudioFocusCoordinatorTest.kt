@@ -964,4 +964,318 @@ class AppAudioFocusCoordinatorTest {
         assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
         assertTrue(coordinator.isMediaFocusHeld)
     }
+
+    @Test
+    fun transientRingtoneLossParksTokenKeepsParcelMediaPausedAndResumesOnGain() {
+        val bridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(bridge)
+        val ringtoneOwner = Any()
+        val ringtoneChanges = mutableListOf<Int>()
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, bridge.mediaRequestCount)
+        assertEquals(
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+            coordinator.requestRingtoneFocus(ringtoneOwner) { change ->
+                ringtoneChanges += change
+                if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    coordinator.abandonRingtoneFocus(
+                        owner = ringtoneOwner,
+                        externalLoss = false,
+                        transientExternalLoss = true,
+                    )
+                }
+            },
+        )
+        assertTrue(coordinator.isRingtoneFocusActive)
+        assertEquals(MediaFocusState.DUCKED, coordinator.mediaFocusState.value)
+
+        // External AUDIOFOCUS_LOSS_TRANSIENT stops ringtone, parks token, and keeps parcel media PAUSED.
+        bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertEquals(listOf(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT), ringtoneChanges)
+        assertFalse(coordinator.isRingtoneFocusActive)
+        assertFalse(coordinator.isMediaFocusHeld)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(1, bridge.mediaRequestCount)
+        assertEquals(0, bridge.ringtoneAbandonCount)
+        assertEquals(1, bridge.activeRingtoneTokens.size)
+
+        // Passive setMediaPlaybackWanted(true) keeps media PAUSED without stealing focus back.
+        assertEquals(MediaFocusState.PAUSED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, bridge.mediaRequestCount)
+        assertEquals(null, coordinator.acquireUiChimeLease())
+
+        // Android returns focus -> abandons parked ringtone token and restores parcel media to GAINED.
+        bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(listOf(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT), ringtoneChanges)
+        assertEquals(1, bridge.ringtoneAbandonCount)
+        assertTrue(bridge.activeRingtoneTokens.isEmpty())
+        assertTrue(coordinator.isMediaFocusHeld)
+        assertEquals(2, bridge.mediaRequestCount)
+        assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
+    }
+
+    @Test
+    fun transientTonePreviewLossParksTokenKeepsParcelMediaPausedAndResumesOnGain() {
+        val bridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(bridge)
+        val previewOwner = Any()
+        val previewChanges = mutableListOf<Int>()
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, bridge.mediaRequestCount)
+        assertEquals(
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+            coordinator.requestTonePreviewFocus(previewOwner) { change ->
+                previewChanges += change
+                if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    coordinator.abandonTonePreviewFocus(
+                        owner = previewOwner,
+                        externalLoss = false,
+                        transientExternalLoss = true,
+                    )
+                }
+            },
+        )
+        assertTrue(coordinator.isTonePreviewFocusActive)
+        assertEquals(MediaFocusState.DUCKED, coordinator.mediaFocusState.value)
+
+        // External AUDIOFOCUS_LOSS_TRANSIENT stops preview, parks token, and keeps parcel media PAUSED.
+        bridge.dispatchTonePreviewFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertEquals(listOf(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT), previewChanges)
+        assertFalse(coordinator.isTonePreviewFocusActive)
+        assertFalse(coordinator.isMediaFocusHeld)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(1, bridge.mediaRequestCount)
+        assertEquals(0, bridge.tonePreviewAbandonCount)
+        assertEquals(1, bridge.activeTonePreviewTokens.size)
+
+        // Passive re-apply stays PAUSED without requesting media focus.
+        assertEquals(MediaFocusState.PAUSED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, bridge.mediaRequestCount)
+
+        // Android returns focus -> abandons parked preview token and restores parcel media to GAINED.
+        bridge.dispatchTonePreviewFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(listOf(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT), previewChanges)
+        assertEquals(1, bridge.tonePreviewAbandonCount)
+        assertTrue(bridge.activeTonePreviewTokens.isEmpty())
+        assertTrue(coordinator.isMediaFocusHeld)
+        assertEquals(2, bridge.mediaRequestCount)
+        assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
+    }
+
+    @Test
+    fun parkedToneTokensEscalatedToPermanentLossAbandonAndRequireExplicitMediaRecovery() {
+        // Ringtone parked token escalates to AUDIOFOCUS_LOSS.
+        run {
+            val bridge = FakeFocusBridge()
+            val coordinator = AppAudioFocusCoordinator(bridge)
+            val ringtoneOwner = Any()
+
+            assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestRingtoneFocus(ringtoneOwner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonRingtoneFocus(ringtoneOwner, transientExternalLoss = true)
+                    }
+                },
+            )
+            bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.activeRingtoneTokens.size)
+            assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+
+            bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+            assertEquals(1, bridge.ringtoneAbandonCount)
+            assertTrue(bridge.activeRingtoneTokens.isEmpty())
+            assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+            assertEquals(MediaFocusState.PAUSED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(1, bridge.mediaRequestCount)
+
+            assertEquals(MediaFocusState.GAINED, coordinator.requestMediaFocusRecovery())
+            assertEquals(2, bridge.mediaRequestCount)
+            assertTrue(coordinator.isMediaFocusHeld)
+        }
+
+        // Tone preview parked token escalates to AUDIOFOCUS_LOSS.
+        run {
+            val bridge = FakeFocusBridge()
+            val coordinator = AppAudioFocusCoordinator(bridge)
+            val previewOwner = Any()
+
+            assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestTonePreviewFocus(previewOwner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonTonePreviewFocus(previewOwner, transientExternalLoss = true)
+                    }
+                },
+            )
+            bridge.dispatchTonePreviewFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.activeTonePreviewTokens.size)
+            assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+
+            bridge.dispatchTonePreviewFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+            assertEquals(1, bridge.tonePreviewAbandonCount)
+            assertTrue(bridge.activeTonePreviewTokens.isEmpty())
+            assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+            assertEquals(MediaFocusState.PAUSED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(1, bridge.mediaRequestCount)
+
+            assertEquals(MediaFocusState.GAINED, coordinator.requestMediaFocusRecovery())
+            assertEquals(2, bridge.mediaRequestCount)
+            assertTrue(coordinator.isMediaFocusHeld)
+        }
+    }
+
+    @Test
+    fun parkedToneTokensAreAbandonedWhenMediaStopsNoisyOrNewLaneRequestStarts() {
+        // Stopping parcel media abandons parked ringtone token immediately.
+        run {
+            val bridge = FakeFocusBridge()
+            val coordinator = AppAudioFocusCoordinator(bridge)
+            val owner = Any()
+            assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestRingtoneFocus(owner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonRingtoneFocus(owner, transientExternalLoss = true)
+                    }
+                },
+            )
+            bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.activeRingtoneTokens.size)
+
+            assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(false))
+            assertEquals(1, bridge.ringtoneAbandonCount)
+            assertTrue(bridge.activeRingtoneTokens.isEmpty())
+        }
+
+        // Noisy disconnect abandons parked tone preview token immediately.
+        run {
+            val bridge = FakeFocusBridge()
+            val coordinator = AppAudioFocusCoordinator(bridge)
+            val owner = Any()
+            assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestTonePreviewFocus(owner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonTonePreviewFocus(owner, transientExternalLoss = true)
+                    }
+                },
+            )
+            bridge.dispatchTonePreviewFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.activeTonePreviewTokens.size)
+
+            coordinator.onMediaAudioBecomingNoisy()
+            assertEquals(1, bridge.tonePreviewAbandonCount)
+            assertTrue(bridge.activeTonePreviewTokens.isEmpty())
+            assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        }
+
+        // New voice, ringtone, or tone preview request abandons parked ringtone token immediately.
+        run {
+            val bridge = FakeFocusBridge()
+            val coordinator = AppAudioFocusCoordinator(bridge)
+            val ringtoneOwner = Any()
+            val previewOwner = Any()
+            assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestRingtoneFocus(ringtoneOwner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonRingtoneFocus(ringtoneOwner, transientExternalLoss = true)
+                    }
+                },
+            )
+            bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.activeRingtoneTokens.size)
+
+            // Starting a tone preview abandons the parked ringtone token.
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestTonePreviewFocus(previewOwner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonTonePreviewFocus(previewOwner, transientExternalLoss = true)
+                    }
+                },
+            )
+            assertEquals(1, bridge.ringtoneAbandonCount)
+            assertTrue(bridge.activeRingtoneTokens.isEmpty())
+
+            // Transient loss on preview parks preview token; starting voice abandons it.
+            bridge.dispatchTonePreviewFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.activeTonePreviewTokens.size)
+            val voiceOwner = Any()
+            assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, coordinator.requestVoiceFocus(voiceOwner) {})
+            assertEquals(1, bridge.tonePreviewAbandonCount)
+            assertTrue(bridge.activeTonePreviewTokens.isEmpty())
+            coordinator.abandonVoiceFocus(voiceOwner)
+            assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
+        }
+
+        // Transient loss without mediaWanted abandons immediately without parking.
+        run {
+            val bridge = FakeFocusBridge()
+            val coordinator = AppAudioFocusCoordinator(bridge)
+            val owner = Any()
+            assertEquals(
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+                coordinator.requestRingtoneFocus(owner) { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        coordinator.abandonRingtoneFocus(owner, transientExternalLoss = true)
+                    }
+                },
+            )
+            bridge.dispatchRingtoneFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertEquals(1, bridge.ringtoneAbandonCount)
+            assertTrue(bridge.activeRingtoneTokens.isEmpty())
+        }
+    }
+
+    @Test
+    fun internalLanePreemptionDoesNotParkPreemptedToneOrBlockMediaRestore() {
+        val bridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(bridge)
+        val voiceOwner = Any()
+        val ringtoneOwner = Any()
+        val previewOwner = Any()
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+            coordinator.requestTonePreviewFocus(previewOwner) { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    coordinator.abandonTonePreviewFocus(previewOwner, transientExternalLoss = true)
+                }
+            },
+        )
+        // Ringtone preempts preview -> preview listener calls abandon with transientExternalLoss=true,
+        // which must be a no-op because owner was already cleared.
+        assertEquals(
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+            coordinator.requestRingtoneFocus(ringtoneOwner) { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    coordinator.abandonRingtoneFocus(ringtoneOwner, transientExternalLoss = true)
+                }
+            },
+        )
+        assertEquals(1, bridge.tonePreviewAbandonCount)
+        assertTrue(bridge.activeTonePreviewTokens.isEmpty())
+        assertEquals(MediaFocusState.DUCKED, coordinator.mediaFocusState.value)
+
+        // Voice preempts ringtone -> ringtone listener's abandon is also a no-op.
+        assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, coordinator.requestVoiceFocus(voiceOwner) {})
+        assertEquals(1, bridge.ringtoneAbandonCount)
+        assertTrue(bridge.activeRingtoneTokens.isEmpty())
+        assertEquals(MediaFocusState.DUCKED, coordinator.mediaFocusState.value)
+
+        // Releasing voice restores parcel media to GAINED immediately.
+        coordinator.abandonVoiceFocus(voiceOwner)
+        assertTrue(coordinator.isMediaFocusHeld)
+        assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
+    }
 }

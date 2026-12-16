@@ -129,6 +129,8 @@ class GlesLegacyMaterialTest {
         assertEquals(0.8f, pbrResolved.metallic, 1e-6f)
         assertEquals(0.35f, pbrResolved.roughness, 1e-6f)
         assertEquals(0.4f, pbrResolved.emissiveR, 1e-6f)
+        assertEquals(1f, pbrResolved.normalScale, 1e-6f)
+        assertEquals(0f, pbrResolved.occlusionStrength, 1e-6f)
         assertTrue(pbrResolved.doubleSided)
         assertEquals(pbrNormXform, pbrResolved.normalKhr)
         assertEquals(pbrMrXform, pbrResolved.mrKhr)
@@ -265,15 +267,50 @@ class GlesLegacyMaterialTest {
             assertTrue("${id.name} ES3 FS must declare uSpecExp", es3.fragmentSource.contains("uniform float uSpecExp;"))
             assertTrue("${id.name} ES3 FS must declare uEnvIntensity", es3.fragmentSource.contains("uniform float uEnvIntensity;"))
             assertTrue("${id.name} ES3 FS must declare uEmissiveMask", es3.fragmentSource.contains("uniform float uEmissiveMask;"))
+            assertTrue("${id.name} ES3 FS must declare uNormalScale", es3.fragmentSource.contains("uniform float uNormalScale;"))
+            assertTrue("${id.name} ES3 FS must declare uOcclusionStrength", es3.fragmentSource.contains("uniform float uOcclusionStrength;"))
+            assertTrue("${id.name} ES3 FS must scale mapN.xy by uNormalScale", es3.fragmentSource.contains("mapN.xy *= uNormalScale;"))
+            assertTrue("${id.name} ES3 FS must mix ao by uOcclusionStrength", es3.fragmentSource.contains("ao = mix(1.0, mr.r, uOcclusionStrength);"))
             assertTrue("${id.name} ES3 FS must track normalAlpha", es3.fragmentSource.contains("normalAlpha = normalSample.a;"))
             assertTrue("${id.name} ES3 FS must emit albedoLin * tex.a", es3.fragmentSource.contains("emissive += albedoLin * tex.a;"))
 
-            // ES 2.0 shaders omit vRawUv and ES 3.0-only legacy specular uniforms, while supporting uEmissiveMask.
+            // ES 2.0 shaders omit vRawUv and ES 3.0-only PBR/legacy uniforms, while supporting uEmissiveMask.
             assertFalse("${id.name} ES2 VS must not declare vRawUv", es2.vertexSource.contains("vRawUv"))
             assertFalse("${id.name} ES2 FS must not declare vRawUv", es2.fragmentSource.contains("vRawUv"))
             assertFalse("${id.name} ES2 FS must not declare uLegacySpecularMode", es2.fragmentSource.contains("uLegacySpecularMode"))
+            assertFalse("${id.name} ES2 FS must not declare uNormalScale", es2.fragmentSource.contains("uNormalScale"))
+            assertFalse("${id.name} ES2 FS must not declare uOcclusionStrength", es2.fragmentSource.contains("uOcclusionStrength"))
             assertTrue("${id.name} ES2 FS must declare uEmissiveMask", es2.fragmentSource.contains("uniform float uEmissiveMask;"))
             assertTrue("${id.name} ES2 FS must emit base.rgb * tex.a", es2.fragmentSource.contains("emissive += base.rgb * tex.a;"))
         }
+    }
+
+    @Test
+    fun resolveGlesFaceMaterialAppliesPbrScalarFactorsAndSuppressesForJellyDolls() {
+        val pbr =
+            ResolvedPbr.resolve(null, null).copy(
+                emissive = floatArrayOf(0.5f, 0.25f, 0.1f),
+                normalScale = 0.45f,
+                occlusionStrength = 0.75f,
+                emissiveStrength = 4.0f,
+            )
+        val expectedEmissive = LitMaterial.resolveLitEmissive(pbr)
+
+        val resolved = resolveGlesFaceMaterial(pbr = pbr, legacyMaterial = null, isJelly = false)
+        assertTrue(resolved.isPbr)
+        assertEquals(0.45f, resolved.normalScale, 1e-6f)
+        assertEquals(0.75f, resolved.occlusionStrength, 1e-6f)
+        assertEquals(expectedEmissive[0], resolved.emissiveR, 1e-6f)
+        assertEquals(expectedEmissive[1], resolved.emissiveG, 1e-6f)
+        assertEquals(expectedEmissive[2], resolved.emissiveB, 1e-6f)
+        assertEquals(2.0f, resolved.emissiveR, 1e-6f)
+
+        val jelly = resolveGlesFaceMaterial(pbr = pbr, legacyMaterial = null, isJelly = true)
+        assertFalse(jelly.isPbr)
+        assertEquals(1f, jelly.normalScale, 1e-6f)
+        assertEquals(0f, jelly.occlusionStrength, 1e-6f)
+        assertEquals(0f, jelly.emissiveR, 1e-6f)
+        assertEquals(0f, jelly.emissiveG, 1e-6f)
+        assertEquals(0f, jelly.emissiveB, 1e-6f)
     }
 }

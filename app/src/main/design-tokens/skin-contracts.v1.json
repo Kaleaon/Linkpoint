@@ -1,0 +1,483 @@
+{
+  "$schema": "https://kaleaon.github.io/linkpoint-design/skin-contracts-schema.v1.json",
+  "schemaVersion": 1,
+  "metadata": {
+    "id": "linkpoint-skin-contracts",
+    "name": "Linkpoint Canonical Skin-Control & AGSL Shader Contracts",
+    "description": "Canonical parameter ranges for Android 13+ AGSL RuntimeShaders, all 21 NavChrome values, and all 33 chrome enum values across SliderTrackStyle, LoginHeaderStyle, and PreviewCardChrome, paired with docs/layout-schema.v3.json and docs/shared/look.js.",
+    "version": "1.0.0",
+    "references": {
+      "layoutSchema": "docs/layout-schema.v3.json",
+      "webLookHelpers": "docs/shared/look.js",
+      "androidShaders": "app/src/main/kotlin/app/linkpoint/viewer/ui/components/LiquidGlassShaders.kt",
+      "androidLookResolver": "app/src/main/kotlin/app/linkpoint/viewer/theme/LookResolver.kt",
+      "androidSkinControls": "app/src/main/kotlin/app/linkpoint/viewer/ui/components/SkinNativeControls.kt"
+    }
+  },
+  "shaders": {
+    "REFRACTIVE_GLASS_AGSL": {
+      "id": "REFRACTIVE_GLASS_AGSL",
+      "sourceSymbol": "LiquidGlassShaderSources.REFRACTIVE_GLASS_AGSL",
+      "sourceFile": "app/src/main/kotlin/app/linkpoint/viewer/ui/components/LiquidGlassShaders.kt",
+      "minApiLevel": 33,
+      "fallbackMinApiLevel": 26,
+      "fallbackStrategy": "Multi-stop translucent vertical gradient fill + top specular cap brush + 1dp hairline border stroke",
+      "defaultCornerRadiusDp": 22,
+      "uniforms": [
+        {
+          "name": "uResolution",
+          "glslType": "float2",
+          "unit": "px",
+          "min": [1, 1],
+          "default": [360, 120],
+          "description": "Surface width and height in pixels, clamped to >= (1.0, 1.0)."
+        },
+        {
+          "name": "uCornerRadius",
+          "glslType": "float",
+          "unit": "px",
+          "min": 0,
+          "max": 128,
+          "default": 22,
+          "description": "Rounded-rectangle SDF corner radius in pixels, clamped to min(halfSize.x, halfSize.y) in shader."
+        },
+        {
+          "name": "uTint",
+          "glslType": "float4",
+          "colorRole": "surface",
+          "alphaMin": 0.0,
+          "alphaMax": 0.98,
+          "description": "Base frosted glass surface tint RGBA."
+        },
+        {
+          "name": "uAccent",
+          "glslType": "float4",
+          "colorRole": "primary",
+          "alphaMin": 0.0,
+          "alphaMax": 1.0,
+          "description": "Chromatic edge dispersion and bottom internal caustic accent RGBA."
+        },
+        {
+          "name": "uHighlight",
+          "glslType": "float4",
+          "colorRole": "onSurface",
+          "alphaMin": 0.0,
+          "alphaMax": 1.0,
+          "description": "Upper specular meniscus and inner refractive rim highlight RGBA."
+        },
+        {
+          "name": "uRefraction",
+          "glslType": "float",
+          "unit": "ratio",
+          "min": 0.0,
+          "max": 1.5,
+          "default": 1.0,
+          "description": "Fresnel refraction, specular meniscus, caustic, and micro-grain strength multiplier."
+        },
+        {
+          "name": "uIsLight",
+          "glslType": "float",
+          "unit": "flag",
+          "min": 0.0,
+          "max": 1.0,
+          "default": 0.0,
+          "description": "Light-mode indicator (0.0 for dark themes, 1.0 for light themes) boosting top specular reflectance."
+        }
+      ],
+      "derivedBounds": {
+        "fresnelRimMinPx": 14.0,
+        "fresnelCornerRatio": 0.65,
+        "fresnelExponent": 2.2,
+        "meniscusBaseY": 0.24,
+        "meniscusCurveAmplitude": 0.07,
+        "frostGrainAmplitude": 0.018,
+        "outputAlphaMax": 0.98,
+        "outerBorderStrokeDp": 1.0,
+        "outerBorderMinContrast": 3.0
+      }
+    },
+    "FRUTIGER_AERO_GLOSS_AGSL": {
+      "id": "FRUTIGER_AERO_GLOSS_AGSL",
+      "sourceSymbol": "LiquidGlassShaderSources.FRUTIGER_AERO_GLOSS_AGSL",
+      "sourceFile": "app/src/main/kotlin/app/linkpoint/viewer/ui/components/LiquidGlassShaders.kt",
+      "minApiLevel": 33,
+      "fallbackMinApiLevel": 26,
+      "fallbackStrategy": "Solid base round-rect fill + 4-stop vertical wet-glass horizon gradient overlay",
+      "defaultCornerRadiusDp": 14,
+      "uniforms": [
+        {
+          "name": "uResolution",
+          "glslType": "float2",
+          "unit": "px",
+          "min": [1, 1],
+          "default": [360, 120],
+          "description": "Surface width and height in pixels, clamped to >= (1.0, 1.0)."
+        },
+        {
+          "name": "uBase",
+          "glslType": "float4",
+          "colorRole": "surface",
+          "alphaMin": 0.0,
+          "alphaMax": 1.0,
+          "description": "Base glossy surface RGBA preserved in shader output alpha."
+        },
+        {
+          "name": "uAccent",
+          "glslType": "float4",
+          "colorRole": "secondary",
+          "alphaMin": 0.0,
+          "alphaMax": 1.0,
+          "description": "Luminous aurora bottom reflection accent RGBA."
+        },
+        {
+          "name": "uHighlight",
+          "glslType": "float4",
+          "colorRole": "onSurface",
+          "alphaMin": 0.0,
+          "alphaMax": 1.0,
+          "description": "Curved upper wet-glass specular horizon highlight RGBA."
+        }
+      ],
+      "derivedBounds": {
+        "horizonBaseY": 0.46,
+        "horizonCurveAmplitude": 0.05,
+        "upperGlossPeak": 0.34,
+        "bottomAuroraPeak": 0.22
+      }
+    }
+  },
+  "navChrome": [
+    {
+      "name": "BOTTOM_DOCK",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "box",
+      "requiresExplicitControlBranch": true,
+      "description": "Standard floating or docked bottom navigation bar."
+    },
+    {
+      "name": "BOTTOM_EDITORIAL",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "quiet",
+      "requiresExplicitControlBranch": true,
+      "description": "Editorial typography-forward bottom navigation with hairline underlines."
+    },
+    {
+      "name": "BOTTOM_TERMINAL",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "box",
+      "requiresExplicitControlBranch": true,
+      "description": "Monospace CRT/terminal bottom command bar."
+    },
+    {
+      "name": "BRUTALIST",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "box",
+      "requiresExplicitControlBranch": true,
+      "description": "High-contrast thick-border brutalist chrome with zero border radius."
+    },
+    {
+      "name": "COMPACT_DOCK",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "box",
+      "requiresExplicitControlBranch": true,
+      "description": "Dense compact bottom dock for information-heavy layouts."
+    },
+    {
+      "name": "CYBERPUNK",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "chamfer",
+      "requiresExplicitControlBranch": true,
+      "description": "Chamfered neon HUD navigation chrome."
+    },
+    {
+      "name": "FRUTIGER_AERO",
+      "surfaceTreatment": "GLOSS",
+      "webCardLook": "gloss",
+      "requiresExplicitControlBranch": true,
+      "description": "Wet-glass glossy Frutiger Aero chrome backed by FRUTIGER_AERO_GLOSS_AGSL."
+    },
+    {
+      "name": "LCARS_SPLIT_FRAME",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "cap",
+      "requiresExplicitControlBranch": true,
+      "description": "LCARS Sweep split-frame rail and elbowed header/footer chrome."
+    },
+    {
+      "name": "LEFT_RAIL",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "rule",
+      "requiresExplicitControlBranch": true,
+      "description": "Vertical left navigation rail (Art Deco / structured console)."
+    },
+    {
+      "name": "LIQUID_GLASS",
+      "surfaceTreatment": "FROSTED",
+      "webCardLook": "frosted",
+      "requiresExplicitControlBranch": true,
+      "description": "Refractive frosted Liquid Glass chrome backed by REFRACTIVE_GLASS_AGSL."
+    },
+    {
+      "name": "M3_EXPRESSIVE",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "tonal",
+      "requiresExplicitControlBranch": true,
+      "description": "Material 3 Expressive tonal pill navigation chrome."
+    },
+    {
+      "name": "MAC_AQUA",
+      "surfaceTreatment": "GLOSS",
+      "webCardLook": "gloss",
+      "requiresExplicitControlBranch": true,
+      "description": "Classic Mac Aqua glossy titlebar and pill control chrome."
+    },
+    {
+      "name": "ORBITAL_HUD",
+      "surfaceTreatment": "FROSTED",
+      "webCardLook": "soft",
+      "requiresExplicitControlBranch": true,
+      "description": "Translucent orbital telemetry HUD navigation chrome."
+    },
+    {
+      "name": "PIP_BOY",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "box",
+      "requiresExplicitControlBranch": true,
+      "description": "Phosphor-monochrome Pip-Boy wrist console navigation chrome."
+    },
+    {
+      "name": "PSP_XMB",
+      "surfaceTreatment": "FROSTED",
+      "webCardLook": "soft",
+      "requiresExplicitControlBranch": true,
+      "description": "Cross Media Bar (XMB) horizontal/vertical axis dot navigation chrome."
+    },
+    {
+      "name": "SKEUOMORPH",
+      "surfaceTreatment": "BEVEL",
+      "webCardLook": "bevel",
+      "requiresExplicitControlBranch": true,
+      "description": "Tactile stitched/beveled skeuomorphic control chrome."
+    },
+    {
+      "name": "STARGATE_COMMAND",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "chamfer",
+      "requiresExplicitControlBranch": true,
+      "description": "Chevron-accented tactical command console chrome."
+    },
+    {
+      "name": "SWISS_GRID",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "rule",
+      "requiresExplicitControlBranch": true,
+      "description": "International Typographic Style hairline grid chrome."
+    },
+    {
+      "name": "TOP_PIVOT",
+      "surfaceTreatment": "STANDARD",
+      "webCardLook": "flat",
+      "requiresExplicitControlBranch": true,
+      "description": "Windows Phone Metro lowercase top pivot navigation chrome."
+    },
+    {
+      "name": "WIN95_CLASSIC",
+      "surfaceTreatment": "BEVEL",
+      "webCardLook": "bevel",
+      "requiresExplicitControlBranch": true,
+      "description": "Windows 95/98 directional 3D raised/inset bevel chrome."
+    },
+    {
+      "name": "WINAMP_CLASSIC",
+      "surfaceTreatment": "BEVEL",
+      "webCardLook": "bevel",
+      "requiresExplicitControlBranch": true,
+      "description": "Classic Winamp media deck chrome with recessed LCD track wells."
+    }
+  ],
+  "chromeEnums": {
+    "SliderTrackStyle": [
+      {
+        "name": "ROUNDED",
+        "description": "Standard rounded pill slider track."
+      },
+      {
+        "name": "SHARP",
+        "description": "Zero-radius rectangular slider track."
+      },
+      {
+        "name": "HAIRLINE",
+        "description": "Minimal 1-2dp editorial/Swiss hairline slider track."
+      },
+      {
+        "name": "TACTILE_GROOVE",
+        "description": "Recessed 3D beveled/skeuomorphic slider groove."
+      },
+      {
+        "name": "CHAMFERED",
+        "description": "45-degree cut-corner cyberpunk/command slider track."
+      },
+      {
+        "name": "SEGMENTED_BLOCKS",
+        "description": "Discrete rectangular LED/terminal segments."
+      },
+      {
+        "name": "SEGMENTED_PILLS",
+        "description": "Discrete rounded LCARS/pill segments."
+      }
+    ],
+    "LoginHeaderStyle": [
+      {
+        "name": "NONE",
+        "description": "No decorative chrome header above the login brand mark."
+      },
+      {
+        "name": "LCARS_ELBOW",
+        "description": "LCARS Sweep elbowed header bar with asymmetric rail/bar radii."
+      },
+      {
+        "name": "EDITORIAL_RULES",
+        "description": "Editorial double-hairline typographic header rules."
+      },
+      {
+        "name": "TERMINAL_BANNER",
+        "description": "Monospace terminal status banner header."
+      },
+      {
+        "name": "ORBITAL_BEACON",
+        "description": "Orbital telemetry beacon header treatment."
+      },
+      {
+        "name": "PIP_BOY_CONSOLE",
+        "description": "Pip-Boy CRT bracketed console header."
+      },
+      {
+        "name": "STARGATE_CHEVRONS",
+        "description": "Stargate command chevron lock status header."
+      },
+      {
+        "name": "LIQUID_GLASS_PILL",
+        "description": "Refractive Liquid Glass capsule header pill."
+      },
+      {
+        "name": "M3_EXPRESSIVE_PILL",
+        "description": "Material 3 Expressive tonal pill header."
+      },
+      {
+        "name": "WINAMP_DECK",
+        "description": "Classic Winamp striped titlebar deck header."
+      },
+      {
+        "name": "WIN95_TITLEBAR",
+        "description": "Retro OS / Windows 95 gradient titlebar header."
+      },
+      {
+        "name": "FRUTIGER_AERO_GLOSS",
+        "description": "Frutiger Aero glossy horizon header strip."
+      },
+      {
+        "name": "PSP_XMB_DOT",
+        "description": "PSP XMB subtle dot-axis header indicator."
+      },
+      {
+        "name": "MAC_AQUA_TITLEBAR",
+        "description": "Classic Mac Aqua pinstripe/gloss titlebar header."
+      },
+      {
+        "name": "SWISS_GRID_RULE",
+        "description": "Swiss grid asymmetric index rule header."
+      },
+      {
+        "name": "BRUTALIST_BLOCK",
+        "description": "Heavy black-bordered brutalist header block."
+      },
+      {
+        "name": "SKEUOMORPH_BEZEL",
+        "description": "Skeuomorphic metallic/leather bezel header."
+      },
+      {
+        "name": "CYBERPUNK_HUD",
+        "description": "Chamfered cyberpunk telemetry HUD header."
+      }
+    ],
+    "PreviewCardChrome": [
+      {
+        "name": "STANDARD",
+        "description": "Default bordered or tonal preview card chrome."
+      },
+      {
+        "name": "LIQUID_GLASS",
+        "description": "Refractive frosted glass preview card backed by REFRACTIVE_GLASS_AGSL."
+      },
+      {
+        "name": "BEVEL_3D",
+        "description": "Directional light/dark 3D beveled preview card (Retro OS / Win95)."
+      },
+      {
+        "name": "FRUTIGER_AERO_GLOSS",
+        "description": "Wet-glass glossy preview card backed by FRUTIGER_AERO_GLOSS_AGSL."
+      },
+      {
+        "name": "SWISS_HAIRLINE",
+        "description": "Minimal hairline-ruled Swiss grid preview card."
+      },
+      {
+        "name": "BRUTALIST_FRAME",
+        "description": "Sharp thick-bordered brutalist preview card frame."
+      },
+      {
+        "name": "SKEUOMORPH_TACTILE",
+        "description": "Tactile beveled/shaded skeuomorphic preview card."
+      },
+      {
+        "name": "CYBERPUNK_CHAMFER",
+        "description": "Cut-corner chamfered cyberpunk preview card."
+      }
+    ]
+  },
+  "surfaceTreatments": [
+    {
+      "name": "STANDARD",
+      "webCardLooks": [
+        "box",
+        "flat",
+        "rule",
+        "quiet",
+        "cap",
+        "tonal",
+        "chamfer"
+      ],
+      "shaderId": null,
+      "description": "Opaque or hairline-ruled surface without optical glass or bevel shaders."
+    },
+    {
+      "name": "BEVEL",
+      "webCardLooks": ["bevel"],
+      "shaderId": null,
+      "description": "Directional raised/inset 3D bevel surface matching retroBevelRaised/bevel in docs/shared/look.js."
+    },
+    {
+      "name": "GLOSS",
+      "webCardLooks": ["gloss"],
+      "shaderId": "FRUTIGER_AERO_GLOSS_AGSL",
+      "description": "Curved wet-glass specular horizon surface matching gloss in docs/shared/look.js."
+    },
+    {
+      "name": "FROSTED",
+      "webCardLooks": ["frosted", "soft"],
+      "shaderId": "REFRACTIVE_GLASS_AGSL",
+      "description": "Translucent frosted refractive glass surface matching frosted/soft in docs/shared/look.js."
+    }
+  ],
+  "accessibilityGuardrails": {
+    "minTouchTargetDp": 48,
+    "minChromeContrastRatio": 3.0,
+    "minTextContrastRatio": 4.5,
+    "requiredSemantics": [
+      "Role.Switch",
+      "TalkBack contentDescription / stateDescription",
+      "48dp minimum interactive touch target",
+      "Reduced-motion / glass-effects toggle fallback"
+    ]
+  }
+}

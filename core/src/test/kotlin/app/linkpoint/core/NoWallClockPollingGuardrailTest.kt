@@ -351,4 +351,102 @@ class NoWallClockPollingGuardrailTest {
         assertEquals(1, increasedErrors.size)
         assertTrue(increasedErrors.single().contains("increased violations from ceiling 1 to 2"))
     }
+
+    @Test
+    fun rejectsStandaloneThreadSleepAndDeduplicatesFlaggedPollingLoops() {
+        val sample =
+            """
+            package app.linkpoint.core
+            class StandaloneSleepTest {
+                fun standaloneSleeps() {
+                    Thread.sleep(50L)
+                    java.lang.Thread.sleep(25L)
+                }
+                fun flaggedLoopSleepNotDoubleCounted() {
+                    val deadline = System.nanoTime() + 1_000_000L
+                    while (System.nanoTime() < deadline) {
+                        Thread.sleep(10)
+                    }
+                    repeat(50) {
+                        if (ready) break
+                        Thread.sleep(5)
+                    }
+                    withTimeout(1_000L) {
+                        while (!done) {
+                            Thread.sleep(5)
+                        }
+                    }
+                }
+                fun commentsAndStringsIgnored() {
+                    // Thread.sleep(100)
+                    /* Thread.sleep(200) */
+                    val text = "Thread.sleep(300)"
+                    assertTrue(text.isNotEmpty())
+                }
+            }
+            """.trimIndent()
+
+        val violations = WallClockPollingScanner.scanSource("StandaloneSleepTest.kt", sample)
+        assertEquals("Expected 2 standalone sleeps + 3 polling loops without double-counting: $violations", 5, violations.size)
+        assertEquals(2, violations.count { it.reason == "Standalone Thread.sleep() call" })
+        assertEquals(1, violations.count { it.reason.contains("Wall-clock polling loop") })
+        assertEquals(1, violations.count { it.reason.contains("repeat() polling loop") })
+        assertEquals(1, violations.count { it.reason.contains("withTimeout() while-delay") })
+    }
+
+    @Test
+    fun ratchetBaselineEnforcesStandaloneThreadSleepDownwardOnlyWithActionableGuidance() {
+        val testRoot = tempFolder.newFolder("core-standalone-sleep-test")
+        val pkgDir = testRoot.resolve("app/linkpoint/core").apply { val _ = mkdirs() }
+        val sleepFile = pkgDir.resolve("LegacySleepTest.kt")
+        sleepFile.writeText(
+            """
+            package app.linkpoint.core
+            class LegacySleepTest {
+                fun legacy() {
+                    Thread.sleep(10L)
+                }
+            }
+            """.trimIndent(),
+        )
+
+        val baseline = tempFolder.newFile("standalone-sleep-baseline.txt")
+        baseline.writeText("# empty\n")
+        val unlistedErrors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline)
+        assertEquals(1, unlistedErrors.size)
+        assertTrue(unlistedErrors.single().contains("Unlisted file"))
+        assertTrue(unlistedErrors.single().contains("EventDrivenTestHarness"))
+        assertTrue(unlistedErrors.single().contains("CountDownLatch"))
+        assertTrue(unlistedErrors.single().contains("runTest"))
+        assertTrue(unlistedErrors.single().contains("Standalone Thread.sleep() call"))
+
+        baseline.writeText("core/src/test/kotlin/app/linkpoint/core/LegacySleepTest.kt 1\n")
+        assertTrue(
+            "Exact standalone sleep baseline match must pass",
+            WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline).isEmpty(),
+        )
+
+        baseline.writeText("core/src/test/kotlin/app/linkpoint/core/LegacySleepTest.kt 2\n")
+        val staleErrors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline)
+        assertEquals(1, staleErrors.size)
+        assertTrue(staleErrors.single().contains("Stale baseline entry"))
+
+        sleepFile.writeText(
+            """
+            package app.linkpoint.core
+            class LegacySleepTest {
+                fun legacy() {
+                    Thread.sleep(10L)
+                    Thread.sleep(20L)
+                }
+            }
+            """.trimIndent(),
+        )
+        baseline.writeText("core/src/test/kotlin/app/linkpoint/core/LegacySleepTest.kt 1\n")
+        val increasedErrors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline)
+        assertEquals(1, increasedErrors.size)
+        assertTrue(increasedErrors.single().contains("increased violations from ceiling 1 to 2"))
+        assertTrue(increasedErrors.single().contains("CountDownLatch"))
+        assertTrue(increasedErrors.single().contains("runTest"))
+    }
 }

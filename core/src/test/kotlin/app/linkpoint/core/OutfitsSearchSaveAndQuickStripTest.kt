@@ -1,5 +1,9 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.inventory.AisClient
+import app.linkpoint.core.inventory.HttpAisTransport
+import app.linkpoint.core.inventory.InventoryRepository
+import app.linkpoint.core.inventory.UdpInventoryDataSource
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
@@ -326,6 +330,159 @@ class OutfitsSearchSaveAndQuickStripTest {
         assertEquals(1, diff.descriptionUpdates.size)
         assertEquals(realLink.id, diff.descriptionUpdates.single().existingItem.id)
         assertEquals("@1403", diff.descriptionUpdates.single().newDescription)
+    }
+
+    @Test
+    fun computeOutfitLinkDiffNeverMarksNonLinkItemsStale() {
+        val previewTexture = testItem(parentId = activeOutfitId, name = "Vendor Preview", assetType = 0, invType = 0, assetId = UUID.randomUUID())
+        val notecard = testItem(parentId = activeOutfitId, name = "Styling Notes", assetType = 7, invType = 7, assetId = UUID.randomUUID())
+        val landmark = testItem(parentId = activeOutfitId, name = "Mainstore LM", assetType = 3, invType = 3, assetId = UUID.randomUUID())
+        val unwornWearable = testItem(parentId = activeOutfitId, name = "Spare Skirt", assetType = 5, invType = 18, assetId = UUID.randomUUID())
+        val unwornAttachment = testItem(parentId = activeOutfitId, name = "Unworn Ring", assetType = 6, invType = 6, assetId = UUID.randomUUID())
+        val wornRealWearable = testItem(parentId = activeOutfitId, name = "Worn Dress", assetType = 5, invType = 18, assetId = UUID.randomUUID())
+        val wornRealAttachment = testItem(parentId = activeOutfitId, name = "Worn Hair", assetType = 6, invType = 6, assetId = UUID.randomUUID())
+
+        val keptTarget = UUID.randomUUID()
+        val staleTarget = UUID.randomUUID()
+        val missingTarget = UUID.randomUUID()
+        val keptLink = testItem(parentId = activeOutfitId, name = "Shape", assetType = 24, assetId = keptTarget)
+        val duplicateKeptLink = testItem(parentId = activeOutfitId, name = "Shape dup", assetType = 24, assetId = keptTarget)
+        val staleLink = testItem(parentId = activeOutfitId, name = "Old Boots", assetType = 24, assetId = staleTarget)
+
+        val diff = computeOutfitLinkDiff(
+            existingItems = listOf(
+                previewTexture,
+                notecard,
+                landmark,
+                unwornWearable,
+                unwornAttachment,
+                wornRealWearable,
+                wornRealAttachment,
+                keptLink,
+                duplicateKeptLink,
+                staleLink,
+            ),
+            desiredTargetIds = listOf(wornRealWearable.id, wornRealAttachment.id, keptTarget, missingTarget),
+        )
+
+        assertEquals(listOf(duplicateKeptLink.id, staleLink.id), diff.staleLinkIds)
+        assertEquals(listOf(missingTarget), diff.missingTargetIds)
+        assertFalse(diff.isEmpty)
+
+        // Redundant AT_LINK alongside a worn real item: real item is protected regardless of order.
+        val redundantLinkToReal = testItem(
+            parentId = activeOutfitId,
+            name = "Worn Dress link",
+            assetType = 24,
+            assetId = wornRealWearable.id,
+        )
+        val realFirstDiff = computeOutfitLinkDiff(
+            existingItems = listOf(wornRealWearable, redundantLinkToReal),
+            desiredTargetIds = listOf(wornRealWearable.id),
+        )
+        assertEquals(listOf(redundantLinkToReal.id), realFirstDiff.staleLinkIds)
+        assertTrue(realFirstDiff.missingTargetIds.isEmpty())
+
+        val linkFirstDiff = computeOutfitLinkDiff(
+            existingItems = listOf(redundantLinkToReal, wornRealWearable),
+            desiredTargetIds = listOf(wornRealWearable.id),
+        )
+        assertTrue(linkFirstDiff.staleLinkIds.isEmpty())
+        assertTrue(linkFirstDiff.missingTargetIds.isEmpty())
+
+        // Folder with only worn items and unworn non-link items produces an empty diff.
+        val onlyNonLinksDiff = computeOutfitLinkDiff(
+            existingItems = listOf(previewTexture, notecard, landmark, unwornWearable, unwornAttachment, wornRealWearable),
+            desiredTargetIds = listOf(wornRealWearable.id),
+        )
+        assertTrue(onlyNonLinksDiff.isEmpty)
+    }
+
+    @Test
+    fun updateCurrentOutfitInPlacePreservesNonLinkItemsAndDeletesOnlyStaleLinks(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val calls = CopyOnWriteArrayList<RecordedCall>()
+                val wornRealDress = testItem(
+                    parentId = activeOutfitId,
+                    name = "No-Copy Dress",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = UUID.randomUUID(),
+                )
+                val previewTexture = testItem(
+                    parentId = activeOutfitId,
+                    name = "Preview Photo",
+                    assetType = 0,
+                    invType = 0,
+                    assetId = UUID.randomUUID(),
+                )
+                val notecard = testItem(
+                    parentId = activeOutfitId,
+                    name = "Readme",
+                    assetType = 7,
+                    invType = 7,
+                    assetId = UUID.randomUUID(),
+                )
+                val unwornAttachment = testItem(
+                    parentId = activeOutfitId,
+                    name = "No-Copy Bracelet",
+                    assetType = 6,
+                    invType = 6,
+                    assetId = UUID.randomUUID(),
+                )
+                val staleTarget = UUID.randomUUID()
+                val newTarget = UUID.randomUUID()
+                val staleLink = testItem(
+                    parentId = activeOutfitId,
+                    name = "Old Shoes",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = staleTarget,
+                )
+
+                val cofDressLink = testItem(parentId = cofId, name = "No-Copy Dress", assetType = 24, assetId = wornRealDress.id)
+                val cofNewHatLink = testItem(parentId = cofId, name = "New Hat", assetType = 24, assetId = newTarget)
+                val cofFolderLink = testItem(parentId = cofId, name = "Formal Evening", assetType = 25, invType = 8, assetId = activeOutfitId)
+
+                val http = testHttp(
+                    calls = calls,
+                    folderItems = mapOf(
+                        cofId to listOf(cofDressLink, cofNewHatLink, cofFolderLink),
+                        activeOutfitId to listOf(wornRealDress, previewTexture, notecard, unwornAttachment, staleLink),
+                    ),
+                )
+                val session = createTestViewerSession(http, scope)
+                session.connect(testLogin(sim))
+                val _ = session.capabilities.awaitStateValue(what = "InventoryAPIv3 cap") { it["InventoryAPIv3"] }
+
+                val res = session.updateCurrentOutfitInPlace(activeOutfitId)
+
+                assertTrue("Expected Success, got $res", res is OutfitActionResult.Success)
+                assertEquals(2, (res as OutfitActionResult.Success).itemCount)
+
+                // Must create only the missing New Hat link and NOT duplicate the worn real dress.
+                val createPosts = calls.filter { it.method == "POST" && it.url.contains("/category/$activeOutfitId") }
+                assertEquals(1, createPosts.size)
+                val createdBody = createPosts.single().body.orEmpty()
+                assertTrue(createdBody.contains(newTarget.toString()))
+                assertFalse("Must not create duplicate link for worn real item", createdBody.contains(wornRealDress.id.toString()))
+
+                // Must delete ONLY the stale AT_LINK entry and NEVER any non-link item.
+                val deletes = calls.filter { it.method == "DELETE" }
+                assertEquals(1, deletes.size)
+                assertTrue(deletes.single().url.contains(staleLink.id.toString()))
+                for (protectedItem in listOf(wornRealDress, previewTexture, notecard, unwornAttachment)) {
+                    assertTrue(
+                        "Non-link item ${protectedItem.name} must never be deleted",
+                        deletes.none { it.url.contains(protectedItem.id.toString()) },
+                    )
+                }
+            } finally {
+                scope.cancel()
+            }
+        }
     }
 
     @Test
@@ -669,6 +826,119 @@ class OutfitsSearchSaveAndQuickStripTest {
                 )
                 assertTrue(
                     "Must NOT delete existing links via UDP when creating missing links fails",
+                    sim.packets.none { it.first == Msg.RemoveInventoryItem },
+                )
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun updateCurrentOutfitInPlacePreservesPartialVersionsAndReportsCountsOnPartialBatchFailure(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val calls = CopyOnWriteArrayList<RecordedCall>()
+                val oldShirtTarget = UUID.randomUUID()
+                val newTargets = List(4) { UUID.randomUUID() }
+
+                val existingOldShirtLink = testItem(parentId = activeOutfitId, name = "Old Shirt", assetType = 24, assetId = oldShirtTarget)
+                val cofNewLinks = newTargets.mapIndexed { idx, target ->
+                    testItem(parentId = cofId, name = "New Item $idx", assetType = 24, assetId = target)
+                }
+                val cofFolderLink = testItem(parentId = cofId, name = "Formal Evening", assetType = 25, invType = 8, assetId = activeOutfitId)
+
+                val baseHttp = testHttp(
+                    calls = calls,
+                    folderItems = mapOf(
+                        cofId to (cofNewLinks + cofFolderLink),
+                        activeOutfitId to listOf(existingOldShirtLink),
+                    ),
+                )
+                var aisLinkPostCount = 0
+                val http = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = request("GET", url, null, null, headers, timeoutMs, maxResponseBytes)
+
+                    override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = request("POST", url, body, contentType, headers, timeoutMs, maxResponseBytes)
+
+                    override suspend fun request(
+                        method: String,
+                        url: String,
+                        body: ByteArray?,
+                        contentType: String?,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse {
+                        if (method == "POST" && url.startsWith("http://sim.test/ais/category/$activeOutfitId")) {
+                            calls += RecordedCall(method, url, body?.toString(Charsets.UTF_8))
+                            return if (aisLinkPostCount++ == 0) {
+                                val embeddedLinks = LinkedHashMap<String, Any>()
+                                for (targetId in newTargets.take(2)) {
+                                    val newLinkId = UUID.randomUUID()
+                                    embeddedLinks[newLinkId.toString()] = mapOf(
+                                        "item_id" to newLinkId,
+                                        "linked_id" to targetId,
+                                    )
+                                }
+                                val respXml = Llsd.toXml(
+                                    mapOf(
+                                        "category_id" to activeOutfitId,
+                                        "_categories_versions" to mapOf(activeOutfitId.toString() to 9),
+                                        "_embedded" to mapOf("links" to embeddedLinks),
+                                    ),
+                                )
+                                HttpResponse(201, respXml.toByteArray(Charsets.UTF_8))
+                            } else {
+                                HttpResponse(403, "Forbidden".toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        return baseHttp.request(method, url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                    }
+                }
+                val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(testLogin(sim))
+                val _ = session.capabilities.awaitStateValue(what = "InventoryAPIv3 cap") { it["InventoryAPIv3"] }
+
+                // Use maxLinksPerBatch = 2 and onFolderVersionsUpdated = null so chunk 1 succeeds with
+                // updatedCategoryVersions and chunk 2 fails with 403, causing InventoryRepository to throw
+                // PartialBatchCreateLinksException and verifying ViewerSession applies partial versions.
+                session.setInventoryRepositoryForTest(
+                    InventoryRepository(
+                        aisClient = AisClient(
+                            transport = HttpAisTransport(http),
+                            capabilityUrl = "http://sim.test/ais",
+                            maxLinksPerBatch = 2,
+                            onFolderVersionsUpdated = null,
+                        ),
+                        udpDataSource = UdpInventoryDataSource(),
+                    ),
+                )
+
+                val res = session.updateCurrentOutfitInPlace(activeOutfitId)
+
+                assertTrue("Expected Failed on partial batch 403, got $res", res is OutfitActionResult.Failed)
+                val failed = res as OutfitActionResult.Failed
+                assertTrue(
+                    "Failure reason must report accurate partial counts (2 linked, 2 failed), got: ${failed.reason}",
+                    failed.reason.contains("2 linked, 2 failed"),
+                )
+                assertEquals(
+                    "Partial folder version from PartialBatchCreateLinksException must be applied",
+                    9,
+                    session.inventory.value.folders[activeOutfitId]?.version,
+                )
+                assertTrue(
+                    "Must NOT patch descriptions when link creation partially fails",
+                    calls.none { it.method == "PATCH" },
+                )
+                assertTrue(
+                    "Must NOT delete existing links via AIS when creating missing links partially fails",
+                    calls.none { it.method == "DELETE" },
+                )
+                assertTrue(
+                    "Must NOT delete existing links via UDP when creating missing links partially fails",
                     sim.packets.none { it.first == Msg.RemoveInventoryItem },
                 )
             } finally {

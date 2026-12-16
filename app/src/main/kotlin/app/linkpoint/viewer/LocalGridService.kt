@@ -11,7 +11,6 @@ import android.os.IBinder
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
 import app.linkpoint.core.sim.LocalGridAccountInfo
 import app.linkpoint.core.sim.LocalGridAccountStore
 import app.linkpoint.core.sim.LocalGridOarCodec
@@ -52,7 +51,7 @@ sealed interface LocalGridStatus {
 
     /**
      * Explicit, reflection-free wire status label for MCP JSON payloads so status values remain
-     * stable under R8 obfuscation.
+     * stable across refactors.
      */
     val wireName: String
         get() = when (this) {
@@ -462,8 +461,7 @@ open class LocalGridService : Service() {
 
     internal open fun startForegroundNow(text: String) {
         ensureNotificationChannel(this)
-        ServiceCompat.startForeground(
-            this,
+        startForeground(
             NOTIFICATION_ID,
             notification(text),
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
@@ -471,7 +469,7 @@ open class LocalGridService : Service() {
     }
 
     internal open fun stopForegroundNotification() {
-        val _ = runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        val _ = runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
     }
 
     internal open fun requestStopSelf() {

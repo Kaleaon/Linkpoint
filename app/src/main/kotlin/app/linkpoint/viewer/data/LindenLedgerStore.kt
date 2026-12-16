@@ -272,13 +272,23 @@ class LindenLedgerStore(
             )
         }
 
+        private fun isFormulaPrefix(value: String): Boolean {
+            if (value.startsWith('\t')) return true
+            val firstNonWhitespace = value.firstOrNull { !it.isWhitespace() } ?: return false
+            return firstNonWhitespace == '=' ||
+                firstNonWhitespace == '+' ||
+                firstNonWhitespace == '-' ||
+                firstNonWhitespace == '@'
+        }
+
         private fun csvCell(raw: String): String {
             val cleaned = raw.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
-            val needsQuote = cleaned.contains(',') || cleaned.contains('"') || cleaned.contains('\n')
+            val safe = if (isFormulaPrefix(cleaned)) "'$cleaned" else cleaned
+            val needsQuote = safe.contains(',') || safe.contains('"') || safe.contains('\n')
             return if (needsQuote) {
-                "\"${cleaned.replace("\"", "\"\"")}\""
+                "\"${safe.replace("\"", "\"\"")}\""
             } else {
-                cleaned
+                safe
             }
         }
 

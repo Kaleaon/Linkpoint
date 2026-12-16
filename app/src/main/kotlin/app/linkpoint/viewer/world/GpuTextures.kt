@@ -35,6 +35,7 @@ class GpuTexture(
     val isPreviewMip: Boolean = false,
     val targetMaxDimension: Int = width,
     val pixelFormat: TexturePixelFormat = TexturePixelFormat.RGBA8,
+    val requiresShaderSrgbDecode: Boolean = false,
 )
 
 /**
@@ -101,7 +102,7 @@ class GpuTextures(
      * placeholder texture) before this callback returns so Filament's `FMaterialInstance::commit()`
      * never encounters a destroyed texture handle.
      */
-    var onBeforeDestroyTexture: ((textureId: UUID, oldTexture: Texture, replacement: Texture?) -> Unit)? = null
+    var onBeforeDestroyTexture: ((textureId: UUID, oldTexture: Texture, replacement: Texture?, replacementRequiresShaderSrgbDecode: Boolean) -> Unit)? = null
 
     private fun isUncompressedFormatMipmappable(format: Texture.InternalFormat): Boolean = when (format) {
         Texture.InternalFormat.SRGB8_A8 -> supportsSrgb8A8Mipmaps
@@ -149,7 +150,16 @@ class GpuTextures(
             allowCompactRgb565: Boolean,
         ): GpuTexture = uploadTexture(id, data, entry, colorSpace, allowCompactRgb565)
 
-        override fun createMediaTexture(width: Int, height: Int, backgroundColorArgb: Int): GpuTexture = createFilamentMediaTexture(width, height, backgroundColorArgb)
+        override fun supportsSrgbMedia(): Boolean = supportsSrgb8A8
+
+        override fun createMediaTexture(width: Int, height: Int, backgroundColorArgb: Int): GpuTexture = createFilamentMediaTexture(width, height, backgroundColorArgb, TextureColorSpace.LINEAR)
+
+        override fun createMediaTexture(
+            width: Int,
+            height: Int,
+            backgroundColorArgb: Int,
+            colorSpace: TextureColorSpace,
+        ): GpuTexture = createFilamentMediaTexture(width, height, backgroundColorArgb, colorSpace)
 
         override fun uploadMediaSubRect(texture: GpuTexture, frame: MediaFrame) {
             val descriptor = createMediaSubRectPixelBufferDescriptor(frame, uploadStagingPool)
@@ -170,7 +180,7 @@ class GpuTextures(
         }
 
         override fun destroyPromotedPreview(id: UUID, oldTexture: GpuTexture, replacement: GpuTexture) {
-            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, replacement.texture)
+            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, replacement.texture, replacement.requiresShaderSrgbDecode)
             if (textureDestroyer != null) {
                 textureDestroyer.enqueue(oldTexture.texture)
             } else {
@@ -179,7 +189,7 @@ class GpuTextures(
         }
 
         override fun destroyReplacedMedia(id: UUID, oldTexture: GpuTexture, replacement: GpuTexture) {
-            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, replacement.texture)
+            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, replacement.texture, replacement.requiresShaderSrgbDecode)
             if (textureDestroyer != null) {
                 textureDestroyer.enqueue(oldTexture.texture)
             } else {
@@ -188,7 +198,7 @@ class GpuTextures(
         }
 
         override fun destroyPrunedMedia(id: UUID, oldTexture: GpuTexture) {
-            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, null)
+            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, null, false)
             if (textureDestroyer != null) {
                 textureDestroyer.enqueue(oldTexture.texture)
             } else {
@@ -197,7 +207,7 @@ class GpuTextures(
         }
 
         override fun destroyEvictedTexture(id: UUID, oldTexture: GpuTexture) {
-            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, null)
+            onBeforeDestroyTexture?.invoke(id, oldTexture.texture, null, false)
             if (textureDestroyer != null) {
                 textureDestroyer.enqueue(oldTexture.texture)
             } else {
@@ -437,7 +447,12 @@ class GpuTextures(
         width: Int,
         height: Int,
         backgroundColorArgb: Int,
+        colorSpace: TextureColorSpace,
     ): GpuTexture {
+        val internalFormat = resolveMediaInternalFormat(
+            colorSpace = colorSpace,
+            supportsSrgb8A8 = supportsSrgb8A8,
+        )
         val t =
             Texture
                 .Builder()
@@ -445,7 +460,7 @@ class GpuTextures(
                 .height(height)
                 .levels(1)
                 .sampler(Texture.Sampler.SAMPLER_2D)
-                .format(Texture.InternalFormat.RGBA8)
+                .format(internalFormat)
                 .build(engine)
         val descriptor = createMediaClearPixelBufferDescriptor(width, height, backgroundColorArgb, uploadStagingPool)
         try {
@@ -471,6 +486,7 @@ class GpuTextures(
         allowCompactRgb565: Boolean,
     ): GpuTexture {
         val compressedType = filamentCompressedType(d.pixelFormat, colorSpace, ::isCompressedSrgbSupported)
+        var requiresShaderSrgbDecode = false
         val t =
             if (compressedType != null && d.levels.isNotEmpty()) {
                 val levels = d.levels.size.coerceAtLeast(1)
@@ -534,6 +550,7 @@ class GpuTextures(
                     allowCompactRgb565 = allowCompactRgb565,
                     supportsRgb565 = supportsRgb565,
                 )
+                requiresShaderSrgbDecode = colorSpace == TextureColorSpace.SRGB && useRgb565
                 val internalFormat = resolveUncompressedInternalFormat(
                     colorSpace = colorSpace,
                     useCompactRgb565 = useRgb565,
@@ -585,6 +602,7 @@ class GpuTextures(
             isPreviewMip = d.isPreviewMip,
             targetMaxDimension = d.targetMaxDimension,
             pixelFormat = d.pixelFormat,
+            requiresShaderSrgbDecode = requiresShaderSrgbDecode,
         )
     }
 
@@ -645,20 +663,21 @@ class GpuTextures(
 
         /**
          * Whether an uncompressed texture is eligible for adaptive 16-bit `RGB565` compaction
-         * (2 bytes/pixel, half `RGBA8` VRAM). Only [TextureColorSpace.LINEAR] uploads are eligible:
-         * [TextureColorSpace.SRGB] textures never compact to linear `RGB565` because hardware sRGB
-         * decoding and linear-space mipmap filtering require `SRGB8_A8` (and Filament lit PBR
-         * shaders do not software-linearize texture samples). Normal and metallic-roughness data
-         * maps pass [allowCompactRgb565] = false so 5-6-5 quantization never corrupts shading data.
+         * (2 bytes/pixel, half `RGBA8` VRAM). Both [TextureColorSpace.LINEAR] and
+         * [TextureColorSpace.SRGB] opaque uploads are eligible; when an sRGB upload compacts to
+         * `RGB565`, [GpuTexture.requiresShaderSrgbDecode] is set so Filament lit shaders apply
+         * `srgbToLinear` in-shader (`uUseTexture = 2f` / `uUseEmissiveMap = 2f`). Normal maps,
+         * metallic-roughness maps, projector textures, and terrain detail textures pass
+         * [allowCompactRgb565] = false so 5-6-5 quantization never corrupts shading data or
+         * untouched shaders.
          */
         internal fun shouldUseCompactRgb565(
             data: TextureData,
-            colorSpace: TextureColorSpace,
+            @Suppress("UNUSED_PARAMETER") colorSpace: TextureColorSpace,
             preferCompactOpaqueRgb565: Boolean,
             allowCompactRgb565: Boolean,
             supportsRgb565: Boolean,
-        ): Boolean = colorSpace == TextureColorSpace.LINEAR &&
-            preferCompactOpaqueRgb565 &&
+        ): Boolean = preferCompactOpaqueRgb565 &&
             allowCompactRgb565 &&
             supportsRgb565 &&
             !data.hasAlpha &&
@@ -674,9 +693,9 @@ class GpuTextures(
 
         /**
          * Resolve the Filament uncompressed [Texture.InternalFormat] for an upload:
-         * 1. `SRGB8_A8` when [colorSpace] is [TextureColorSpace.SRGB] and supported by the GPU
-         *    (sRGB uploads never compact to linear `RGB565`).
-         * 2. `RGB565` when adaptive compaction is active and eligible for linear uploads.
+         * 1. `RGB565` when adaptive compaction is active and eligible (both linear and sRGB
+         *    uploads; sRGB uploads set [GpuTexture.requiresShaderSrgbDecode] for shader decode).
+         * 2. `SRGB8_A8` when [colorSpace] is [TextureColorSpace.SRGB] and supported by the GPU.
          * 3. `RGBA8` fallback.
          */
         internal fun resolveUncompressedInternalFormat(
@@ -684,10 +703,24 @@ class GpuTextures(
             useCompactRgb565: Boolean,
             supportsSrgb8A8: Boolean,
         ): Texture.InternalFormat = when {
-            colorSpace == TextureColorSpace.SRGB && supportsSrgb8A8 -> Texture.InternalFormat.SRGB8_A8
             useCompactRgb565 -> Texture.InternalFormat.RGB565
+            colorSpace == TextureColorSpace.SRGB && supportsSrgb8A8 -> Texture.InternalFormat.SRGB8_A8
             else -> Texture.InternalFormat.RGBA8
         }
+
+        /**
+         * Resolve the Filament [Texture.InternalFormat] for a media texture:
+         * `SRGB8_A8` when [colorSpace] is [TextureColorSpace.SRGB] and supported by the GPU,
+         * otherwise `RGBA8`. Media textures never compact to `RGB565`.
+         */
+        internal fun resolveMediaInternalFormat(
+            colorSpace: TextureColorSpace,
+            supportsSrgb8A8: Boolean,
+        ): Texture.InternalFormat = resolveUncompressedInternalFormat(
+            colorSpace = colorSpace,
+            useCompactRgb565 = false,
+            supportsSrgb8A8 = supportsSrgb8A8,
+        )
 
         /** Exact GPU byte accounting for an uploaded texture (half of RGBA8 when compacted to RGB565). */
         internal fun estimateGpuBytes(

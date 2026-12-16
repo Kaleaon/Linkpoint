@@ -23,7 +23,10 @@ class EventReminderReceiver : BroadcastReceiver() {
             ACTION_FIRE_REMINDER -> {
                 val persisted = EventReminderStore.findById(context, reminderId)
                 val reminder = persisted ?: buildFallbackReminder(intent, reminderId) ?: return
-                val _ = EventReminderNotification.post(context, reminder)
+                val posted = EventReminderNotification.post(context, reminder)
+                if (posted && persisted != null) {
+                    val _ = EventReminderStore.markDelivered(context, reminderId)
+                }
             }
 
             ACTION_SNOOZE_REMINDER -> {

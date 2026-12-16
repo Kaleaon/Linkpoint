@@ -107,6 +107,9 @@ object SettingsBackupCodec {
     const val CURRENT_SCHEMA_VERSION: Int = 1
     const val MIME_TYPE_JSON: String = "application/json"
 
+    /** Maximum settings backup document size accepted during SAF restore (2 MiB). */
+    const val MAX_BACKUP_FILE_BYTES: Long = 2L * 1024L * 1024L
+
     private const val FIELD_SCHEMA_VERSION = "schemaVersion"
     private const val FIELD_EXPORTED_AT_UTC = "exportedAtUtc"
     private const val FIELD_APP_VERSION = "appVersion"

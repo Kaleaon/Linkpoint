@@ -164,7 +164,7 @@ internal fun WorldMapLandmarksPanel(
                 ThemedTextField(
                     value = filterQuery,
                     onValueChange = { filterQuery = it },
-                    placeholder = { Text(stringResource(R.string.world_map_landmarks_filter)) },
+                    label = { Text(stringResource(R.string.world_map_landmarks_filter)) },
                     singleLine = true,
                     modifier = Modifier
                         .weight(1f)

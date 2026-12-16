@@ -109,8 +109,7 @@ class SharedWorldPickingSupport(
                 null
             }
             if (animeshRoot != null) {
-                val pose = animeshPoseProvider(animeshRoot.localId)
-                    ?: AvatarRig.computePose(animeshRoot.scale.z.coerceIn(0.5f, 3f))
+                val pose = animeshPoseProvider(animeshRoot.localId) ?: AvatarRig.computeAnimeshPose()
                 val pal = MeshSkinner.palette(skin, pose)
                 return decoded.faces.map { MeshSkinner.skinFace(it, skin, pose, pal) }
             }

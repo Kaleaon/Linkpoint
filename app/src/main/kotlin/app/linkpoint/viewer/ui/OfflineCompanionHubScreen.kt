@@ -27,7 +27,6 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Login
@@ -81,8 +80,10 @@ import app.linkpoint.viewer.data.ChatLogStore
 import app.linkpoint.viewer.data.ChatLogWindow
 import app.linkpoint.viewer.data.OfflineOutfitEntry
 import app.linkpoint.viewer.data.SafDocumentWriter
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
@@ -98,15 +99,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private enum class OfflineHubTab { CHAT_LOGS, LANDMARKS, OUTFITS }
-
-private val offlineChatTimeFormatter: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
 
 /**
  * Strictly read-only Offline Companion Hub hosted inside [LoginScreen]'s `StartupOverlay.OFFLINE_HUB`.
@@ -611,10 +606,9 @@ private fun OfflineChatLogsTab(
                     items = window.records,
                     key = { rec -> "${rec.timestampMs}_${rec.channelKey}_${rec.senderName}_${rec.message.hashCode()}" },
                 ) { rec ->
-                    val tsLabel = remember(rec.timestampMs) {
-                        Instant.ofEpochMilli(rec.timestampMs)
-                            .atZone(ZoneId.systemDefault())
-                            .format(offlineChatTimeFormatter)
+                    val locale = Locale.getDefault()
+                    val tsLabel = remember(rec.timestampMs, locale) {
+                        LocaleFormatters.formatLocalizedDateTime(rec.timestampMs, locale = locale)
                     }
                     ThemedCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -1105,7 +1099,7 @@ private fun OfflineOutfitCard(
                 }
                 if (entry.isPinned) {
                     Surface(
-                        shape = CircleShape,
+                        shape = LocalLinkpointLook.current.badgeShape,
                         color = cs.primaryContainer,
                         modifier = Modifier
                             .align(Alignment.TopEnd)

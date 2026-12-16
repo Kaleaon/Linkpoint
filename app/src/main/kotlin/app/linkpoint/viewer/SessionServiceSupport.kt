@@ -512,28 +512,26 @@ internal class DozeExitRecoveryCoordinator(
 }
 
 /**
- * Keeps the `"session_reconnecting"` wake lock balanced across all [ConnectionState] transitions:
- * acquires once upon entering [ConnectionState.RECONNECTING] and releases on any transition to
+ * Keeps the `"session_reconnecting"` wake lock balanced across [ConnectionState] and connectivity
+ * transitions: acquires once upon entering [ConnectionState.RECONNECTING] while [isOnline] is
+ * `true`, and releases immediately when [isOnline] becomes `false` or on any transition to
  * [ConnectionState.CONNECTED], [ConnectionState.DISCONNECTED], [ConnectionState.LOGGING_OUT], or
  * [ConnectionState.CONNECTING].
  */
 internal fun syncReconnectWakeLockForState(
     state: ConnectionState,
+    isOnline: Boolean,
     currentlyHeld: Boolean,
     locks: PowerAndWifiLockManager,
-): Boolean = when (state) {
-    ConnectionState.RECONNECTING -> {
+): Boolean = when {
+    state == ConnectionState.RECONNECTING && isOnline -> {
         if (!currentlyHeld) {
             locks.acquireHandshakeWakeLock(SESSION_RECONNECTING_WAKE_LOCK_REASON)
         }
         true
     }
 
-    ConnectionState.CONNECTED,
-    ConnectionState.DISCONNECTED,
-    ConnectionState.LOGGING_OUT,
-    ConnectionState.CONNECTING,
-    -> {
+    else -> {
         if (currentlyHeld) {
             locks.releaseHandshakeWakeLock(SESSION_RECONNECTING_WAKE_LOCK_REASON)
         }

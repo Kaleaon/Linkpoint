@@ -28,6 +28,9 @@ internal val HUD_COMPACT_JOYSTICK_DIAMETER: Dp = 112.dp
 internal val HUD_STANDARD_JOYSTICK_DIAMETER: Dp = 136.dp
 internal val HUD_PERF_OVERLAY_MIN_WIDTH: Dp = 148.dp
 internal val HUD_PERF_OVERLAY_MAX_WIDTH: Dp = 360.dp
+internal val HUD_DOCKED_SIDE_DRAWER_WIDTH: Dp = 340.dp
+internal val HUD_DOCKED_BOTTOM_SHEET_MAX_WIDTH: Dp = 560.dp
+internal val HUD_DOCKED_SIDE_DRAWER_MARGIN: Dp = 12.dp
 
 /** Resolved 2D size budget for [WorldMinimapOverlay] given viewport width and open vertical gap. */
 internal data class WorldMinimapBudget(
@@ -66,7 +69,8 @@ internal fun computeTopStartAvailableWidth(
 
 /**
  * Computes the maximum width for the centered Top-Center priority banner slot so it never
- * overlaps the top-right minimap on wide short-height viewports (e.g. 720x360dp landscape phones).
+ * overlaps the top-right minimap or a tablet trailing docked drawer on wide viewports
+ * (e.g. 720x360dp landscape phones or tablets).
  */
 internal fun computeTopBannerMaxWidth(
     viewportWidthDp: Dp,
@@ -75,13 +79,20 @@ internal fun computeTopBannerMaxWidth(
     edgeMargin: Dp = 12.dp,
     minimapEndPadding: Dp = 10.dp,
     gutter: Dp = HUD_SLOT_HORIZONTAL_GUTTER,
+    trailingOcclusionWidthDp: Dp = 0.dp,
 ): Dp {
     val defaultMax = (viewportWidthDp - edgeMargin * 2).coerceIn(0.dp, 460.dp)
-    if (!minimapVisible || viewportWidthDp < HUD_COMPACT_PHONE_MAX_WIDTH) {
+    val minimapOcclusion = if (minimapVisible && viewportWidthDp >= HUD_COMPACT_PHONE_MAX_WIDTH) {
+        minimapEndPadding + minimapWidthDp + gutter
+    } else {
+        0.dp
+    }
+    val effectiveTrailingOcclusion = maxOf(minimapOcclusion, trailingOcclusionWidthDp)
+    if (effectiveTrailingOcclusion <= 0.dp || viewportWidthDp < HUD_COMPACT_PHONE_MAX_WIDTH) {
         return defaultMax
     }
-    val minimapLeft = viewportWidthDp - minimapEndPadding - minimapWidthDp
-    val halfClearSpan = (minimapLeft - gutter - viewportWidthDp * 0.5f).coerceAtLeast(0.dp)
+    val trailingLeft = viewportWidthDp - effectiveTrailingOcclusion
+    val halfClearSpan = (trailingLeft - viewportWidthDp * 0.5f).coerceAtLeast(0.dp)
     return minOf(defaultMax, halfClearSpan * 2f)
 }
 
@@ -893,6 +904,111 @@ internal object DockedViewportDetentMath {
     } else {
         DockedViewportDetent.PEEK
     }
+}
+
+/**
+ * Responsive placement mode for `world_docked_tool_host` across phone and tablet breakpoints.
+ */
+internal enum class DockedToolHostPlacement {
+    /** Compact phone (`< 600.dp`): bottom-center docked sheet with 3 vertical detents. */
+    BOTTOM_SHEET,
+
+    /** Tablet / wide viewport (`>= 600.dp`): `340.dp` trailing side drawer leaving the 3D center unobstructed. */
+    TRAILING_SIDE_DRAWER,
+}
+
+/**
+ * Resolved responsive geometry and HUD clearance for `world_docked_tool_host`.
+ */
+internal data class DockedToolHostLayout(
+    val placement: DockedToolHostPlacement,
+    val widthDp: Dp,
+    val maxHeightDp: Dp,
+    val topClearanceDp: Dp,
+    val trailingReservedWidthDp: Dp,
+    val isShortViewport: Boolean,
+)
+
+/**
+ * Computes responsive placement, size, and trailing clearance for `world_docked_tool_host`:
+ * - Compact phones (`< HUD_COMPACT_PHONE_MAX_WIDTH` / `600.dp`): bottom-center sheet capped at
+ *   [HUD_DOCKED_BOTTOM_SHEET_MAX_WIDTH] (`560.dp`) and `56%` expanded viewport height.
+ * - Tablets and wide viewports (`>= 600.dp`): `340.dp` trailing side drawer docked cleanly below
+ *   the top-end HUD control bar, preserving full vertical scrollable height on short landscape
+ *   viewports (`< 480.dp`) and exposing [DockedToolHostLayout.trailingReservedWidthDp] so other
+ *   HUD slots clear the panel without overlap.
+ */
+internal fun computeDockedToolHostLayout(
+    viewportWidthDp: Dp,
+    viewportHeightDp: Dp,
+    hudTopClearance: Dp,
+    extraTopPadding: Dp = 0.dp,
+    extraHorizontalPadding: Dp = 0.dp,
+    extraBottomPadding: Dp = 0.dp,
+    expandedFullWidth: Boolean = false,
+    drawerWidth: Dp = HUD_DOCKED_SIDE_DRAWER_WIDTH,
+    bottomSheetMaxWidth: Dp = HUD_DOCKED_BOTTOM_SHEET_MAX_WIDTH,
+    edgeMargin: Dp = HUD_DOCKED_SIDE_DRAWER_MARGIN,
+    gutter: Dp = HUD_SLOT_HORIZONTAL_GUTTER,
+): DockedToolHostLayout {
+    val isShortViewport = viewportHeightDp > 0.dp && viewportHeightDp < HUD_SHORT_VIEWPORT_MAX_HEIGHT
+    if (viewportWidthDp < HUD_COMPACT_PHONE_MAX_WIDTH) {
+        val availableWidth = (viewportWidthDp - edgeMargin * 2).coerceAtLeast(0.dp)
+        val width = if (expandedFullWidth) {
+            availableWidth
+        } else {
+            minOf(bottomSheetMaxWidth, availableWidth)
+        }
+        val expandedMaxHeight = if (expandedFullWidth && viewportHeightDp > 0.dp) {
+            (viewportHeightDp - hudTopClearance - edgeMargin - extraBottomPadding)
+                .coerceAtLeast(DockedViewportDetentMath.MIN_EXPANDED_HEIGHT_DP.dp)
+                .coerceAtMost((viewportHeightDp - edgeMargin).coerceAtLeast(DockedViewportDetentMath.MIN_COMPACT_HEIGHT_DP.dp))
+        } else {
+            DockedViewportDetentMath.heightForDetent(DockedViewportDetent.EXPANDED, viewportHeightDp)
+        }
+        return DockedToolHostLayout(
+            placement = DockedToolHostPlacement.BOTTOM_SHEET,
+            widthDp = width,
+            maxHeightDp = expandedMaxHeight,
+            topClearanceDp = edgeMargin,
+            trailingReservedWidthDp = 0.dp,
+            isShortViewport = isShortViewport,
+        )
+    }
+
+    // Trailing side drawer sits under Slot 2 (Top-End), which is a single 48dp control row
+    // (HUD_MIN_TOP_BAR_HEIGHT = 58.dp + 8.dp gutter), so a tall Top-Start stats stack never crushes
+    // the drawer on short landscape viewports (< 480.dp).
+    val topEndClearance = computeHudTopClearance(0.dp) + extraTopPadding
+    val topClearance = if (isShortViewport) {
+        topEndClearance
+    } else {
+        maxOf(topEndClearance, minOf(hudTopClearance, topEndClearance))
+    }
+    val bottomMargin = edgeMargin + extraBottomPadding
+    val horizontalEdge = edgeMargin + extraHorizontalPadding
+    val width = if (expandedFullWidth) {
+        (viewportWidthDp - horizontalEdge * 2).coerceAtLeast(drawerWidth)
+    } else {
+        drawerWidth.coerceAtMost((viewportWidthDp - horizontalEdge * 2).coerceAtLeast(0.dp))
+    }
+    val maxHeight = if (viewportHeightDp > 0.dp) {
+        val rawAvailable = viewportHeightDp - topClearance - bottomMargin
+        rawAvailable.coerceAtLeast(
+            minOf(DockedViewportDetentMath.MIN_COMPACT_HEIGHT_DP.dp, (viewportHeightDp - edgeMargin).coerceAtLeast(120.dp)),
+        )
+    } else {
+        560.dp
+    }
+    val trailingReserved = width + horizontalEdge + gutter
+    return DockedToolHostLayout(
+        placement = DockedToolHostPlacement.TRAILING_SIDE_DRAWER,
+        widthDp = width,
+        maxHeightDp = maxHeight,
+        topClearanceDp = topClearance,
+        trailingReservedWidthDp = trailingReserved,
+        isShortViewport = isShortViewport,
+    )
 }
 
 /**

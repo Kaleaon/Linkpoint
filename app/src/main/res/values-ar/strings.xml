@@ -169,6 +169,7 @@
     <string name="group_land_accounting_panel_title">محاسبة L$ للمجموعة</string>
     <string name="group_land_accounting_period_current">الأسبوع الحالي</string>
     <string name="group_land_accounting_period_weeks_ago">قبل %1$d أسبوع</string>
+    <string name="group_land_accounting_planning_empty">لم يتم تحميل ملخص التخطيط لهذه الفترة.</string>
     <string name="group_land_accounting_prev_period_cd">الفترة السابقة</string>
     <string name="group_land_accounting_projected_stipend">العائد المتوقع</string>
     <string name="group_land_accounting_sales_empty">لا توجد معاملات لهذه الفترة.</string>
@@ -181,10 +182,12 @@
     <string name="group_land_apply_button">تطبيق</string>
     <string name="group_land_area_sqm">%1$s م²</string>
     <string name="group_land_contribution_invalid">أدخل عدداً صحيحاً من الأمتار المربعة (0 أو أكثر).</string>
+    <string name="group_land_contribution_offline">غير متصل بالمحاكي. أعد الاتصال قبل تحديث مساهمتك.</string>
     <string name="group_land_contribution_saved">تم إرسال تحديث المساهمة إلى المحاكي.</string>
     <string name="group_land_metric_available">متاح</string>
     <string name="group_land_metric_contributed">مساهم به</string>
     <string name="group_land_metric_in_use">قيد الاستخدام</string>
+    <string name="group_land_offline_error">غير متصل بالمحاكي. أعد الاتصال واضغط على تحديث للمحاولة مرة أخرى.</string>
     <string name="group_land_parcels_empty">لا تملك هذه المجموعة أي قطع أراضٍ.</string>
     <string name="group_land_parcels_loading">جارٍ تحميل أراضي المجموعة…</string>
     <string name="group_land_parcels_panel_title">أراضي المجموعة</string>
@@ -301,6 +304,8 @@
     <string name="group_roles_panel_subtitle">إدارة ألقاب الأدوار والأوصاف وصلاحيات الأعضاء</string>
     <string name="group_roles_panel_title">أدوار المجموعة</string>
     <string name="group_roles_this_group">هذه المجموعة</string>
+    <string name="group_search_clear_cd">مسح بحث المجموعات</string>
+    <string name="group_search_empty_title">لا توجد مجموعات تطابق «%1$s».</string>
     <string name="group_search_members_generic">فتش الأعضاء…</string>
     <plurals name="group_search_members_hint">
         <item quantity="zero">البحث في %1$d عضو…</item>
@@ -310,6 +315,11 @@
         <item quantity="many">البحث في %1$d عضوًا…</item>
         <item quantity="other">البحث في %1$d عضو…</item>
     </plurals>
+    <string name="group_search_placeholder">تصفية المجموعات…</string>
+    <string name="group_search_reset_action">مسح التصفية</string>
+    <string name="group_sort_alphabetical">أبجدي</string>
+    <string name="group_sort_recent_activity">النشاط الأخير</string>
+    <string name="group_sort_unread_first">غير المقروء أولاً</string>
     <string name="group_tab_bans">المحظورون</string>
     <string name="group_tab_land_and_money">الأراضي و L$</string>
     <string name="group_tab_members">الأعضاء</string>
@@ -493,6 +503,7 @@
     <string name="inventory_multi_select_done">طريقة اختيار المخرج</string>
     <string name="inventory_multi_select_select_all">اختيار جميع</string>
     <string name="inventory_multi_select_toggle">البنود المختارة</string>
+    <string name="inventory_picker_root_my_inventory">مخزوني</string>
     <string name="inventory_properties_acquired">مقتضب</string>
     <string name="inventory_properties_asset_uuid">UUID للأصل</string>
     <string name="inventory_properties_copied_uuid">تم نسخ %1$s إلى الحافظة.</string>
@@ -758,11 +769,18 @@
     <string name="phototools_mode_photo">وضع الصورة</string>
     <string name="phototools_mode_video">وضع الفيديو</string>
     <string name="phototools_offscreen_disabled_battery_saver">وتُعَبَّل درجة الملوِّثات والبوكه في حين تُمكَّن مُنعِدَة بُتَرِيَة، وتُعَوَّلُ الأُسْتُوَلَة، والعزلةَ الفاطرية، والطقس الديناميكية ما زالت نشطة.</string>
-    <string name="phototools_offscreen_disabled_es2">ويحتاج تصنيف الكولور وبوكه إلى OpenGL ES 3.0+. Studio backdrops, avatar isolation, and dynamic weather remain active.</string>
+    <string name="phototools_offscreen_disabled_es2">يتطلب تدرج الألوان وتأثير البوكيه OpenGL ES 3.0+. تظل خلفيات الاستوديو وعزل الصورة الرمزية والطقس الديناميكي نشطة.</string>
     <string name="phototools_status_capturing_2d">ألتقطت رصاصة 2D…</string>
     <string name="phototools_status_saved_2d">قُدِّمت %1$s إلى الصور/Linkpoint</string>
     <string name="phototools_status_snapshot_failed">فشل طلق ناري</string>
     <string name="phototools_status_upload_failed">تم تفريغها: %1$s</string>
+    <string name="phototools_video_block_battery_saver">تم تعطيل تسجيل الفيديو أثناء تفعيل وضع توفير البطارية</string>
+    <string name="phototools_video_block_conserve_budget">تم تعطيل تسجيل الفيديو أثناء عمل محرك العرض في وضع التوفير</string>
+    <string name="phototools_video_block_constrained_device">تم تعطيل تسجيل الفيديو على الأجهزة محدودة الموارد</string>
+    <string name="phototools_video_block_gpu_overloaded">تم تعطيل تسجيل الفيديو أثناء زيادة الحمل على معالج الرسوميات</string>
+    <string name="phototools_video_block_insufficient_storage">لا توجد مساحة تخزين مؤقت كافية لبدء تسجيل الفيديو</string>
+    <string name="phototools_video_block_low_graphics_preset">تم تعطيل تسجيل الفيديو مع إعداد الرسوميات المنخفض</string>
+    <string name="phototools_video_block_thermal_throttling">تم تعطيل تسجيل الفيديو أثناء تقييد الأداء بسبب ارتفاع حرارة الجهاز</string>
     <string name="phototools_video_fps_note">فيديو H.264 MP4 بدون HUD · حد أقصى 30 إطار/ث</string>
     <string name="phototools_video_record">تسجيل مقطع</string>
     <string name="phototools_video_share_chooser">مشاركة مقطع الفيديو</string>
@@ -811,6 +829,10 @@
     <string name="qs_tile_away_label">بعيد في Linkpoint</string>
     <string name="qs_tile_busy_label">Linkpoint مشغول</string>
     <string name="qs_tile_content_description">%1$s، %2$s</string>
+    <string name="qs_tile_privacy_shield_label">درع الخصوصية</string>
+    <string name="qs_tile_privacy_shield_off">متوقف</string>
+    <string name="qs_tile_privacy_shield_on">محمي</string>
+    <string name="qs_tile_privacy_shield_recording">تلقائي (تسجيل)</string>
     <string name="qs_tile_voice_mic_live">الميكروفون نشط</string>
     <string name="qs_tile_voice_mute_label">صوت Linkpoint</string>
     <string name="qs_tile_voice_off">الصوت متوقف</string>
@@ -917,6 +939,7 @@
         <item quantity="many">تمت استعادة %1$d إعدادًا</item>
         <item quantity="other">تمت استعادة %1$d إعداد</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">ملف النسخ الاحتياطي كبير جدًا (الحد الأقصى %1$d ميجابايت).</string>
     <string name="settings_backup_security_note">لا يتم أبدًا تصدير كلمات المرور المحفوظة أو بصمات أجهزة المصادقة متعددة العوامل أو رموز MCP أو معرفات الجهاز أو علامات شروط الخدمة أو استبدالها أو إعادة تعيينها.</string>
     <string name="settings_backup_select_all">تحديد الكل</string>
     <string name="settings_backup_select_none">إلغاء التحديد</string>

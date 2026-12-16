@@ -4,7 +4,6 @@ import app.linkpoint.core.scene.AvatarBodyMesh
 import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.FlexibleParams
-import app.linkpoint.core.scene.LlMesh
 import app.linkpoint.core.scene.MeshSkinner
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PrimParams
@@ -767,12 +766,6 @@ class GlesDynamicPoseCacheTest {
             tracker.stateFor(av.localId)!!.poseRevision += 1L
         }
 
-        val fakeDecoded = LlMesh.Decoded(
-            lod = "high_lod",
-            faces = AvatarBodyMesh.FACES,
-            hasSkin = true,
-            skin = AvatarBodyMesh.SKIN,
-        )
         fun makeRiggedAttachDrawn(
             localId: Long,
             ownerId: Long,
@@ -787,7 +780,8 @@ class GlesDynamicPoseCacheTest {
             isBodyAttachment = true,
             isRiggedAttachment = true,
             isGpuSkinned = isGpuSkinned,
-            riggedDecoded = fakeDecoded,
+            riggedSkin = AvatarBodyMesh.SKIN,
+            cpuSkinningFaces = if (isGpuSkinned) null else AvatarBodyMesh.FACES,
         )
 
         val dCpuNear = makeRiggedAttachDrawn(101L, nearAvatar.localId, isGpuSkinned = false)
@@ -827,6 +821,247 @@ class GlesDynamicPoseCacheTest {
         assertFalse("CPU-skinned attachment beyond 48m (70m) must skip reskin", 102L in reskinnedIds)
         assertTrue("GPU-skinned attachment within 96m (70m) must reskin", 103L in reskinnedIds)
         assertFalse("GPU-skinned attachment beyond 96m (120m) must skip reskin", 104L in reskinnedIds)
+    }
+
+    @Test
+    fun glesDynamicGeometryStepperSkipsJellyDolledAvatarBodyReskinningAndRefreshesOnRestore() {
+        val scene = SceneStore()
+        val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+        val gpuAv = makeAvatarObject(localId = 301L, pos = Vec3(10f, 0f, 25f))
+        val cpuAv = makeAvatarObject(localId = 302L, pos = Vec3(12f, 0f, 25f))
+        scene.putForTest(gpuAv)
+        scene.putForTest(cpuAv)
+
+        tracker.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = null,
+            cameraPos = Vec3(0f, 0f, 25f),
+        )
+        tracker.stateFor(gpuAv.localId)!!.jellyDolled = true
+        tracker.stateFor(cpuAv.localId)!!.jellyDolled = true
+
+        val gpuDrawn = makeGpuSkinnedAvatarDrawn(gpuAv.localId)
+        val cpuDrawn = makeCpuSkinnedAvatarDrawn(cpuAv.localId)
+        // Freshly created drawn objects start with appliedPoseRevision == -1L and must still get an initial bind.
+        assertEquals(-1L, gpuDrawn.appliedPoseRevision)
+        assertEquals(-1L, cpuDrawn.appliedPoseRevision)
+
+        val drawn = mapOf(gpuAv.localId to gpuDrawn, cpuAv.localId to cpuDrawn)
+        val gpuReskinned = mutableListOf<Long>()
+        var cpuFaceUploads = 0
+
+        val initialInvalidated = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = drawn,
+            animatedDrawnIds = drawn.keys,
+            flexDrawnIds = emptySet(),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_016_000_000L,
+            elapsedSeconds = 0.016f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { d, _, _, _ ->
+                gpuReskinned += d.localId
+                false
+            },
+            updateStaticVertices = { _, _ -> cpuFaceUploads++ },
+            camPos = floatArrayOf(0f, 0f, 25f),
+        )
+        assertTrue("Initial jellyDolled transition must invalidate draw cache", initialInvalidated)
+        assertEquals("Initial bind must run for GPU avatar even when JellyDolled", listOf(gpuAv.localId), gpuReskinned)
+        assertTrue("Initial bind must run for CPU avatar even when JellyDolled", cpuFaceUploads > 0)
+        val initialRev = tracker.stateFor(gpuAv.localId)!!.poseRevision
+        assertEquals(initialRev, gpuDrawn.appliedPoseRevision)
+        assertEquals(initialRev, cpuDrawn.appliedPoseRevision)
+
+        // Advance poseRevision while still JellyDolled: both GPU and CPU body reskinning must be skipped,
+        // leaving appliedPoseRevision unchanged so restore triggers an immediate reskin.
+        gpuReskinned.clear()
+        cpuFaceUploads = 0
+        tracker.stateFor(gpuAv.localId)!!.poseRevision = initialRev + 1L
+        tracker.stateFor(cpuAv.localId)!!.poseRevision = initialRev + 1L
+
+        val steadyInvalidated = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = drawn,
+            animatedDrawnIds = drawn.keys,
+            flexDrawnIds = emptySet(),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_032_000_000L,
+            elapsedSeconds = 0.032f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { d, _, _, _ ->
+                gpuReskinned += d.localId
+                false
+            },
+            updateStaticVertices = { _, _ -> cpuFaceUploads++ },
+            camPos = floatArrayOf(0f, 0f, 25f),
+        )
+        assertFalse("Steady-state JellyDolled avatar must not invalidate draw cache", steadyInvalidated)
+        assertTrue("JellyDolled GPU avatar body must skip reskinning", gpuReskinned.isEmpty())
+        assertEquals("JellyDolled CPU avatar body must skip reskinning", 0, cpuFaceUploads)
+        assertEquals("appliedPoseRevision must stay unchanged when skipping GPU body", initialRev, gpuDrawn.appliedPoseRevision)
+        assertEquals("appliedPoseRevision must stay unchanged when skipping CPU body", initialRev, cpuDrawn.appliedPoseRevision)
+
+        // Restore from JellyDoll: must invalidate draw cache and reskin immediately.
+        tracker.stateFor(gpuAv.localId)!!.jellyDolled = false
+        tracker.stateFor(cpuAv.localId)!!.jellyDolled = false
+
+        val restoreInvalidated = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = drawn,
+            animatedDrawnIds = drawn.keys,
+            flexDrawnIds = emptySet(),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_048_000_000L,
+            elapsedSeconds = 0.048f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { d, _, _, _ ->
+                gpuReskinned += d.localId
+                false
+            },
+            updateStaticVertices = { _, _ -> cpuFaceUploads++ },
+            camPos = floatArrayOf(0f, 0f, 25f),
+        )
+        assertTrue("Restoring from jellyDolled must invalidate draw cache", restoreInvalidated)
+        assertEquals("Restored GPU avatar body must reskin immediately", listOf(gpuAv.localId), gpuReskinned)
+        assertTrue("Restored CPU avatar body must reskin immediately", cpuFaceUploads > 0)
+        assertEquals(initialRev + 1L, gpuDrawn.appliedPoseRevision)
+        assertEquals(initialRev + 1L, cpuDrawn.appliedPoseRevision)
+    }
+
+    @Test
+    fun glesDynamicGeometryStepperDistanceGatesAvatarBodyReskinningAndPreservesSelf() {
+        val scene = SceneStore()
+        val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+        val cpuNearAv = makeAvatarObject(localId = 401L, pos = Vec3(10f, 0f, 25f))
+        val cpuMidAv = makeAvatarObject(localId = 402L, pos = Vec3(70f, 0f, 25f))
+        val gpuMidAv = makeAvatarObject(localId = 403L, pos = Vec3(70f, 0f, 25f))
+        val gpuFarAv = makeAvatarObject(localId = 404L, pos = Vec3(120f, 0f, 25f))
+        val selfFarAv = makeAvatarObject(localId = 405L, pos = Vec3(120f, 0f, 25f))
+        val firstBindFarAv = makeAvatarObject(localId = 406L, pos = Vec3(120f, 0f, 25f))
+
+        listOf(cpuNearAv, cpuMidAv, gpuMidAv, gpuFarAv, selfFarAv, firstBindFarAv).forEach {
+            scene.putForTest(it)
+        }
+        tracker.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfFarAv.fullId,
+            cameraPos = Vec3(0f, 0f, 25f),
+        )
+
+        val dCpuNear = makeCpuSkinnedAvatarDrawn(cpuNearAv.localId).apply { appliedPoseRevision = 1L }
+        val dCpuMid = makeCpuSkinnedAvatarDrawn(cpuMidAv.localId).apply { appliedPoseRevision = 1L }
+        val dGpuMid = makeGpuSkinnedAvatarDrawn(gpuMidAv.localId).apply { appliedPoseRevision = 1L }
+        val dGpuFar = makeGpuSkinnedAvatarDrawn(gpuFarAv.localId).apply { appliedPoseRevision = 1L }
+        val dSelfFar = GlesDrawnObject(
+            localId = selfFarAv.localId,
+            signature = 1,
+            faces = AvatarBodyMesh.FACES.map { makeBuffer(faceIndex = it.faceIndex, isRigged = false) },
+            apps = List(AvatarBodyMesh.FACES.size) { null },
+            ownsFaces = false,
+            ownerAvatarLocalId = selfFarAv.localId,
+            isGpuSkinned = false,
+            isSelfAvatar = true,
+            geometryKind = "AvatarBody",
+        ).apply { appliedPoseRevision = 1L }
+        val dFirstBindFar = makeGpuSkinnedAvatarDrawn(firstBindFarAv.localId) // appliedPoseRevision == -1L
+
+        val drawn = mapOf(
+            cpuNearAv.localId to dCpuNear,
+            cpuMidAv.localId to dCpuMid,
+            gpuMidAv.localId to dGpuMid,
+            gpuFarAv.localId to dGpuFar,
+            selfFarAv.localId to dSelfFar,
+            firstBindFarAv.localId to dFirstBindFar,
+        )
+
+        listOf(cpuNearAv, cpuMidAv, gpuMidAv, gpuFarAv, selfFarAv, firstBindFarAv).forEach { av ->
+            tracker.stateFor(av.localId)!!.poseRevision = 2L
+        }
+
+        val gpuReskinned = mutableSetOf<Long>()
+        val cpuReskinned = mutableSetOf<Long>()
+        val cpuFaceToLocalId = mapOf(
+            dCpuNear.faces[0] to cpuNearAv.localId,
+            dCpuMid.faces[0] to cpuMidAv.localId,
+            dSelfFar.faces[0] to selfFarAv.localId,
+        )
+
+        GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = drawn,
+            animatedDrawnIds = drawn.keys,
+            flexDrawnIds = emptySet(),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_016_000_000L,
+            elapsedSeconds = 0.016f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { d, _, _, _ ->
+                gpuReskinned += d.localId
+                false
+            },
+            updateStaticVertices = { buf, _ ->
+                cpuFaceToLocalId[buf]?.let { cpuReskinned += it }
+            },
+            camPos = floatArrayOf(0f, 0f, 25f),
+            maxSkinDistance = GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_SKIN_DISTANCE,
+            maxGpuSkinDistance = GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_GPU_SKIN_DISTANCE,
+        )
+
+        assertTrue("CPU avatar body within 48m must reskin", cpuNearAv.localId in cpuReskinned)
+        assertFalse("CPU avatar body beyond 48m (70m) must skip reskin", cpuMidAv.localId in cpuReskinned)
+        assertEquals("Skipped CPU avatar must keep old appliedPoseRevision", 1L, dCpuMid.appliedPoseRevision)
+
+        assertTrue("GPU avatar body within 96m (70m) must reskin", gpuMidAv.localId in gpuReskinned)
+        assertFalse("GPU avatar body beyond 96m (120m) must skip reskin", gpuFarAv.localId in gpuReskinned)
+        assertEquals("Skipped GPU avatar must keep old appliedPoseRevision", 1L, dGpuFar.appliedPoseRevision)
+
+        assertTrue("Self avatar beyond 96m must still reskin", selfFarAv.localId in cpuReskinned)
+        assertEquals(2L, dSelfFar.appliedPoseRevision)
+
+        assertTrue("Initial bind (appliedPoseRevision == -1L) must run even beyond 96m", firstBindFarAv.localId in gpuReskinned)
+        assertEquals(2L, dFirstBindFar.appliedPoseRevision)
+
+        // Move distant avatars back into skinning range: both must reskin immediately without another poseRevision bump.
+        gpuReskinned.clear()
+        cpuReskinned.clear()
+        scene.putForTest(makeAvatarObject(localId = cpuMidAv.localId, pos = Vec3(20f, 0f, 25f)))
+        scene.putForTest(makeAvatarObject(localId = gpuFarAv.localId, pos = Vec3(80f, 0f, 25f)))
+
+        GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = drawn,
+            animatedDrawnIds = drawn.keys,
+            flexDrawnIds = emptySet(),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_032_000_000L,
+            elapsedSeconds = 0.032f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { d, _, _, _ ->
+                gpuReskinned += d.localId
+                false
+            },
+            updateStaticVertices = { buf, _ ->
+                cpuFaceToLocalId[buf]?.let { cpuReskinned += it }
+            },
+            camPos = floatArrayOf(0f, 0f, 25f),
+            maxSkinDistance = GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_SKIN_DISTANCE,
+            maxGpuSkinDistance = GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_GPU_SKIN_DISTANCE,
+        )
+
+        assertTrue("CPU avatar returning within 48m must reskin immediately", cpuMidAv.localId in cpuReskinned)
+        assertEquals(2L, dCpuMid.appliedPoseRevision)
+        assertTrue("GPU avatar returning within 96m must reskin immediately", gpuFarAv.localId in gpuReskinned)
+        assertEquals(2L, dGpuFar.appliedPoseRevision)
     }
 
     @Test

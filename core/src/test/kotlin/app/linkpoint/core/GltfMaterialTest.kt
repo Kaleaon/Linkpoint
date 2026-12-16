@@ -60,7 +60,7 @@ class GltfMaterialTest {
         assertEquals(0f, m.transforms[TextureSlot.BASE_COLOR]!!.offsetU, 0f)
         assertEquals(1f, m.transforms[TextureSlot.BASE_COLOR]!!.scaleU, 0f)
         assertEquals(1f, m.normalScale, 0f)
-        assertEquals(1f, m.occlusionStrength, 0f)
+        assertEquals(0f, m.occlusionStrength, 0f)
         assertEquals(1f, m.emissiveStrength, 0f)
     }
 
@@ -115,7 +115,7 @@ class GltfMaterialTest {
         assertEquals(0f, clampedLow.occlusionStrength, 0f)
         assertEquals(0f, clampedLow.emissiveStrength, 0f)
 
-        // Missing scalar sub-fields fall back to 1f.
+        // Missing scalar sub-fields fall back to glTF 2.0 spec defaults (1f when the texture block is present).
         val missingScalars = GltfMaterial.parseGltf(
             gltf(
                 """{
@@ -130,10 +130,16 @@ class GltfMaterialTest {
         assertEquals(1f, missingScalars.occlusionStrength, 0f)
         assertEquals(1f, missingScalars.emissiveStrength, 0f)
 
-        // ResolvedPbr.resolve(null, null) defaults all three scalars to 1f.
+        // Omitting occlusionTexture disables occlusion (0f) even when metallicRoughnessTexture is present.
+        val mrWithoutOcclusion = GltfMaterial.parseGltf(
+            gltf("""{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":1}}}"""),
+        )
+        assertEquals(0f, mrWithoutOcclusion.occlusionStrength, 0f)
+
+        // ResolvedPbr.resolve(null, null) defaults occlusionStrength to 0f, normalScale and emissiveStrength to 1f.
         val defaultResolved = ResolvedPbr.resolve(null, null)
         assertEquals(1f, defaultResolved.normalScale, 0f)
-        assertEquals(1f, defaultResolved.occlusionStrength, 0f)
+        assertEquals(0f, defaultResolved.occlusionStrength, 0f)
         assertEquals(1f, defaultResolved.emissiveStrength, 0f)
 
         // Fingerprint changes whenever any of the three scalars changes.

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -679,14 +680,36 @@ const SrgbLuts& srgb_luts() {
 }  // namespace
 
 size_t compressed_level_bytes(int32_t width, int32_t height, Format format) {
-    const size_t w = static_cast<size_t>(width > 0 ? width : 1);
-    const size_t h = static_cast<size_t>(height > 0 ? height : 1);
-    if (format == Format::kRgba8) return w * h * 4;
-    if (format == Format::kRg8) return w * h * 2;
-    const size_t bx = (w + 3) / 4;
-    const size_t by = (h + 3) / 4;
-    const size_t block_bytes = (format == Format::kEtc2Rgb8) ? 8 : 16;
-    return bx * by * block_bytes;
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
+    const uint64_t w = static_cast<uint64_t>(width);
+    const uint64_t h = static_cast<uint64_t>(height);
+    uint64_t total_bytes = 0;
+    switch (format) {
+        case Format::kRgba8:
+            total_bytes = w * h * 4ULL;
+            break;
+        case Format::kRg8:
+            total_bytes = w * h * 2ULL;
+            break;
+        case Format::kAstc4x4:
+        case Format::kEtc2EacRgba8:
+        case Format::kEtc2Rgb8: {
+            const uint64_t bx = (w - 1ULL) / 4ULL + 1ULL;
+            const uint64_t by = (h - 1ULL) / 4ULL + 1ULL;
+            const uint64_t block_bytes = (format == Format::kEtc2Rgb8) ? 8ULL : 16ULL;
+            total_bytes = bx * by * block_bytes;
+            break;
+        }
+        default:
+            return 0;
+    }
+    constexpr uint64_t kMaxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (total_bytes > kMaxSizeT) {
+        return 0;
+    }
+    return static_cast<size_t>(total_bytes);
 }
 
 int32_t mip_level_count(int32_t width, int32_t height) {
@@ -831,7 +854,7 @@ bool compress_level_rgba(
         return false;
     }
     const size_t required = compressed_level_bytes(width, height, format);
-    if (out_capacity < required) {
+    if (required == 0 || out_capacity < required) {
         return false;
     }
 
@@ -848,8 +871,8 @@ bool compress_level_rgba(
         return true;
     }
 
-    const int32_t bx_count = (width + 3) / 4;
-    const int32_t by_count = (height + 3) / 4;
+    const int32_t bx_count = (width - 1) / 4 + 1;
+    const int32_t by_count = (height - 1) / 4 + 1;
     const size_t block_bytes = (format == Format::kEtc2Rgb8) ? 8 : 16;
 
     uint8_t block[64];

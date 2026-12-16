@@ -2,19 +2,21 @@
 """Idempotently prune merged or stale PR-less remote branches.
 
 Default mode prunes already-merged remote branches under the configured prefix
-(default: ``origin/stitch/*``) while strictly protecting ``main``, ``master``,
-the configured base branch, and ``stitch/pr-assets``.
+(default: ``origin/stitch/*``) that have no open pull request on GitHub, while
+strictly protecting ``main``, ``master``, the configured base branch,
+``stitch/pr-assets``, ``import-build``, and ``tests-only``.
 
 Opt-in stale mode (``--prune-stale-without-pr``) evaluates unmerged remote
 branches that have no open pull request on GitHub and are at least
 ``--min-commits-behind`` commits behind ``<remote>/<base>`` (default: 500).
-Stale mode fails closed if open pull request status cannot be determined, and
-logs the full 40-character commit SHA for every listed or deleted branch for
+Both modes fail closed if open pull request status cannot be determined, and
+log the full 40-character commit SHA for every listed or deleted branch for
 recoverability.
 
 Usage:
   ./tools/ci/prune_merged_branches.py [--remote origin] [--base main]
-      [--prefix stitch/] [--fetch] [--dry-run]
+      [--prefix stitch/] [--repo owner/repo] [--open-pr-branches-file PATH]
+      [--fetch] [--dry-run]
   ./tools/ci/prune_merged_branches.py --prune-stale-without-pr
       [--min-commits-behind 500] [--prefix stitch/] [--prefix fix/]
       [--repo owner/repo] [--open-pr-branches-file PATH] [--dry-run]
@@ -49,6 +51,8 @@ BASE_PROTECTED_BRANCHES: frozenset[str] = frozenset(
         "master",
         "HEAD",
         "stitch/pr-assets",
+        "import-build",
+        "tests-only",
     }
 )
 
@@ -317,18 +321,26 @@ def collect_merged_candidates(
     remote: str,
     base_branch: str,
     prefixes: Sequence[str],
+    open_pr_branches: set[str] | frozenset[str] = frozenset(),
     extra_protected: frozenset[str] = frozenset(),
     cwd: Path | None = None,
-) -> list[BranchCandidate]:
+) -> tuple[list[BranchCandidate], list[str]]:
+    """Return ``(eligible, skipped_open_pr)`` for merged branches."""
     base_ref = f"{remote}/{base_branch}"
     proc = run_git(["branch", "-r", "--merged", base_ref], cwd=cwd)
     if proc.returncode != 0:
         raise PruneError(f"git branch --merged failed: {proc.stderr.strip()}")
     branches = parse_remote_branches(proc.stdout, remote, base_branch, prefixes, extra_protected)
-    return [
-        BranchCandidate(branch=branch, sha=resolve_ref_sha(f"{remote}/{branch}", cwd=cwd))
-        for branch in branches
-    ]
+    eligible: list[BranchCandidate] = []
+    skipped_open_pr: list[str] = []
+    for branch in branches:
+        if branch in open_pr_branches:
+            skipped_open_pr.append(branch)
+            continue
+        eligible.append(
+            BranchCandidate(branch=branch, sha=resolve_ref_sha(f"{remote}/{branch}", cwd=cwd))
+        )
+    return eligible, skipped_open_pr
 
 
 def collect_stale_unmerged_candidates(
@@ -461,12 +473,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     try:
+        open_pr_branches = resolve_open_pr_branches(
+            remote=args.remote,
+            repo=args.repo,
+            open_pr_branches_file=args.open_pr_branches_file,
+        )
         if args.prune_stale_without_pr:
-            open_pr_branches = resolve_open_pr_branches(
-                remote=args.remote,
-                repo=args.repo,
-                open_pr_branches_file=args.open_pr_branches_file,
-            )
             candidates, skipped_open_pr, skipped_below_threshold = collect_stale_unmerged_candidates(
                 remote=args.remote,
                 base_branch=args.base,
@@ -477,13 +489,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             kind = "stale unmerged PR-less"
         else:
-            candidates = collect_merged_candidates(
+            candidates, skipped_open_pr = collect_merged_candidates(
                 remote=args.remote,
                 base_branch=args.base,
                 prefixes=prefixes,
+                open_pr_branches=open_pr_branches,
                 extra_protected=extra_protected,
             )
-            skipped_open_pr = []
             skipped_below_threshold = []
             kind = "merged"
     except PruneError as exc:
@@ -498,6 +510,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(min_commits_behind={args.min_commits_behind}, "
             f"skipped_open_pr={len(skipped_open_pr)}, "
             f"skipped_below_threshold={len(skipped_below_threshold)})."
+        )
+    elif skipped_open_pr:
+        print(
+            f"[prune_merged_branches] Merged-branch audit against '{base_ref}' "
+            f"(skipped_open_pr={len(skipped_open_pr)})."
         )
 
     if not candidates:
@@ -517,6 +534,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     deleted = 0
+    failed = 0
     for cand in candidates:
         if cand.commits_behind is not None:
             print(
@@ -534,16 +552,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(sha={cand.sha}; recover with: git push {args.remote} {cand.sha}:refs/heads/{cand.branch})"
             )
         else:
-            print(
-                f"prune_merged_branches warning: failed to delete {args.remote}/{cand.branch} "
-                "(may already be deleted).",
-                file=sys.stderr,
-            )
+            combined_output = f"{push_proc.stderr}\n{push_proc.stdout}"
+            if "remote ref does not exist" in combined_output.lower():
+                print(
+                    f"prune_merged_branches warning: failed to delete {args.remote}/{cand.branch} "
+                    "(remote ref does not exist; may already be deleted).",
+                    file=sys.stderr,
+                )
+            else:
+                failed += 1
+                detail = push_proc.stderr.strip() or push_proc.stdout.strip()
+                if detail:
+                    print(
+                        f"prune_merged_branches error: failed to delete {args.remote}/{cand.branch} "
+                        f"(exit {push_proc.returncode}): {detail}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"prune_merged_branches error: failed to delete {args.remote}/{cand.branch} "
+                        f"(exit {push_proc.returncode}).",
+                        file=sys.stderr,
+                    )
 
     print(
         f"[prune_merged_branches] Deleted {deleted}/{len(candidates)} {kind} branch(es) on '{args.remote}'."
     )
-    return 0
+    return 1 if failed > 0 else 0
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ class GroundSitTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "ground-sit-test"),
                 )
-                val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                val session = createTestViewerSession(http, scope)
                 session.connect(login)
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
 
@@ -151,7 +151,7 @@ class GroundSitTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Ground Mono", "pw", deviceId = "ground-mono"),
                 )
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     http = http,
                     scope = scope,
                     clock = wallClock::get,
@@ -159,7 +159,6 @@ class GroundSitTest {
                     backgroundPauseDelayMs = 100L,
                     foregroundIdleUpdateIntervalMs = 1_000L,
                     backgroundIdleUpdateIntervalMs = 2_000L,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
                 session.connect(login)
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
@@ -229,7 +228,7 @@ class GroundSitTest {
         val sim = FakeSim("GroundSitReconnectSim")
         val monitor = BasicNetworkMonitor(initialOnline = true)
         val recovery = ErrorRecoveryManager(monitor, scope)
-        val session = ViewerSession(
+        val session = createTestViewerSession(
             http = noHttp,
             scope = scope,
             silenceTimeoutMs = 250L,
@@ -237,7 +236,6 @@ class GroundSitTest {
             networkMonitor = monitor,
             errorRecoveryManager = recovery,
             reconnectProbeMs = 2_000L,
-            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
         )
         try {
             // 1. Disconnected before login: must return false without throwing.
@@ -276,6 +274,9 @@ class GroundSitTest {
             assertFalse("sitOnGround() must return false when reconnecting", session.sitOnGround())
             assertFalse(session.isSeated.value)
             assertFalse(session.isGroundSitting.value)
+
+            session.logout()
+            assertEquals(ConnectionState.DISCONNECTED, session.state.value)
         } finally {
             try {
                 sim.close()
@@ -298,7 +299,7 @@ class GroundSitTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Seated Ground", "pw", deviceId = "seated-ground"),
                 )
-                val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                val session = createTestViewerSession(http, scope)
                 val notices = session.notices.recordIn(scope)
                 session.connect(login)
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
@@ -374,11 +375,10 @@ class GroundSitTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Ground Cancel", "pw", deviceId = "ground-cancel"),
                 )
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     http = http,
                     scope = scope,
                     monotonicClock = monoClock::get,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
                 session.connect(login)
                 val _ = session.scene.awaitObject(40L)
@@ -449,7 +449,7 @@ class GroundSitTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "RLVa Sit", "pw", deviceId = "rlva-sit"),
                 )
-                val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                val session = createTestViewerSession(http, scope)
                 val notices = session.notices.recordIn(scope)
                 session.connect(login)
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
@@ -529,11 +529,10 @@ class GroundSitTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Ground To Obj", "pw", deviceId = "ground-to-obj"),
                 )
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     http = http,
                     scope = scope,
                     monotonicClock = monoClock::get,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
                 session.connect(login)
                 val selfAgentId = UUID.fromString(login.agentId)
@@ -629,6 +628,84 @@ class GroundSitTest {
                 assertNull("Timeout without parenting must clear sitCamera", session.sitCamera.value)
                 assertTrue("Avatar remains seated on ground per simulator state", session.isSeated.value)
                 assertTrue("Timeout without parenting must reconcile isGroundSitting back to true", session.isGroundSitting.value)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun passiveCameraHeadingUpdatesPreserveQueuedGroundSitAfterStandWhileExplicitTurnCancelsIt() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Ground Cam Drag", "pw", deviceId = "ground-cam-drag"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+
+                val benchId = UUID(0x1234, 1L)
+                assertTrue(session.sitOn(benchId))
+                val _ = session.isSeated.awaitState(what = "avatar seated on bench") { it }
+                val _ = session.scene.awaitSceneValue(what = "avatar parented to bench") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId != 0L }
+                }
+
+                // Queue ground sit after standing up while STAND_UP is delayed.
+                grid.dropInitialStandUpPackets = Int.MAX_VALUE
+                assertTrue(session.sitOnGround())
+                assertEquals(0, grid.sitOnGroundCount.get())
+
+                // Passive camera heading updates in Follow and Mouselook must keep pendingGroundSitAfterStand intact.
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = 0.7f,
+                    turn = 0,
+                    mouselook = false,
+                    cameraHeadingOnly = true,
+                )
+                session.setMovement(
+                    forward = 0,
+                    strafe = 0,
+                    yaw = -0.5f,
+                    turn = 0,
+                    mouselook = true,
+                    cameraHeadingOnly = true,
+                )
+
+                // Allow stand-up to complete; queued ground sit must fire.
+                grid.dropInitialStandUpPackets = 0
+                grid.awaitCondition(what = "queued SIT_ON_GROUND sent after passive camera drags") {
+                    it.sitOnGroundCount.get() >= 1
+                }
+                val _ = session.isGroundSitting.awaitState(what = "avatar ground-sitting after passive camera drags") { it }
+
+                // Repeat with explicit turn != 0: must cancel pendingGroundSitAfterStand.
+                assertTrue(session.sitOn(benchId))
+                val _ = session.scene.awaitSceneValue(what = "avatar re-parented to bench") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId != 0L }
+                }
+                val groundSitCountBefore = grid.sitOnGroundCount.get()
+                grid.dropInitialStandUpPackets = Int.MAX_VALUE
+                assertTrue(session.sitOnGround())
+                session.setMovement(forward = 0, strafe = 0, yaw = 0.4f, turn = 1, cameraHeadingOnly = false)
+                session.setMovement(forward = 0, strafe = 0, yaw = 0.4f, turn = 0, cameraHeadingOnly = false)
+
+                grid.dropInitialStandUpPackets = 0
+                assertTrue(session.standUp())
+                val _ = session.scene.awaitSceneValue(what = "avatar unparented after explicit turn cancel") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId == 0L }
+                }
+                delay(150)
+                assertEquals("Explicit turn must cancel queued ground-sit", groundSitCountBefore, grid.sitOnGroundCount.get())
+                assertFalse(session.isGroundSitting.value)
 
                 session.logout()
             } finally {

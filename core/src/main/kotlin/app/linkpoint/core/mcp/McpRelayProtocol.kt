@@ -1,5 +1,7 @@
 package app.linkpoint.core.mcp
 
+import app.linkpoint.core.net.EndpointBlockedException
+import app.linkpoint.core.net.EndpointPolicy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -35,7 +37,7 @@ sealed interface McpRelayFrameOutcome {
  * Pure-JVM internet relay & remote URL security validator + JSON-RPC envelope router.
  *
  * Security invariants:
- * - Enforces `wss://` for outbound internet relays (allows `ws://` only for strict loopback in tests).
+ * - Enforces `wss://` and [EndpointPolicy] host validation for outbound internet relays (allows `ws://` only for strict loopback when [EndpointPolicy.allowsLocal] is true).
  * - Enforces `https://` for public tunnel/reverse-proxy endpoints (allows `http://` only for loopback / private LAN).
  * - Blocks embedded userinfo (`user:pass@`), non-standard schemes, and cloud instance metadata SSRF IPs.
  * - Verifies Bearer tokens inside envelope messages using constant-time [MessageDigest.isEqual].
@@ -51,7 +53,11 @@ object McpRelayProtocol {
         "fd00:ec2::254",
     )
 
-    fun validateRelayUrl(rawUrl: String): McpUrlValidation {
+    @JvmOverloads
+    fun validateRelayUrl(
+        rawUrl: String,
+        endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
+    ): McpUrlValidation {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) {
             return McpUrlValidation.Invalid("Enter a wss:// WebSocket relay URL.")
@@ -73,8 +79,13 @@ object McpRelayProtocol {
         if (host in BLOCKED_METADATA_HOSTS || isLinkLocalIpv4(host)) {
             return McpUrlValidation.Invalid("Blocked link-local or cloud metadata host.")
         }
-        val isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
-        if (scheme == "ws" && !isLoopback) {
+        try {
+            endpointPolicy.validateHostLiteral(host)
+        } catch (e: EndpointBlockedException) {
+            return McpUrlValidation.Invalid(e.message ?: "Blocked non-public relay host.")
+        }
+        val isLoopback = EndpointPolicy.isLoopbackHost(host)
+        if (scheme == "ws" && !(endpointPolicy.allowsLocal && isLoopback)) {
             return McpUrlValidation.Invalid("Plain ws:// is allowed only on loopback; use encrypted wss:// for internet relays.")
         }
         val effectivePort = when {

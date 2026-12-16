@@ -36,14 +36,78 @@ data class ActiveGesture(
 )
 
 /**
- * Pure-Kotlin Second Life gesture parser and chat trigger matcher.
- * Decodes the official LLMultiGesture text asset format (version 2).
+ * Pure-Kotlin Second Life gesture parser, serializer, and chat trigger matcher.
+ * Encodes and decodes the official LLMultiGesture text asset format (version 2).
  */
 object GestureEngine {
+    const val VERSION = 2
+    const val MAX_STEPS = 64
+    const val MAX_WAIT_SECONDS = 30f
+    const val ANIM_FLAG_STOP = 0x01
     const val WAIT_FLAG_TIME = 0x01
     const val WAIT_FLAG_ALL_ANIM = 0x02
 
     private val NULL_UUID = UUID(0L, 0L)
+
+    /**
+     * Sanitize single-line header and step text fields so embedded CR/LF characters
+     * cannot corrupt the line-delimited `LLMultiGesture` v2 format.
+     */
+    fun sanitizeSingleLine(value: String): String = value.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ').trim()
+
+    /**
+     * Serialize a [GestureAsset] into the official Second Life `LLMultiGesture` v2 UTF-8 text
+     * payload, enforcing the 64-step cap, `0f..30f` wait-second clamping, and single-line text
+     * sanitization while preserving [GestureAsset.key] and [GestureAsset.mask].
+     */
+    fun serializeAsset(asset: GestureAsset): ByteArray {
+        val normalizedSteps = asset.steps
+            .filterNot { it is GestureStep.Chat && sanitizeSingleLine(it.text).isEmpty() }
+            .take(MAX_STEPS)
+        val sb = StringBuilder(256)
+        val _ = sb.append(VERSION).append('\n')
+        val _ = sb.append(asset.key).append('\n')
+        val _ = sb.append(asset.mask).append('\n')
+        val _ = sb.append(sanitizeSingleLine(asset.trigger)).append('\n')
+        val _ = sb.append(sanitizeSingleLine(asset.replaceWith)).append('\n')
+        val _ = sb.append(normalizedSteps.size).append('\n')
+        for (step in normalizedSteps) {
+            when (step) {
+                is GestureStep.Animation -> {
+                    val flags = if (step.stop) ANIM_FLAG_STOP else 0
+                    val _ = sb.append(0).append('\n')
+                    val _ = sb.append(sanitizeSingleLine(step.name)).append('\n')
+                    val _ = sb.append(step.assetId).append('\n')
+                    val _ = sb.append(flags).append('\n')
+                }
+
+                is GestureStep.Sound -> {
+                    val _ = sb.append(1).append('\n')
+                    val _ = sb.append(sanitizeSingleLine(step.name)).append('\n')
+                    val _ = sb.append(step.assetId).append('\n')
+                    val _ = sb.append(0).append('\n')
+                }
+
+                is GestureStep.Chat -> {
+                    val _ = sb.append(2).append('\n')
+                    val _ = sb.append(sanitizeSingleLine(step.text)).append('\n')
+                    val _ = sb.append(0).append('\n')
+                }
+
+                is GestureStep.Wait -> {
+                    val rawSeconds = if (step.waitSeconds.isFinite()) step.waitSeconds else 0f
+                    val clampedSeconds = rawSeconds.coerceIn(0f, MAX_WAIT_SECONDS)
+                    val flags = (if (step.waitForTime) WAIT_FLAG_TIME else 0) or
+                        (if (step.waitForAnimations) WAIT_FLAG_ALL_ANIM else 0)
+                    val encodedSeconds = if (flags == 0) 0f else clampedSeconds
+                    val _ = sb.append(3).append('\n')
+                    val _ = sb.append(encodedSeconds).append('\n')
+                    val _ = sb.append(flags).append('\n')
+                }
+            }
+        }
+        return sb.toString().toByteArray(Charsets.UTF_8)
+    }
 
     fun parseAsset(rawBytes: ByteArray): GestureAsset? {
         val text = rawBytes.toString(Charsets.UTF_8)

@@ -34,10 +34,45 @@ class EndpointPolicy private constructor(
 
     /** Throws [EndpointBlockedException] if [address] is disallowed by this policy. */
     fun validateAddress(address: InetAddress, context: String = address.hostAddress.orEmpty()) {
-        if (!isAllowed(address)) {
+        if (!isAllowed(address) && !isTrustedGridProxyAddress(address, context)) {
             throw EndpointBlockedException(
                 "Blocked non-public endpoint ${address.hostAddress} ($context) under public-only policy",
             )
+        }
+    }
+
+    /**
+     * Some networks (cloud device farms, carrier NAT, split-DNS VPNs) resolve public
+     * hostnames to RFC 1918 / CGNAT / ULA proxy addresses. For Linden Lab's own grid
+     * hostnames that is not a rebinding attack: HTTPS hostname verification still
+     * authenticates the endpoint, and blocking it makes Second Life login impossible
+     * on those networks. Only private-proxy ranges are excused, only for an exact
+     * lindenlab.com / secondlife.com hostname; loopback, link-local, multicast,
+     * reserved, and every other host stay blocked.
+     */
+    private fun isTrustedGridProxyAddress(address: InetAddress, context: String): Boolean =
+        isTrustedGridHost(context) && isPrivateProxyAddress(address)
+
+    private fun isPrivateProxyAddress(address: InetAddress): Boolean {
+        if (address.isAnyLocalAddress ||
+            address.isLoopbackAddress ||
+            address.isLinkLocalAddress ||
+            address.isMulticastAddress
+        ) {
+            return false
+        }
+        val bytes = address.address
+        return when (bytes.size) {
+            4 -> {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                b0 == 10 ||
+                    (b0 == 172 && b1 in 16..31) ||
+                    (b0 == 192 && b1 == 168) ||
+                    (b0 == 100 && (b1 and 0xC0) == 64)
+            }
+            16 -> (bytes[0].toInt() and 0xFE) == 0xFC // fc00::/7 unique local
+            else -> false
         }
     }
 
@@ -210,6 +245,20 @@ class EndpointPolicy private constructor(
             allowLocalProvider = { allowsLocal },
             hostResolver = hostResolver,
         )
+
+        /**
+         * True only for Linden Lab's own grid hostnames (`lindenlab.com`,
+         * `secondlife.com`, and their subdomains). Suffix-spoofed hosts such as
+         * `login.agni.lindenlab.com.evil.example` never match.
+         */
+        fun isTrustedGridHost(rawHost: String?): Boolean {
+            val host = rawHost?.trim()?.lowercase()?.removeSurrounding("[", "]")?.trimEnd('.')
+                ?: return false
+            return host == "lindenlab.com" ||
+                host.endsWith(".lindenlab.com") ||
+                host == "secondlife.com" ||
+                host.endsWith(".secondlife.com")
+        }
 
         /**
          * Matches exact loopback host literals (`localhost`, `127.0.0.1`, `::1`, `0:0:0:0:0:0:0:1`,

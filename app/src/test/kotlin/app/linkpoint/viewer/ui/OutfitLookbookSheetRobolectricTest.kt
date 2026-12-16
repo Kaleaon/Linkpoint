@@ -2,6 +2,7 @@ package app.linkpoint.viewer.ui
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -128,6 +129,35 @@ class OutfitLookbookSheetRobolectricTest {
         } finally {
             candidate.recycle()
         }
+    }
+
+    @Test
+    fun saveOutfitDialogHostDismissesAndReportsStatusOnConfirm() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        var dismissed = false
+        var reportedStatus: OutfitStatusMessage? = null
+
+        composeRule.setContent {
+            val scope = rememberCoroutineScope()
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                SaveOutfitDialogHost(
+                    visible = true,
+                    host = app.host,
+                    candidateThumbnail = null,
+                    scope = scope,
+                    onDismiss = { dismissed = true },
+                    onStatus = { reportedStatus = it },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("save_outfit_name_input").performTextInput("Evening Coat")
+        val _ = composeRule.onNodeWithTag("save_outfit_confirm").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(dismissed)
+        assertTrue(reportedStatus?.isError == true)
+        assertTrue(reportedStatus?.text?.isNotBlank() == true)
     }
 
     @Test

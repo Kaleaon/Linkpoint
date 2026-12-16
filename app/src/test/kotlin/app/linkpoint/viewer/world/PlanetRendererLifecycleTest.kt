@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -10,9 +11,9 @@ import java.io.File
  *    before calling `destroy()` in `AndroidView`'s `onRelease`.
  * 2. [PlanetRenderer] declares `destroyed` as `@Volatile` and guards `surfaceCreated`,
  *    `surfaceChanged`, and `surfaceDestroyed` against destroyed state and invalid surfaces.
- * 3. [PlanetRenderer] calls `engine.flushAndWait()` before destroying `swapChain` in
- *    `surfaceDestroyed` and after removing the `Choreographer` callback / before freeing Filament
- *    resources in `destroy()`.
+ * 3. [PlanetRenderer] delegates `surfaceDestroyed` to `swapChainCoordinator.onSurfaceDestroyed()`,
+ *    bounds `engine.flushAndWait(...)` calls (no zero-argument `engine.flushAndWait()`), and tears
+ *    down swap chains via `swapChainCoordinator.destroyAll()` before `engine.destroy()`.
  */
 class PlanetRendererLifecycleTest {
 
@@ -102,16 +103,17 @@ class PlanetRendererLifecycleTest {
         assertTrue("surfaceDestroyed located", surfaceDestroyedStart in 0 until doFrameStart)
         val surfaceDestroyedBody = src.substring(surfaceDestroyedStart, doFrameStart)
 
-        val surfaceFlushAt = surfaceDestroyedBody.indexOf("engine.flushAndWait()")
-        val surfaceDestroySwapChainAt = surfaceDestroyedBody.indexOf("engine.destroySwapChain(")
-        val surfacePostDestroyFlushAt = surfaceDestroyedBody.indexOf("engine.flushAndWait(", startIndex = surfaceDestroySwapChainAt)
         assertTrue(
-            "surfaceDestroyed calls engine.flushAndWait() before engine.destroySwapChain()",
-            surfaceFlushAt in 0 until surfaceDestroySwapChainAt,
+            "surfaceDestroyed delegates swap-chain teardown to swapChainCoordinator.onSurfaceDestroyed()",
+            surfaceDestroyedBody.contains("swapChainCoordinator.onSurfaceDestroyed()"),
         )
-        assertTrue(
-            "surfaceDestroyed calls engine.flushAndWait(...) after engine.destroySwapChain() so eglDestroySurface completes before returning",
-            surfacePostDestroyFlushAt > surfaceDestroySwapChainAt,
+        assertFalse(
+            "surfaceDestroyed must not call engine.destroySwapChain directly",
+            surfaceDestroyedBody.contains("engine.destroySwapChain("),
+        )
+        assertFalse(
+            "PlanetRenderer must not call unbounded zero-argument engine.flushAndWait()",
+            src.contains("engine.flushAndWait()"),
         )
 
         val destroyStart = src.indexOf("fun destroy()")
@@ -128,8 +130,8 @@ class PlanetRendererLifecycleTest {
         val idempotentGuardAt = destroyBody.indexOf("if (destroyed) return")
         val markDestroyedAt = destroyBody.indexOf("destroyed = true")
         val removeCallbackAt = destroyBody.indexOf("Choreographer.getInstance().removeFrameCallback(this)")
-        val flushAt = destroyBody.indexOf("engine.flushAndWait()")
-        val destroySwapChainAt = destroyBody.indexOf("engine.destroySwapChain(")
+        val flushAt = destroyBody.indexOf("engine.flushAndWait(")
+        val destroySwapChainAt = destroyBody.indexOf("swapChainCoordinator.destroyAll()")
         val destroyEntityAt = destroyBody.indexOf("engine.destroyEntity(")
         val destroyVbAt = destroyBody.indexOf("engine.destroyVertexBuffer(")
         val destroyIbAt = destroyBody.indexOf("engine.destroyIndexBuffer(")
@@ -138,12 +140,13 @@ class PlanetRendererLifecycleTest {
 
         assertTrue("destroy() checks if (destroyed) return before setting destroyed = true", idempotentGuardAt in 0 until markDestroyedAt)
         assertTrue("destroy() sets destroyed = true before removing Choreographer callback", markDestroyedAt in 0 until removeCallbackAt)
-        assertTrue("destroy() removes Choreographer callback before engine.flushAndWait()", removeCallbackAt in 0 until flushAt)
-        assertTrue("destroy() calls engine.flushAndWait() before destroying swapChain", flushAt in 0 until destroySwapChainAt)
-        assertTrue("destroy() calls engine.flushAndWait() before destroying entities", flushAt in 0 until destroyEntityAt)
-        assertTrue("destroy() calls engine.flushAndWait() before destroying vertex buffers", flushAt in 0 until destroyVbAt)
-        assertTrue("destroy() calls engine.flushAndWait() before destroying index buffers", flushAt in 0 until destroyIbAt)
-        assertTrue("destroy() calls engine.flushAndWait() before destroying materials", flushAt in 0 until destroyMaterialsAt)
-        assertTrue("destroy() calls engine.flushAndWait() before engine.destroy()", flushAt in 0 until destroyEngineAt)
+        assertTrue("destroy() removes Choreographer callback before bounded engine.flushAndWait(", removeCallbackAt in 0 until flushAt)
+        assertTrue("destroy() calls bounded engine.flushAndWait( before swapChainCoordinator.destroyAll()", flushAt in 0 until destroySwapChainAt)
+        assertTrue("destroy() calls swapChainCoordinator.destroyAll() before engine.destroy()", destroySwapChainAt in 0 until destroyEngineAt)
+        assertTrue("destroy() calls bounded engine.flushAndWait( before destroying entities", flushAt in 0 until destroyEntityAt)
+        assertTrue("destroy() calls bounded engine.flushAndWait( before destroying vertex buffers", flushAt in 0 until destroyVbAt)
+        assertTrue("destroy() calls bounded engine.flushAndWait( before destroying index buffers", flushAt in 0 until destroyIbAt)
+        assertTrue("destroy() calls bounded engine.flushAndWait( before destroying materials", flushAt in 0 until destroyMaterialsAt)
+        assertTrue("destroy() calls bounded engine.flushAndWait( before engine.destroy()", flushAt in 0 until destroyEngineAt)
     }
 }

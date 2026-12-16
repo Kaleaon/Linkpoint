@@ -17,6 +17,9 @@ data class BackgroundPowerProfile(
     val aoStandCycleEnabled: Boolean,
     val spatialAudioTickEnabled: Boolean,
     val backgroundVoiceSpatialTickMs: Long,
+    val idleAgentUpdateIntervalMs: Long,
+    val watchdogIntervalMs: Long,
+    val circuitPingSilenceMs: Long,
 ) {
     /**
      * Clamp [drawDistanceMeters] to [maxFarMeters] when a ceiling is active, without mutating
@@ -34,6 +37,32 @@ data class BackgroundPowerProfile(
         /** Low-overhead spatial voice update interval (ms) while background-paused on an active voice call. */
         const val BACKGROUND_VOICE_SPATIAL_TICK_MS: Long = 500L
 
+        /** Idle `AgentUpdate` interval (ms) while foregrounded. */
+        const val FOREGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS: Long = 1_000L
+
+        /**
+         * Paused `AgentUpdate` interval (ms) while backgrounded: exceeds LTE/5G RRC inactivity
+         * timers (typically 5–11s) so the cellular radio can enter idle dormancy, while staying
+         * strictly below 30s UDP NAT binding lower bounds and the 60s silence timeout.
+         */
+        const val BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS: Long = 25_000L
+
+        /** Session `watchdog()` polling interval (ms) while foregrounded. */
+        const val FOREGROUND_WATCHDOG_INTERVAL_MS: Long = 5_000L
+
+        /** Session `watchdog()` polling interval (ms) while background-paused. */
+        const val BACKGROUND_WATCHDOG_INTERVAL_MS: Long = 25_000L
+
+        /** `Circuit` inactivity silence window (ms) before probing `StartPingCheck` while foregrounded. */
+        const val FOREGROUND_CIRCUIT_PING_SILENCE_MS: Long = 10_000L
+
+        /**
+         * `Circuit` inactivity silence window (ms) before probing `StartPingCheck` while
+         * background-paused. With 3 retries at 5s `pingTimeoutMs`, circuit timeout still triggers
+         * at 40s — strictly within the 60s `silenceTimeoutMs`.
+         */
+        const val BACKGROUND_CIRCUIT_PING_SILENCE_MS: Long = 25_000L
+
         /** Full foreground profile: standard bandwidth, uncapped draw distance, all background loops active. */
         val FOREGROUND = BackgroundPowerProfile(
             isBackgroundPaused = false,
@@ -43,6 +72,9 @@ data class BackgroundPowerProfile(
             aoStandCycleEnabled = true,
             spatialAudioTickEnabled = true,
             backgroundVoiceSpatialTickMs = BACKGROUND_VOICE_SPATIAL_TICK_MS,
+            idleAgentUpdateIntervalMs = FOREGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS,
+            watchdogIntervalMs = FOREGROUND_WATCHDOG_INTERVAL_MS,
+            circuitPingSilenceMs = FOREGROUND_CIRCUIT_PING_SILENCE_MS,
         )
 
         /** Low-power background-paused profile: throttled bandwidth, clamped draw distance, prefetch/audio/AO suspended. */
@@ -54,6 +86,9 @@ data class BackgroundPowerProfile(
             aoStandCycleEnabled = false,
             spatialAudioTickEnabled = false,
             backgroundVoiceSpatialTickMs = BACKGROUND_VOICE_SPATIAL_TICK_MS,
+            idleAgentUpdateIntervalMs = BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS,
+            watchdogIntervalMs = BACKGROUND_WATCHDOG_INTERVAL_MS,
+            circuitPingSilenceMs = BACKGROUND_CIRCUIT_PING_SILENCE_MS,
         )
 
         /** Resolve the canonical [BackgroundPowerProfile] for a given [agentPaused] state. */

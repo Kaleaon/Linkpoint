@@ -236,4 +236,111 @@ class VideoRecordingPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun evaluateActiveStopReasonEnforcesLiveResolutionAndBitrateCeilings() {
+        val fullDecision = VideoRecordingPolicy.evaluate(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            budgetTier = VideoBudgetTier.FULL,
+            thermalLevel = VideoThermalLevel.NONE,
+        )
+        val balancedDecision = VideoRecordingPolicy.evaluate(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            budgetTier = VideoBudgetTier.BALANCED,
+            thermalLevel = VideoThermalLevel.NONE,
+        )
+        val elevatedThermalDecision = VideoRecordingPolicy.evaluate(
+            deviceTier = DeviceTier.HIGH_END,
+            graphicsPresetLevel = 4,
+            powerPolicy = FilamentPowerLoadPolicy(thermalThrottling = true),
+            thermalLevel = VideoThermalLevel.ELEVATED,
+            budgetTier = VideoBudgetTier.FULL,
+        )
+
+        // Healthy 1080p 12 Mbps clip continues under FULL budget.
+        assertNull(
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = fullDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.FHD_1080P,
+                activeBitrateBps = 12_000_000,
+            ),
+        )
+
+        // Active 1080p 12 Mbps clip stops cleanly when live limits drop to BALANCED (720p / 4 Mbps).
+        assertEquals(
+            VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY,
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = balancedDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.FHD_1080P,
+                activeBitrateBps = 12_000_000,
+            ),
+        )
+
+        // Active 1080p clip stops even when bitrate is under 4 Mbps because resolution exceeds 720p.
+        assertEquals(
+            VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY,
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = elevatedThermalDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.FHD_1080P,
+                activeBitrateBps = 3_000_000,
+            ),
+        )
+
+        // Active 720p 6 Mbps clip stops when bitrate ceiling drops to 4 Mbps under BALANCED or ELEVATED.
+        assertEquals(
+            VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY,
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = balancedDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.HD_720P,
+                activeBitrateBps = 6_000_000,
+            ),
+        )
+        assertEquals(
+            VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY,
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = elevatedThermalDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.HD_720P,
+                activeBitrateBps = 6_000_000,
+            ),
+        )
+
+        // A 480p/720p clip at 2.5 Mbps stays within HD_720P and 4 Mbps caps under BALANCED and ELEVATED.
+        assertNull(
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = balancedDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.HD_720P,
+                activeBitrateBps = 2_500_000,
+            ),
+        )
+        assertNull(
+            VideoRecordingPolicy.evaluateActiveStopReason(
+                decision = elevatedThermalDecision,
+                activeMaxDurationMs = fullDecision.maxDurationMs,
+                elapsedMs = 10_000L,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.HD_720P,
+                activeBitrateBps = 2_500_000,
+            ),
+        )
+    }
 }

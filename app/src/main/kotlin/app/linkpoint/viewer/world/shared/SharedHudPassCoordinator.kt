@@ -4,6 +4,7 @@ import android.graphics.Rect
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.image.J2kImage
 import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.ClickAction
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.HudExtents
 import app.linkpoint.core.scene.HudLayout
@@ -60,6 +61,7 @@ class SharedHudPassCoordinator(
     private val geometrySignature: (SimObject) -> Int,
     private val mediaImplProvider: (UUID, Int) -> MediaImplState? = { _, _ -> null },
     private val onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
+    private val onHudClickActionProvider: () -> ((PickHit, Int) -> Unit)? = { null },
 ) {
     constructor(
         session: ViewerSession,
@@ -68,6 +70,7 @@ class SharedHudPassCoordinator(
         lodFactorProvider: () -> Float,
         geometrySignature: (SimObject) -> Int,
         onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
+        onHudClickActionProvider: () -> ((PickHit, Int) -> Unit)? = { null },
     ) : this(
         scene = session.scene,
         knownName = session::knownName,
@@ -86,6 +89,7 @@ class SharedHudPassCoordinator(
         geometrySignature = geometrySignature,
         mediaImplProvider = { fullId, faceIndex -> session.mediaImplFor(fullId, faceIndex) },
         onHudMediaPickProvider = onHudMediaPickProvider,
+        onHudClickActionProvider = onHudClickActionProvider,
     )
 
     @Volatile
@@ -177,8 +181,12 @@ class SharedHudPassCoordinator(
             paddingTop = transform.paddingTop,
             paddingBottom = transform.paddingBottom,
         )
+        val liveRoot = scene.get(snap.rootObj.localId) ?: snap.rootObj
         val prims = snap.placements.mapNotNull { p ->
             val liveObj = scene.get(p.obj.localId) ?: p.obj
+            if (resolveEffectiveHudClickAction(liveObj, scene, fallbackRoot = liveRoot) == ClickAction.IGNORE) {
+                return@mapNotNull null
+            }
             val faces = cpuFacesFor(liveObj) ?: return@mapNotNull null
             HudPickPrim(liveObj.localId, p, liveObj.scale, faces, appearancesFor(liveObj, faces))
         }
@@ -214,19 +222,49 @@ class SharedHudPassCoordinator(
     ): Boolean {
         val hit = pickAt(visibleIds, transformFor, x, y, viewWidth, viewHeight) ?: return false
         val liveObj = scene.get(hit.pick.localId)
-        if (liveObj != null &&
-            tryDispatchHudMediaPick(
+        if (liveObj != null) {
+            if (tryDispatchHudMediaPick(
+                    obj = liveObj,
+                    faceIndex = hit.pick.faceIndex,
+                    position = hit.position,
+                    localPos = hit.pick.position,
+                    uv = hit.pick.uv,
+                    st = hit.pick.st,
+                    normal = hit.pick.normal,
+                    binormal = hit.pick.binormal,
+                )
+            ) {
+                return true
+            }
+            val fallbackRoot = if (hit.hudRootId != liveObj.localId) {
+                scene.get(hit.hudRootId)
+            } else {
+                null
+            }
+            val effectiveAction = resolveEffectiveHudClickAction(
                 obj = liveObj,
-                faceIndex = hit.pick.faceIndex,
-                position = hit.position,
-                localPos = hit.pick.position,
-                uv = hit.pick.uv,
-                st = hit.pick.st,
-                normal = hit.pick.normal,
-                binormal = hit.pick.binormal,
+                scene = scene,
+                fallbackRoot = fallbackRoot,
             )
-        ) {
-            return true
+            when (classifyHudClickAction(effectiveAction)) {
+                HudClickActionDisposition.SUPPRESS -> return false
+
+                HudClickActionDisposition.ROUTE_CALLBACK -> {
+                    return tryDispatchHudClickAction(
+                        obj = liveObj,
+                        clickAction = effectiveAction,
+                        faceIndex = hit.pick.faceIndex,
+                        position = hit.position,
+                        localPos = hit.pick.position,
+                        uv = hit.pick.uv,
+                        st = hit.pick.st,
+                        normal = hit.pick.normal,
+                        binormal = hit.pick.binormal,
+                    )
+                }
+
+                HudClickActionDisposition.TOUCH -> Unit
+            }
         }
         return try {
             touchObject(hit.pick.localId, hit.pick.faceIndex, hit.position, hit.pick.uv, hit.pick.st, hit.pick.normal, hit.pick.binormal)
@@ -275,8 +313,13 @@ class SharedHudPassCoordinator(
                 ?: point?.let { "HUD ${it.name}" }
                 ?: "HUD"
 
+            val liveRoot = scene.get(snap.rootObj.localId) ?: snap.rootObj
             for ((idx, p) in snap.placements.withIndex()) {
                 val liveObj = scene.get(p.obj.localId) ?: p.obj
+                val effectiveAction = resolveEffectiveHudClickAction(liveObj, scene, fallbackRoot = liveRoot)
+                if (effectiveAction == ClickAction.DISABLED || effectiveAction == ClickAction.IGNORE) {
+                    continue
+                }
                 val s = liveObj.scale
                 var minPx = Float.MAX_VALUE
                 var maxPx = -Float.MAX_VALUE
@@ -487,6 +530,13 @@ class SharedHudPassCoordinator(
         val placement = targetPlacement ?: return false
         val point = AttachmentPoint.of(snap.rootObj.attachmentPoint) ?: return false
         val liveObj = scene.get(localId) ?: placement.obj
+        val liveRoot = scene.get(snap.rootObj.localId) ?: snap.rootObj
+        val effectiveAction = resolveEffectiveHudClickAction(
+            obj = liveObj,
+            scene = scene,
+            fallbackRoot = liveRoot,
+        )
+        val disposition = classifyHudClickAction(effectiveAction)
         val safeAspect = (viewWidth.toFloat() / viewHeight.coerceAtLeast(1)).coerceAtLeast(0.1f)
         val transform = transformFor(snap.rootObj.localId)
         val position = HudLayout.touchPosition(
@@ -536,6 +586,25 @@ class SharedHudPassCoordinator(
                 ) {
                     return true
                 }
+                when (disposition) {
+                    HudClickActionDisposition.SUPPRESS -> return false
+
+                    HudClickActionDisposition.ROUTE_CALLBACK -> {
+                        return tryDispatchHudClickAction(
+                            obj = liveObj,
+                            clickAction = effectiveAction,
+                            faceIndex = hit.faceIndex,
+                            position = position,
+                            localPos = hit.position,
+                            uv = hit.uv,
+                            st = hit.st,
+                            normal = hit.normal,
+                            binormal = hit.binormal,
+                        )
+                    }
+
+                    HudClickActionDisposition.TOUCH -> Unit
+                }
                 return try {
                     touchObject(hit.localId, hit.faceIndex, position, hit.uv, hit.st, hit.normal, hit.binormal)
                     true
@@ -564,12 +633,59 @@ class SharedHudPassCoordinator(
             }
         }
         val defaultUv = HudLayout.stCoords(0.5f, 0.5f, liveObj.textures?.face(0))
+        when (disposition) {
+            HudClickActionDisposition.SUPPRESS -> return false
+
+            HudClickActionDisposition.ROUTE_CALLBACK -> {
+                return tryDispatchHudClickAction(
+                    obj = liveObj,
+                    clickAction = effectiveAction,
+                    faceIndex = 0,
+                    position = position,
+                    localPos = Vec3.ZERO,
+                    uv = defaultUv,
+                    st = defaultSt,
+                    normal = Vec3.ZERO,
+                    binormal = Vec3.ZERO,
+                )
+            }
+
+            HudClickActionDisposition.TOUCH -> Unit
+        }
         return try {
             touchObject(localId, 0, position, defaultUv, defaultSt, Vec3.ZERO, Vec3.ZERO)
             true
         } catch (_: IllegalStateException) {
             false
         }
+    }
+
+    private fun tryDispatchHudClickAction(
+        obj: SimObject,
+        clickAction: Int,
+        faceIndex: Int,
+        position: Vec3,
+        localPos: Vec3,
+        uv: Vec3,
+        st: Vec3,
+        normal: Vec3,
+        binormal: Vec3,
+    ): Boolean {
+        val onClickAction = onHudClickActionProvider() ?: return false
+        onClickAction(
+            buildHudMediaPickHit(
+                obj = obj,
+                faceIndex = faceIndex,
+                position = position,
+                localPos = localPos,
+                uv = uv,
+                st = st,
+                normal = normal,
+                binormal = binormal,
+            ),
+            clickAction,
+        )
+        return true
     }
 
     private fun tryDispatchHudMediaPick(

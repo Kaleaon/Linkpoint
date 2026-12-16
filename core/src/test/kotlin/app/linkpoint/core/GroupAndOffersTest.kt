@@ -41,6 +41,7 @@ import java.net.SocketAddress
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -1746,11 +1747,22 @@ class GroupAndOffersTest {
     fun dndAutoDeclineBeforeDeliveryPacketArrivesTrashesOnDeliveryAndRespectsTtl() = runBlocking {
         GroupTestSim().use { sim ->
             val nowMs = AtomicLong(1_000_000L)
+            val expiredOfferId = UUID.randomUUID()
+            val trackExpiredDeclineClock = AtomicBoolean(false)
+            val expiredDeclineClockReadBeforePacket = AtomicBoolean(false)
             val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val s = ViewerSession(
                 http = noHttp,
                 scope = sc,
-                clock = { nowMs.get() },
+                clock = {
+                    val declineReceived = sim.imsReceived.any {
+                        it.sessionId == expiredOfferId && it.dialog == ImDialog.INVENTORY_DECLINED
+                    }
+                    if (trackExpiredDeclineClock.get() && !declineReceived) {
+                        expiredDeclineClockReadBeforePacket.set(true)
+                    }
+                    nowMs.get()
+                },
                 endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
             )
             s.connect(login(sim))
@@ -1812,8 +1824,8 @@ class GroupAndOffersTest {
             assertEquals(trashFolder, movedLateFolder.second)
 
             // 3. Pending declined ID expires after TTL and is no longer trashed if a packet arrives later.
-            val expiredOfferId = UUID.randomUUID()
             val expiredItemId = UUID.randomUUID()
+            trackExpiredDeclineClock.set(true)
             sim.injectIm(
                 fromId = giver,
                 fromName = "DND Sender",
@@ -1826,6 +1838,11 @@ class GroupAndOffersTest {
             val _ = sim.activitySignal.awaitValue(what = "expired item DND decline IM") {
                 sim.imsReceived.firstOrNull { it.sessionId == expiredOfferId && it.dialog == ImDialog.INVENTORY_DECLINED }
             }
+            trackExpiredDeclineClock.set(false)
+            assertTrue(
+                "Session clock() must be read before INVENTORY_DECLINED arrives",
+                expiredDeclineClockReadBeforePacket.get(),
+            )
 
             nowMs.addAndGet(ViewerSession.PENDING_DECLINED_OFFER_TTL_MS + 1_000L)
             sim.injectUpdateCreateInventoryItem(

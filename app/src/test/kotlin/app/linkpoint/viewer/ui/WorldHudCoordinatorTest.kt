@@ -682,4 +682,112 @@ class WorldHudCoordinatorTest {
         assertFalse("Back press must dismiss expanded chat mini-feed", dismissed.chatMiniFeedExpanded)
         assertFalse("No transient overlays should remain after dismissing chat mini-feed", dismissed.anyTransientOverlayOpen)
     }
+
+    @Test
+    fun computeDockedToolHostLayoutSelectsBottomSheetOnCompactPhonesAndTrailingDrawerOnTablets() {
+        // Compact phone (< 600.dp): bottom-center sheet capped at 56% expanded height with zero trailing reserve.
+        val phone = computeDockedToolHostLayout(
+            viewportWidthDp = 412.dp,
+            viewportHeightDp = 915.dp,
+            hudTopClearance = 66.dp,
+        )
+        assertEquals(DockedToolHostPlacement.BOTTOM_SHEET, phone.placement)
+        assertEquals(388.dp, phone.widthDp) // 412 - 24
+        assertEquals(
+            DockedViewportDetentMath.heightForDetent(DockedViewportDetent.EXPANDED, 915.dp),
+            phone.maxHeightDp,
+        )
+        assertEquals(0.dp, phone.trailingReservedWidthDp)
+        assertFalse(phone.isShortViewport)
+
+        // Expanded Destinations WebView on compact phone gets taller viewport height cap.
+        val phoneExpanded = computeDockedToolHostLayout(
+            viewportWidthDp = 412.dp,
+            viewportHeightDp = 915.dp,
+            hudTopClearance = 66.dp,
+            expandedFullWidth = true,
+        )
+        assertEquals(DockedToolHostPlacement.BOTTOM_SHEET, phoneExpanded.placement)
+        assertTrue(
+            "Expanded phone Places WebView (${phoneExpanded.maxHeightDp}) should exceed standard 56% cap (${phone.maxHeightDp})",
+            phoneExpanded.maxHeightDp > phone.maxHeightDp,
+        )
+
+        // Tablet (>= 600.dp): 340.dp trailing side drawer docked below top-end controls with trailing clearance.
+        val tablet = computeDockedToolHostLayout(
+            viewportWidthDp = 1024.dp,
+            viewportHeightDp = 768.dp,
+            hudTopClearance = 66.dp,
+        )
+        assertEquals(DockedToolHostPlacement.TRAILING_SIDE_DRAWER, tablet.placement)
+        assertEquals(HUD_DOCKED_SIDE_DRAWER_WIDTH, tablet.widthDp)
+        assertEquals(66.dp, tablet.topClearanceDp)
+        assertEquals(690.dp, tablet.maxHeightDp) // 768 - 66 - 12
+        assertEquals(360.dp, tablet.trailingReservedWidthDp) // 340 + 12 + 8
+        assertFalse(tablet.isShortViewport)
+
+        // Exact 600.dp breakpoint selects trailing side drawer.
+        val breakpoint = computeDockedToolHostLayout(
+            viewportWidthDp = 600.dp,
+            viewportHeightDp = 900.dp,
+            hudTopClearance = 66.dp,
+        )
+        assertEquals(DockedToolHostPlacement.TRAILING_SIDE_DRAWER, breakpoint.placement)
+        assertEquals(HUD_DOCKED_SIDE_DRAWER_WIDTH, breakpoint.widthDp)
+
+        // Expanded Destinations WebView on tablet expands beyond 340.dp while respecting horizontal margins.
+        val tabletExpanded = computeDockedToolHostLayout(
+            viewportWidthDp = 1024.dp,
+            viewportHeightDp = 768.dp,
+            hudTopClearance = 66.dp,
+            expandedFullWidth = true,
+        )
+        assertEquals(DockedToolHostPlacement.TRAILING_SIDE_DRAWER, tabletExpanded.placement)
+        assertEquals(1000.dp, tabletExpanded.widthDp) // 1024 - 24
+    }
+
+    @Test
+    fun computeDockedToolHostLayoutPreservesScrollableHeightOnShortLandscapeViewportsAndBannerClearance() {
+        // Landscape phone: wide (>= 600.dp) but short (< 480.dp), with tall Top-Start perf overlay (186.dp).
+        val landscape = computeDockedToolHostLayout(
+            viewportWidthDp = 720.dp,
+            viewportHeightDp = 360.dp,
+            hudTopClearance = 186.dp,
+        )
+        assertEquals(DockedToolHostPlacement.TRAILING_SIDE_DRAWER, landscape.placement)
+        assertTrue(landscape.isShortViewport)
+        assertEquals(HUD_DOCKED_SIDE_DRAWER_WIDTH, landscape.widthDp)
+        // Must clear Top-End bar (66.dp) without being crushed by Top-Start perf monitor (186.dp).
+        assertEquals(66.dp, landscape.topClearanceDp)
+        assertEquals(282.dp, landscape.maxHeightDp) // 360 - 66 - 12
+        assertTrue("Short landscape trailing drawer must keep >= 240.dp vertical room", landscape.maxHeightDp >= 240.dp)
+
+        // Top-center banner clears trailing drawer occlusion on wide tablet viewports.
+        val bannerWidth = computeTopBannerMaxWidth(
+            viewportWidthDp = 1024.dp,
+            minimapVisible = false,
+            minimapWidthDp = 196.dp,
+            trailingOcclusionWidthDp = 360.dp,
+        )
+        // Trailing left = 1024 - 360 = 664; center = 512; halfClearSpan = 152 -> maxWidth = 304.dp.
+        assertEquals(304.dp, bannerWidth)
+    }
+
+    @Test
+    fun rootSuppressesGlobalPlacesModalOnWorldAndKeepsFallbackOnNonWorldDestinations() {
+        assertFalse(
+            "Root must suppress global modal PlacesDrawer on NavDestination.WORLD",
+            shouldShowRootPlacesDrawerOverlay(placesDrawerOpen = true, destination = NavDestination.WORLD),
+        )
+        assertFalse(
+            "Root must not show PlacesDrawer when placesDrawerOpen is false",
+            shouldShowRootPlacesDrawerOverlay(placesDrawerOpen = false, destination = NavDestination.MAP),
+        )
+        for (dest in NavDestination.entries.filter { it != NavDestination.WORLD }) {
+            assertTrue(
+                "Root must keep standalone modal PlacesDrawer fallback active on $dest",
+                shouldShowRootPlacesDrawerOverlay(placesDrawerOpen = true, destination = dest),
+            )
+        }
+    }
 }

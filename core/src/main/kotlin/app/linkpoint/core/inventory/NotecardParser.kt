@@ -349,6 +349,130 @@ object NotecardParser {
     }
 
     /**
+     * Replaces Second Life private-use embedded item marker characters (`U+100000` and above,
+     * where `extCharIndex = codePoint - 0x100000`) in [bodyText] with readable, unambiguous
+     * placeholder tokens (`[[Embedded #<index>: <name>]]`) safe for text-field editing.
+     */
+    fun encodeBodyForEditing(
+        bodyText: String,
+        embeddedItems: List<NotecardEmbeddedItem> = emptyList(),
+        fallbackLabel: String = "Attachment",
+    ): String {
+        if (bodyText.isEmpty()) return bodyText
+        if (!containsEmbeddedMarker(bodyText)) return bodyText
+
+        val itemsByIndex = buildEmbeddedItemMap(embeddedItems)
+        val sb = StringBuilder(bodyText.length)
+        var i = 0
+        while (i < bodyText.length) {
+            val cp = bodyText.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (cp >= EMBEDDED_ITEM_CODEPOINT_BASE) {
+                val extIndex = cp - EMBEDDED_ITEM_CODEPOINT_BASE
+                val label = itemsByIndex[extIndex]?.name?.takeIf { it.isNotBlank() } ?: fallbackLabel
+                sb.append(formatEditableMarkerToken(extIndex, label))
+            } else {
+                sb.append(bodyText, i, i + charCount)
+            }
+            i += charCount
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Restores exact Second Life private-use embedded item marker code points (`U+100000+`) from
+     * editable placeholder tokens produced by [encodeBodyForEditing].
+     *
+     * Any marker code point present in [originalBodyText] whose placeholder token was deleted or
+     * altered during editing is re-appended so `LLEmbeddedItems` references never break.
+     */
+    fun restoreEmbeddedMarkers(
+        editedText: String,
+        originalBodyText: String,
+        embeddedItems: List<NotecardEmbeddedItem> = emptyList(),
+        fallbackLabel: String = "Attachment",
+    ): String {
+        val originalMarkers = collectEmbeddedMarkers(originalBodyText)
+        if (originalMarkers.isEmpty()) return editedText
+
+        val itemsByIndex = buildEmbeddedItemMap(embeddedItems)
+        var restored = editedText
+        for (cp in originalMarkers) {
+            val extIndex = cp - EMBEDDED_ITEM_CODEPOINT_BASE
+            val label = itemsByIndex[extIndex]?.name?.takeIf { it.isNotBlank() } ?: fallbackLabel
+            val token = formatEditableMarkerToken(extIndex, label)
+            val markerStr = String(Character.toChars(cp))
+            if (token in restored) {
+                restored = restored.replace(token, markerStr)
+            }
+        }
+
+        val missingMarkers = ArrayList<Int>()
+        for (cp in originalMarkers) {
+            val markerStr = String(Character.toChars(cp))
+            if (markerStr !in restored) {
+                val _ = missingMarkers.add(cp)
+            }
+        }
+        if (missingMarkers.isEmpty()) return restored
+
+        val sb = StringBuilder(restored.length + missingMarkers.size * 2 + 1)
+        sb.append(restored)
+        if (sb.isNotEmpty() && sb[sb.length - 1] != '\n') {
+            sb.append('\n')
+        }
+        for (cp in missingMarkers) {
+            sb.append(Character.toChars(cp))
+        }
+        return sb.toString()
+    }
+
+    private fun containsEmbeddedMarker(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (cp >= EMBEDDED_ITEM_CODEPOINT_BASE) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
+    private fun collectEmbeddedMarkers(text: String): List<Int> {
+        if (text.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<Int>()
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            if (cp >= EMBEDDED_ITEM_CODEPOINT_BASE) {
+                val _ = seen.add(cp)
+            }
+            i += Character.charCount(cp)
+        }
+        return seen.toList()
+    }
+
+    private fun buildEmbeddedItemMap(
+        embeddedItems: List<NotecardEmbeddedItem>,
+    ): Map<Int, NotecardEmbeddedItem> {
+        val itemsByIndex = HashMap<Int, NotecardEmbeddedItem>(embeddedItems.size)
+        for (item in embeddedItems) {
+            val _ = itemsByIndex.putIfAbsent(item.extCharIndex, item)
+        }
+        return itemsByIndex
+    }
+
+    private fun formatEditableMarkerToken(extIndex: Int, label: String): String {
+        val sanitizedLabel = label
+            .replace("\r\n", " ")
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace("]]", "]")
+            .trim()
+            .ifEmpty { "Attachment" }
+        return "[[Embedded #$extIndex: $sanitizedLabel]]"
+    }
+
+    /**
      * Parses structured [NotecardEmbeddedItem] entries from a raw `LLEmbeddedItems` block.
      * Brace depth is tracked inside each `inv_item` record so nested `permissions` and
      * `sale_info` sub-blocks cannot overwrite top-level item fields.

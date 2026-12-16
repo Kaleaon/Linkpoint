@@ -201,4 +201,60 @@ class BinauralHrtfMixerTest {
         assertEquals(listOf(7), finished.toList())
         assertEquals(0, mixer.activeSourceCount)
     }
+
+    @Test
+    fun nonSpatialSlotProducesIdenticalLeftAndRightSamplesRegardlessOfListenerOrHeadTracking() {
+        val mixer = BinauralHrtfMixer()
+        mixer.setListenerPose(Listener(Vec3(150f, -40f, 12f), Vec3(0f, -1f, 0f), Vec3(0f, 0f, 1f)))
+        // Apply a large arbitrary head-tracking rotation (90 deg right yaw + tilt).
+        val halfAngle = (-PI / 4.0).toFloat()
+        mixer.setHeadTrackingRotation(0.2f, -0.1f, sin(halfAngle), cos(halfAngle))
+
+        val tone = sineWave(freqHz = 3_500f, frames = 2048, amplitude = 0.6f)
+        // Even if a side-panned pose is passed, nonSpatial=true must bypass 3D projection, HRTF, and head tracking.
+        val sidePose = SpatialAudio.computeSourcePose(eastListener, Vec3(0f, -4f, 0f), gain = 0.8f)!!
+        assertTrue(
+            mixer.startSource(
+                channel = 42,
+                pcmMono44k = tone,
+                loop = true,
+                fallbackLeft = 0.7f,
+                fallbackRight = 0.7f,
+                pose = sidePose,
+                nonSpatial = true,
+            ),
+        )
+
+        val buf = ShortArray(BinauralHrtfMixer.BLOCK_FRAMES * 2)
+        // Block 1 ramps gain smoothly from 0 -> 0.7; subsequent blocks are at steady-state 0.7.
+        repeat(4) { blockIdx ->
+            val mixed = mixer.renderBlock(buf)
+            assertEquals(1, mixed)
+            for (i in 0 until BinauralHrtfMixer.BLOCK_FRAMES) {
+                val leftSample = buf[i * 2]
+                val rightSample = buf[i * 2 + 1]
+                assertEquals(
+                    "Non-spatial slot must produce identical L/R samples at block $blockIdx frame $i",
+                    leftSample,
+                    rightSample,
+                )
+            }
+            // Rotate listener and head tracker between blocks to confirm zero sensitivity.
+            mixer.setListenerPose(Listener.atYaw(Vec3(10f * blockIdx, 0f, 0f), (blockIdx + 1) * 1.1f))
+            mixer.setHeadTrackingRotation(0f, 0f, sin(0.3f * (blockIdx + 1)), cos(0.3f * (blockIdx + 1)))
+        }
+
+        // Steady-state output should match uncolored mono input scaled by 0.7 (no head-shadow or pinna attenuation).
+        val (steadyL, steadyR) = renderBlocks(mixer, blocks = 2)
+        val expectedRms = rms(tone, start = 0, end = steadyL.size) * 0.7f
+        assertEquals(expectedRms, rms(steadyL), 0.01f)
+        assertEquals(expectedRms, rms(steadyR), 0.01f)
+
+        // Updating volume via updateStereoFallback smoothly changes gain while staying bit-identical L == R.
+        mixer.updateStereoFallback(42, 0.35f, 0.35f)
+        val _ = renderBlocks(mixer, blocks = 1)
+        val (halfL, halfR) = renderBlocks(mixer, blocks = 2)
+        assertEquals(expectedRms * 0.5f, rms(halfL), 0.01f)
+        assertEquals(rms(halfL), rms(halfR), 1e-6f)
+    }
 }

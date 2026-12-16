@@ -589,4 +589,341 @@ class SoundSceneTest {
         assertFalse("dropped trigger must not be requested on resume", uncachedTrigger in assets.requested)
         assertFalse("dropped preload must not be requested on resume", uncachedPreload in assets.requested)
     }
+
+    // ---- local HUD non-spatial bypass ----------------------------------------------------------
+
+    private class SpatialTrackingBackend : SoundBackend {
+        data class PlayCall(
+            val channel: Int,
+            val soundId: UUID,
+            val loop: Boolean,
+            val left: Float,
+            val right: Float,
+            val nonSpatial: Boolean,
+        )
+
+        data class VolumeCall(
+            val channel: Int,
+            val left: Float,
+            val right: Float,
+        )
+
+        val plays = ArrayList<PlayCall>()
+        val volumes = ArrayList<VolumeCall>()
+        val stops = ArrayList<Int>()
+        val spatialUpdates = ArrayList<Pair<Int, ChannelSpatialState>>()
+        val poseUpdates = ArrayList<Pair<Int, SpatialSourcePose>>()
+
+        override fun play(channel: Int, soundId: UUID, loop: Boolean, left: Float, right: Float) {
+            plays += PlayCall(channel, soundId, loop, left, right, nonSpatial = false)
+        }
+
+        override fun play(
+            channel: Int,
+            soundId: UUID,
+            loop: Boolean,
+            left: Float,
+            right: Float,
+            nonSpatial: Boolean,
+        ) {
+            plays += PlayCall(channel, soundId, loop, left, right, nonSpatial = nonSpatial)
+        }
+
+        override fun setVolume(channel: Int, left: Float, right: Float) {
+            volumes += VolumeCall(channel, left, right)
+        }
+
+        override fun stop(channel: Int) {
+            stops += channel
+        }
+
+        override fun setChannelSpatial(channel: Int, spatial: ChannelSpatialState) {
+            spatialUpdates += channel to spatial
+        }
+
+        override fun setSourcePose(channel: Int, pose: SpatialSourcePose) {
+            poseUpdates += channel to pose
+        }
+
+        fun clear() {
+            plays.clear()
+            volumes.clear()
+            stops.clear()
+            spatialUpdates.clear()
+            poseUpdates.clear()
+        }
+    }
+
+    @Test fun localHudRootAndChildPrimsPlayCenteredAtFullVolumeAt50mAnd150mAcrossAllEntryPoints() {
+        val selfAvatarId = UUID.fromString("11111111-0000-4000-8000-000000000001")
+        val hudRootId = UUID.fromString("11111111-0000-4000-8000-000000000010")
+        val hudChildLoopId = UUID.fromString("11111111-0000-4000-8000-000000000011")
+        val hudChildOnceId = UUID.fromString("11111111-0000-4000-8000-000000000012")
+        val hudChildAttachedId = UUID.fromString("11111111-0000-4000-8000-000000000013")
+        val hudChildTriggerId = UUID.fromString("11111111-0000-4000-8000-000000000014")
+        val d = UUID.fromString("5a5a5a5a-0000-4000-8000-00000000000d")
+
+        val localBackend = SpatialTrackingBackend()
+        val localAssets = FakeAssets().apply { ready += listOf(a, b, c, d) }
+        val localWorld = SceneStore()
+        val localScene = SoundScene(
+            backend = localBackend,
+            assets = localAssets,
+            clock = { now },
+            localAvatarId = { selfAvatarId },
+        )
+        localScene.masterVolume = 0.8f
+
+        val avatarPos = Vec3(100f, 100f, 30f)
+        localWorld.putForTest(
+            SimObject(
+                localId = 100L,
+                fullId = selfAvatarId,
+                pcode = PCode.AVATAR,
+                position = avatarPos,
+            ),
+        )
+        // HUD root with looping sound and tight sound radius (should still bypass radius & distance)
+        localWorld.putForTest(
+            SimObject(
+                localId = 101L,
+                fullId = hudRootId,
+                parentId = 100L,
+                attachmentPoint = AttachmentPoint.HUD_CENTER,
+                position = Vec3.ZERO,
+                sound = loop(a, gain = 0.75f, radius = 3f),
+            ),
+        )
+        // HUD child with looping sound
+        localWorld.putForTest(
+            SimObject(
+                localId = 102L,
+                fullId = hudChildLoopId,
+                parentId = 101L,
+                position = Vec3.ZERO,
+                sound = loop(b, gain = 0.5f, radius = 2f),
+            ),
+        )
+        // HUD child with play-once sound
+        localWorld.putForTest(
+            SimObject(
+                localId = 103L,
+                fullId = hudChildOnceId,
+                parentId = 101L,
+                position = Vec3.ZERO,
+                sound = once(c, gain = 0.6f),
+            ),
+        )
+        // HUD child for SoundEvent.Attached
+        localWorld.putForTest(
+            SimObject(
+                localId = 104L,
+                fullId = hudChildAttachedId,
+                parentId = 101L,
+                position = Vec3.ZERO,
+            ),
+        )
+        // HUD child for SoundEvent.Trigger
+        localWorld.putForTest(
+            SimObject(
+                localId = 105L,
+                fullId = hudChildTriggerId,
+                parentId = 101L,
+                position = Vec3.ZERO,
+            ),
+        )
+
+        localScene.onEvent(SoundEvent.Attached(d, hudChildAttachedId, 0.9f, SoundFlags.LOOP))
+        localScene.onEvent(SoundEvent.Trigger(a, hudChildTriggerId, selfAvatarId, avatarPos, 0.7f))
+
+        // Camera 50 m away and facing perpendicular so a spatial sound would pan hard and attenuate strongly.
+        val listener50m = Listener(Vec3(150f, 100f, 30f), Vec3(0f, 1f, 0f))
+        localScene.tick(listener50m, localWorld)
+
+        assertEquals(5, localBackend.plays.size)
+        for (play in localBackend.plays) {
+            assertTrue("Expected nonSpatial=true for HUD play $play", play.nonSpatial)
+            assertEquals("Expected centered stereo for HUD play $play", play.left, play.right, 1e-6f)
+        }
+        assertTrue("Non-spatial HUD channels must not emit ChannelSpatialState", localBackend.spatialUpdates.isEmpty())
+        assertTrue("Non-spatial HUD channels must not emit SpatialSourcePose", localBackend.poseUpdates.isEmpty())
+
+        val bySoundAndLoop = localBackend.plays.associateBy { Triple(it.soundId, it.loop, it.left) }
+        assertTrue(Triple(a, true, 0.75f * 0.8f) in bySoundAndLoop)
+        assertTrue(Triple(b, true, 0.5f * 0.8f) in bySoundAndLoop)
+        assertTrue(Triple(c, false, 0.6f * 0.8f) in bySoundAndLoop)
+        assertTrue(Triple(d, true, 0.9f * 0.8f) in bySoundAndLoop)
+        assertTrue(Triple(a, false, 0.7f * 0.8f) in bySoundAndLoop)
+        for (info in localScene.activeSources) {
+            assertEquals("HUD source distance should be 0f", 0f, info.distanceMeters, 1e-6f)
+        }
+
+        // Move camera 150 m away (beyond 96 m spatial maxDistance) and fire another trigger on HUD root.
+        localBackend.clear()
+        localScene.onEvent(SoundEvent.Trigger(b, hudRootId, selfAvatarId, avatarPos, 1f))
+        val listener150m = Listener(Vec3(250f, 100f, 30f), Vec3(0f, -1f, 0f))
+        localScene.tick(listener150m, localWorld)
+
+        // All 3 looping HUD sounds stay alive at constant centered gain, plus the new 150 m HUD trigger plays.
+        assertEquals(1, localBackend.plays.size)
+        val triggerPlay = localBackend.plays.single()
+        assertTrue(triggerPlay.nonSpatial)
+        assertEquals(0.8f, triggerPlay.left, 1e-5f)
+        assertEquals(0.8f, triggerPlay.right, 1e-5f)
+        assertEquals(3, localBackend.volumes.size)
+        for (vol in localBackend.volumes) {
+            assertEquals(vol.left, vol.right, 1e-6f)
+            assertTrue("Looping HUD volume must remain audible at 150 m", vol.left >= 0.4f - 1e-5f)
+        }
+        assertTrue("Non-spatial HUD updates must not emit ChannelSpatialState", localBackend.spatialUpdates.isEmpty())
+        assertTrue("Non-spatial HUD updates must not emit SpatialSourcePose", localBackend.poseUpdates.isEmpty())
+    }
+
+    @Test fun localBodyAttachmentsAndOtherAvatarsAttachmentsStillSpatializeNormally() {
+        val selfAvatarId = UUID.fromString("22222222-0000-4000-8000-000000000001")
+        val otherAvatarId = UUID.fromString("22222222-0000-4000-8000-000000000002")
+        val selfBodyAttachId = UUID.fromString("22222222-0000-4000-8000-000000000010")
+        val otherBodyAttachId = UUID.fromString("22222222-0000-4000-8000-000000000020")
+        val otherHudAttachId = UUID.fromString("22222222-0000-4000-8000-000000000021")
+
+        val localBackend = SpatialTrackingBackend()
+        val localAssets = FakeAssets().apply { ready += listOf(a, b, c) }
+        val localWorld = SceneStore()
+        val localScene = SoundScene(
+            backend = localBackend,
+            assets = localAssets,
+            clock = { now },
+            localAvatarId = { selfAvatarId },
+        )
+
+        val selfPos = Vec3(100f, 90f, 30f) // 10 m south of listener at (100, 100, 30) facing +X (right ear)
+        val otherPos = Vec3(100f, 110f, 30f) // 10 m north of listener (left ear)
+        localWorld.putForTest(SimObject(localId = 200L, fullId = selfAvatarId, pcode = PCode.AVATAR, position = selfPos))
+        localWorld.putForTest(SimObject(localId = 201L, fullId = otherAvatarId, pcode = PCode.AVATAR, position = otherPos))
+
+        // Local avatar non-HUD body attachment (Chest = 1)
+        localWorld.putForTest(
+            SimObject(
+                localId = 210L,
+                fullId = selfBodyAttachId,
+                parentId = 200L,
+                attachmentPoint = 1,
+                position = Vec3.ZERO,
+                sound = loop(a, gain = 1f),
+            ),
+        )
+        // Other avatar body attachment (Chest = 1)
+        localWorld.putForTest(
+            SimObject(
+                localId = 220L,
+                fullId = otherBodyAttachId,
+                parentId = 201L,
+                attachmentPoint = 1,
+                position = Vec3.ZERO,
+                sound = loop(b, gain = 1f),
+            ),
+        )
+        // Other avatar HUD attachment (must NOT be treated as local HUD)
+        localWorld.putForTest(
+            SimObject(
+                localId = 221L,
+                fullId = otherHudAttachId,
+                parentId = 201L,
+                attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+                position = Vec3.ZERO,
+                sound = loop(c, gain = 1f),
+            ),
+        )
+
+        localScene.tick(here, localWorld)
+
+        assertEquals(3, localBackend.plays.size)
+        val bySound = localBackend.plays.associateBy { it.soundId }
+        val selfBody = bySound.getValue(a)
+        val otherBody = bySound.getValue(b)
+        val otherHud = bySound.getValue(c)
+
+        assertFalse(selfBody.nonSpatial)
+        assertFalse(otherBody.nonSpatial)
+        assertFalse(otherHud.nonSpatial)
+
+        val expectedSelf = SpatialAudio.spatialize(here, selfPos, 1f)
+        val expectedOther = SpatialAudio.spatialize(here, otherPos, 1f)
+        assertEquals(expectedSelf.left, selfBody.left, 1e-5f)
+        assertEquals(expectedSelf.right, selfBody.right, 1e-5f)
+        assertTrue("Local body attachment south of east-facing listener should pan right", selfBody.right > selfBody.left)
+
+        assertEquals(expectedOther.left, otherBody.left, 1e-5f)
+        assertEquals(expectedOther.right, otherBody.right, 1e-5f)
+        assertTrue("Other avatar attachment north of east-facing listener should pan left", otherBody.left > otherBody.right)
+
+        assertEquals(expectedOther.left, otherHud.left, 1e-5f)
+        assertEquals(expectedOther.right, otherHud.right, 1e-5f)
+        assertEquals(3, localBackend.spatialUpdates.size)
+        assertEquals(3, localBackend.poseUpdates.size)
+    }
+
+    @Test fun mutedLocalHudObjectsRemainSilentAndRespectMasterVolumeAndPause() {
+        val selfAvatarId = UUID.fromString("33333333-0000-4000-8000-000000000001")
+        val hudRootId = UUID.fromString("33333333-0000-4000-8000-000000000010")
+        val hudChildId = UUID.fromString("33333333-0000-4000-8000-000000000011")
+        val muted = HashSet<UUID>()
+
+        val localBackend = SpatialTrackingBackend()
+        val localAssets = FakeAssets().apply { ready += listOf(a, b) }
+        val localWorld = SceneStore()
+        val localScene = SoundScene(
+            backend = localBackend,
+            assets = localAssets,
+            clock = { now },
+            mutedIds = { muted },
+            localAvatarId = { selfAvatarId },
+        )
+
+        val avatarPos = Vec3(100f, 100f, 30f)
+        localWorld.putForTest(SimObject(localId = 300L, fullId = selfAvatarId, pcode = PCode.AVATAR, position = avatarPos))
+        localWorld.putForTest(
+            SimObject(
+                localId = 301L,
+                fullId = hudRootId,
+                parentId = 300L,
+                attachmentPoint = AttachmentPoint.HUD_BOTTOM,
+                position = Vec3.ZERO,
+                sound = loop(a, gain = 1f),
+            ),
+        )
+        localWorld.putForTest(
+            SimObject(
+                localId = 302L,
+                fullId = hudChildId,
+                parentId = 301L,
+                position = Vec3.ZERO,
+                sound = loop(b, gain = 1f),
+            ),
+        )
+
+        // Mute the HUD root and fire a trigger from it; only unmuted child plays.
+        muted += hudRootId
+        localScene.onEvent(SoundEvent.Trigger(a, hudRootId, selfAvatarId, avatarPos, 1f))
+        localScene.tick(Listener(Vec3(250f, 100f, 30f)), localWorld)
+        assertEquals(1, localBackend.plays.size)
+        assertEquals(b, localBackend.plays.single().soundId)
+        assertTrue(localBackend.plays.single().nonSpatial)
+
+        // Pause stops the active HUD channel.
+        localBackend.clear()
+        localScene.pause()
+        assertEquals(0, localScene.activeChannels)
+        assertEquals(1, localBackend.stops.size)
+
+        // Resume restores it, then masterVolume = 0 silences it.
+        localBackend.clear()
+        localScene.resume()
+        localScene.tick(Listener(Vec3(250f, 100f, 30f)), localWorld)
+        assertEquals(1, localBackend.plays.size)
+
+        localScene.masterVolume = 0f
+        localScene.tick(Listener(Vec3(250f, 100f, 30f)), localWorld)
+        assertEquals(0, localScene.activeChannels)
+    }
 }

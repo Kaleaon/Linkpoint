@@ -5,7 +5,6 @@ import android.content.ContextWrapper
 import android.os.Build
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
-import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 
 /** Device capability for biometric or lock-screen device credential confirmation. */
@@ -164,7 +163,7 @@ object BiometricGate {
             onResult(BiometricAuthResult.NotAvailable(BiometricCapability.UNAVAILABLE))
             return
         }
-        val executor = ContextCompat.getMainExecutor(activity)
+        val executor = activity.mainExecutor
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 onResult(BiometricAuthResult.Succeeded)

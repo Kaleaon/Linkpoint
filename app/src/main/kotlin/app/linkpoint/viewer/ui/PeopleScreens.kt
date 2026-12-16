@@ -75,6 +75,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -108,6 +109,9 @@ import app.linkpoint.core.scene.CameraFocusTarget
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldBeacon
 import app.linkpoint.core.tools.Contact
+import app.linkpoint.core.tools.ContactSet
+import app.linkpoint.core.tools.ContactSetState
+import app.linkpoint.core.tools.ContactSets
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.SubViewEntry
@@ -179,33 +183,52 @@ internal fun filterAndSortFriends(
     activePeopleSubView: String,
     searchQuery: String,
     sortOrder: FriendSortOrder,
+    activeSet: ContactSet? = null,
+    contactSetState: ContactSetState = ContactSetState.EMPTY,
 ): List<Friend> {
     val statusFiltered = when (activePeopleSubView) {
         "online" -> friends.filter { it.online == true }
         "offline" -> friends.filter { it.online != true }
         else -> friends
     }
-    val normalizedQuery = searchQuery.trim()
-    val queryFiltered = if (normalizedQuery.isEmpty()) {
+    val setFiltered = if (activeSet == null) {
         statusFiltered
     } else {
-        statusFiltered.filter { friend ->
+        val members = activeSet.memberIds.toHashSet()
+        statusFiltered.filter { ContactSets.normalizeUuid(it.id) in members }
+    }
+    val normalizedQuery = searchQuery.trim()
+    val queryFiltered = if (normalizedQuery.isEmpty()) {
+        setFiltered
+    } else {
+        setFiltered.filter { friend ->
+            val alias = ContactSets.aliasFor(contactSetState, friend.id)
             (friend.name?.contains(normalizedQuery, ignoreCase = true) == true) ||
+                (alias?.contains(normalizedQuery, ignoreCase = true) == true) ||
                 friend.id.toString().contains(normalizedQuery, ignoreCase = true)
         }
     }
-    val comparator = when (sortOrder) {
+    fun sortKey(friend: Friend): String {
+        val alias = ContactSets.aliasFor(contactSetState, friend.id)?.trim()?.takeIf { it.isNotEmpty() }
+        return (alias ?: friend.name?.trim().orEmpty()).lowercase(Locale.ROOT)
+    }
+    val effectiveSortOrder = if (sortOrder == FriendSortOrder.STATUS && activeSet != null && !activeSet.sortByOnline) {
+        FriendSortOrder.NAME_ASC
+    } else {
+        sortOrder
+    }
+    val comparator = when (effectiveSortOrder) {
         FriendSortOrder.STATUS -> compareByDescending<Friend> { it.online == true }
-            .thenBy { it.name.isNullOrBlank() }
-            .thenBy { it.name?.trim()?.lowercase(Locale.ROOT).orEmpty() }
+            .thenBy { sortKey(it).isEmpty() }
+            .thenBy { sortKey(it) }
             .thenBy { it.id.toString() }
 
-        FriendSortOrder.NAME_ASC -> compareBy<Friend> { it.name.isNullOrBlank() }
-            .thenBy { it.name?.trim()?.lowercase(Locale.ROOT).orEmpty() }
+        FriendSortOrder.NAME_ASC -> compareBy<Friend> { sortKey(it).isEmpty() }
+            .thenBy { sortKey(it) }
             .thenBy { it.id.toString() }
 
-        FriendSortOrder.NAME_DESC -> compareBy<Friend> { it.name.isNullOrBlank() }
-            .thenByDescending { it.name?.trim()?.lowercase(Locale.ROOT).orEmpty() }
+        FriendSortOrder.NAME_DESC -> compareBy<Friend> { sortKey(it).isEmpty() }
+            .thenByDescending { sortKey(it) }
             .thenBy { it.id.toString() }
     }
     return queryFiltered.sortedWith(comparator)
@@ -767,8 +790,13 @@ fun FriendsScreen(host: ViewerHost) {
     val isConnected = sessionState == ConnectionState.CONNECTED
     val friends by host.session.friends.collectAsState()
     val contacts by host.contacts.collectAsState()
+    val contactSetState by host.contactSetState.collectAsState()
     val mutedIds by host.session.mutedIds.collectAsState()
     var selectedFriendId by remember { mutableStateOf<UUID?>(null) }
+    var selectedSetId by remember { mutableStateOf<String?>(null) }
+    var showSetsManager by remember { mutableStateOf(false) }
+    var confirmBatchTeleport by remember { mutableStateOf<Pair<ContactSet, List<Friend>>?>(null) }
+    var batchTeleportFeedback by remember { mutableStateOf<AsyncActionFeedback>(AsyncActionFeedback.Idle) }
     var conferenceSelectMode by remember { mutableStateOf(false) }
     var selectedConferenceIds by remember { mutableStateOf<Set<UUID>>(emptySet()) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -778,6 +806,14 @@ fun FriendsScreen(host: ViewerHost) {
     val activePeopleSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_PEOPLE] ?: "all"
     var profileOf by remember { mutableStateOf<Pair<UUID, String>?>(null) }
     var confirmRemoveFriend by remember { mutableStateOf<Friend?>(null) }
+    val activeSet = remember(contactSetState.sets, selectedSetId) {
+        selectedSetId?.let { id -> contactSetState.sets.firstOrNull { it.id == id } }
+    }
+    LaunchedEffect(contactSetState.sets, selectedSetId) {
+        if (selectedSetId != null && contactSetState.sets.none { it.id == selectedSetId }) {
+            selectedSetId = null
+        }
+    }
     val selectedFriend = remember(friends, selectedFriendId) {
         selectedFriendId?.let { id -> friends.firstOrNull { it.id == id } }
     }
@@ -786,57 +822,92 @@ fun FriendsScreen(host: ViewerHost) {
             selectedFriendId = null
         }
     }
+    if (showSetsManager) {
+        ContactSetsManagerSheet(
+            sets = contactSetState.sets,
+            friends = friends,
+            onCreateSet = { name, colorArgb, notifyPresence, sortByOnline ->
+                host.createContactSet(
+                    name = name,
+                    colorArgb = colorArgb,
+                    notifyPresence = notifyPresence,
+                    sortByOnline = sortByOnline,
+                )
+            },
+            onUpdateSet = { setId, name, colorArgb, notifyPresence, sortByOnline ->
+                host.updateContactSet(
+                    setId = setId,
+                    name = name,
+                    colorArgb = colorArgb,
+                    notifyPresence = notifyPresence,
+                    sortByOnline = sortByOnline,
+                )
+            },
+            onDeleteSet = { setId -> host.deleteContactSet(setId) },
+            onSetMembers = { setId, memberIds -> host.setContactSetMembers(setId, memberIds) },
+            onDismiss = { showSetsManager = false },
+        )
+    }
+    val localCtx = LocalContext.current
+    confirmBatchTeleport?.let { (targetSet, recipients) ->
+        BatchTeleportConfirmDialog(
+            setName = targetSet.name,
+            recipients = recipients,
+            resolveDisplayName = { friend ->
+                ContactSets.resolve(contactSetState, friend.id, isBlocked = friend.id in mutedIds)
+                    .displayName(friend.name)
+            },
+            onConfirm = { message ->
+                confirmBatchTeleport = null
+                host.offerBatchTeleport(
+                    recipientIds = recipients.map { it.id },
+                    message = message,
+                ) { sentCount ->
+                    batchTeleportFeedback = AsyncActionFeedback.Success(
+                        localCtx.resources.getQuantityString(
+                            R.plurals.social_contact_sets_teleport_sent_feedback,
+                            sentCount,
+                            sentCount,
+                        ),
+                    )
+                }
+            },
+            onDismiss = { confirmBatchTeleport = null },
+        )
+    }
     profileOf?.let { (id, name) -> ProfileDialog(host, id, name) { profileOf = null } }
     confirmRemoveFriend?.let { friend ->
-        ThemedDialog(
-            title = stringResource(R.string.social_people_remove_friend),
-            onDismissRequest = { confirmRemoveFriend = null },
-            confirmButton = {
-                ThemedButton(
-                    enabled = isConnected,
-                    onClick = {
-                        if (runConnectedSessionAction(host.session) {
-                                host.session.removeFriend(friend.id)
-                            }
-                        ) {
-                            if (selectedFriendId == friend.id) selectedFriendId = null
-                            confirmRemoveFriend = null
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("friend_remove_confirm_button"),
+        RemoveFriendConfirmationDialog(
+            friendName = friend.name,
+            isConnected = isConnected,
+            onConfirmRemove = {
+                if (runConnectedSessionAction(host.session) {
+                        host.session.removeFriend(friend.id)
+                    }
                 ) {
-                    Text(stringResource(R.string.social_people_remove))
+                    if (selectedFriendId == friend.id) selectedFriendId = null
+                    confirmRemoveFriend = null
                 }
             },
-            dismissButton = {
-                ThemedButton(
-                    onClick = { confirmRemoveFriend = null },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                    variant = ThemedButtonVariant.TEXT,
-                ) {
-                    Text(stringResource(R.string.social_info_cancel))
-                }
-            },
-        ) {
-            Text(stringResource(R.string.social_people_remove_from_your_friends_list, friend.name ?: "this resident"))
-        }
+            onDismiss = { confirmRemoveFriend = null },
+        )
     }
 
     val friendDetailContent: @Composable (Friend, () -> Unit, Modifier) -> Unit = { f, onClose, panelModifier ->
         val cs = MaterialTheme.colorScheme
         val saved = contacts.any { it.id == f.id.toString() }
         val blocked = f.id in mutedIds
+        val resolvedSetInfo = ContactSets.resolve(contactSetState, f.id, isBlocked = blocked)
         val statusLabel = when (f.online) {
             true -> "Online"
             false -> "Offline"
             null -> "Status unknown"
         } + if (blocked) " · Blocked" else ""
-        val onlineGranted = (f.rightsGiven and FriendRights.ONLINE) != 0
-        val mapGranted = (f.rightsGiven and FriendRights.MAP) != 0
-        val modifyGranted = (f.rightsGiven and FriendRights.MODIFY) != 0
+        val detailSubtitle = if (resolvedSetInfo.hasAlias && !f.name.isNullOrBlank()) {
+            "${f.name} · $statusLabel"
+        } else {
+            statusLabel
+        }
         var friendShareFeedback by remember(f.id) { mutableStateOf<AsyncActionFeedback>(AsyncActionFeedback.Idle) }
         val shareFeedbackEvent by host.inventoryShareFeedback.collectAsState()
         var lastShareFeedbackSeq by remember(f.id) { mutableLongStateOf(shareFeedbackEvent?.seq ?: 0L) }
@@ -853,8 +924,8 @@ fun FriendsScreen(host: ViewerHost) {
         }
 
         ThemedToolPanel(
-            title = f.name ?: "—",
-            subtitle = statusLabel,
+            title = resolvedSetInfo.displayName(f.name),
+            subtitle = detailSubtitle,
             onClose = onClose,
             modifier = panelModifier
                 .fillMaxWidth()
@@ -1063,39 +1134,28 @@ fun FriendsScreen(host: ViewerHost) {
                 }
 
                 HorizontalDivider(color = cs.outlineVariant)
-                ThemedSectionTitle(title = stringResource(R.string.social_people_permissions))
-                ThemedSwitchRow(
-                    title = stringResource(R.string.social_people_see_online),
-                    checked = onlineGranted,
+                FriendPermissionsSection(
+                    friend = f,
                     enabled = isConnected,
-                    onCheckedChange = {
+                    onToggleRight = { updatedMask ->
                         val _ = runConnectedSessionAction(host.session) {
-                            host.session.grantFriendRights(f.id, f.rightsGiven xor FriendRights.ONLINE)
+                            host.session.grantFriendRights(f.id, updatedMask)
                         }
                     },
-                    modifier = Modifier.testTag("friend_right_online_${f.id}"),
+                    onlineSwitchTestTag = "friend_right_online_${f.id}",
+                    mapSwitchTestTag = "friend_right_map_${f.id}",
+                    modifySwitchTestTag = "friend_right_modify_${f.id}",
                 )
-                ThemedSwitchRow(
-                    title = stringResource(R.string.social_people_map_location),
-                    checked = mapGranted,
-                    enabled = isConnected,
-                    onCheckedChange = {
-                        val _ = runConnectedSessionAction(host.session) {
-                            host.session.grantFriendRights(f.id, f.rightsGiven xor FriendRights.MAP)
-                        }
+
+                FriendAliasAndSetsSection(
+                    friend = f,
+                    resolved = resolvedSetInfo,
+                    allSets = contactSetState.sets,
+                    onSaveAlias = { alias -> host.setContactAlias(f.id, alias) },
+                    onToggleSetMembership = { setId, isMember ->
+                        host.setContactSetMembership(setId, f.id, isMember)
                     },
-                    modifier = Modifier.testTag("friend_right_map_${f.id}"),
-                )
-                ThemedSwitchRow(
-                    title = stringResource(R.string.social_people_modify_objects),
-                    checked = modifyGranted,
-                    enabled = isConnected,
-                    onCheckedChange = {
-                        val _ = runConnectedSessionAction(host.session) {
-                            host.session.grantFriendRights(f.id, f.rightsGiven xor FriendRights.MODIFY)
-                        }
-                    },
-                    modifier = Modifier.testTag("friend_right_modify_${f.id}"),
+                    onOpenSetsManager = { showSetsManager = true },
                 )
             }
         }
@@ -1235,25 +1295,75 @@ fun FriendsScreen(host: ViewerHost) {
                     )
                 }
                 HorizontalDivider(color = cs.outlineVariant)
-                val visibleFriends = remember(friends, activePeopleSubView, searchQuery, sortOrder) {
+                ContactSetFilterBar(
+                    sets = contactSetState.sets,
+                    selectedSetId = selectedSetId,
+                    friends = friends,
+                    onSelectSet = { nextId ->
+                        selectedSetId = nextId
+                        batchTeleportFeedback = AsyncActionFeedback.Idle
+                    },
+                    onOpenManager = { showSetsManager = true },
+                )
+                activeSet?.let { currentSet ->
+                    val onlineRecipients = remember(currentSet, friends, host.session.selfId) {
+                        ContactSets.onlineBatchRecipients(
+                            set = currentSet,
+                            friends = friends,
+                            selfId = host.session.selfId,
+                        )
+                    }
+                    ContactSetBatchActionBar(
+                        set = currentSet,
+                        onlineRecipients = onlineRecipients,
+                        isConnected = isConnected,
+                        feedback = batchTeleportFeedback,
+                        onDismissFeedback = { batchTeleportFeedback = AsyncActionFeedback.Idle },
+                        onStartConference = {
+                            val sid = runCatching {
+                                host.session.startConferenceSession(
+                                    participantIds = onlineRecipients.map { it.id },
+                                    title = currentSet.name,
+                                )
+                            }.getOrNull()
+                            if (sid != null) {
+                                val title = host.session.conferenceSessions.value[sid]?.title.orEmpty()
+                                host.conferenceTarget.value = sid to title
+                            }
+                        },
+                        onRequestBatchTeleport = {
+                            if (onlineRecipients.isNotEmpty()) {
+                                confirmBatchTeleport = currentSet to onlineRecipients
+                            }
+                        },
+                    )
+                }
+                val visibleFriends = remember(friends, activePeopleSubView, searchQuery, sortOrder, activeSet, contactSetState) {
                     filterAndSortFriends(
                         friends = friends,
                         activePeopleSubView = activePeopleSubView,
                         searchQuery = searchQuery,
                         sortOrder = sortOrder,
+                        activeSet = activeSet,
+                        contactSetState = contactSetState,
                     )
                 }
                 if (visibleFriends.isEmpty()) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         LinkpointStateBlock(
-                            message = if (searchQuery.isNotBlank()) {
-                                stringResource(R.string.social_people_friends_search_empty)
-                            } else {
-                                when (activePeopleSubView) {
-                                    "online" -> "No friends online right now."
-                                    "offline" -> "No offline friends."
-                                    else -> "The grid sent no friends list."
-                                }
+                            message = when {
+                                searchQuery.isNotBlank() -> stringResource(R.string.social_people_friends_search_empty)
+
+                                activeSet != null -> stringResource(
+                                    R.string.social_contact_sets_no_friends_in_set,
+                                    activeSet.name,
+                                )
+
+                                activePeopleSubView == "online" -> "No friends online right now."
+
+                                activePeopleSubView == "offline" -> "No offline friends."
+
+                                else -> "The grid sent no friends list."
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -1273,6 +1383,8 @@ fun FriendsScreen(host: ViewerHost) {
                         ) {
                             items(visibleFriends, key = { it.id }) { f ->
                                 val blocked = f.id in mutedIds
+                                val resolvedSet = ContactSets.resolve(contactSetState, f.id, isBlocked = blocked)
+                                val displayName = resolvedSet.displayName(f.name)
                                 val isConferenceSelected = conferenceSelectMode && f.id in selectedConferenceIds
                                 val isSelected = if (conferenceSelectMode) isConferenceSelected else selectedFriend?.id == f.id
                                 val presenceLabel = when (f.online) {
@@ -1308,12 +1420,23 @@ fun FriendsScreen(host: ViewerHost) {
                                 ) {
                                     SafeListItem(
                                         headlineContent = {
-                                            Text(
-                                                text = f.name ?: "—",
-                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                            Column {
+                                                Text(
+                                                    text = displayName,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (resolvedSet.hasAlias && !f.name.isNullOrBlank()) {
+                                                    Text(
+                                                        text = f.name ?: "",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = cs.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
                                         },
                                         supportingContent = {
                                             @OptIn(ExperimentalLayoutApi::class)
@@ -1334,6 +1457,13 @@ fun FriendsScreen(host: ViewerHost) {
                                                         tone = StatusBadgeTone.ERROR,
                                                         stateDescriptionText = "Blocked",
                                                     )
+                                                } else {
+                                                    for (set in resolvedSet.sets.take(3)) {
+                                                        ContactSetBadge(
+                                                            set = set,
+                                                            modifier = Modifier.testTag("friend_set_badge_${f.id}_${set.id}"),
+                                                        )
+                                                    }
                                                 }
                                             }
                                         },
@@ -1364,13 +1494,15 @@ fun FriendsScreen(host: ViewerHost) {
                                                             modifier = Modifier.size(22.dp),
                                                         )
                                                     }
+                                                    val markerColor = when {
+                                                        blocked -> cs.error
+                                                        resolvedSet.colorArgb != null -> Color(resolvedSet.colorArgb!!)
+                                                        f.online == true -> LocalLinkpoint.current.ok
+                                                        else -> cs.outlineVariant
+                                                    }
                                                     RadarMarkerIcon(
                                                         kind = if (blocked) RadarMarkerKind.BLOCKED else RadarMarkerKind.FRIEND,
-                                                        color = when {
-                                                            blocked -> cs.error
-                                                            f.online == true -> LocalLinkpoint.current.ok
-                                                            else -> cs.outlineVariant
-                                                        },
+                                                        color = markerColor,
                                                         outlineColor = cs.onSurfaceVariant,
                                                         modifier = Modifier.align(Alignment.BottomEnd),
                                                     )
@@ -1456,6 +1588,7 @@ fun FriendsScreen(host: ViewerHost) {
 fun RadarScreen(host: ViewerHost) {
     val rawNearby by host.session.nearby.collectAsState()
     val friends by host.session.friends.collectAsState()
+    val contactSetState by host.contactSetState.collectAsState()
     val knownNames by host.session.knownNames.collectAsState()
     val subViewSelections by host.subViews.activeSubViews.collectAsState()
     val activeRadarSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_RADAR] ?: "avatar"
@@ -2230,6 +2363,8 @@ fun RadarScreen(host: ViewerHost) {
                                 }
                                 when (RadarAccessibility.resolveMarkerKind(a.id, friendIdSet, mutedIds)) {
                                     RadarMarkerKind.FRIEND -> {
+                                        val setColor = ContactSets.resolve(contactSetState, a.id, isBlocked = false)
+                                            .colorArgb?.let { Color(it) }
                                         val haloPath = Path().apply {
                                             moveTo(p.x, p.y - 10f)
                                             lineTo(p.x + 10f, p.y)
@@ -2245,7 +2380,7 @@ fun RadarScreen(host: ViewerHost) {
                                             close()
                                         }
                                         drawPath(haloPath, color = selfHalo)
-                                        drawPath(diamondPath, color = bandColor)
+                                        drawPath(diamondPath, color = setColor ?: bandColor)
                                         drawPath(diamondPath, color = selfHalo, style = Stroke(width = 1.25f))
                                     }
 
@@ -3159,6 +3294,7 @@ fun RadarScreen(host: ViewerHost) {
                     items(displayedNearby, key = { it.id }) { a ->
                         val blocked = a.id in mutedIds
                         val isFriend = friends.any { it.id == a.id }
+                        val resolvedSet = ContactSets.resolve(contactSetState, a.id, isBlocked = blocked)
                         val isConferenceSelected = conferenceSelectMode && a.id in selectedConferenceIds
                         val isSelected = if (conferenceSelectMode) isConferenceSelected else selectedAvatar?.id == a.id
                         val isModerationOpen = !conferenceSelectMode && moderationAvatarId == a.id
@@ -3168,6 +3304,11 @@ fun RadarScreen(host: ViewerHost) {
                         val inChatRange = distMeters <= RadarAccessibility.SAY_RANGE_METERS
                         val band = RadarAccessibility.classifyDistanceBand(distMeters)
                         val bandColor = bandColorFor(band)
+                        val markerTint = when {
+                            blocked -> cs.error
+                            resolvedSet.colorArgb != null -> Color(resolvedSet.colorArgb!!)
+                            else -> bandColor
+                        }
                         val bearing = RadarElevationLogic.computeCompassBearing(
                             a.x - refPos.x,
                             a.y - refPos.y,
@@ -3177,11 +3318,16 @@ fun RadarScreen(host: ViewerHost) {
                             isFriend -> "Friend"
                             else -> "Resident"
                         }
-                        val detail = if (hideLocation) roleLabel else "$bearing · $roleLabel"
-                        val residentDisplayName = if (hideNames) "A resident" else a.name
+                        val baseDetail = if (hideLocation) roleLabel else "$bearing · $roleLabel"
+                        val detail = if (!hideNames && resolvedSet.hasAlias && !a.name.isNullOrBlank()) {
+                            "${a.name} · $baseDetail"
+                        } else {
+                            baseDetail
+                        }
+                        val residentDisplayName = if (hideNames) "A resident" else resolvedSet.displayName(a.name)
                         val markerKind = RadarAccessibility.resolveMarkerKind(a.id, friendIdSet, mutedIds)
                         val avatarZDelta = RadarElevationLogic.computeElevationDeltaMeters(a.z.toFloat(), refPos.z)
-                        val isTrackingThis = activeBeacon?.label == (residentDisplayName ?: "—") &&
+                        val isTrackingThis = activeBeacon?.label == residentDisplayName &&
                             activeBeacon?.localId == null
 
                         ThemedCard(
@@ -3211,14 +3357,14 @@ fun RadarScreen(host: ViewerHost) {
                                         } else {
                                             Surface(
                                                 shape = CircleShape,
-                                                color = (if (blocked) cs.error else bandColor).copy(alpha = 0.14f),
-                                                border = BorderStroke(1.dp, (if (blocked) cs.error else bandColor).copy(alpha = 0.45f)),
+                                                color = markerTint.copy(alpha = 0.14f),
+                                                border = BorderStroke(1.dp, markerTint.copy(alpha = 0.45f)),
                                                 modifier = Modifier.size(36.dp),
                                             ) {
                                                 Box(contentAlignment = Alignment.Center) {
                                                     RadarMarkerIcon(
                                                         kind = markerKind,
-                                                        color = if (blocked) cs.error else bandColor,
+                                                        color = markerTint,
                                                         outlineColor = if (blocked) cs.error else cs.onSurfaceVariant,
                                                     )
                                                 }
@@ -3227,7 +3373,7 @@ fun RadarScreen(host: ViewerHost) {
                                     },
                                     headlineContent = {
                                         Text(
-                                            text = residentDisplayName ?: "—",
+                                            text = residentDisplayName,
                                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
@@ -3242,7 +3388,7 @@ fun RadarScreen(host: ViewerHost) {
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
-                                            if (isFriend || blocked) {
+                                            if (isFriend || blocked || resolvedSet.sets.isNotEmpty()) {
                                                 @OptIn(ExperimentalLayoutApi::class)
                                                 FlowRow(
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3263,6 +3409,13 @@ fun RadarScreen(host: ViewerHost) {
                                                             tone = StatusBadgeTone.ERROR,
                                                             stateDescriptionText = "Blocked",
                                                         )
+                                                    } else {
+                                                        for (set in resolvedSet.sets.take(2)) {
+                                                            ContactSetBadge(
+                                                                set = set,
+                                                                modifier = Modifier.testTag("radar_set_badge_${a.id}_${set.id}"),
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3377,7 +3530,7 @@ fun RadarScreen(host: ViewerHost) {
                                                     } else {
                                                         host.setActiveBeacon(
                                                             WorldBeacon(
-                                                                label = residentDisplayName ?: "—",
+                                                                label = residentDisplayName,
                                                                 position = Vec3(a.x.toFloat(), a.y.toFloat(), a.z.toFloat()),
                                                                 localId = null,
                                                             ),

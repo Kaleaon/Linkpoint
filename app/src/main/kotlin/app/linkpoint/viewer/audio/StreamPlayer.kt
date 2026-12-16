@@ -25,6 +25,7 @@ import app.linkpoint.viewer.media.MediaPlayerFactory
 import app.linkpoint.viewer.media.MediaPlayerRole
 import app.linkpoint.viewer.net.BlockedMediaTargetException
 import app.linkpoint.viewer.net.ParcelMediaHttpGuard
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,6 +70,8 @@ internal class StreamPlayer(
     private val cacheController: StreamingCacheController? = null,
     private val onPlayerChanged: (ExoPlayer?) -> Unit = {},
     private val onAudioBecomingNoisy: () -> Unit = {},
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val onChange: (StreamStatus, String?, StreamMeta) -> Unit,
 ) {
     private var player: ExoPlayer? = null
@@ -82,6 +85,12 @@ internal class StreamPlayer(
     private var wantPlaying = false
     private var wantLoop = false
     private var currentVolume = 0.6f
+
+    val canReconnect: Boolean
+        get() = requestedUrl != null && wantPlaying
+
+    internal val volume: Float
+        get() = currentVolume
     private var status = StreamStatus.IDLE
     private var meta = StreamMeta()
     private var resolveJob: Job? = null
@@ -127,6 +136,11 @@ internal class StreamPlayer(
         }
     }
 
+    fun setVolume(volume: Float) {
+        currentVolume = volume.coerceIn(0f, 1f)
+        player?.volume = currentVolume
+    }
+
     /** Force-reconnect the currently active stream (useful after network handoff or DJ switch). */
     fun reconnect() {
         val url = requestedUrl ?: return
@@ -143,6 +157,15 @@ internal class StreamPlayer(
         } else {
             pendingSeekMs = target
         }
+    }
+
+    /**
+     * Releases the active [ExoPlayer] instance so the streaming cache can be safely reconfigured
+     * without clearing [requestedUrl], [wantPlaying], [wantLoop], or [currentVolume].
+     */
+    fun releaseForCacheReset() {
+        stopInternal(clearUrl = false)
+        emit(StreamStatus.IDLE, null, meta)
     }
 
     fun release() {
@@ -180,14 +203,14 @@ internal class StreamPlayer(
         }
         emit(StreamStatus.PREPARING, "Resolving stream…", StreamMeta())
         resolveJob?.cancel()
-        resolveJob = scope.launch(Dispatchers.IO) {
+        resolveJob = scope.launch(ioDispatcher) {
             val resolved = resolvePlaylistIfNeeded(rawUrl)
             val allUrls = buildList {
                 add(resolved.streamUrl)
                 addAll(resolved.fallbackUrls)
             }.distinct()
             val probe = probePlayableCandidates(allUrls, resolved.isHls, resolved.playlistTitle)
-            withContext(Dispatchers.Main) {
+            withContext(mainDispatcher) {
                 if (requestedUrl != rawUrl) return@withContext
                 when (probe) {
                     is ProbeOutcome.Playable -> {
@@ -527,7 +550,7 @@ internal class StreamPlayer(
                     val backoffMs = 1_500L * reconnectAttempt
                     emit(StreamStatus.PREPARING, "Reconnecting ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS)…", meta)
                     reconnectJob?.cancel()
-                    reconnectJob = scope.launch(Dispatchers.Main) {
+                    reconnectJob = scope.launch(mainDispatcher) {
                         delay(backoffMs)
                         if (wantPlaying && requestedUrl != null) {
                             candidateIndex = 0

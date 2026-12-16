@@ -114,7 +114,6 @@
     <string name="hud_layout_reset_button">Restablecer diseño HUD</string>
     <string name="hud_layout_section_title">Superposiciones HUD y relleno</string>
     <string name="offline_grid_cached_grids_active_summary">%1$s · Activo</string>
-    <string name="offline_grid_cached_grids_cleared_notice">Se borró la caché de %1$s.</string>
     <string name="offline_grid_cached_grids_title">Grids en caché</string>
     <string name="outfits_avatar_health_card_subtitle">Detén animaciones bloqueadas, revoca permisos de scripts o restablece un esqueleto deformado</string>
     <string name="outfits_avatar_health_open_button">Abrir</string>
@@ -142,6 +141,8 @@
     <string name="planet_readout_grounded">En tierra</string>
     <string name="planet_readout_position">%1$.1f, %2$.1f, %3$.1f m · %4$s</string>
     <string name="planet_status_subtitle">%1$s · Semilla %2$d · %3$s</string>
+    <string name="privacy_shield_redacted_chat_body">Mensaje oculto mientras el Escudo de privacidad está activo</string>
+    <string name="privacy_shield_redacted_chat_sender">Chat privado</string>
     <string name="quick_routines_cancelled_banner">%1$s detenida (%2$s)</string>
     <string name="quick_routines_dismiss_button">Descartar</string>
     <string name="quick_routines_failed_banner">%1$s falló en el paso %2$d (%3$s): %4$s</string>
@@ -258,6 +259,8 @@
         <item quantity="other">Controles capturados</item>
     </plurals>
     <string name="world_avatar_health_close_cd">Cerrar Salud del avatar</string>
+    <string name="world_avatar_health_experiences_subtitle">Revisa o revoca Experiencias permitidas que animan o teletransportan a tu avatar</string>
+    <string name="world_avatar_health_experiences_title">Administrar Experiencias</string>
     <string name="world_avatar_health_force_appearance_subtitle">Rehornea capas Bakes on Mesh y prendas clásicas</string>
     <string name="world_avatar_health_force_appearance_title">Forzar actualización de apariencia</string>
     <string name="world_avatar_health_full_reset_button">Restablecimiento completo del avatar</string>
@@ -307,6 +310,9 @@
     <string name="world_build_studio_close">Cerrar</string>
     <string name="world_build_studio_copy_all_to_inventory">Copiar todo al inventario</string>
     <string name="world_build_studio_copy_and_wear">Copiar y vestir</string>
+    <string name="world_build_studio_copy_position_cd">Copiar posición</string>
+    <string name="world_build_studio_copy_rotation_cd">Copiar rotación</string>
+    <string name="world_build_studio_copy_size_cd">Copiar tamaño</string>
     <string name="world_build_studio_custom_uuid">UUID personalizado</string>
     <string name="world_build_studio_delink">Desvincular</string>
     <string name="world_build_studio_description">Descripción</string>
@@ -388,6 +394,9 @@
     <string name="world_build_studio_open_full_perms">Abierto completo de perms Tab</string>
     <string name="world_build_studio_part_child_badge">Parte %1$d de %2$d</string>
     <string name="world_build_studio_part_root_badge">Raíz (1 de %1$d)</string>
+    <string name="world_build_studio_paste_position_cd">Pegar posición</string>
+    <string name="world_build_studio_paste_rotation_cd">Pegar rotación</string>
+    <string name="world_build_studio_paste_size_cd">Pegar tamaño</string>
     <string name="world_build_studio_pbr_alpha_blend">Mezcla</string>
     <string name="world_build_studio_pbr_alpha_cutoff">Corte alfa</string>
     <string name="world_build_studio_pbr_alpha_mask">Máscara</string>
@@ -444,6 +453,8 @@
     <string name="world_build_studio_picker_title_material">Material de Pick PBR</string>
     <string name="world_build_studio_picker_title_texture">Texto de la selección</string>
     <string name="world_build_studio_picker_up">Arriba</string>
+    <string name="world_build_studio_position_copied">Posición copiada</string>
+    <string name="world_build_studio_position_pasted">Posición pegada</string>
     <string name="world_build_studio_position_section">Posición m)</string>
     <string name="world_build_studio_prev_part">Parte anterior</string>
     <string name="world_build_studio_price_l">Precio (L$)</string>
@@ -459,6 +470,8 @@
     <string name="world_build_studio_rot_y">Rot. Y</string>
     <string name="world_build_studio_rot_z">Rot. Z</string>
     <string name="world_build_studio_rotation">Rotación</string>
+    <string name="world_build_studio_rotation_copied">Rotación copiada</string>
+    <string name="world_build_studio_rotation_pasted">Rotación pegada</string>
     <string name="world_build_studio_rotation_section">Rotación (por ejemplo)</string>
     <string name="world_build_studio_script_reset">Reiniciar script</string>
     <string name="world_build_studio_script_reset_status">%1$s reiniciado</string>
@@ -505,6 +518,8 @@
         <item quantity="other">%1$d prims seleccionados · Root #%2$d</item>
     </plurals>
     <string name="world_build_studio_set_sale">Venta de conjunto</string>
+    <string name="world_build_studio_size_copied">Tamaño copiado</string>
+    <string name="world_build_studio_size_pasted">Tamaño pegado</string>
     <string name="world_build_studio_size_section">Tamaño m)</string>
     <string name="world_build_studio_size_x">Tamaño X</string>
     <string name="world_build_studio_size_y">Tamaño Y</string>
@@ -517,7 +532,7 @@
     <string name="world_build_studio_tab_shape">Forma</string>
     <string name="world_build_studio_tab_texture">Textura</string>
     <string name="world_build_studio_texture_uuid">Textura UUID</string>
-    <string name="world_build_studio_update_name_description">Nombre de actualización &amp;gt; Descripción</string>
+    <string name="world_build_studio_update_name_description">Actualizar nombre y descripción</string>
     <string name="world_build_undo_applied">Se deshizo la última edición del objeto</string>
     <string name="world_cam_pitch_down_cd">Cámara de Pitch hacia abajo</string>
     <string name="world_cam_pitch_up_cd">Cámara Pitch arriba</string>
@@ -632,7 +647,7 @@
     <string name="world_lsl_script_editor_status_stopped">Detenido · %1$s</string>
     <string name="world_lsl_script_editor_stopped">Detenido.</string>
     <string name="world_lsl_script_editor_unsaved_changes">Cambios no salvos</string>
-    <string name="world_map_action_pan_east">Pan East</string>
+    <string name="world_map_action_pan_east">Desplazar al este</string>
     <string name="world_map_action_pan_north">Desplazar al norte</string>
     <string name="world_map_action_pan_south">Desplazar al sur</string>
     <string name="world_map_action_pan_west">Desplazar al oeste</string>
@@ -675,6 +690,15 @@
     <string name="world_map_landmarks_resolving">Resolviendo coordenadas…</string>
     <string name="world_map_landmarks_teleport">Teletransportar</string>
     <string name="world_map_landmarks_unresolved">Coordenadas pendientes — toca Teletransportar para usar el hito</string>
+    <string name="world_map_legend_button_cd">Leyenda del mapa y capas</string>
+    <string name="world_map_legend_layer_adult_events">Eventos para adultos</string>
+    <string name="world_map_legend_layer_general_events">Eventos generales</string>
+    <string name="world_map_legend_layer_infohubs">Infohubs y telehubs</string>
+    <string name="world_map_legend_layer_land_for_sale">Terrenos en venta</string>
+    <string name="world_map_legend_layer_moderate_events">Eventos moderados</string>
+    <string name="world_map_legend_layer_people">Personas</string>
+    <string name="world_map_legend_reset">Restablecer</string>
+    <string name="world_map_legend_title">Leyenda y capas del mapa</string>
     <string name="world_map_mini_bookmark">Marcador</string>
     <string name="world_map_mini_coords">&lt;%1$d, %2$d, %3$d&gt;</string>
     <string name="world_map_mini_home">Teletransportar a casa</string>
@@ -711,11 +735,25 @@
     <string name="world_map_teleport_home">Teletransportar a casa</string>
     <string name="world_map_teleport_to">Teleport a %1$s</string>
     <string name="world_map_teleport_to_region_or_slurl">Telepuerto a región o SLurl</string>
+    <string name="world_minimap_about_land">Acerca del terreno</string>
     <string name="world_minimap_altitude_above">Arriba (+%1$dm)</string>
     <string name="world_minimap_altitude_below">Abajo (-%1$dm)</string>
     <string name="world_minimap_altitude_level">Mismo nivel</string>
+    <string name="world_minimap_auto_center">Centrado automático</string>
     <string name="world_minimap_callout_dismiss_cd">Cerrar tarjeta del residente</string>
     <string name="world_minimap_callout_walk">Caminar</string>
+    <string name="world_minimap_chat_rings">Anillos de distancia de chat</string>
+    <string name="world_minimap_menu_cd">Opciones del minimapa</string>
+    <string name="world_minimap_recenter">Volver a centrar</string>
+    <string name="world_minimap_ring_chat">Anillo de chat</string>
+    <string name="world_minimap_ring_shout">Anillo de grito</string>
+    <string name="world_minimap_ring_whisper">Anillo de susurro</string>
+    <string name="world_minimap_show_objects">Mostrar objetos</string>
+    <string name="world_minimap_show_parcels_for_sale">Mostrar parcelas en venta</string>
+    <string name="world_minimap_show_property_lines">Mostrar líneas de propiedad</string>
+    <string name="world_minimap_stop_tracking">Dejar de rastrear</string>
+    <string name="world_minimap_track">Rastrear</string>
+    <string name="world_minimap_world_map">Mapa del mundo</string>
     <string name="world_movement_hide_cd">Ocultar la almohadilla de movimiento</string>
     <string name="world_movement_reveal_cd">Mostrar almohadilla de movimiento</string>
     <string name="world_outfit_lookbook_add">Añadir</string>
@@ -771,8 +809,13 @@
     <string name="world_phototools_shadows">Sombras</string>
     <string name="world_phototools_sky_aurora">Aurora celeste</string>
     <string name="world_phototools_sky_env_locked_rlva">Edición de cielo y entorno bloqueada por RLVa (@setenv=n)</string>
+    <string name="world_phototools_studio_portrait_backdrop">Retrato y fondo de estudio</string>
     <string name="world_phototools_sun_azimuth">Acimut solar</string>
     <string name="world_phototools_sun_elevation">Elevación del Sol</string>
+    <string name="world_phototools_tab_camera">Cámara</string>
+    <string name="world_phototools_tab_capture">Captura</string>
+    <string name="world_phototools_tab_environment">Cielo</string>
+    <string name="world_phototools_tab_look">Estilo</string>
     <string name="world_phototools_temperature">Temperatura</string>
     <string name="world_phototools_three_way_color_grading">Gradación de color en 3 vías</string>
     <string name="world_phototools_tint">Matiz</string>
@@ -847,7 +890,11 @@
     <string name="world_quick_prefs_hover_text">Texto flotante</string>
     <string name="world_quick_prefs_joystick_horizontal_section">Joystick horizontal</string>
     <string name="world_quick_prefs_labels_section">Etiquetas y placas de nombre</string>
-    <string name="world_quick_prefs_reset_0_00m">Reset 0,00m</string>
+    <string name="world_quick_prefs_privacy_section">Privacidad</string>
+    <string name="world_quick_prefs_privacy_shield_recording_summary">Activo automáticamente durante la grabación de pantalla</string>
+    <string name="world_quick_prefs_privacy_shield_summary">Oculta el saldo en L$, el nombre de la región, las etiquetas, el texto flotante y las alertas</string>
+    <string name="world_quick_prefs_privacy_shield_title">Escudo de privacidad</string>
+    <string name="world_quick_prefs_reset_0_00m">Restablecer 0,00 m</string>
     <string name="world_quick_prefs_subtitle">Rutinas · Presencia · Iluminación · Gráficos</string>
     <string name="world_quick_prefs_thumbstick_section">Colocación del palillo</string>
     <string name="world_radial_pie_cancel">CANCELAR</string>
@@ -966,7 +1013,7 @@
     <string name="world_world_action_beacon">Baliza</string>
     <string name="world_world_action_cancel">Cancelar</string>
     <string name="world_world_action_creator_profile">Perfil de Creador</string>
-    <string name="world_world_action_delete_desc">Mover a Trash guarda una copia recuperable en su carpeta Trash. Eliminar Eliminar permanentemente el objeto sin enviarlo a Trash.</string>
+    <string name="world_world_action_delete_desc">Mover a la papelera guarda una copia recuperable en tu carpeta Papelera. Eliminar permanentemente borra el objeto sin enviarlo a la papelera.</string>
     <string name="world_world_action_delete_permanently">Suprímase permanentemente</string>
     <string name="world_world_action_delete_title">¿Retirar \"%1$s\"?</string>
     <string name="world_world_action_move_to_trash">Muévete a Trash</string>

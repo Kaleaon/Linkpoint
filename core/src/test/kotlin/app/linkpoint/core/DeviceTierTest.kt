@@ -433,4 +433,23 @@ class DeviceTierTest {
         assertTrue(highEnd.videoMaxDurationMs >= standard.videoMaxDurationMs)
         assertTrue(highEnd.videoMaxTempFileBytes >= standard.videoMaxTempFileBytes)
     }
+
+    @Test
+    fun `DeviceTierDefaults defines tier-aware group roster and initial name lookup caps`() {
+        val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
+        val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
+        val highEnd = DeviceTierDefaults.forTier(DeviceTier.HIGH_END)
+
+        assertEquals(2, constrained.groupRosterCacheGroupsCap)
+        assertEquals(4, standard.groupRosterCacheGroupsCap)
+        assertEquals(8, highEnd.groupRosterCacheGroupsCap)
+
+        assertEquals(1_000, constrained.groupRosterMaxMembersPerGroup)
+        assertEquals(2_500, standard.groupRosterMaxMembersPerGroup)
+        assertEquals(5_000, highEnd.groupRosterMaxMembersPerGroup)
+
+        assertEquals(50, constrained.groupRosterInitialNameLookupCap)
+        assertEquals(50, standard.groupRosterInitialNameLookupCap)
+        assertEquals(50, highEnd.groupRosterInitialNameLookupCap)
+    }
 }

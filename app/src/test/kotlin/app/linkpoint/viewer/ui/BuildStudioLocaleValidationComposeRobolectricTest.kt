@@ -1,9 +1,14 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -18,6 +23,7 @@ import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.BuildTransformClipboard
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
@@ -27,6 +33,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -187,6 +194,159 @@ class BuildStudioLocaleValidationComposeRobolectricTest {
             composeRule.waitForIdle()
             val _ = composeRule.onNodeWithTag("build_status_success").performScrollTo().assertIsDisplayed()
         } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun transformCopyAndPasteCarriesValuesAcrossObjectsUnderGermanLocale() {
+        val previousLocale = Locale.getDefault()
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            app.host.buildTransformClipboard.value = BuildTransformClipboard()
+            configureConnectedSession(app.host.session)
+
+            val firstObject = SimObject(
+                localId = 42L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(128.5f, 64.25f, 23f),
+                scale = Vec3(1.5f, 2.25f, 0.75f),
+                rotation = Quat.fromEulerDegrees(xDeg = 15f, yDeg = 30f, zDeg = 45f),
+            )
+            val secondObject = SimObject(
+                localId = 99L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(10f, 20f, 30f),
+                scale = Vec3(0.5f, 0.5f, 0.5f),
+                rotation = Quat.IDENTITY,
+            )
+            var selected by mutableStateOf(firstObject)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BuildStudioSheet(
+                        host = app.host,
+                        selectedObject = selected,
+                        initialTab = BuildStudioTab.OBJECT,
+                        onClose = {},
+                    )
+                }
+            }
+
+            // Paste actions start disabled when clipboard is empty
+            val _ = composeRule.onNodeWithTag("build_paste_pos").performScrollTo().assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("build_paste_size").performScrollTo().assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("build_paste_rot").performScrollTo().assertIsNotEnabled()
+
+            // Copy all three transform groups from first prim
+            val _ = composeRule.onNodeWithTag("build_copy_pos").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_paste_pos").performScrollTo().assertIsEnabled()
+
+            val _ = composeRule.onNodeWithTag("build_copy_size").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_paste_size").performScrollTo().assertIsEnabled()
+
+            val _ = composeRule.onNodeWithTag("build_copy_rot").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_paste_rot").performScrollTo().assertIsEnabled()
+
+            assertEquals(Vec3(128.5f, 64.25f, 23f), app.host.buildTransformClipboard.value.position)
+            assertEquals(Vec3(1.5f, 2.25f, 0.75f), app.host.buildTransformClipboard.value.size)
+
+            // Switch selection to second prim; fields reset while clipboard persists
+            selected = secondObject
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("build_pos_x").performScrollTo().assertTextContains("10,000")
+            val _ = composeRule.onNodeWithTag("build_size_x").performScrollTo().assertTextContains("0,500")
+            val _ = composeRule.onNodeWithTag("build_rot_x").performScrollTo().assertTextContains("0,0")
+
+            // Unapplied edit in Size X must survive pasting Position
+            val sizeX = composeRule.onNodeWithTag("build_size_x")
+            val _ = sizeX.performScrollTo()
+            sizeX.performTextReplacement("3,250")
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("build_paste_pos").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_pos_x").performScrollTo().assertTextContains("128,500")
+            val _ = composeRule.onNodeWithTag("build_pos_y").performScrollTo().assertTextContains("64,250")
+            val _ = composeRule.onNodeWithTag("build_pos_z").performScrollTo().assertTextContains("23,000")
+            val _ = sizeX.performScrollTo().assertTextContains("3,250")
+            val _ = composeRule.onNodeWithTag("build_status_success").performScrollTo().assertIsDisplayed()
+
+            // Paste Size and Rotation
+            val _ = composeRule.onNodeWithTag("build_paste_size").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_size_x").performScrollTo().assertTextContains("1,500")
+            val _ = composeRule.onNodeWithTag("build_size_y").performScrollTo().assertTextContains("2,250")
+            val _ = composeRule.onNodeWithTag("build_size_z").performScrollTo().assertTextContains("0,750")
+
+            val _ = composeRule.onNodeWithTag("build_paste_rot").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_rot_x").performScrollTo().assertTextContains("15,0")
+            val _ = composeRule.onNodeWithTag("build_rot_y").performScrollTo().assertTextContains("30,0")
+            val _ = composeRule.onNodeWithTag("build_rot_z").performScrollTo().assertTextContains("45,0")
+            val _ = composeRule.onNodeWithTag("build_status_success").performScrollTo().assertIsDisplayed()
+        } finally {
+            app.host.buildTransformClipboard.value = BuildTransformClipboard()
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun transformCopyRejectsMalformedInputPreservesClipboardAndClearsOnLogout() {
+        val previousLocale = Locale.getDefault()
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            app.host.buildTransformClipboard.value = BuildTransformClipboard()
+            configureConnectedSession(app.host.session)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BuildStudioSheet(
+                        host = app.host,
+                        selectedObject = sampleObject(),
+                        initialTab = BuildStudioTab.OBJECT,
+                        onClose = {},
+                    )
+                }
+            }
+
+            // Seed clipboard with valid position
+            val _ = composeRule.onNodeWithTag("build_copy_pos").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            assertEquals(Vec3(128.5f, 64.25f, 23f), app.host.buildTransformClipboard.value.position)
+
+            // Malformed input on Copy sets inline error, shows error banner, and preserves clipboard
+            val posX = composeRule.onNodeWithTag("build_pos_x")
+            val _ = posX.performScrollTo()
+            posX.performTextReplacement("12,,5")
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("build_copy_pos").performScrollTo().performClick()
+            composeRule.waitForIdle()
+
+            val _ = posX.performScrollTo().assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+            val _ = composeRule.onNodeWithTag("build_status_error").performScrollTo().assertIsDisplayed()
+            assertEquals(Vec3(128.5f, 64.25f, 23f), app.host.buildTransformClipboard.value.position)
+
+            // Pasting restores formatted value and clears the inline error
+            val _ = composeRule.onNodeWithTag("build_paste_pos").performScrollTo().performClick()
+            composeRule.waitForIdle()
+
+            val _ = posX.performScrollTo().assertTextContains("128,500")
+            val _ = posX.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Error))
+            val _ = composeRule.onNodeWithTag("build_status_success").performScrollTo().assertIsDisplayed()
+
+            // Session logout resets the transform clipboard
+            app.host.logout()
+            assertEquals(BuildTransformClipboard(), app.host.buildTransformClipboard.value)
+        } finally {
+            app.host.buildTransformClipboard.value = BuildTransformClipboard()
             Locale.setDefault(previousLocale)
         }
     }

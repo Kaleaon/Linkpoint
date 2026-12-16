@@ -29,6 +29,10 @@ object NativeTextureCompressor : TextureBlockCompressor {
         usage: TextureUsage,
     ): List<ByteArray>? {
         if (!libraryLoaded || width <= 0 || height <= 0) return null
+        val pixelCount = width.toLong() * height.toLong()
+        if (pixelCount > Int.MAX_VALUE.toLong() / 4L) return null
+        val expectedRgbaBytes = pixelCount * 4L
+        if (rgbaTopDown.size.toLong() < expectedRgbaBytes) return null
         if (usage == TextureUsage.TANGENT_NORMAL) {
             if (format.isCompressed) return null
         } else if (!format.isCompressed) {

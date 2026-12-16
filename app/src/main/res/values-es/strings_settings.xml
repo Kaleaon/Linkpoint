@@ -215,6 +215,9 @@
     <string name="settings_cellular_data_saver_title">Ahorro de datos móviles</string>
     <string name="settings_cellular_data_saver_usage_label">Uso medido de la sesión: %1$s MB</string>
     <string name="settings_cellular_data_saver_usage_reset">Restablecer</string>
+    <string name="settings_chat_bar_command_line_summary_off">Exigir barra inicial para comandos de chat; las palabras sin barra se envían al chat local</string>
+    <string name="settings_chat_bar_command_line_summary_on">Ejecutar comandos de Firestorm (gth, gtp, flr, tp2cam, dd, cao, calc) sin barra inicial</string>
+    <string name="settings_chat_bar_command_line_title">Línea de comandos en la barra de chat</string>
     <string name="settings_chat_translation_downloaded_packs_header">Paquetes sin conexión descargados</string>
     <string name="settings_chat_translation_local_auto_summary">Traduce automáticamente en línea y en el dispositivo los mensajes cercanos en otros idiomas</string>
     <string name="settings_chat_translation_local_auto_title">Traducir chat local automáticamente</string>
@@ -284,7 +287,7 @@
     <string name="settings_developer_settings_dynres_eco_preload_queued_ready">DynRes=%1$s · Eco=%2$s · Preload=%3$s colado / %4$s listo / %5$s completo</string>
     <string name="settings_developer_settings_export_all_bug_reports_to">Exportar todos los informes de errores a las descargas (%1$s)</string>
     <string name="settings_developer_settings_export_session_telemetry_log_to">Exportar registro de sesión y telemetría a Descargas</string>
-    <string name="settings_developer_settings_open_full_bug_reports_filamat">Informes completos de errores abiertos &amp;gt; Diagnósticos .filamat</string>
+    <string name="settings_developer_settings_open_full_bug_reports_filamat">Abrir informes de errores completos y diagnósticos .filamat</string>
     <string name="settings_developer_settings_tip_while_in_the_3d">Consejo: Mientras que en la vista 3D World, puede cerrar la Superposición de Monitor de Rendimiento directamente desde su encabezado o re-enable en cualquier momento aquí.</string>
     <string name="settings_developer_settings_v_sync_draw_m_objs">V-Sync: %1$s · Dibujo: %2$sm / %3$s objs · VRAM cap: %4$sMB</string>
     <string name="settings_diagnostics_panel_title">Ajustes de desarrollador, diagnóstico e informes de errores</string>
@@ -774,6 +777,15 @@
     <string name="settings_parcel_admin_parcel_media_url">URL multimedia de parcela</string>
     <string name="settings_parcel_admin_parcel_music_stream_url">Corriente de música de Parcel URL</string>
     <string name="settings_parcel_admin_parcel_name">Nombre del Parcel</string>
+    <string name="settings_parcel_admin_pass_apply">Aplicar ajustes de pases</string>
+    <string name="settings_parcel_admin_pass_confirmed">Ajustes de pases de la parcela actualizados (confirmado por el simulador).</string>
+    <string name="settings_parcel_admin_pass_hours_invalid">Introduce una duración positiva en horas (p. ej. 1 o 2.5).</string>
+    <string name="settings_parcel_admin_pass_hours_label">Duración del pase (horas)</string>
+    <string name="settings_parcel_admin_pass_price_invalid">Introduce un número entero mayor que 0 L$.</string>
+    <string name="settings_parcel_admin_pass_price_label">Precio del pase (L$)</string>
+    <string name="settings_parcel_admin_pass_sell_summary">Permite que los visitantes paguen una tarifa de entrada para acceder temporalmente a esta parcela.</string>
+    <string name="settings_parcel_admin_pass_sell_switch">Vender pases de entrada</string>
+    <string name="settings_parcel_admin_pass_title">Pases de entrada</string>
     <string name="settings_parcel_admin_permissions_confirmed">Permisos de paquete aplicados (confirmados por simulador).</string>
     <string name="settings_parcel_admin_readonly_notice">Solo lectura: sólo el propietario de la parcela o los oficiales autorizados del grupo pueden modificar la configuración de la parcela o devolver objetos.</string>
     <string name="settings_parcel_admin_refresh_owners">Actualizar</string>
@@ -882,6 +894,8 @@
     <string name="settings_world_haptics_title">Háptica de eventos del mundo</string>
     <string name="sound_metered_audio_paused_notice">El audio de parcela está pausado por el ahorro de datos móviles para proteger tu tarifa.</string>
     <string name="sound_metered_audio_play_anyway">Reproducir igualmente</string>
+    <string name="sound_notif_channel_app_updates_desc">Actualizaciones de la aplicación descargadas y listas para instalar</string>
+    <string name="sound_notif_channel_app_updates_title">Actualizaciones de la aplicación</string>
     <string name="sound_notif_channel_group_chat_desc">Chat y avisos de grupo</string>
     <string name="sound_notif_channel_group_chat_title">Chat y avisos de grupo</string>
     <string name="sound_notif_channel_inventory_offers_desc">Ofertas de objetos e hitos</string>
@@ -897,6 +911,8 @@
     <string name="sound_notif_channel_summary_with_tone">%1$s · Tono: %2$s</string>
     <string name="sound_notif_channel_voice_incoming_call_desc">Tono de llamada de voz entrante (en la aplicación y en segundo plano)</string>
     <string name="sound_notif_channel_voice_incoming_call_title">Llamadas de voz entrantes</string>
+    <string name="sound_notif_channel_voice_missed_call_desc">Alertas de llamadas de voz perdidas en segundo plano</string>
+    <string name="sound_notif_channel_voice_missed_call_title">Llamadas de voz perdidas</string>
     <string name="sound_notif_channel_world_alerts_desc">Invitaciones, solicitudes de amistad y diálogos</string>
     <string name="sound_notif_channel_world_alerts_title">Alertas del mundo</string>
     <string name="sound_notif_choose_tone">Elegir tono</string>
@@ -950,9 +966,16 @@
     <string name="theme_studio_contrast_ink2_bg">Texto atenuado sobre fondo</string>
     <string name="theme_studio_contrast_ink2_surf">Texto atenuado sobre superficie</string>
     <string name="theme_studio_contrast_ink2_surf2">Texto atenuado sobre superficie elevada</string>
+    <string name="theme_studio_contrast_ink2_surface_container">Texto atenuado sobre contenedor de superficie</string>
+    <string name="theme_studio_contrast_ink2_surface_container_high">Texto atenuado sobre contenedor de superficie alto</string>
+    <string name="theme_studio_contrast_ink2_surface_container_low">Texto atenuado sobre contenedor de superficie bajo</string>
     <string name="theme_studio_contrast_ink_bg">Texto sobre fondo</string>
+    <string name="theme_studio_contrast_ink_pric">Texto sobre contenedor primario</string>
     <string name="theme_studio_contrast_ink_surf">Texto sobre superficie</string>
     <string name="theme_studio_contrast_ink_surf2">Texto sobre superficie elevada</string>
+    <string name="theme_studio_contrast_ink_surface_container">Texto sobre contenedor de superficie</string>
+    <string name="theme_studio_contrast_ink_surface_container_high">Texto sobre contenedor de superficie alto</string>
+    <string name="theme_studio_contrast_ink_surface_container_low">Texto sobre contenedor de superficie bajo</string>
     <string name="theme_studio_contrast_muted_bg">Texto de marca de tiempo sobre fondo</string>
     <string name="theme_studio_contrast_muted_surf">Texto de marca de tiempo sobre superficie</string>
     <string name="theme_studio_contrast_muted_surf2">Texto de marca de tiempo sobre superficie elevada</string>

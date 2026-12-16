@@ -1,17 +1,85 @@
 package app.linkpoint.viewer.world
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * Thread-safe, one-shot gate for Filament first-frame backend completion signaling.
+ *
+ * Ensures [onFirstFrameRendered] fires at most once when the backend finishes rendering the
+ * first frame, releases the closure immediately afterward, and suppresses any late backend
+ * callback once [markDestroyed] has been invoked during renderer teardown.
+ */
+internal class FirstFrameSignalGate {
+    private val lock = Any()
+    private var listener: (() -> Unit)? = null
+
+    @Volatile var hasCompleted: Boolean = false
+        private set
+
+    private var destroyed: Boolean = false
+
+    var onFirstFrameRendered: (() -> Unit)?
+        get() = synchronized(lock) { listener }
+        set(value) {
+            val invokeNow = synchronized(lock) {
+                if (destroyed) {
+                    listener = null
+                    null
+                } else if (hasCompleted && value != null) {
+                    listener = null
+                    value
+                } else {
+                    listener = value
+                    null
+                }
+            }
+            invokeNow?.invoke()
+        }
+
+    /**
+     * Record that Filament's backend completed a frame on the window SwapChain.
+     *
+     * Returns `true` if this call transitioned the gate to completed and dispatched any
+     * registered listener, or `false` if already completed or destroyed.
+     */
+    fun onBackendFrameCompleted(): Boolean {
+        val callback = synchronized(lock) {
+            if (destroyed || hasCompleted) {
+                return false
+            }
+            hasCompleted = true
+            val current = listener
+            listener = null
+            current
+        }
+        callback?.invoke()
+        return true
+    }
+
+    /** Suppress future first-frame callbacks and release any retained listener reference. */
+    fun markDestroyed() {
+        synchronized(lock) {
+            destroyed = true
+            listener = null
+        }
+    }
+}
 
 /**
  * Pure-Kotlin coordinator for staged renderer initialization and incremental optional material
  * attachment with structured coroutine cancellation.
  *
- * Used by `WorldScreen`'s `LaunchedEffect(renderEngineBackend)` so backend switching or leaving
- * `WorldScreen` cleanly cancels in-flight background asset I/O, shader compilation, and pending
- * Filament variant warmup callbacks without touching Filament's main-thread `Engine` off-thread
- * or after disposal.
+ * Used by `WorldScreen`'s `LaunchedEffect(renderEngineBackend, filamentGraphicsApi)` so backend
+ * switching or leaving `WorldScreen` cleanly cancels in-flight background asset I/O, shader
+ * compilation, and pending Filament variant warmup callbacks without touching Filament's
+ * main-thread `Engine` off-thread or after disposal.
  */
 internal object StagedMaterialPreloader {
     /**
@@ -48,6 +116,154 @@ internal object StagedMaterialPreloader {
         } catch (e: CancellationException) {
             markAttemptComplete()
             throw e
+        }
+    }
+
+    /**
+     * Single entry point coordinating render-attempt crash-marker arming/disarming, `isActive`
+     * viewport gating, staged optional material loading, non-Filament fallback short-circuiting,
+     * and awaiting Filament's first backend-completed frame.
+     *
+     * - When [shouldTrack] is true, the marker is armed synchronously only if [isActive] is
+     *   currently `true`. If `WorldScreen` is mounted with `isActive = false` (for example while
+     *   Graphics Settings is open and `syncWorldRenderState` calls `renderer.stop()`), the marker
+     *   is not armed until [isActive] transitions to `true`.
+     * - If [isActive] transitions from `true` to `false` before optional staging and the first
+     *   frame complete, the marker is disarmed immediately so normal process termination while
+     *   hidden never triggers a false fallback to OpenGL ES.
+     * - If [isActive] returns to `true` before the current engine finishes its first frame, the
+     *   marker is re-armed and remains armed until both optional staging and the first backend
+     *   frame complete.
+     * - If [requiresFirstFrame] returns `false` (for example after falling back to OpenGL ES),
+     *   the marker is disarmed immediately in [onEngineReady] without waiting for a first frame.
+     */
+    suspend fun <E> coordinateRenderAttempt(
+        shouldTrack: Boolean,
+        isActive: StateFlow<Boolean>,
+        beginAttempt: () -> Unit,
+        completeAttempt: () -> Unit,
+        needsCorePreload: Boolean = false,
+        shouldPreloadCore: () -> Boolean = { needsCorePreload },
+        prepareAttempt: suspend () -> Unit = {},
+        optionalNames: List<String> = Materials.OPTIONAL_MATERIAL_NAMES,
+        preloadCore: suspend () -> Map<String, PreparedMaterialPayload>,
+        createEngine: (Map<String, PreparedMaterialPayload>?) -> E,
+        requiresFirstFrame: (E) -> Boolean,
+        attachFirstFrameListener: (E, () -> Unit) -> Unit,
+        onEngineReady: (E) -> Unit,
+        prepareOptional: suspend (String) -> PreparedMaterialPayload,
+        attachOptional: (E, String, PreparedMaterialPayload) -> Boolean,
+        warmOptionalVariant: (E, String) -> Unit = { _, _ -> },
+        cancelPendingWarmups: (E) -> Unit = {},
+        onOptionalFailure: (String, Throwable) -> Unit = { _, _ -> },
+        onInitFailureFallback: ((Throwable) -> E)? = null,
+    ): E {
+        val markerLock = Any()
+        var attemptArmed = false
+        var attemptFinished = false
+
+        fun armIfNeeded() {
+            val shouldArm = synchronized(markerLock) {
+                if (shouldTrack && !attemptFinished && !attemptArmed) {
+                    attemptArmed = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldArm) {
+                beginAttempt()
+            }
+        }
+
+        fun disarmIfArmed() {
+            val shouldDisarm = synchronized(markerLock) {
+                if (attemptArmed) {
+                    attemptArmed = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldDisarm) {
+                completeAttempt()
+            }
+        }
+
+        return withRenderAttemptGuard(
+            shouldTrack = shouldTrack,
+            beginAttempt = {
+                if (isActive.value) {
+                    armIfNeeded()
+                }
+            },
+            completeAttempt = {
+                disarmIfArmed()
+            },
+        ) { markAttemptComplete ->
+            fun finishAttempt() {
+                synchronized(markerLock) {
+                    attemptFinished = true
+                }
+                markAttemptComplete()
+            }
+
+            coroutineScope {
+                val activeWatcher = if (shouldTrack) {
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        isActive.collect { active ->
+                            if (active) {
+                                armIfNeeded()
+                            } else {
+                                disarmIfArmed()
+                            }
+                        }
+                    }
+                } else {
+                    null
+                }
+                val firstFrameRendered = CompletableDeferred<Unit>()
+                try {
+                    currentCoroutineContext().ensureActive()
+                    prepareAttempt()
+                    val engine = initializeAndStageOptional(
+                        needsCorePreload = shouldPreloadCore(),
+                        optionalNames = optionalNames,
+                        preloadCore = preloadCore,
+                        createEngine = createEngine,
+                        onEngineReady = { activeEngine ->
+                            if (requiresFirstFrame(activeEngine)) {
+                                attachFirstFrameListener(activeEngine) {
+                                    val _ = firstFrameRendered.complete(Unit)
+                                }
+                            } else {
+                                finishAttempt()
+                            }
+                            onEngineReady(activeEngine)
+                        },
+                        shouldStageOptional = requiresFirstFrame,
+                        prepareOptional = prepareOptional,
+                        attachOptional = attachOptional,
+                        warmOptionalVariant = warmOptionalVariant,
+                        cancelPendingWarmups = cancelPendingWarmups,
+                        onOptionalFailure = onOptionalFailure,
+                    )
+                    if (requiresFirstFrame(engine)) {
+                        firstFrameRendered.await()
+                        finishAttempt()
+                    }
+                    engine
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    val fallbackHandler = onInitFailureFallback ?: throw t
+                    val fallbackEngine = fallbackHandler(t)
+                    finishAttempt()
+                    fallbackEngine
+                } finally {
+                    activeWatcher?.cancel()
+                }
+            }
         }
     }
 

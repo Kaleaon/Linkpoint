@@ -71,7 +71,9 @@ class StreamingCacheController(
     private var downloadsLimitBytes: Long = initialDownloadsLimitBytes.coerceAtLeast(0L)
     private var streamingEnabled: Boolean = initialStreamingEnabled
     private var downloadsEnabled: Boolean = initialDownloadsEnabled
-    private val memoryCacheLimitBytes: Long = initialMemoryCacheBytes.coerceAtLeast(MIN_MEMORY_CACHE_BYTES)
+
+    @Volatile
+    private var memoryCacheLimitBytes: Long = initialMemoryCacheBytes.coerceAtLeast(MIN_MEMORY_CACHE_BYTES)
 
     private var simpleCache: SimpleCache? = null
     private var simpleCacheLimit: Long = -1L
@@ -106,6 +108,21 @@ class StreamingCacheController(
 
     init {
         rebuildDownloadClientsLocked()
+    }
+
+    /** Current Coil in-memory image cache ceiling in bytes. */
+    fun memoryCacheLimitBytes(): Long = memoryCacheLimitBytes
+
+    /** Update Coil's in-memory image cache ceiling in place and rebuild the active ImageLoader if installed. */
+    fun updateCacheLimits(maxMemoryCacheBytes: Long) {
+        val clamped = maxMemoryCacheBytes.coerceAtLeast(MIN_MEMORY_CACHE_BYTES)
+        synchronized(lock) {
+            if (memoryCacheLimitBytes == clamped) return
+            memoryCacheLimitBytes = clamped
+            if (coilInstalled) {
+                refreshCoilImageLoaderLocked()
+            }
+        }
     }
 
     fun reconfigure(

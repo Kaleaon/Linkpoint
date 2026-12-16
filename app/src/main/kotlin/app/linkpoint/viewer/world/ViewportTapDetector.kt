@@ -20,7 +20,15 @@ import kotlin.math.hypot
 class ViewportTapDetector(
     val touchSlopPx: Float = DEFAULT_TOUCH_SLOP_PX,
     val tapMaxDurationMs: Long = DEFAULT_TAP_MAX_DURATION_MS,
+    val doubleTapTimeoutMs: Long = DEFAULT_DOUBLE_TAP_TIMEOUT_MS,
+    val doubleTapSlopPx: Float = DEFAULT_DOUBLE_TAP_SLOP_PX,
 ) {
+    enum class TapOutcome {
+        NONE,
+        SINGLE_TAP,
+        DOUBLE_TAP,
+    }
+
     data class MoveResult(
         val isDragging: Boolean,
         val isPinching: Boolean,
@@ -44,6 +52,18 @@ class ViewportTapDetector(
     private var lastMidpointY = 0f
     private var dragged = false
     private var multiTouch = false
+    private var hasPreviousTap = false
+    private var prevTapX = 0f
+    private var prevTapY = 0f
+    private var prevTapUpTimeMs = 0L
+
+    /** Clear any recorded prior tap so the next tap cannot pair into a double-tap. */
+    fun clearDoubleTapHistory() {
+        hasPreviousTap = false
+        prevTapX = 0f
+        prevTapY = 0f
+        prevTapUpTimeMs = 0L
+    }
 
     /** Number of pointers currently owned by the 3D viewport. */
     val ownedPointerCount: Int
@@ -92,6 +112,7 @@ class ViewportTapDetector(
             ownedPointers[pointerId] = PointerPos(x, y)
             multiTouch = true
             dragged = true
+            clearDoubleTapHistory()
         }
         if (ownedPointers.size >= 2) {
             lastPinchSpread = currentOwnedSpread().coerceAtLeast(1f)
@@ -145,6 +166,7 @@ class ViewportTapDetector(
         if (ownedPointers.size >= 2) {
             multiTouch = true
             dragged = true
+            clearDoubleTapHistory()
             val curSpread = currentOwnedSpread().coerceAtLeast(1f)
             val ratio = if (lastPinchSpread > 0f) curSpread / lastPinchSpread else 1f
             lastPinchSpread = curSpread
@@ -189,6 +211,7 @@ class ViewportTapDetector(
             val dyTotal = y - downY
             if (dxTotal * dxTotal + dyTotal * dyTotal > touchSlopPx * touchSlopPx) {
                 dragged = true
+                clearDoubleTapHistory()
                 lastX = x
                 lastY = y
                 return MoveResult(isDragging = true, isPinching = false, panDx = 0f, panDy = 0f)
@@ -205,15 +228,17 @@ class ViewportTapDetector(
     /**
      * Handle a pointer lifting from the viewport. Unowned pointers are ignored.
      *
-     * @return true iff [pointerId] was the sole viewport-owned pointer and ended as a short
-     * single-finger tap within [touchSlopPx].
+     * @return [TapOutcome.DOUBLE_TAP] when this tap pairs with the prior tap within
+     * [doubleTapTimeoutMs] and [doubleTapSlopPx], [TapOutcome.SINGLE_TAP] when it is a standalone
+     * short single-finger tap within [touchSlopPx], or [TapOutcome.NONE] otherwise.
      */
-    fun onPointerUp(pointerId: Int, x: Float, y: Float, eventTimeMs: Long): Boolean {
-        if (!active || !ownedPointers.containsKey(pointerId)) return false
+    fun onPointerUpWithOutcome(pointerId: Int, x: Float, y: Float, eventTimeMs: Long): TapOutcome {
+        if (!active || !ownedPointers.containsKey(pointerId)) return TapOutcome.NONE
         ownedPointers.remove(pointerId)
         if (ownedPointers.isNotEmpty()) {
             multiTouch = true
             dragged = true
+            clearDoubleTapHistory()
             val remaining = ownedPointers.values.first()
             lastX = remaining.x
             lastY = remaining.y
@@ -224,18 +249,21 @@ class ViewportTapDetector(
                 lastPinchSpread = 0f
                 resetMidpoint()
             }
-            return false
+            return TapOutcome.NONE
         }
         active = false
         lastPinchSpread = 0f
         resetMidpoint()
-        if (dragged || multiTouch) return false
-        val duration = eventTimeMs - downTimeMs
-        if (duration < 0L || duration > tapMaxDurationMs) return false
-        val dx = x - downX
-        val dy = y - downY
-        return dx * dx + dy * dy <= touchSlopPx * touchSlopPx
+        return classifyCompletedTap(x, y, eventTimeMs)
     }
+
+    /**
+     * Handle a pointer lifting from the viewport. Unowned pointers are ignored.
+     *
+     * @return true iff [pointerId] was the sole viewport-owned pointer and ended as a short
+     * single-finger tap (or double-tap) within [touchSlopPx].
+     */
+    fun onPointerUp(pointerId: Int, x: Float, y: Float, eventTimeMs: Long): Boolean = onPointerUpWithOutcome(pointerId, x, y, eventTimeMs) != TapOutcome.NONE
 
     fun onDown(x: Float, y: Float, eventTimeMs: Long) {
         ownedPointers.clear()
@@ -300,6 +328,7 @@ class ViewportTapDetector(
             val dyTotal = y - downY
             if (dxTotal * dxTotal + dyTotal * dyTotal > touchSlopPx * touchSlopPx) {
                 dragged = true
+                clearDoubleTapHistory()
                 lastX = x
                 lastY = y
                 return MoveResult(isDragging = true, isPinching = false, panDx = 0f, panDy = 0f)
@@ -313,20 +342,18 @@ class ViewportTapDetector(
         return MoveResult(isDragging = true, isPinching = false, panDx = dx, panDy = dy)
     }
 
-    /** Returns true iff this gesture ended as a short single-finger tap within [touchSlopPx]. */
-    fun onUp(x: Float, y: Float, eventTimeMs: Long): Boolean {
-        if (!active) return false
+    /** Returns [TapOutcome] for a legacy single-pointer gesture lift. */
+    fun onUpWithOutcome(x: Float, y: Float, eventTimeMs: Long): TapOutcome {
+        if (!active) return TapOutcome.NONE
         ownedPointers.clear()
         active = false
         lastPinchSpread = 0f
         resetMidpoint()
-        if (dragged || multiTouch) return false
-        val duration = eventTimeMs - downTimeMs
-        if (duration < 0L || duration > tapMaxDurationMs) return false
-        val dx = x - downX
-        val dy = y - downY
-        return dx * dx + dy * dy <= touchSlopPx * touchSlopPx
+        return classifyCompletedTap(x, y, eventTimeMs)
     }
+
+    /** Returns true iff this gesture ended as a short single-finger tap within [touchSlopPx]. */
+    fun onUp(x: Float, y: Float, eventTimeMs: Long): Boolean = onUpWithOutcome(x, y, eventTimeMs) != TapOutcome.NONE
 
     fun onCancel() {
         ownedPointers.clear()
@@ -335,6 +362,39 @@ class ViewportTapDetector(
         multiTouch = false
         lastPinchSpread = 0f
         resetMidpoint()
+        clearDoubleTapHistory()
+    }
+
+    private fun classifyCompletedTap(x: Float, y: Float, eventTimeMs: Long): TapOutcome {
+        if (dragged || multiTouch) {
+            clearDoubleTapHistory()
+            return TapOutcome.NONE
+        }
+        val duration = eventTimeMs - downTimeMs
+        if (duration < 0L || duration > tapMaxDurationMs) {
+            clearDoubleTapHistory()
+            return TapOutcome.NONE
+        }
+        val dx = x - downX
+        val dy = y - downY
+        if (dx * dx + dy * dy > touchSlopPx * touchSlopPx) {
+            clearDoubleTapHistory()
+            return TapOutcome.NONE
+        }
+        if (hasPreviousTap) {
+            val gapMs = downTimeMs - prevTapUpTimeMs
+            val ddx = x - prevTapX
+            val ddy = y - prevTapY
+            if (gapMs in 0L..doubleTapTimeoutMs && ddx * ddx + ddy * ddy <= doubleTapSlopPx * doubleTapSlopPx) {
+                clearDoubleTapHistory()
+                return TapOutcome.DOUBLE_TAP
+            }
+        }
+        hasPreviousTap = true
+        prevTapX = x
+        prevTapY = y
+        prevTapUpTimeMs = eventTimeMs
+        return TapOutcome.SINGLE_TAP
     }
 
     private fun currentOwnedSpread(): Float {
@@ -373,6 +433,8 @@ class ViewportTapDetector(
     companion object {
         const val DEFAULT_TOUCH_SLOP_PX = 20f
         const val DEFAULT_TAP_MAX_DURATION_MS = 300L
+        const val DEFAULT_DOUBLE_TAP_TIMEOUT_MS = 300L
+        const val DEFAULT_DOUBLE_TAP_SLOP_PX = 80f
         private const val LEGACY_PRIMARY_POINTER_ID = -1
         private const val LEGACY_SECONDARY_POINTER_ID = -2
     }

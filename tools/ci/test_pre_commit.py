@@ -452,6 +452,8 @@ class PreCommitMatcTriggerTest(unittest.TestCase):
         for expected in (
             "spotlessCheck",
             ":core:test",
+            ":core:compileBenchmarkTestKotlin",
+            ":core:compileLiveTestKotlin",
             ":mockgrid:test",
             ":app:verifyDesignTokensParity",
             ":app:testNativeTexcomp",

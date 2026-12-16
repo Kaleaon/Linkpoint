@@ -348,6 +348,12 @@ object WaterPrimRender {
         return WallGeometry(pos, normals.toFloatArray(), uvs.toFloatArray(), pos.size / 3)
     }
 
+    /** True when [point] lies inside or on the boundary of the world-space AABB `(minX, minY, minZ, maxX, maxY, maxZ)`. */
+    fun isPointInsideAabb(point: Vec3, aabb: FloatArray): Boolean = aabb.size >= 6 &&
+        point.x >= aabb[0] && point.x <= aabb[3] &&
+        point.y >= aabb[1] && point.y <= aabb[4] &&
+        point.z >= aabb[2] && point.z <= aabb[5]
+
     /**
      * Best-effort "camera inside" test (spec §4): is the eye inside this
      * prim's water volume — inside the closed mesh (ray parity) and below
@@ -360,6 +366,11 @@ object WaterPrimRender {
      * outside (the ray crosses the inner wall and the outer wall).
      * The eye at or above the level is never inside, whatever the mesh
      * says — the water only fills up to the level.
+     *
+     * When [worldAabb] (6 floats: `minX, minY, minZ, maxX, maxY, maxZ`) is
+     * provided, eyes outside the AABB are rejected in constant time without
+     * iterating mesh triangles. When omitted, [worldBounds] is computed first
+     * so eyes outside the prim's bounds still skip Möller–Trumbore tests.
      */
     fun isEyeInsideVolume(
         mesh: PrimMesh,
@@ -368,8 +379,11 @@ object WaterPrimRender {
         worldPosition: Vec3,
         worldRotation: Quat,
         scale: Vec3,
+        worldAabb: FloatArray? = null,
     ): Boolean {
         if (eye.z >= waterLevel) return false
+        val bounds = worldAabb ?: worldBounds(mesh, scale, worldPosition, worldRotation) ?: return false
+        if (!isPointInsideAabb(eye, bounds)) return false
         val dir = Vec3(1f, 0.317f, 0.113f).normalized()
         var crossings = 0
         for (face in mesh.faces) {

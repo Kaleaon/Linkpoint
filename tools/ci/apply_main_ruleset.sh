@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Applies or verifies the declarative GitHub Repository Rulesets defined in
-# .github/rulesets/main-protection.json and .github/rulesets/shared-branches-protection.json,
+# .github/rulesets/main-protection.json, .github/rulesets/shared-branches-protection.json,
+# and .github/rulesets/sync-branches-protection.json,
 # and enables native automatic head-branch deletion (delete_branch_on_merge=true).
 #
 # Usage:
@@ -17,9 +18,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 MAIN_RULESET_FILE="$REPO_ROOT/.github/rulesets/main-protection.json"
 SHARED_RULESET_FILE="$REPO_ROOT/.github/rulesets/shared-branches-protection.json"
+SYNC_RULESET_FILE="$REPO_ROOT/.github/rulesets/sync-branches-protection.json"
 RULESET_FILES=(
     "$MAIN_RULESET_FILE"
     "$SHARED_RULESET_FILE"
+    "$SYNC_RULESET_FILE"
 )
 
 REPO="Kaleaon/Linkpoint-Android"
@@ -137,7 +140,7 @@ verify_live_ruleset() {
             errors << "missing rule type #{req_type}" unless live_types.include?(req_type)
         end
 
-        %w[deletion pull_request].each do |forbidden_type|
+        %w[deletion pull_request non_fast_forward].each do |forbidden_type|
             if !exp_types.include?(forbidden_type) && live_types.include?(forbidden_type)
                 errors << "unexpected rule type #{forbidden_type} (must be excluded)"
             end

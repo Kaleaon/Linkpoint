@@ -2,6 +2,8 @@ package app.linkpoint.core.tools
 
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.effectiveResponseCap
+import app.linkpoint.core.net.readBoundedBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,21 +20,22 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.URI
-import java.net.URL
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import javax.net.ssl.HostnameVerifier
+import java.net.UnknownHostException
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Security policy restricting Lovense Standard API local traffic to loopback and private LAN
- * endpoints, and scoping relaxed TLS validation exclusively to local `*.lovense.club` hosts.
+ * endpoints, pinning local `*.lovense.club` DNS lookups to the encoded IPv4 address while
+ * enforcing standard platform TLS validation.
  *
  * Grid HTTPS traffic continues to use standard platform TLS validation via [Http].
  */
@@ -52,17 +55,52 @@ object LovenseLocalTlsPolicy {
     }
 
     /**
+     * Parses a loopback or RFC1918 private LAN `a-b-c-d.lovense.club` hostname into its encoded
+     * IPv4 [InetAddress] without DNS resolution, or returns `null` if [host] is not a valid local
+     * `*.lovense.club` host.
+     */
+    fun parseLocalLovenseClubAddress(host: String): InetAddress? {
+        val clean = host.trim().lowercase()
+        val match = IPV4_DASH_LOVENSE_REGEX.matchEntire(clean) ?: return null
+        val a = match.groupValues[1].toIntOrNull() ?: return null
+        val b = match.groupValues[2].toIntOrNull() ?: return null
+        val c = match.groupValues[3].toIntOrNull() ?: return null
+        val d = match.groupValues[4].toIntOrNull() ?: return null
+        if (!isLoopbackOrPrivateIpv4(a, b, c, d)) return null
+        return InetAddress.getByAddress(byteArrayOf(a.toByte(), b.toByte(), c.toByte(), d.toByte()))
+    }
+
+    /**
      * True iff [host] is a loopback or private LAN `.lovense.club` hostname
      * (e.g. `127-0-0-1.lovense.club` or `192-168-1-42.lovense.club`).
      */
-    fun isLocalLovenseClubHost(host: String): Boolean {
-        val clean = host.trim().lowercase()
-        val match = IPV4_DASH_LOVENSE_REGEX.matchEntire(clean) ?: return false
-        val a = match.groupValues[1].toIntOrNull() ?: return false
-        val b = match.groupValues[2].toIntOrNull() ?: return false
-        val c = match.groupValues[3].toIntOrNull() ?: return false
-        val d = match.groupValues[4].toIntOrNull() ?: return false
-        return isLoopbackOrPrivateIpv4(a, b, c, d)
+    fun isLocalLovenseClubHost(host: String): Boolean = parseLocalLovenseClubAddress(host) != null
+
+    /**
+     * Resolves [host] via [hostResolver] and verifies that every returned address matches the
+     * loopback or RFC1918 private IPv4 encoded in the `a-b-c-d.lovense.club` prefix.
+     */
+    fun resolveAndVerifyLocalLovenseClubHost(
+        host: String,
+        hostResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
+    ): InetAddress {
+        val expected = parseLocalLovenseClubAddress(host)
+            ?: throw IllegalArgumentException(
+                "Local Lovense TLS path only accepts loopback or private LAN *.lovense.club hosts (got '$host')",
+            )
+        val resolved = hostResolver(host)
+        if (resolved.isEmpty()) {
+            throw UnknownHostException(host)
+        }
+        val expectedBytes = expected.address
+        for (addr in resolved) {
+            if (!addr.address.contentEquals(expectedBytes)) {
+                throw IOException(
+                    "DNS resolution for '$host' returned ${addr.hostAddress}, expected ${expected.hostAddress}",
+                )
+            }
+        }
+        return expected
     }
 
     /**
@@ -152,10 +190,21 @@ data class LovenseApiResult(
  * `HttpsURLConnection` path when [LovenseConfig.useHttps] targets a loopback/LAN `.lovense.club`
  * host. All requests enforce `timeoutMs <= MAX_COMMAND_TIMEOUT_MS` (1,500 ms).
  */
-class LovenseStandardApiClient(
+class LovenseStandardApiClient internal constructor(
     private val http: Http,
     private val localHttpsTransport: (suspend (url: String, body: ByteArray, headers: Map<String, String>, timeoutMs: Int) -> HttpResponse)? = null,
+    private val hostResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
+    private val sslSocketFactoryProvider: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory },
 ) {
+    constructor(
+        http: Http,
+        localHttpsTransport: (suspend (url: String, body: ByteArray, headers: Map<String, String>, timeoutMs: Int) -> HttpResponse)? = null,
+    ) : this(
+        http = http,
+        localHttpsTransport = localHttpsTransport,
+        hostResolver = { InetAddress.getAllByName(it).toList() },
+        sslSocketFactoryProvider = { SSLSocketFactory.getDefault() as SSLSocketFactory },
+    )
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -192,6 +241,7 @@ class LovenseStandardApiClient(
                     contentType = "application/json",
                     headers = headers,
                     timeoutMs = timeoutMs,
+                    maxResponseBytes = MAX_RESPONSE_BYTES,
                 )
             }
         } catch (e: CancellationException) {
@@ -369,7 +419,8 @@ class LovenseStandardApiClient(
 
     /**
      * Scoped HTTPS POST exclusively for loopback / private LAN `*.lovense.club` hosts.
-     * Never used for grid or internet HTTPS requests.
+     * Enforces platform TLS certificate and hostname validation, pins the socket connection to
+     * the verified IPv4 encoded in the hostname, and caps response reads at [MAX_RESPONSE_BYTES].
      */
     private suspend fun postLocalLovenseClubHttps(
         url: String,
@@ -382,12 +433,17 @@ class LovenseStandardApiClient(
         require(parsed.protocol.equals("https", ignoreCase = true) && LovenseLocalTlsPolicy.isLocalLovenseClubHost(host)) {
             "Local Lovense TLS path only accepts loopback or private LAN *.lovense.club hosts"
         }
+        val pinnedAddress = LovenseLocalTlsPolicy.resolveAndVerifyLocalLovenseClubHost(host, hostResolver)
+        val defaultPort = if (parsed.port != -1) parsed.port else 443
         val conn = (parsed.openConnection() as HttpsURLConnection)
         try {
-            conn.sslSocketFactory = localLovenseSslContext.socketFactory
-            conn.hostnameVerifier = HostnameVerifier { hostname, _ ->
-                LovenseLocalTlsPolicy.isLocalLovenseClubHost(hostname)
-            }
+            conn.sslSocketFactory = PinnedLovenseSslSocketFactory(
+                delegate = sslSocketFactoryProvider(),
+                pinnedAddress = pinnedAddress,
+                sniHost = host,
+                defaultPort = defaultPort,
+                connectTimeoutMs = timeoutMs,
+            )
             conn.requestMethod = "POST"
             conn.connectTimeout = timeoutMs
             conn.readTimeout = timeoutMs
@@ -397,29 +453,95 @@ class LovenseStandardApiClient(
             for ((k, v) in headers) conn.setRequestProperty(k, v)
             conn.outputStream.use { it.write(body) }
             val status = conn.responseCode
+            val maxBytes = effectiveResponseCap(status, MAX_RESPONSE_BYTES)
             val stream = if (status >= 400) conn.errorStream else conn.inputStream
-            val out = ByteArrayOutputStream()
-            stream?.use { it.copyTo(out) }
-            HttpResponse(status, out.toByteArray())
+            val responseBytes = stream?.use {
+                readBoundedBytes(
+                    stream = it,
+                    declaredLength = conn.contentLengthLong,
+                    maxBytes = maxBytes,
+                )
+            } ?: ByteArray(0)
+            HttpResponse(status, responseBytes)
         } finally {
             val _ = runCatching { conn.disconnect() }
         }
     }
 
-    companion object {
-        const val MAX_COMMAND_TIMEOUT_MS = 1_500
+    private class PinnedLovenseSslSocketFactory(
+        private val delegate: SSLSocketFactory,
+        private val pinnedAddress: InetAddress,
+        private val sniHost: String,
+        private val defaultPort: Int,
+        private val connectTimeoutMs: Int,
+    ) : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
 
-        private val localLovenseSslContext: SSLContext by lazy {
-            // Scoped strictly to loopback / private LAN *.lovense.club connections in
-            // postLocalLovenseClubHttps() above; never installed globally.
-            val trustManager = object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(): Socket = PinnedAddressSocket(pinnedAddress, defaultPort)
+
+        override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+            val remoteAddress = s.inetAddress
+            if (remoteAddress == null || !remoteAddress.address.contentEquals(pinnedAddress.address)) {
+                val _ = runCatching { s.close() }
+                throw IOException(
+                    "Refusing TLS handshake for '$sniHost' on unpinned address ${remoteAddress?.hostAddress}; expected ${pinnedAddress.hostAddress}",
+                )
             }
-            SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
+            val sslSocket = delegate.createSocket(s, sniHost, port, autoClose) as SSLSocket
+            configureTls(sslSocket)
+            return sslSocket
+        }
+
+        override fun createSocket(host: String, port: Int): Socket = connectAndWrap(port = port, localAddress = null, localPort = 0)
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = connectAndWrap(port = port, localAddress = localHost, localPort = localPort)
+
+        override fun createSocket(host: InetAddress, port: Int): Socket = connectAndWrap(port = port, localAddress = null, localPort = 0)
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = connectAndWrap(port = port, localAddress = localAddress, localPort = localPort)
+
+        private fun connectAndWrap(port: Int, localAddress: InetAddress?, localPort: Int): SSLSocket {
+            val raw = Socket()
+            try {
+                if (localAddress != null) {
+                    raw.bind(InetSocketAddress(localAddress, localPort))
+                }
+                raw.connect(InetSocketAddress(pinnedAddress, port), connectTimeoutMs)
+                val sslSocket = delegate.createSocket(raw, sniHost, port, true) as SSLSocket
+                configureTls(sslSocket)
+                return sslSocket
+            } catch (e: Exception) {
+                val _ = runCatching { raw.close() }
+                throw e
             }
         }
+
+        private fun configureTls(sslSocket: SSLSocket) {
+            val params = sslSocket.sslParameters
+            params.endpointIdentificationAlgorithm = "HTTPS"
+            params.serverNames = listOf(SNIHostName(sniHost))
+            sslSocket.sslParameters = params
+        }
+    }
+
+    private class PinnedAddressSocket(
+        private val pinnedAddress: InetAddress,
+        private val defaultPort: Int,
+    ) : Socket() {
+        override fun connect(endpoint: SocketAddress) {
+            connect(endpoint, 0)
+        }
+
+        override fun connect(endpoint: SocketAddress, timeout: Int) {
+            val port = (endpoint as? InetSocketAddress)?.port?.takeIf { it in 1..65535 } ?: defaultPort
+            super.connect(InetSocketAddress(pinnedAddress, port), timeout)
+        }
+    }
+
+    companion object {
+        const val MAX_COMMAND_TIMEOUT_MS = 1_500
+        const val MAX_RESPONSE_BYTES = 65_536
     }
 }

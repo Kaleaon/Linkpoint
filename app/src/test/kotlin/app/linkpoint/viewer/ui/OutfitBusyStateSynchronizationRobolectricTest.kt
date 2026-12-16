@@ -337,4 +337,82 @@ class OutfitBusyStateSynchronizationRobolectricTest {
             setActiveOutfitOperation(host.session, null)
         }
     }
+
+    @Test
+    fun outfitsAppearanceScreenListModeReflectsSharedSessionBusyStateAcrossCards() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        setSessionInventory(host.session, sampleInventoryState())
+        setActiveOutfitOperation(host.session, null)
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_OUTFITS, "outfits")
+
+        try {
+            composeRule.setContent {
+                CompositionLocalProvider(LocalReduceMotionPreference provides true) {
+                    LinkpointTheme(palette = Palettes.ALL.first()) {
+                        OutfitsAppearanceScreen(host = host)
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag("outfits_view_mode_toggle"))
+            val _ = composeRule.onNodeWithTag("outfits_view_mode_toggle").performClick()
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag("outfit_wear_$outfitAId"))
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("outfit_card_$outfitAId").assertIsDisplayed()
+            val _ = composeRule.onNodeWithTag("outfit_wear_$outfitAId").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_add_$outfitAId").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_remove_$outfitAId").assertIsEnabled()
+            composeRule.onNodeWithTag("outfit_busy_loader_$outfitAId", useUnmergedTree = true).assertDoesNotExist()
+
+            val _ = composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag("outfit_wear_$outfitBId"))
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("outfit_card_$outfitBId").assertIsDisplayed()
+            val _ = composeRule.onNodeWithTag("outfit_wear_$outfitBId").assertIsEnabled()
+            composeRule.onNodeWithTag("outfit_busy_loader_$outfitBId", useUnmergedTree = true).assertDoesNotExist()
+
+            composeRule.runOnUiThread {
+                setActiveOutfitOperation(host.session, outfitAId)
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("outfit_wear_$outfitBId").assertIsNotEnabled()
+            composeRule.onNodeWithTag("outfit_busy_loader_$outfitBId", useUnmergedTree = true).assertDoesNotExist()
+
+            val _ = composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag("outfit_wear_$outfitAId"))
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("outfit_wear_$outfitAId").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_add_$outfitAId").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_remove_$outfitAId").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_busy_loader_$outfitAId", useUnmergedTree = true).assertExists()
+
+            composeRule.runOnUiThread {
+                setActiveOutfitOperation(host.session, null)
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("outfit_wear_$outfitAId").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_add_$outfitAId").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("outfit_remove_$outfitAId").assertIsEnabled()
+            composeRule.onNodeWithTag("outfit_busy_loader_$outfitAId", useUnmergedTree = true).assertDoesNotExist()
+
+            val _ = composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag("outfit_wear_$outfitBId"))
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("outfit_wear_$outfitBId").assertIsEnabled()
+        } finally {
+            setActiveOutfitOperation(host.session, null)
+        }
+    }
 }

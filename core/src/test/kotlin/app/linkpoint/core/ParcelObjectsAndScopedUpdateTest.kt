@@ -189,6 +189,55 @@ class ParcelObjectsAndScopedUpdateTest {
     }
 
     @Test
+    fun parcelUpdateFlagsPassIsScopedToPassFieldsOnly() {
+        assertEquals(
+            ParcelUpdateFlags.PARCEL_FLAGS or ParcelUpdateFlags.PASS_PRICE or ParcelUpdateFlags.PASS_HOURS,
+            ParcelUpdateFlags.PASS,
+        )
+        assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.GENERAL)
+        assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.LANDING)
+        assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.SALE_PRICE)
+        assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.AUTH_BUYER_ID)
+    }
+
+    @Test
+    fun parcelPropertiesUpdateEncodesScopedPassSellingFields() {
+        val msg =
+            Messages.parcelPropertiesUpdate(
+                agentId = agentId,
+                sessionId = sessionId,
+                localId = 19,
+                updateFlags = ParcelUpdateFlags.PASS,
+                parcelFlags = ParcelFlags.ALLOW_FLY or ParcelFlags.USE_PASS_LIST,
+                salePrice = 0,
+                name = "Pass Parcel",
+                description = "Timed access",
+                musicUrl = "",
+                mediaUrl = "",
+                passPrice = 75,
+                passHours = 2.5f,
+            )
+
+        assertEquals(Msg.ParcelPropertiesUpdate, msg.id)
+        val r = WireReader(msg.body)
+        assertEquals(agentId, r.uuid())
+        assertEquals(sessionId, r.uuid())
+        assertEquals(19, r.s32())
+        assertEquals(ParcelUpdateFlags.PASS, r.u32())
+        assertEquals(ParcelFlags.ALLOW_FLY or ParcelFlags.USE_PASS_LIST, r.u32())
+        assertEquals(0, r.s32()) // SalePrice
+        assertEquals("Pass Parcel", r.str1())
+        assertEquals("Timed access", r.str1())
+        assertEquals("", r.str1())
+        assertEquals("", r.str1())
+        r.uuid() // MediaID
+        r.u8() // MediaAutoScale
+        r.uuid() // GroupID
+        assertEquals(75, r.s32()) // PassPrice
+        assertEquals(2.5f, r.f32(), 0.0001f) // PassHours
+    }
+
+    @Test
     fun parcelReturnObjectsEncodesSelectedOwnerListWithRtList() {
         val msg = Messages.parcelReturnObjects(agentId, sessionId, localId = 12, returnType = 16L, ownerIds = listOf(ownerA, groupB))
         assertEquals(Msg.ParcelReturnObjects, msg.id)

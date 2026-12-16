@@ -22,8 +22,12 @@ kotlin {
     }
 }
 
+val hasCoreTestFixtures = rootProject.layout.projectDirectory.dir("core/src/testFixtures").asFile.isDirectory
+
 dependencies {
-    implementation(testFixtures(project(":core")))
+    if (hasCoreTestFixtures) {
+        implementation(testFixtures(project(":core")))
+    }
     implementation(project(":core"))
     testImplementation(libs.junit)
 }

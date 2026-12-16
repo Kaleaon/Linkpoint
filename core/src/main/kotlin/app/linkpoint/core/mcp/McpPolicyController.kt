@@ -9,6 +9,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** User's decision on a pending live Agent Action Approval Card. */
 enum class McpApprovalChoice {
@@ -42,6 +43,7 @@ data class McpPendingApproval(
     val canApproveForSession: Boolean,
     val extensionsUsed: Int = 0,
     val maxExtensions: Int = McpPolicyController.MAX_APPROVAL_EXTENSIONS,
+    val sessionEpoch: Long = 0L,
 ) {
     val canExtend: Boolean
         get() = extensionsUsed < maxExtensions
@@ -70,11 +72,18 @@ class McpPolicyController(
 ) {
     private class PendingApprovalEntry(
         val deferred: CompletableDeferred<McpApprovalChoice>,
+        val sessionEpoch: Long,
         @Volatile var expiresAtMs: Long,
         @Volatile var extensionsUsed: Int = 0,
         @Volatile var timedOut: Boolean = false,
+        @Volatile var cancelledReason: String? = null,
         @Volatile var resolvedChoice: McpApprovalChoice? = null,
     )
+
+    private val sessionResetLock = Any()
+    private val sessionEpochCounter = AtomicLong(0L)
+    private val _sessionEpoch = MutableStateFlow(0L)
+    val sessionEpoch: StateFlow<Long> = _sessionEpoch.asStateFlow()
 
     private val permissionsMap = ConcurrentHashMap<String, McpToolPermission>().apply {
         for (tool in McpCatalog.TOOLS) {
@@ -98,6 +107,43 @@ class McpPolicyController(
 
     private val _killSwitchEngaged = MutableStateFlow(false)
     val killSwitchEngaged: StateFlow<Boolean> = _killSwitchEngaged.asStateFlow()
+
+    fun currentSessionEpoch(): Long = sessionEpochCounter.get()
+
+    /**
+     * Reset transient session-scoped MCP governance state on session boundaries
+     * (logout, account switch, grid switch, or disconnect):
+     * - Advances the monotonic session epoch so stale approvals and in-flight calls fail closed
+     * - Clears session-level tool approvals ([sessionApprovedTools])
+     * - Cancels all pending approval prompts immediately with a non-execution error
+     * - Clears the in-memory audit log when [clearAuditLog] is true
+     *
+     * Preserves persistent user configuration: [permissions], [approvalTimeoutMs], and [killSwitchEngaged].
+     */
+    fun resetSessionState(reason: String, clearAuditLog: Boolean = true) {
+        synchronized(sessionResetLock) {
+            val nextEpoch = sessionEpochCounter.incrementAndGet()
+            _sessionEpoch.value = nextEpoch
+            sessionApprovedTools.clear()
+        }
+
+        val pendingIds = pendingEntries.keys.toList()
+        for (id in pendingIds) {
+            pendingEntries.remove(id)?.let { entry ->
+                synchronized(entry) {
+                    if (entry.cancelledReason == null && entry.resolvedChoice == null && !entry.timedOut) {
+                        entry.cancelledReason = reason
+                    }
+                    val _ = entry.deferred.complete(McpApprovalChoice.DENY)
+                }
+            }
+        }
+        _pendingApprovals.value = emptyList()
+
+        if (clearAuditLog) {
+            _auditLog.value = emptyList()
+        }
+    }
 
     fun permissionFor(toolName: String): McpToolPermission = permissionsMap[toolName] ?: McpToolPermission.OFF
 
@@ -176,10 +222,15 @@ class McpPolicyController(
      * Extend a live approval card's deadline by [extensionIncrementMs] (45 seconds by default),
      * up to [maxApprovalExtensions] (at least 10) extensions per request (WCAG 2.2 SC 2.2.1 SCR1).
      */
-    fun extendApproval(requestId: String): Boolean {
+    fun extendApproval(requestId: String, expectedSessionEpoch: Long? = null): Boolean {
+        val currentEpoch = sessionEpochCounter.get()
+        if (expectedSessionEpoch != null && expectedSessionEpoch != currentEpoch) return false
         val entry = pendingEntries[requestId] ?: return false
         val updated = synchronized(entry) {
-            if (entry.timedOut || entry.deferred.isCompleted) return false
+            val activeEpoch = sessionEpochCounter.get()
+            if (entry.sessionEpoch != activeEpoch) return false
+            if (expectedSessionEpoch != null && entry.sessionEpoch != expectedSessionEpoch) return false
+            if (entry.timedOut || entry.cancelledReason != null || entry.deferred.isCompleted) return false
             if (entry.extensionsUsed >= maxApprovalExtensions) return false
             if (entry.expiresAtMs <= clock()) return false
             entry.extensionsUsed += 1
@@ -202,10 +253,21 @@ class McpPolicyController(
     }
 
     /** Resolve a live approval card from the 3D HUD or Agent Control Center. */
-    fun resolveApproval(requestId: String, choice: McpApprovalChoice): Boolean {
-        val entry = pendingEntries.remove(requestId) ?: return false
+    fun resolveApproval(
+        requestId: String,
+        choice: McpApprovalChoice,
+        expectedSessionEpoch: Long? = null,
+    ): Boolean {
+        val currentEpoch = sessionEpochCounter.get()
+        if (expectedSessionEpoch != null && expectedSessionEpoch != currentEpoch) return false
+        val entry = pendingEntries[requestId] ?: return false
         val completed = synchronized(entry) {
-            if (entry.timedOut) {
+            val activeEpoch = sessionEpochCounter.get()
+            if (entry.sessionEpoch != activeEpoch) {
+                false
+            } else if (expectedSessionEpoch != null && entry.sessionEpoch != expectedSessionEpoch) {
+                false
+            } else if (entry.timedOut || entry.cancelledReason != null) {
                 false
             } else {
                 val ok = entry.deferred.complete(choice)
@@ -213,7 +275,10 @@ class McpPolicyController(
                 ok
             }
         }
-        _pendingApprovals.update { list -> list.filterNot { it.id == requestId } }
+        if (completed || entry.sessionEpoch != sessionEpochCounter.get()) {
+            val _ = pendingEntries.remove(requestId, entry)
+            _pendingApprovals.update { list -> list.filterNot { it.id == requestId } }
+        }
         return completed
     }
 
@@ -304,6 +369,7 @@ class McpPolicyController(
         bridge: McpSessionBridge,
         userInitiated: Boolean = false,
     ): McpExecutionResult {
+        val requestEpoch = sessionEpochCounter.get()
         val summary = summarizeArguments(arguments)
         val def = McpCatalog.TOOLS_BY_NAME[toolName]
             ?: return McpExecutionResult(isError = true, text = "Unknown tool: $toolName").also {
@@ -353,15 +419,32 @@ class McpPolicyController(
                 canApproveForSession = !def.requireConfirmationFloor,
                 extensionsUsed = 0,
                 maxExtensions = maxApprovalExtensions,
+                sessionEpoch = requestEpoch,
             )
             val deferred = CompletableDeferred<McpApprovalChoice>()
-            val entry = PendingApprovalEntry(deferred = deferred, expiresAtMs = initialExpiresAtMs)
+            val entry = PendingApprovalEntry(
+                deferred = deferred,
+                sessionEpoch = requestEpoch,
+                expiresAtMs = initialExpiresAtMs,
+            )
             pendingEntries[reqId] = entry
             _pendingApprovals.update { it + pending }
+
+            if (sessionEpochCounter.get() != requestEpoch) {
+                val _ = pendingEntries.remove(reqId, entry)
+                _pendingApprovals.update { list -> list.filterNot { it.id == reqId } }
+                return McpExecutionResult(
+                    isError = true,
+                    text = "Cancelled: session changed; action was not executed.",
+                )
+            }
 
             var choice: McpApprovalChoice? = null
             while (true) {
                 val (deadlineSnapshot, remainingMs) = synchronized(entry) {
+                    if (entry.cancelledReason != null || sessionEpochCounter.get() != requestEpoch) {
+                        return@synchronized entry.expiresAtMs to -1L
+                    }
                     val existing = entry.resolvedChoice
                     if (existing != null) {
                         choice = existing
@@ -383,24 +466,37 @@ class McpPolicyController(
                     break
                 }
                 val extendedDuringWait = synchronized(entry) {
-                    val existing = entry.resolvedChoice
-                    if (existing != null) {
-                        choice = existing
+                    if (entry.cancelledReason != null || sessionEpochCounter.get() != requestEpoch) {
                         false
-                    } else if (entry.expiresAtMs > deadlineSnapshot) {
-                        true
                     } else {
-                        entry.timedOut = true
-                        pendingEntries.remove(reqId)
-                        false
+                        val existing = entry.resolvedChoice
+                        if (existing != null) {
+                            choice = existing
+                            false
+                        } else if (entry.expiresAtMs > deadlineSnapshot) {
+                            true
+                        } else {
+                            entry.timedOut = true
+                            pendingEntries.remove(reqId)
+                            false
+                        }
                     }
                 }
                 if (choice != null || !extendedDuringWait) {
                     break
                 }
             }
-            pendingEntries.remove(reqId)
+            val _ = pendingEntries.remove(reqId, entry)
             _pendingApprovals.update { list -> list.filterNot { it.id == reqId } }
+
+            val cancelReason = entry.cancelledReason
+            if (cancelReason != null || sessionEpochCounter.get() != requestEpoch) {
+                val reasonDetail = cancelReason?.takeIf { it.isNotBlank() } ?: "session reset"
+                return McpExecutionResult(
+                    isError = true,
+                    text = "Cancelled: session changed ($reasonDetail); action was not executed.",
+                )
+            }
 
             if (_killSwitchEngaged.value) {
                 recordAudit(clientName, toolName, summary, McpAuditDecision.KILLED, "Cancelled by Kill Switch")
@@ -424,7 +520,15 @@ class McpPolicyController(
 
                 McpApprovalChoice.APPROVE_FOR_SESSION -> {
                     if (!def.requireConfirmationFloor) {
-                        sessionApprovedTools += toolName
+                        synchronized(sessionResetLock) {
+                            if (sessionEpochCounter.get() != requestEpoch) {
+                                return McpExecutionResult(
+                                    isError = true,
+                                    text = "Cancelled: session changed; action was not executed.",
+                                )
+                            }
+                            sessionApprovedTools += toolName
+                        }
                     }
                     decisionForAudit = McpAuditDecision.APPROVED_SESSION
                 }
@@ -435,18 +539,27 @@ class McpPolicyController(
             }
         }
 
+        if (sessionEpochCounter.get() != requestEpoch) {
+            return McpExecutionResult(
+                isError = true,
+                text = "Cancelled: session changed; action was not executed.",
+            )
+        }
+
         val result = try {
             bridge.executeTool(toolName, arguments)
         } catch (e: Exception) {
             McpExecutionResult(isError = true, text = "Tool execution failed: ${e.message ?: e.javaClass.simpleName}")
         }
-        recordAudit(
-            clientName = clientName,
-            action = toolName,
-            summary = summary,
-            decision = if (result.isError) McpAuditDecision.ERROR else decisionForAudit,
-            note = result.text.take(120),
-        )
+        if (sessionEpochCounter.get() == requestEpoch) {
+            recordAudit(
+                clientName = clientName,
+                action = toolName,
+                summary = summary,
+                decision = if (result.isError) McpAuditDecision.ERROR else decisionForAudit,
+                note = result.text.take(120),
+            )
+        }
         return result
     }
 

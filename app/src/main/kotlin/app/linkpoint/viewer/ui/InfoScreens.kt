@@ -8,7 +8,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -92,6 +91,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -147,6 +147,7 @@ import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import app.linkpoint.viewer.ui.components.EntityActionButtonStyle
 import app.linkpoint.viewer.ui.components.LinkifiedMessageText
+import app.linkpoint.viewer.ui.components.LinkpointBadge
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
@@ -177,6 +178,7 @@ import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import app.linkpoint.viewer.ui.crystal.CrystalLoader
 import app.linkpoint.viewer.ui.crystal.CrystalLoaderVariant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -278,12 +280,15 @@ fun InventoryScreen(host: ViewerHost) {
     var previewingTexture by remember { mutableStateOf<InventoryItem?>(null) }
     var previewingMedia by remember { mutableStateOf<InventoryItem?>(null) }
     var editingScript by remember { mutableStateOf<InventoryItem?>(null) }
+    var editingGestureItem by remember { mutableStateOf<InventoryItem?>(null) }
     var notecardEditorMode by remember { mutableStateOf<NotecardEditMode?>(null) }
     var addToAoItem by remember { mutableStateOf<InventoryItem?>(null) }
     var attachPickerItem by remember { mutableStateOf<InventoryItem?>(null) }
     var outfitNotice by remember { mutableStateOf<String?>(null) }
     var showAssetUpload by remember { mutableStateOf(false) }
     var uploadTargetFolderId by remember { mutableStateOf<UUID?>(null) }
+    var folderActionsMenuExpanded by remember { mutableStateOf(false) }
+    var showFilterSheet by remember { mutableStateOf(false) }
     // Multi-select & bulk action state
     var selectionState by remember { mutableStateOf(InventorySelectionState()) }
     var bulkProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -1121,19 +1126,6 @@ fun InventoryScreen(host: ViewerHost) {
                             }
                         }
                         val manualRefreshFolderId = tabContext.manualRefreshFolderId
-                        ThemedIconButton(
-                            onClick = {
-                                if (manualRefreshFolderId != null) {
-                                    triggerManualRefresh(manualRefreshFolderId)
-                                }
-                            },
-                            enabled = !loading && !mutationBusy && manualRefreshFolderId != null,
-                            modifier = Modifier
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .testTag("inventory_refresh"),
-                        ) {
-                            Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.commerce_linden_payment_modal_refresh))
-                        }
                         if (tabContext.canEmptyLostAndFound) {
                             ThemedIconButton(
                                 onClick = { confirmEmptyLostAndFound = true },
@@ -1154,41 +1146,113 @@ fun InventoryScreen(host: ViewerHost) {
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .testTag("inventory_empty_trash"),
                             ) {
-                                Icon(Icons.Filled.DeleteSweep, contentDescription = "Empty Trash")
+                                Icon(Icons.Filled.DeleteSweep, contentDescription = stringResource(R.string.social_info_empty_trash_2))
+                            }
+                            ThemedIconButton(
+                                onClick = {
+                                    if (manualRefreshFolderId != null) {
+                                        triggerManualRefresh(manualRefreshFolderId)
+                                    }
+                                },
+                                enabled = !loading && !mutationBusy && manualRefreshFolderId != null,
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("inventory_refresh"),
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.commerce_linden_payment_modal_refresh))
                             }
                         } else if (tabContext.canCreateInFolder) {
                             val actionFolderId = tabContext.actionFolderId
                             if (actionFolderId != null) {
-                                ThemedIconButton(
-                                    onClick = { notecardEditorMode = NotecardEditMode.Create(actionFolderId) },
-                                    modifier = Modifier
-                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                        .testTag("inventory_new_notecard"),
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = "New Notecard")
+                                Box {
+                                    ThemedIconButton(
+                                        onClick = { folderActionsMenuExpanded = true },
+                                        enabled = !mutationBusy,
+                                        modifier = Modifier
+                                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                            .testTag("inventory_folder_actions_menu"),
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.MoreVert,
+                                            contentDescription = stringResource(R.string.inventory_preview_more_actions),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = folderActionsMenuExpanded,
+                                        onDismissRequest = { folderActionsMenuExpanded = false },
+                                    ) {
+                                        ThemedDropdownMenuItem(
+                                            text = { Text(stringResource(R.string.social_info_new_folder)) },
+                                            leadingIcon = { Icon(Icons.Filled.CreateNewFolder, contentDescription = null) },
+                                            onClick = {
+                                                folderActionsMenuExpanded = false
+                                                newFolderName = ""
+                                                createFolderParentId = actionFolderId
+                                            },
+                                            modifier = Modifier.testTag("inventory_new_folder"),
+                                        )
+                                        ThemedDropdownMenuItem(
+                                            text = { Text(stringResource(R.string.inventory_action_new_notecard)) },
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null) },
+                                            onClick = {
+                                                folderActionsMenuExpanded = false
+                                                notecardEditorMode = NotecardEditMode.Create(actionFolderId)
+                                            },
+                                            modifier = Modifier.testTag("inventory_new_notecard"),
+                                        )
+                                        ThemedDropdownMenuItem(
+                                            text = { Text(stringResource(R.string.inventory_action_upload_local_asset)) },
+                                            leadingIcon = { Icon(Icons.Filled.CloudUpload, contentDescription = null) },
+                                            onClick = {
+                                                folderActionsMenuExpanded = false
+                                                uploadTargetFolderId = actionFolderId
+                                                showAssetUpload = true
+                                            },
+                                            modifier = Modifier.testTag("inventory_upload_asset"),
+                                        )
+                                        HorizontalDivider()
+                                        ThemedDropdownMenuItem(
+                                            text = { Text(stringResource(R.string.commerce_linden_payment_modal_refresh)) },
+                                            leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
+                                            enabled = !loading && !mutationBusy && manualRefreshFolderId != null,
+                                            onClick = {
+                                                folderActionsMenuExpanded = false
+                                                if (manualRefreshFolderId != null) {
+                                                    triggerManualRefresh(manualRefreshFolderId)
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("inventory_refresh"),
+                                        )
+                                    }
                                 }
+                            } else {
                                 ThemedIconButton(
                                     onClick = {
-                                        uploadTargetFolderId = actionFolderId
-                                        showAssetUpload = true
+                                        if (manualRefreshFolderId != null) {
+                                            triggerManualRefresh(manualRefreshFolderId)
+                                        }
                                     },
+                                    enabled = !loading && !mutationBusy && manualRefreshFolderId != null,
                                     modifier = Modifier
                                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                        .testTag("inventory_upload_asset"),
+                                        .testTag("inventory_refresh"),
                                 ) {
-                                    Icon(Icons.Filled.CloudUpload, contentDescription = "Upload local asset")
+                                    Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.commerce_linden_payment_modal_refresh))
                                 }
-                                ThemedIconButton(
-                                    onClick = {
-                                        newFolderName = ""
-                                        createFolderParentId = actionFolderId
-                                    },
-                                    modifier = Modifier
-                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                        .testTag("inventory_new_folder"),
-                                ) {
-                                    Icon(Icons.Filled.CreateNewFolder, contentDescription = "New Folder")
-                                }
+                            }
+                        } else {
+                            ThemedIconButton(
+                                onClick = {
+                                    if (manualRefreshFolderId != null) {
+                                        triggerManualRefresh(manualRefreshFolderId)
+                                    }
+                                },
+                                enabled = !loading && !mutationBusy && manualRefreshFolderId != null,
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("inventory_refresh"),
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.commerce_linden_payment_modal_refresh))
                             }
                         }
                     }
@@ -1287,19 +1351,29 @@ fun InventoryScreen(host: ViewerHost) {
                         }
                     },
                     singleLine = true,
-                    shape = CircleShape,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 4.dp)
                         .worldTextInputFocus(host.worldInput)
                         .testTag("inventory_search_input"),
                 )
-                // Time window chips (in Recent mode) + Sort order toggle (A-Z / Newest)
+                // Compact utility row: Time window chips (in Recent mode) + Sort toggle + badged Filters + Clear
+                val chipFilterSelection = remember(filterState, selectedAssetTypes) {
+                    InventoryChipFilterSelection(filterState = filterState, selectedAssetTypes = selectedAssetTypes)
+                }
+                val activeFilterCount = chipFilterSelection.activeFilterCount
+                val filtersLabel = stringResource(R.string.commerce_grid_search_filters)
+                val filtersBadgeAnnouncement = if (activeFilterCount > 0) {
+                    stringResource(R.string.inventory_filters_active_cd, activeFilterCount)
+                } else {
+                    filtersLabel
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .testTag("inventory_utility_row"),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1359,120 +1433,58 @@ fun InventoryScreen(host: ViewerHost) {
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("inventory_sort_toggle"),
                     )
-                }
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("inventory_filter_chips"),
-                ) {
-                    val assetChipItems = listOf(
-                        InventoryAssetFilter.ALL to R.string.social_info_filter_all,
-                        InventoryAssetFilter.CLOTHING to R.string.inventory_filter_clothing,
-                        InventoryAssetFilter.OBJECTS to R.string.inventory_filter_objects,
-                        InventoryAssetFilter.LANDMARKS to R.string.inventory_filter_landmarks,
-                        InventoryAssetFilter.NOTECARDS to R.string.inventory_filter_notecards,
-                        InventoryAssetFilter.TEXTURES to R.string.inventory_filter_textures,
-                        InventoryAssetFilter.ANIMATIONS to R.string.inventory_filter_animations,
-                        InventoryAssetFilter.SETTINGS to R.string.inventory_filter_settings,
-                    )
-                    items(assetChipItems, key = { "asset_${it.first.name}" }) { (assetFilter, labelRes) ->
-                        val selected = filterState.assetFilter == assetFilter && (assetFilter != InventoryAssetFilter.ALL || selectedAssetTypes.isEmpty())
-                        ThemedChip(
-                            selected = selected,
-                            enabled = !mutationBusy,
-                            onClick = {
-                                clearActiveSelection()
-                                val next = InventoryChipFilterSelection(baseFilterState, selectedAssetTypes)
-                                    .selectAssetFilter(assetFilter)
-                                baseFilterState = next.filterState
-                                selectedAssetTypes = next.selectedAssetTypes
-                            },
-                            label = { Text(stringResource(labelRes)) },
-                            leadingIcon = if (selected && assetFilter != InventoryAssetFilter.ALL) {
-                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                            } else {
-                                null
-                            },
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("inventory_filter_${assetFilter.name.lowercase()}"),
-                        )
-                    }
-                    val extraTypeChips = InventoryActionLogic.ASSET_TYPE_FILTER_CHIPS.filter {
-                        it.assetType == InventoryActionLogic.ASSET_GESTURE ||
-                            it.assetType == InventoryActionLogic.ASSET_SCRIPT ||
-                            it.assetType == InventoryActionLogic.ASSET_SOUND
-                    }
-                    items(extraTypeChips, key = { "type_${it.assetType}" }) { chip ->
-                        val selected = chip.assetType in selectedAssetTypes
-                        ThemedChip(
-                            selected = selected,
-                            enabled = !mutationBusy,
-                            onClick = {
-                                clearActiveSelection()
-                                val next = InventoryChipFilterSelection(baseFilterState, selectedAssetTypes)
-                                    .toggleExtraAssetType(chip.assetType)
-                                baseFilterState = next.filterState
-                                selectedAssetTypes = next.selectedAssetTypes
-                            },
-                            label = { Text(chip.label, maxLines = 1) },
-                            leadingIcon = if (selected) {
-                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                            } else {
-                                null
-                            },
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("inventory_type_chip_${chip.label.lowercase()}"),
-                        )
-                    }
-                    val permChipItems = listOf(
-                        InventoryPermissionFilter.TRANSFERABLE to R.string.inventory_filter_transfer,
-                        InventoryPermissionFilter.COPYABLE to R.string.inventory_filter_copy,
-                        InventoryPermissionFilter.MODIFIABLE to R.string.inventory_filter_modify,
-                    )
-                    items(permChipItems, key = { "perm_${it.first.name}" }) { (permFilter, labelRes) ->
-                        val selected = permFilter in filterState.permissionFilters
-                        ThemedChip(
-                            selected = selected,
-                            enabled = !mutationBusy,
-                            onClick = {
-                                clearActiveSelection()
-                                val next = if (selected) {
-                                    baseFilterState.permissionFilters - permFilter
-                                } else {
-                                    baseFilterState.permissionFilters + permFilter
+                    ThemedChip(
+                        selected = activeFilterCount > 0,
+                        enabled = !mutationBusy,
+                        onClick = { showFilterSheet = true },
+                        label = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(text = filtersLabel, maxLines = 1)
+                                if (activeFilterCount > 0) {
+                                    LinkpointBadge(
+                                        count = activeFilterCount,
+                                        contentDescription = filtersBadgeAnnouncement,
+                                        tag = "inventory_filters_badge",
+                                    )
                                 }
-                                baseFilterState = baseFilterState.copy(permissionFilters = next)
-                            },
-                            label = { Text(stringResource(labelRes)) },
-                            leadingIcon = if (selected) {
-                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                            } else {
-                                null
-                            },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                        )
-                    }
-                    item(key = "include_trash") {
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        shape = LocalLinkpointLook.current.badgeShape,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics {
+                                liveRegion = LiveRegionMode.Polite
+                                contentDescription = filtersBadgeAnnouncement
+                            }
+                            .testTag("inventory_filters_button"),
+                    )
+                    if (activeFilterCount > 0) {
                         ThemedChip(
-                            selected = filterState.includeTrash,
+                            selected = false,
                             enabled = !mutationBusy,
-                            onClick = {
-                                clearActiveSelection()
-                                baseFilterState = baseFilterState.copy(includeTrash = !baseFilterState.includeTrash)
+                            onClick = { clearSearchAndFilters() },
+                            label = { Text(stringResource(R.string.inventory_multi_select_clear), maxLines = 1) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Clear,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             },
-                            label = { Text(stringResource(R.string.social_info_include_trash)) },
-                            leadingIcon = if (filterState.includeTrash) {
-                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                            } else {
-                                null
-                            },
+                            shape = LocalLinkpointLook.current.badgeShape,
                             modifier = Modifier
                                 .defaultMinSize(minHeight = 48.dp)
-                                .testTag("inventory_filter_include_trash"),
+                                .testTag("inventory_filters_clear"),
                         )
                     }
                 }
@@ -1872,6 +1884,43 @@ fun InventoryScreen(host: ViewerHost) {
 
     var confirmApplySettingsParcel by remember { mutableStateOf<InventoryItem?>(null) }
 
+    if (showFilterSheet) {
+        InventoryFilterSheet(
+            filterState = filterState,
+            selectedAssetTypes = selectedAssetTypes,
+            enabled = !mutationBusy,
+            onSelectAssetFilter = { assetFilter ->
+                clearActiveSelection()
+                val next = InventoryChipFilterSelection(baseFilterState, selectedAssetTypes)
+                    .selectAssetFilter(assetFilter)
+                baseFilterState = next.filterState
+                selectedAssetTypes = next.selectedAssetTypes
+            },
+            onToggleExtraAssetType = { chip ->
+                clearActiveSelection()
+                val next = InventoryChipFilterSelection(baseFilterState, selectedAssetTypes)
+                    .toggleExtraAssetType(chip.assetType)
+                baseFilterState = next.filterState
+                selectedAssetTypes = next.selectedAssetTypes
+            },
+            onTogglePermissionFilter = { permFilter ->
+                clearActiveSelection()
+                val next = if (permFilter in baseFilterState.permissionFilters) {
+                    baseFilterState.permissionFilters - permFilter
+                } else {
+                    baseFilterState.permissionFilters + permFilter
+                }
+                baseFilterState = baseFilterState.copy(permissionFilters = next)
+            },
+            onToggleIncludeTrash = { checked ->
+                clearActiveSelection()
+                baseFilterState = baseFilterState.copy(includeTrash = checked)
+            },
+            onReset = { clearSearchAndFilters() },
+            onDismiss = { showFilterSheet = false },
+        )
+    }
+
     // Long-press / More contextual ModalBottomSheet for folders & items
     activeSheetTarget?.let { target ->
         InventoryActionBottomSheet(
@@ -1901,6 +1950,10 @@ fun InventoryScreen(host: ViewerHost) {
                 editingNotecardReloadNonce = 0
                 editingNotecardError = null
                 editingNotecardItem = item
+            },
+            onEditGesture = { item ->
+                activeSheetTarget = null
+                editingGestureItem = item
             },
             onNewNotecard = { folderId ->
                 activeSheetTarget = null
@@ -2258,7 +2311,7 @@ fun InventoryScreen(host: ViewerHost) {
             onCopiedUuid = { label ->
                 outfitNotice = copiedUuidTemplate.replace("%s", label)
             },
-            readOnly = inv.isLibraryItem(latestItem),
+            readOnly = InventoryPropertiesEditorLogic.readOnlyReason(latestItem, inv) != null,
         )
     }
 
@@ -2565,7 +2618,7 @@ fun InventoryScreen(host: ViewerHost) {
             error = notecardError,
             body = notecardBody,
             embeddedItems = notecardEmbeddedItems,
-            canEdit = !inv.isLibraryItem(notecard),
+            canEdit = InventoryActionLogic.canEditInventoryItem(inv, notecard),
             onDismiss = { readingNotecard = null },
             onRetryLoad = { notecardReloadNonce++ },
             onEdit = {
@@ -2619,7 +2672,16 @@ fun InventoryScreen(host: ViewerHost) {
             host = host,
             inventoryItem = scriptItem,
             onDismiss = { editingScript = null },
-            readOnly = inv.isLibraryItem(scriptItem),
+            readOnly = !InventoryActionLogic.canEditInventoryItem(inv, scriptItem),
+        )
+    }
+
+    // Inventory Gesture Editor Modal (uploads via UpdateGestureAgentInventory)
+    editingGestureItem?.let { gestureItem ->
+        GestureEditorLoaderDialog(
+            host = host,
+            item = gestureItem,
+            onDismiss = { editingGestureItem = null },
         )
     }
 
@@ -3368,6 +3430,218 @@ private fun ItemRow(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun InventoryFilterSheet(
+    filterState: InventoryFilterState,
+    selectedAssetTypes: Set<Int>,
+    enabled: Boolean,
+    onSelectAssetFilter: (InventoryAssetFilter) -> Unit,
+    onToggleExtraAssetType: (AssetTypeFilterChip) -> Unit,
+    onTogglePermissionFilter: (InventoryPermissionFilter) -> Unit,
+    onToggleIncludeTrash: (Boolean) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val selection = remember(filterState, selectedAssetTypes) {
+        InventoryChipFilterSelection(filterState = filterState, selectedAssetTypes = selectedAssetTypes)
+    }
+    val activeFilterCount = selection.activeFilterCount
+    val assetChipItems = remember {
+        listOf(
+            InventoryAssetFilter.ALL to R.string.social_info_filter_all,
+            InventoryAssetFilter.CLOTHING to R.string.inventory_filter_clothing,
+            InventoryAssetFilter.OBJECTS to R.string.inventory_filter_objects,
+            InventoryAssetFilter.LANDMARKS to R.string.inventory_filter_landmarks,
+            InventoryAssetFilter.NOTECARDS to R.string.inventory_filter_notecards,
+            InventoryAssetFilter.TEXTURES to R.string.inventory_filter_textures,
+            InventoryAssetFilter.ANIMATIONS to R.string.inventory_filter_animations,
+            InventoryAssetFilter.SETTINGS to R.string.inventory_filter_settings,
+        )
+    }
+    val extraTypeChips = remember {
+        InventoryActionLogic.ASSET_TYPE_FILTER_CHIPS.filter {
+            it.assetType == InventoryActionLogic.ASSET_GESTURE ||
+                it.assetType == InventoryActionLogic.ASSET_SCRIPT ||
+                it.assetType == InventoryActionLogic.ASSET_SOUND
+        }
+    }
+    val permChipItems = remember {
+        listOf(
+            InventoryPermissionFilter.TRANSFERABLE to R.string.inventory_filter_transfer,
+            InventoryPermissionFilter.COPYABLE to R.string.inventory_filter_copy,
+            InventoryPermissionFilter.MODIFIABLE to R.string.inventory_filter_modify,
+        )
+    }
+
+    ThemedBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        modifier = Modifier.testTag("inventory_filter_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.commerce_grid_search_filters),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
+                )
+                ThemedButton(
+                    onClick = onReset,
+                    enabled = enabled && activeFilterCount > 0,
+                    variant = ThemedButtonVariant.TEXT,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("inventory_filter_sheet_reset"),
+                ) {
+                    Text(stringResource(R.string.commerce_grid_search_reset_filters))
+                }
+                ThemedButton(
+                    onClick = onDismiss,
+                    variant = ThemedButtonVariant.PRIMARY,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("inventory_filter_sheet_done"),
+                ) {
+                    Text(stringResource(R.string.theme_studio_color_picker_done))
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.inventory_filter_section_category),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        assetChipItems.forEach { (assetFilter, labelRes) ->
+                            val selected = filterState.assetFilter == assetFilter &&
+                                (assetFilter != InventoryAssetFilter.ALL || selectedAssetTypes.isEmpty())
+                            ThemedChip(
+                                selected = selected,
+                                enabled = enabled,
+                                onClick = { onSelectAssetFilter(assetFilter) },
+                                label = { Text(stringResource(labelRes)) },
+                                leadingIcon = if (selected && assetFilter != InventoryAssetFilter.ALL) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("inventory_filter_${assetFilter.name.lowercase()}"),
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.inventory_filter_section_more_types),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = stringResource(R.string.inventory_filter_more_types_helper),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        extraTypeChips.forEach { chip ->
+                            val selected = chip.assetType in selectedAssetTypes
+                            ThemedChip(
+                                selected = selected,
+                                enabled = enabled,
+                                onClick = { onToggleExtraAssetType(chip) },
+                                label = { Text(chip.label, maxLines = 1) },
+                                leadingIcon = if (selected) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("inventory_type_chip_${chip.label.lowercase()}"),
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.inventory_filter_section_permissions),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        permChipItems.forEach { (permFilter, labelRes) ->
+                            val selected = permFilter in filterState.permissionFilters
+                            ThemedChip(
+                                selected = selected,
+                                enabled = enabled,
+                                onClick = { onTogglePermissionFilter(permFilter) },
+                                label = { Text(stringResource(labelRes)) },
+                                leadingIcon = if (selected) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("inventory_perm_${permFilter.name.lowercase()}"),
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = stringResource(R.string.inventory_filter_section_scope),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    ThemedSwitchRow(
+                        title = stringResource(R.string.social_info_include_trash),
+                        checked = filterState.includeTrash,
+                        onCheckedChange = onToggleIncludeTrash,
+                        enabled = enabled,
+                        modifier = Modifier.testTag("inventory_filter_include_trash"),
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun InventoryActionBottomSheet(
@@ -3380,6 +3654,7 @@ internal fun InventoryActionBottomSheet(
     onPreviewTexture: (InventoryItem) -> Unit,
     onPreviewMedia: (InventoryItem) -> Unit = {},
     onEditNotecard: (InventoryItem) -> Unit,
+    onEditGesture: (InventoryItem) -> Unit = {},
     onNewNotecard: (UUID) -> Unit,
     onWearFolderOutfit: (InventoryFolder, Boolean) -> Unit,
     onRemoveFolderOutfit: (InventoryFolder) -> Unit = {},
@@ -3671,7 +3946,7 @@ internal fun InventoryActionBottomSheet(
                                     .defaultMinSize(minHeight = 48.dp)
                                     .clickable(role = Role.Button) { onPrimaryReadNotecard(resolved) },
                             )
-                            if (caps.canUseItemActions && !inv.isLibraryItem(resolved)) {
+                            if (caps.canUseItemActions && InventoryActionLogic.canEditInventoryItem(inv, item)) {
                                 SafeListItem(
                                     headlineContent = { Text(stringResource(R.string.social_info_edit_notecard)) },
                                     leadingContent = { Icon(Icons.Filled.EditNote, contentDescription = null) },
@@ -4008,6 +4283,23 @@ internal fun InventoryActionBottomSheet(
 
                         InventoryActionLogic.ASSET_GESTURE -> {
                             if (caps.canUseItemActions) {
+                                SafeListItem(
+                                    headlineContent = { Text("Edit Gesture") },
+                                    supportingContent = {
+                                        Text(
+                                            if (inv.isLibraryItem(resolved) || !resolved.canModify) {
+                                                "View trigger and steps (read-only)"
+                                            } else {
+                                                "Edit trigger, replacement, and steps"
+                                            },
+                                        )
+                                    },
+                                    leadingContent = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clickable(role = Role.Button) { onEditGesture(resolved) }
+                                        .testTag("inventory_sheet_edit_gesture"),
+                                )
                                 SafeListItem(
                                     headlineContent = { Text(stringResource(R.string.social_info_play_gesture)) },
                                     leadingContent = { Icon(Icons.Filled.Animation, contentDescription = null) },
@@ -4745,7 +5037,11 @@ fun GroupsScreen(host: ViewerHost) {
         val parcelsState = parcelsMap[current.id] ?: GroupParcelsState(groupId = current.id)
         val accountingState = accountingMap[current.id] ?: GroupAccountingState(groupId = current.id)
         val totalContributedTier = remember(membersState) {
-            if (membersState.complete) membersState.members.sumOf { it.contribution } else null
+            if (membersState.complete) {
+                membersState.totalContribution ?: membersState.members.sumOf { it.contribution }
+            } else {
+                null
+            }
         }
         val teleportFailedMsg = stringResource(R.string.group_land_teleport_failed)
         val landOfflineMsg = stringResource(R.string.group_land_offline_error)
@@ -4828,6 +5124,27 @@ fun GroupsScreen(host: ViewerHost) {
                 val matchesRole = selectedRoleFilter == null ||
                     roleLabel.equals(selectedRoleFilter, ignoreCase = true)
                 matchesQuery && matchesRole
+            }
+        }
+
+        val displayedMembers = remember(filteredMembers, visibleMemberLimit) {
+            filteredMembers.take(visibleMemberLimit)
+        }
+        val missingDisplayedMemberIds = remember(activeTab, displayedMembers, knownNames) {
+            if (activeTab != GroupDetailTab.MEMBERS) {
+                emptyList()
+            } else {
+                displayedMembers
+                    .asSequence()
+                    .map { it.agentId }
+                    .filter { it != Messages.NULL_UUID && !knownNames.containsKey(it) }
+                    .toList()
+            }
+        }
+
+        LaunchedEffect(missingDisplayedMemberIds, isConnected) {
+            if (isConnected && missingDisplayedMemberIds.isNotEmpty()) {
+                host.session.requestNames(missingDisplayedMemberIds)
             }
         }
 
@@ -5165,7 +5482,7 @@ fun GroupsScreen(host: ViewerHost) {
                                     ThemedSectionTitle("Received Notices (${groupLiveNotices.size})")
                                 }
                                 items(groupLiveNotices, key = { "detail_notice_${it.id}" }) { notice ->
-                                    GroupNoticeCard(notice = notice, host = host, showGroupName = false)
+                                    GroupNoticeCard(notice = notice, host = host, exportScope = uiScope, showGroupName = false)
                                 }
                             }
 
@@ -5281,7 +5598,6 @@ fun GroupsScreen(host: ViewerHost) {
                                             }
                                         },
                                         singleLine = true,
-                                        shape = CircleShape,
                                         modifier = Modifier
                                             .weight(1f)
                                             .worldTextInputFocus(host.worldInput)
@@ -5299,8 +5615,6 @@ fun GroupsScreen(host: ViewerHost) {
                                     )
                                 }
                             }
-
-                            val displayedMembers = filteredMembers.take(visibleMemberLimit)
 
                             if (membersState.loading && membersState.members.isEmpty()) {
                                 item(key = "grp_members_loading") {
@@ -5748,7 +6062,7 @@ fun GroupsScreen(host: ViewerHost) {
                 }
             } else {
                 items(filteredLiveNotices, key = { "notice_${it.id}" }) { notice ->
-                    GroupNoticeCard(notice = notice, host = host, showGroupName = true)
+                    GroupNoticeCard(notice = notice, host = host, exportScope = uiScope, showGroupName = true)
                 }
             }
         }
@@ -6104,7 +6418,7 @@ internal fun GroupChatSilencePreferenceRow(
             onDismissRequest = { menuExpanded = false },
         ) {
             if (activeRule != null) {
-                DropdownMenuItem(
+                ThemedDropdownMenuItem(
                     text = { Text(stringResource(R.string.group_mute_option_unmute)) },
                     onClick = {
                         menuExpanded = false
@@ -6115,7 +6429,7 @@ internal fun GroupChatSilencePreferenceRow(
                         .testTag("group_pref_mute_option_unmute"),
                 )
             }
-            DropdownMenuItem(
+            ThemedDropdownMenuItem(
                 text = { Text(stringResource(R.string.group_mute_option_15m)) },
                 onClick = {
                     menuExpanded = false
@@ -6125,7 +6439,7 @@ internal fun GroupChatSilencePreferenceRow(
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("group_pref_mute_option_15m"),
             )
-            DropdownMenuItem(
+            ThemedDropdownMenuItem(
                 text = { Text(stringResource(R.string.group_mute_option_1h)) },
                 onClick = {
                     menuExpanded = false
@@ -6135,7 +6449,7 @@ internal fun GroupChatSilencePreferenceRow(
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("group_pref_mute_option_1h"),
             )
-            DropdownMenuItem(
+            ThemedDropdownMenuItem(
                 text = { Text(stringResource(R.string.group_mute_option_until_relog)) },
                 onClick = {
                     menuExpanded = false
@@ -6145,7 +6459,7 @@ internal fun GroupChatSilencePreferenceRow(
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("group_pref_mute_option_until_relog"),
             )
-            DropdownMenuItem(
+            ThemedDropdownMenuItem(
                 text = { Text(stringResource(R.string.group_mute_option_indefinite)) },
                 onClick = {
                     menuExpanded = false
@@ -6563,7 +6877,7 @@ private fun InviteGroupMemberDialog(
                 ThemedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text(stringResource(R.string.group_invite_search_hint)) },
+                    label = { Text(stringResource(R.string.group_invite_search_hint)) },
                     singleLine = true,
                     modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput),
                 )
@@ -6670,10 +6984,10 @@ private fun InviteGroupMemberDialog(
 internal fun GroupNoticeCard(
     notice: GroupNotice,
     host: ViewerHost,
+    exportScope: CoroutineScope,
     showGroupName: Boolean = true,
 ) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val hostSnack = LocalSnackbarHostState.current
     var isExportingIcs by remember(notice.id) { mutableStateOf(false) }
     var exportError by remember(notice.id) { mutableStateOf<String?>(null) }
@@ -6807,20 +7121,38 @@ internal fun GroupNoticeCard(
             val reminders by remember(ctx) { EventReminderStore.observe(ctx) }.collectAsState()
             var noticeReminderDraft by remember(notice.id) { mutableStateOf<CalendarEventDraft?>(null) }
             var noticeReminderFeedback by remember(notice.id) { mutableStateOf<String?>(null) }
+            var showExactAlarmSettingsAction by remember(notice.id) { mutableStateOf(false) }
             val existingNoticeReminder = reminders.firstOrNull { it.id == "notice_${notice.id}" }
             val reminderScheduledMsg = stringResource(R.string.event_reminder_scheduled_feedback)
+            val reminderApproximateMsg = stringResource(R.string.event_reminder_scheduled_approximate_feedback)
             val reminderCanceledMsg = stringResource(R.string.event_reminder_canceled_feedback)
             val reminderPermDeniedMsg = stringResource(R.string.event_reminder_permission_denied_notice)
 
             noticeReminderFeedback?.let { feedback ->
-                Text(
-                    text = feedback,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier
-                        .linkpointPoliteStatus()
-                        .testTag("notice_reminder_feedback_${notice.id}"),
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = feedback,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .linkpointPoliteStatus()
+                            .testTag("notice_reminder_feedback_${notice.id}"),
+                    )
+                    if (showExactAlarmSettingsAction) {
+                        ThemedButton(
+                            onClick = { val _ = EventReminderScheduler.openExactAlarmSettings(ctx) },
+                            variant = ThemedButtonVariant.OUTLINED,
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("notice_exact_alarm_settings_button_${notice.id}"),
+                        ) {
+                            Text(stringResource(R.string.event_reminder_exact_alarm_settings_action))
+                        }
+                    }
+                }
             }
 
             FlowRow(
@@ -6835,7 +7167,7 @@ internal fun GroupNoticeCard(
                         val event = Ics.fromGroupNotice(notice, defaultZone = ZoneId.systemDefault())
                         val icsContent = Ics.build(event)
                         val fileName = Ics.fileName(event.summary)
-                        scope.launch {
+                        exportScope.launch {
                             try {
                                 val result = shareCalendarIcs(ctx, fileName, icsContent)
                                 val _ =
@@ -6854,7 +7186,7 @@ internal fun GroupNoticeCard(
                     ThemedButton(
                         onClick = {
                             val draft = EventCalendarIntents.fromGroupNotice(notice, defaultZone = ZoneId.systemDefault())
-                            scope.launch {
+                            exportScope.launch {
                                 val _ = EventCalendarIntents.openNativeCalendarOrFallbackIcs(ctx, draft)
                             }
                         },
@@ -6937,17 +7269,22 @@ internal fun GroupNoticeCard(
                     existingReminder = existingNoticeReminder,
                     onSelectLeadTime = { lead ->
                         val reminder = ScheduledEventReminder.fromDraft(draft, lead)
-                        val _ = EventReminderScheduler.scheduleReminder(ctx, reminder)
-                        noticeReminderFeedback = if (EventReminderScheduler.hasNotificationPermission(ctx)) {
-                            reminderScheduledMsg
-                        } else {
-                            reminderPermDeniedMsg
-                        }
+                        val usedExact = EventReminderScheduler.scheduleReminder(ctx, reminder)
+                        val feedback = resolveReminderScheduleFeedback(
+                            usedExactAlarm = usedExact,
+                            hasNotificationPermission = EventReminderScheduler.hasNotificationPermission(ctx),
+                            exactScheduledMessage = reminderScheduledMsg,
+                            approximateScheduledMessage = reminderApproximateMsg,
+                            permissionDeniedMessage = reminderPermDeniedMsg,
+                        )
+                        noticeReminderFeedback = feedback.message
+                        showExactAlarmSettingsAction = feedback.showExactAlarmSettingsAction
                         noticeReminderDraft = null
                     },
                     onCancelReminder = {
                         EventReminderScheduler.cancelReminder(ctx, draft.id)
                         noticeReminderFeedback = reminderCanceledMsg
+                        showExactAlarmSettingsAction = false
                         noticeReminderDraft = null
                     },
                     onDismiss = { noticeReminderDraft = null },

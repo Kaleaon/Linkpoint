@@ -3727,6 +3727,54 @@ class InventoryActionLogicTest {
     }
 
     @Test
+    fun chipFilterSelectionActiveFilterCountTracksCategoryExtraTypesPermissionsAndTrash() {
+        val empty = InventoryChipFilterSelection()
+        assertEquals(0, empty.activeFilterCount)
+        assertFalse(empty.hasActiveFilters)
+
+        val withCategory = empty.selectAssetFilter(InventoryAssetFilter.CLOTHING)
+        assertEquals(1, withCategory.activeFilterCount)
+        assertTrue(withCategory.hasActiveFilters)
+
+        // Switching from category to extra asset type replaces category with the extra type (still 1).
+        val withSingleExtra = withCategory.toggleExtraAssetType(InventoryActionLogic.ASSET_SCRIPT)
+        assertEquals(InventoryAssetFilter.ALL, withSingleExtra.filterState.assetFilter)
+        assertEquals(1, withSingleExtra.activeFilterCount)
+
+        // Adding a second extra type increases the count to 2.
+        val withTwoExtras = withSingleExtra.toggleExtraAssetType(InventoryActionLogic.ASSET_SOUND)
+        assertEquals(2, withTwoExtras.activeFilterCount)
+
+        // Adding permission filters and includeTrash adds each active rule.
+        val combined = withTwoExtras.copy(
+            filterState = withTwoExtras.filterState.copy(
+                permissionFilters = setOf(
+                    InventoryPermissionFilter.COPYABLE,
+                    InventoryPermissionFilter.MODIFIABLE,
+                ),
+                includeTrash = true,
+            ),
+        )
+        assertEquals(5, combined.activeFilterCount)
+        assertTrue(combined.hasActiveFilters)
+
+        // Selecting a category clears extra types while preserving permissions and includeTrash.
+        val categoryWithPermsAndTrash = combined.selectAssetFilter(InventoryAssetFilter.SETTINGS)
+        assertEquals(4, categoryWithPermsAndTrash.activeFilterCount)
+
+        // Selecting ALL clears category while keeping permissions (2) and includeTrash (1).
+        val permsAndTrashOnly = categoryWithPermsAndTrash.selectAssetFilter(InventoryAssetFilter.ALL)
+        assertEquals(3, permsAndTrashOnly.activeFilterCount)
+
+        // Only includeTrash active counts as 1.
+        val trashOnly = InventoryChipFilterSelection(
+            filterState = InventoryFilterState(includeTrash = true),
+        )
+        assertEquals(1, trashOnly.activeFilterCount)
+        assertTrue(trashOnly.hasActiveFilters)
+    }
+
+    @Test
     fun lostAndFoundCapabilitiesAndTabContextEnableEmptyOnlyOnPersonalDirectViewAndKeepBulkDeleteProtected() {
         val lostAndFoundId = UUID.fromString("00000000-0000-4000-8000-000000000010")
         val lostAndFoundSubfolderId = UUID.fromString("00000000-0000-4000-8000-000000000110")
@@ -3832,5 +3880,105 @@ class InventoryActionLogicTest {
         )
         assertFalse(libCtx.isLostAndFoundRoot)
         assertFalse(libCtx.canEmptyLostAndFound)
+    }
+
+    @Test
+    fun canEditInventoryItemEnforcesModifyPermissionTrashLibraryAndLinkResolution() {
+        val libraryRootId = UUID.fromString("00000000-0000-4000-8000-0000000000f0")
+        val libraryNotesId = UUID.fromString("00000000-0000-4000-8000-0000000000f1")
+        val libraryOwnerId = UUID.fromString("00000000-0000-4000-8000-0000000000ff")
+        val base = sampleState()
+
+        val editableNotecard = notecardItem.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000001"),
+            parentId = notecardsId,
+            ownerMask = InventoryPermissions.PERM_COPY or InventoryPermissions.PERM_MODIFY or InventoryPermissions.PERM_TRANSFER,
+        )
+        val noModifyNotecard = editableNotecard.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000002"),
+            name = "No-Mod Guide",
+            ownerMask = InventoryPermissions.PERM_COPY or InventoryPermissions.PERM_TRANSFER,
+        )
+        val libraryNotecard = editableNotecard.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000003"),
+            parentId = libraryNotesId,
+            ownerId = libraryOwnerId,
+            name = "Welcome Library Note",
+        )
+        val trashedNotecard = editableNotecard.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000004"),
+            parentId = trashedSubfolderId,
+            name = "Old Note In Trash",
+        )
+        val resolvedModLink = InventoryItem(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000005"),
+            parentId = customFolderId,
+            name = "Link to Editable Note",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 7,
+            description = "",
+            assetId = editableNotecard.id,
+        )
+        val resolvedNoModLink = resolvedModLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000006"),
+            name = "Link to No-Mod Note",
+            assetId = noModifyNotecard.id,
+        )
+        val resolvedLibraryLink = resolvedModLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000007"),
+            name = "Link to Library Note",
+            assetId = libraryNotecard.id,
+        )
+        val resolvedTrashTargetLink = resolvedModLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000008"),
+            name = "Link to Trashed Note",
+            assetId = trashedNotecard.id,
+        )
+        val trashedLinkToEditable = resolvedModLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000009"),
+            parentId = trashId,
+            name = "Trashed Link to Editable Note",
+            assetId = editableNotecard.id,
+        )
+        val unresolvedLink = resolvedModLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-00000000000a"),
+            name = "Unresolved Link",
+            assetId = UUID.fromString("30000000-0000-4000-8000-000000000099"),
+        )
+
+        val state = base.copy(
+            libraryRootId = libraryRootId,
+            libraryOwnerId = libraryOwnerId,
+            folders = base.folders + mapOf(
+                libraryRootId to InventoryFolder(libraryRootId, null, "Library", 8, 1),
+                libraryNotesId to InventoryFolder(libraryNotesId, libraryRootId, "Notecards", 7, 1),
+            ),
+            items = base.items + mapOf(
+                notecardsId to listOf(editableNotecard, noModifyNotecard),
+                libraryNotesId to listOf(libraryNotecard),
+                trashedSubfolderId to listOf(trashedItem, trashedNotecard),
+                trashId to listOf(trashedLinkToEditable),
+                customFolderId to listOf(
+                    resolvedModLink,
+                    resolvedNoModLink,
+                    resolvedLibraryLink,
+                    resolvedTrashTargetLink,
+                    unresolvedLink,
+                ),
+            ),
+            loaded = base.loaded + setOf(notecardsId, libraryNotesId, trashId, customFolderId),
+        )
+
+        assertTrue(InventoryActionLogic.canEditInventoryItem(state, editableNotecard))
+        assertTrue(InventoryActionLogic.canEditInventoryItem(state, resolvedModLink))
+
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, noModifyNotecard))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, libraryNotecard))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, trashedNotecard))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, resolvedNoModLink))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, resolvedLibraryLink))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, resolvedTrashTargetLink))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, trashedLinkToEditable))
+        assertFalse(InventoryActionLogic.canEditInventoryItem(state, unresolvedLink))
     }
 }

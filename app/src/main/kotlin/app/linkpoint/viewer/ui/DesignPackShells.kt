@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.sp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.LocalCrtEffectsEnabled
 import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.theme.LocalLinkpointLayout
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.ChamferedCornerShape
 import app.linkpoint.viewer.ui.components.themedLiquidGlass
 
@@ -135,22 +137,23 @@ internal fun PipBoyConsoleShell(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                     )
                     HorizontalDivider(thickness = 1.5.dp, color = cs.primary.copy(alpha = 0.7f))
+                    val tabShape = LocalLinkpointLook.current.navIndicatorShape
                     NavDestination.ALL_ITEMS.forEach { dest ->
                         val active = state.isDestinationActive(dest)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
-                                .clip(RoundedCornerShape(2.dp))
+                                .clip(tabShape)
                                 .background(if (active) cs.primaryContainer.copy(alpha = 0.65f) else Color.Transparent)
                                 .border(
                                     width = if (active) 1.5.dp else 1.dp,
                                     color = if (active) cs.primary else cs.outlineVariant,
-                                    shape = RoundedCornerShape(2.dp),
+                                    shape = tabShape,
                                 )
                                 .shellTabSelectable(
                                     selected = active,
-                                    shape = RoundedCornerShape(2.dp),
+                                    shape = tabShape,
                                     onClick = { state.onSelectDestination(dest) },
                                 )
                                 .padding(horizontal = 8.dp, vertical = 8.dp)
@@ -335,10 +338,11 @@ private fun PipBoyTelemetryCell(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val cellShape = RoundedCornerShape(LocalLinkpointLayout.current.cornerSmall)
     Row(
         modifier = modifier
-            .background(cs.primaryContainer.copy(alpha = 0.28f), RoundedCornerShape(2.dp))
-            .border(1.dp, cs.outlineVariant, RoundedCornerShape(2.dp))
+            .background(cs.primaryContainer.copy(alpha = 0.28f), cellShape)
+            .border(1.dp, cs.outlineVariant, cellShape)
             .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -366,11 +370,12 @@ private fun PipBoyLinkGaugeCell(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val cellShape = RoundedCornerShape(LocalLinkpointLayout.current.cornerSmall)
     val filledBars = if (statusLabel.contains("AWAY") || statusLabel.contains("BUSY")) 5 else 8
     Column(
         modifier = modifier
-            .background(cs.primaryContainer.copy(alpha = 0.28f), RoundedCornerShape(2.dp))
-            .border(1.dp, cs.outlineVariant, RoundedCornerShape(2.dp))
+            .background(cs.primaryContainer.copy(alpha = 0.28f), cellShape)
+            .border(1.dp, cs.outlineVariant, cellShape)
             .padding(horizontal = 6.dp, vertical = 3.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -664,6 +669,9 @@ internal fun LiquidGlassShell(
     content: @Composable () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val layout = LocalLinkpointLayout.current
+    val glassContainerShape = RoundedCornerShape(layout.cornerLarge)
+    val pillShape = RoundedCornerShape(layout.cornerMedium)
 
     Row(
         modifier = Modifier
@@ -682,11 +690,11 @@ internal fun LiquidGlassShell(
                         .width(rememberAdaptiveRailWidth(84.dp))
                         .fillMaxHeight()
                         .themedLiquidGlass(
-                            cornerRadius = 28.dp,
+                            cornerRadius = layout.cornerLarge,
                             alpha = 0.78f,
                             refractionStrength = 1.0f,
                         )
-                        .border(1.dp, cs.outlineVariant, RoundedCornerShape(28.dp))
+                        .border(1.dp, cs.outlineVariant, glassContainerShape)
                         .testTag("shell_liquid_glass_rail"),
                 ) {
                     ScrollableShellRail(
@@ -698,7 +706,6 @@ internal fun LiquidGlassShell(
                     ) {
                         NavDestination.ALL_ITEMS.forEach { dest ->
                             val active = state.isDestinationActive(dest)
-                            val pillShape = RoundedCornerShape(20.dp)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -766,11 +773,11 @@ internal fun LiquidGlassShell(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .themedLiquidGlass(
-                                    cornerRadius = 24.dp,
+                                    cornerRadius = layout.cornerLarge,
                                     alpha = 0.80f,
                                     refractionStrength = 1.0f,
                                 )
-                                .border(1.dp, cs.outlineVariant, RoundedCornerShape(24.dp))
+                                .border(1.dp, cs.outlineVariant, glassContainerShape)
                                 .testTag("shell_liquid_glass_topbar"),
                         ) {
                             ShellHeaderRow(
@@ -796,11 +803,11 @@ internal fun LiquidGlassShell(
                         modifier = Modifier
                             .fillMaxWidth()
                             .themedLiquidGlass(
-                                cornerRadius = 28.dp,
+                                cornerRadius = layout.cornerLarge,
                                 alpha = 0.82f,
                                 refractionStrength = 1.1f,
                             )
-                            .border(1.dp, cs.outlineVariant, RoundedCornerShape(28.dp)),
+                            .border(1.dp, cs.outlineVariant, glassContainerShape),
                     ) {
                         AdaptiveCompactNavBar(
                             items = NavDestination.COMPACT_ITEMS,
@@ -810,7 +817,6 @@ internal fun LiquidGlassShell(
                             scrollHorizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) { dest, itemModifier, isScrollable ->
                             val active = state.selectedDestination.compactSelection() == dest
-                            val pillShape = RoundedCornerShape(22.dp)
                             Column(
                                 modifier = itemModifier
                                     .defaultMinSize(minHeight = 48.dp)
@@ -875,6 +881,10 @@ internal fun M3ExpressiveShell(
     content: @Composable () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val layout = LocalLinkpointLayout.current
+    val look = LocalLinkpointLook.current
+    val tabShape = RoundedCornerShape(layout.cornerMedium)
+    val bodySheetShape = RoundedCornerShape(topStart = layout.cornerLarge, topEnd = layout.cornerLarge)
 
     Row(
         modifier = Modifier
@@ -931,7 +941,7 @@ internal fun M3ExpressiveShell(
                             ),
                             interactionSource = interactionSource,
                             modifier = Modifier
-                                .shellTabFocusRing(interactionSource, RoundedCornerShape(16.dp))
+                                .shellTabFocusRing(interactionSource, tabShape)
                                 .testTag("nav_tab_${dest.testTagKey}"),
                         )
                     }
@@ -1001,10 +1011,10 @@ internal fun M3ExpressiveShell(
                             Column(
                                 modifier = itemModifier
                                     .defaultMinSize(minWidth = 64.dp, minHeight = 52.dp)
-                                    .clip(RoundedCornerShape(16.dp))
+                                    .clip(tabShape)
                                     .shellTabSelectable(
                                         selected = active,
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = tabShape,
                                         onClick = { state.onSelectDestination(dest) },
                                     )
                                     .semantics { selected = active }
@@ -1015,7 +1025,7 @@ internal fun M3ExpressiveShell(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(16.dp))
+                                        .clip(look.navIndicatorShape)
                                         .background(if (active) cs.primaryContainer else Color.Transparent)
                                         .padding(horizontal = 14.dp, vertical = 4.dp),
                                     contentAlignment = Alignment.Center,
@@ -1077,7 +1087,7 @@ internal fun M3ExpressiveShell(
                                 ),
                                 interactionSource = interactionSource,
                                 modifier = Modifier
-                                    .shellTabFocusRing(interactionSource, RoundedCornerShape(16.dp))
+                                    .shellTabFocusRing(interactionSource, tabShape)
                                     .semantics { selected = active }
                                     .testTag("nav_tab_${dest.testTagKey}"),
                             )
@@ -1087,7 +1097,7 @@ internal fun M3ExpressiveShell(
             },
             bodyWrapper = { pad, body ->
                 Surface(
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    shape = bodySheetShape,
                     color = cs.background,
                     modifier = Modifier.keyboardSafeScaffoldBody(pad),
                 ) {

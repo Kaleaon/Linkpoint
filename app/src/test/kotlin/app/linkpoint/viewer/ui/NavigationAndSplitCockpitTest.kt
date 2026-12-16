@@ -52,6 +52,18 @@ class NavigationAndSplitCockpitTest {
             ),
             NavDestination.COMPACT_ITEMS,
         )
+
+        assertEquals(5, NavDestination.COMPACT_PIVOT_ITEMS.size)
+        assertEquals(
+            listOf(
+                NavDestination.WORLD,
+                NavDestination.CHAT,
+                NavDestination.RADAR,
+                NavDestination.FRIENDS,
+                NavDestination.INVENTORY,
+            ),
+            NavDestination.COMPACT_PIVOT_ITEMS,
+        )
     }
 
     @Test

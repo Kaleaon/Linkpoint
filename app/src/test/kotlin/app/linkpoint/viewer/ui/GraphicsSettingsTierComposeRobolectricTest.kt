@@ -277,6 +277,9 @@ class GraphicsSettingsTierComposeRobolectricTest {
             }
         }
 
+        val _ = composeRule.onNodeWithTag("phototools_tab_environment").performClick()
+        composeRule.waitForIdle()
+
         val postFxNotice = composeRule.onNodeWithTag("phototools_postfx_cap_notice")
         val _ = postFxNotice.performScrollTo()
         val _ = postFxNotice.assertTextContains("Constrained device tier", substring = true)
@@ -296,6 +299,9 @@ class GraphicsSettingsTierComposeRobolectricTest {
         val bloomSlider = composeRule.onNodeWithTag("phototools_bloom_strength")
         val _ = bloomSlider.performScrollTo()
         val _ = bloomSlider.assertIsNotEnabled()
+
+        val _ = composeRule.onNodeWithTag("phototools_tab_look").performClick()
+        composeRule.waitForIdle()
 
         val qualityNote = composeRule.onNodeWithTag("phototools_quality_overrides_note")
         val _ = qualityNote.performScrollTo()

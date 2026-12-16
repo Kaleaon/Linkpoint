@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Checkroom
@@ -40,6 +39,7 @@ import app.linkpoint.core.model.OutfitActionResult
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
@@ -300,7 +300,7 @@ private fun SavedOutfitContentItemRow(
             )
             if (actionState.isWorn) {
                 Surface(
-                    shape = CircleShape,
+                    shape = LocalLinkpointLook.current.badgeShape,
                     color = cs.primaryContainer,
                     modifier = Modifier.testTag("${testTagPrefix}_item_worn_badge_${item.id}"),
                 ) {

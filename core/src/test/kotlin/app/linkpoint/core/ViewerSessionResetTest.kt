@@ -19,11 +19,16 @@ import app.linkpoint.core.model.InMemoryMuteCacheStore
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.MeanCollisionEvent
+import app.linkpoint.core.model.MeanCollisionType
+import app.linkpoint.core.model.MediaPlayback
+import app.linkpoint.core.model.MediaState
 import app.linkpoint.core.model.MuteEntry
 import app.linkpoint.core.model.MuteFlags
 import app.linkpoint.core.model.MuteListCodec
 import app.linkpoint.core.model.MuteType
 import app.linkpoint.core.model.ParcelInfo
+import app.linkpoint.core.model.ParcelMedia
 import app.linkpoint.core.model.PendingOffer
 import app.linkpoint.core.model.RegionInfo
 import app.linkpoint.core.model.ScriptDialog
@@ -35,20 +40,27 @@ import app.linkpoint.core.net.Incoming
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.scene.MaterialWriter
+import app.linkpoint.core.scene.MediaVersion
+import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.WaterPrimSettings
+import app.linkpoint.core.scene.WaterPrimTracker
 import app.linkpoint.core.terrain.TerrainPatch
+import app.linkpoint.core.tools.ParsedLandmarkAsset
 import app.linkpoint.core.tools.PresenceAutoReplyPolicy
 import app.linkpoint.core.tools.PresenceConfig
 import app.linkpoint.core.tools.PresenceStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -60,6 +72,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 class ViewerSessionResetTest {
 
@@ -112,6 +125,111 @@ class ViewerSessionResetTest {
         musicUrl = "",
         mediaUrl = "",
     )
+
+    private fun sampleParcelMedia(textureId: UUID) = ParcelMedia(
+        url = "https://media.example/stream.mp4",
+        mediaId = textureId,
+        autoScale = true,
+        type = "video/mp4",
+        description = "Parcel stream",
+        width = 640,
+        height = 360,
+        loop = true,
+    )
+
+    private fun sampleMediaImpl(objectId: UUID, faceIndex: Int = 0) = ObjectMediaPlayback.MediaImplState(
+        objectId = objectId,
+        faceIndex = faceIndex,
+        mediaTextureId = UUID.randomUUID(),
+        homeUrl = "https://media.example/home",
+        currentUrl = "https://media.example/home",
+        state = ObjectMediaPlayback.MediaPlaybackState.PLAYING,
+        autoLoop = true,
+        widthPx = 512,
+        heightPx = 512,
+        textureWidth = 512,
+        textureHeight = 512,
+    )
+
+    private fun sampleMediaFrameEvent(objectId: UUID, faceIndex: Int = 0) = ObjectMediaPlayback.MediaFrameEvent(
+        objectId = objectId,
+        faceIndex = faceIndex,
+        frame = ObjectMediaPlayback.MediaFrame(
+            textureWidth = 2,
+            textureHeight = 2,
+            dirtyX = 0,
+            dirtyY = 0,
+            dirtyWidth = 1,
+            dirtyHeight = 1,
+            rgba = byteArrayOf(1, 2, 3, 4),
+        ),
+    )
+
+    private fun sampleMeanCollision(perpetratorId: UUID) = MeanCollisionEvent(
+        id = 7L,
+        perpetratorId = perpetratorId,
+        perpetratorName = "Bumper Resident",
+        timeSeconds = 1_234L,
+        magnitude = 5.0f,
+        type = MeanCollisionType.BUMP,
+        rawType = 1,
+        receivedAtMs = 9_000L,
+    )
+
+    private fun seedMediaWaterAndCollisionState(
+        session: ViewerSession,
+        scope: CoroutineScope,
+        objectId: UUID,
+        perpetratorId: UUID,
+    ): Job {
+        getPrivateField<MutableStateFlow<ParcelMedia?>>(session, "_parcelMedia").value = sampleParcelMedia(objectId)
+        getPrivateField<MutableStateFlow<MediaPlayback>>(session, "_mediaPlayback").value =
+            MediaPlayback(state = MediaState.PLAYING, timeSeconds = 12.5f, loop = true)
+        getPrivateField<ConcurrentHashMap<Pair<UUID, Int>, ObjectMediaPlayback.MediaImplState>>(session, "mediaImpls")[objectId to 0] =
+            sampleMediaImpl(objectId, 0)
+        val _ = getPrivateField<ConcurrentLinkedQueue<ObjectMediaPlayback.MediaFrameEvent>>(session, "mediaFrameQueue")
+            .add(sampleMediaFrameEvent(objectId, 0))
+        getPrivateField<ConcurrentHashMap<UUID, MediaVersion>>(session, "lastFetchedMediaVersion")[objectId] =
+            MediaVersion(version = 3L, updateId = perpetratorId)
+        getPrivateField<ConcurrentHashMap<UUID, Long>>(session, "mediaFetchCooldownUntil")[objectId] = 99_999L
+        val mediaFetchJobs = getPrivateField<ConcurrentHashMap<UUID, Job>>(session, "mediaFetchJobs")
+        val blocker = CompletableDeferred<Unit>()
+        lateinit var activeJob: Job
+        activeJob = scope.launch {
+            try {
+                blocker.await()
+            } finally {
+                val _ = mediaFetchJobs.remove(objectId, activeJob)
+            }
+        }
+        mediaFetchJobs[objectId] = activeJob
+        getPrivateField<WaterPrimTracker>(session, "waterPrimTracker").markFetched(objectId)
+        getPrivateField<MutableStateFlow<Map<UUID, WaterPrimSettings>>>(session, "_waterPrims").value =
+            mapOf(objectId to WaterPrimSettings(wakeStrength = 1.5f))
+        getPrivateField<MutableStateFlow<List<MeanCollisionEvent>>>(session, "_meanCollisions").value =
+            listOf(sampleMeanCollision(perpetratorId))
+        getPrivateField<ConcurrentHashMap<Pair<UUID, Int>, Long>>(session, "meanCollisionCooldowns")[perpetratorId to 1] = 10_000L
+        return activeJob
+    }
+
+    private fun assertMediaWaterAndCollisionStateCleared(
+        session: ViewerSession,
+        mediaFetchJob: Job,
+        objectId: UUID,
+    ) {
+        assertNull(session.parcelMedia.value)
+        assertEquals(MediaPlayback(), session.mediaPlayback.value)
+        assertTrue(session.mediaImplsSnapshot().isEmpty())
+        assertTrue(getPrivateField<ConcurrentLinkedQueue<*>>(session, "mediaFrameQueue").isEmpty())
+        assertTrue(getPrivateField<ConcurrentHashMap<*, *>>(session, "lastFetchedMediaVersion").isEmpty())
+        assertTrue(getPrivateField<ConcurrentHashMap<*, *>>(session, "mediaFetchCooldownUntil").isEmpty())
+        assertTrue("Active media fetch job must be cancelled", mediaFetchJob.isCancelled)
+        assertTrue(getPrivateField<ConcurrentHashMap<*, *>>(session, "mediaFetchJobs").isEmpty())
+        assertFalse(getPrivateField<WaterPrimTracker>(session, "waterPrimTracker").isMarked(objectId))
+        assertTrue(session.waterPrims.value.isEmpty())
+        assertTrue(session.meanCollisions.value.isEmpty())
+        assertTrue(getPrivateField<ConcurrentHashMap<*, *>>(session, "meanCollisionCooldowns").isEmpty())
+    }
 
     @Suppress("UNCHECKED_CAST")
     private fun <T> getPrivateField(target: Any, name: String): T {
@@ -223,6 +341,8 @@ class ViewerSessionResetTest {
             )
             session.heightmap.put(TerrainPatch(0, 0, FloatArray(256) { 21f }))
             assertEquals(1, session.heightmap.patchCount)
+
+            val mediaFetchJob = seedMediaWaterAndCollisionState(session, scope, objectId, peerId)
 
             // Populate identity, voice agent id, pending material writes, and presence + auto-reply history.
             val staleSessionId = UUID.randomUUID()
@@ -356,6 +476,7 @@ class ViewerSessionResetTest {
             assertTrue(session.dialogs.value.isEmpty())
             assertNull(session.scene.get(10L))
             assertEquals(0, session.heightmap.patchCount)
+            assertMediaWaterAndCollisionStateCleared(session, mediaFetchJob, objectId)
         } finally {
             scope.cancel()
         }
@@ -451,6 +572,12 @@ class ViewerSessionResetTest {
             session.scene.putForTest(SimObject(localId = 42L, fullId = UUID.randomUUID(), pcode = 9, position = Vec3(5f, 5f, 22f)))
             session.heightmap.put(TerrainPatch(0, 0, FloatArray(256) { 20f }))
 
+            val mediaObjectId = UUID.randomUUID()
+            val mediaFetchJob = seedMediaWaterAndCollisionState(session, scope, mediaObjectId, peerId)
+            val landmarkAssetId = UUID.randomUUID()
+            getPrivateField<SynchronizedLruMap<UUID, ParsedLandmarkAsset>>(session, "landmarkAssetCache")[landmarkAssetId] =
+                ParsedLandmarkAsset(regionId = UUID.randomUUID(), localX = 128, localY = 128, localZ = 25, regionHandle = 1L)
+
             assertEquals(agentId, session.selfId)
             assertEquals("Test Resident", session.selfName)
             assertEquals(agentId, session.voice.localAgentId)
@@ -538,6 +665,8 @@ class ViewerSessionResetTest {
             assertTrue(session.dialogs.value.isEmpty())
             assertNull(session.scene.get(42L))
             assertEquals(0, session.heightmap.patchCount)
+            assertMediaWaterAndCollisionStateCleared(session, mediaFetchJob, mediaObjectId)
+            assertNull(getPrivateField<SynchronizedLruMap<UUID, ParsedLandmarkAsset>>(session, "landmarkAssetCache")[landmarkAssetId])
         } finally {
             sim.close()
             scope.cancel()
@@ -696,6 +825,30 @@ class ViewerSessionResetTest {
             session.logout()
         } finally {
             sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun clearLandmarkAssetCacheClearsCachedEntries() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val session = ViewerSession(noHttp, scope)
+            val assetId = UUID.randomUUID()
+            val cache = getPrivateField<SynchronizedLruMap<UUID, ParsedLandmarkAsset>>(session, "landmarkAssetCache")
+            cache[assetId] = ParsedLandmarkAsset(
+                regionId = UUID.randomUUID(),
+                localX = 64,
+                localY = 96,
+                localZ = 30,
+                regionHandle = 123456L,
+            )
+            assertNotNull(cache[assetId])
+
+            session.clearLandmarkAssetCache()
+
+            assertNull(cache[assetId])
+        } finally {
             scope.cancel()
         }
     }

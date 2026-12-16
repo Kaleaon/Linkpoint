@@ -3,16 +3,22 @@ package app.linkpoint.viewer.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.data.GroupSilenceRule
+import app.linkpoint.viewer.theme.LayoutPacks
+import app.linkpoint.viewer.theme.LinkpointTheme
+import app.linkpoint.viewer.theme.Palettes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -111,5 +117,70 @@ class GroupChatMuteComposeRobolectricTest {
         val _ = composeRule.onNodeWithTag("group_mute_option_unmute").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         assertFalse(app.host.isGroupMuted(groupId, nowMs = fixedNow))
+    }
+
+    @Test
+    fun groupMuteAndPreferencesDropdownItemsAcceptFocusAndMeet48DpMinimum() {
+        val fixedNow = 1_700_000_000_000L
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                Column {
+                    GroupMuteSnoozeHeaderChip(
+                        activeRule = GroupSilenceRule.Indefinite,
+                        nowMs = fixedNow,
+                        onSilence = {},
+                        onUnmute = {},
+                    )
+                    GroupChatSilencePreferenceRow(
+                        groupName = "Builders Guild",
+                        activeRule = GroupSilenceRule.Indefinite,
+                        nowMs = fixedNow,
+                        onSilence = {},
+                        onUnmute = {},
+                    )
+                }
+            }
+        }
+
+        // Verify all 5 GroupMuteSnoozeHeaderChip menu items accept focus and meet 48.dp height.
+        val _ = composeRule.onNodeWithTag("group_mute_snooze_chip").performClick()
+        composeRule.waitForIdle()
+        val headerOptionTags = listOf(
+            "group_mute_option_unmute",
+            "group_mute_option_15m",
+            "group_mute_option_1h",
+            "group_mute_option_until_relog",
+            "group_mute_option_indefinite",
+        )
+        for (tag in headerOptionTags) {
+            val item = composeRule.onNodeWithTag(tag)
+            val _ = item.assertIsDisplayed()
+            val _ = item.assertHeightIsAtLeast(48.dp)
+            val _ = item.performSemanticsAction(SemanticsActions.RequestFocus)
+            composeRule.waitForIdle()
+            val _ = item.assertIsFocused()
+        }
+        val _ = composeRule.onNodeWithTag("group_mute_option_15m").performClick()
+        composeRule.waitForIdle()
+
+        // Verify all 5 GroupChatSilencePreferenceRow menu items accept focus and meet 48.dp height.
+        val _ = composeRule.onNodeWithTag("group_pref_mute_selector").performClick()
+        composeRule.waitForIdle()
+        val prefOptionTags = listOf(
+            "group_pref_mute_option_unmute",
+            "group_pref_mute_option_15m",
+            "group_pref_mute_option_1h",
+            "group_pref_mute_option_until_relog",
+            "group_pref_mute_option_indefinite",
+        )
+        for (tag in prefOptionTags) {
+            val item = composeRule.onNodeWithTag(tag)
+            val _ = item.assertIsDisplayed()
+            val _ = item.assertHeightIsAtLeast(48.dp)
+            val _ = item.performSemanticsAction(SemanticsActions.RequestFocus)
+            composeRule.waitForIdle()
+            val _ = item.assertIsFocused()
+        }
     }
 }

@@ -1,5 +1,8 @@
 package app.linkpoint.viewer.ui
 
+import app.linkpoint.core.model.PaymentDirection
+import app.linkpoint.core.model.PaymentNotice
+import app.linkpoint.core.model.PaymentStatus
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -13,6 +16,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import java.util.UUID
 
 class LocaleFormattersTest {
 
@@ -42,6 +46,14 @@ class LocaleFormattersTest {
         assertEquals("L$ 1,250", LocaleFormatters.formatLinden(1250, locale = Locale.US))
         assertEquals("L$ 1.250", LocaleFormatters.formatLinden(1250, locale = Locale.GERMANY))
         assertEquals("1.250 L$", LocaleFormatters.formatLinden(1250, template = "%s L$", locale = Locale.GERMANY))
+
+        assertEquals("+L$ 1,250", LocaleFormatters.formatLinden(1250, template = "+L$ %s", locale = Locale.US))
+        assertEquals("-L$ 1,250", LocaleFormatters.formatLinden(1250, template = "-L$ %s", locale = Locale.US))
+        assertEquals("+L$ 1.250", LocaleFormatters.formatLinden(1250, template = "+L$ %s", locale = Locale.GERMANY))
+        assertEquals("-L$ 1.250", LocaleFormatters.formatLinden(1250, template = "-L$ %s", locale = Locale.GERMANY))
+        val frenchGrouping = DecimalFormatSymbols.getInstance(Locale.FRANCE).groupingSeparator
+        assertEquals("+L$ 1${frenchGrouping}250", LocaleFormatters.formatLinden(1250, template = "+L$ %s", locale = Locale.FRANCE))
+        assertEquals("-L$ 1${frenchGrouping}250", LocaleFormatters.formatLinden(1250, template = "-L$ %s", locale = Locale.FRANCE))
 
         assertEquals("64,0 mm", LocaleFormatters.formatMillimeters(64f, locale = Locale.GERMANY))
         assertEquals("4,5 m", LocaleFormatters.formatMeters(4.5f, locale = Locale.FRANCE))
@@ -246,5 +258,186 @@ class LocaleFormattersTest {
         }
         // Overflow from Double to Float should also be rejected as non-finite
         assertNull(LocaleFormatters.parseDecimalFloat("1e50", Locale.US))
+    }
+
+    @Test
+    fun formatLocalizedShortTimeAndDateTimeMatchLocaleConventions() {
+        val sampleInstant = Instant.parse("2026-06-15T15:04:05Z")
+        val epochMs = sampleInstant.toEpochMilli()
+        val locales = listOf(
+            Locale.forLanguageTag("en-US"),
+            Locale.forLanguageTag("de-DE"),
+            Locale.forLanguageTag("ar"),
+            Locale.forLanguageTag("ja-JP"),
+        )
+
+        val shortTimes = mutableMapOf<Locale, String>()
+        val shortDateTimes = mutableMapOf<Locale, String>()
+        val mediumTimeDateTimes = mutableMapOf<Locale, String>()
+
+        for (locale in locales) {
+            val expectedShortTime = sampleInstant.atZone(ZoneOffset.UTC)
+                .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
+            val expectedShortDateTime = sampleInstant.atZone(ZoneOffset.UTC)
+                .format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT, FormatStyle.SHORT).withLocale(locale))
+            val expectedMediumTimeDateTime = sampleInstant.atZone(ZoneOffset.UTC)
+                .format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT, FormatStyle.MEDIUM).withLocale(locale))
+
+            val actualShortTime = LocaleFormatters.formatLocalizedShortTime(
+                timestampMs = epochMs,
+                zoneId = ZoneOffset.UTC,
+                locale = locale,
+            )
+            val actualShortDateTime = LocaleFormatters.formatLocalizedDateTime(
+                timestampMs = epochMs,
+                zoneId = ZoneOffset.UTC,
+                locale = locale,
+            )
+            val actualMediumTimeDateTime = LocaleFormatters.formatLocalizedDateTime(
+                timestampMs = epochMs,
+                timeStyle = FormatStyle.MEDIUM,
+                zoneId = ZoneOffset.UTC,
+                locale = locale,
+            )
+
+            assertEquals("Short time mismatch for $locale", expectedShortTime, actualShortTime)
+            assertEquals("Short date-time mismatch for $locale", expectedShortDateTime, actualShortDateTime)
+            assertEquals("Medium-time date-time mismatch for $locale", expectedMediumTimeDateTime, actualMediumTimeDateTime)
+
+            shortTimes[locale] = actualShortTime
+            shortDateTimes[locale] = actualShortDateTime
+            mediumTimeDateTimes[locale] = actualMediumTimeDateTime
+        }
+
+        val us = Locale.forLanguageTag("en-US")
+        val de = Locale.forLanguageTag("de-DE")
+        val ja = Locale.forLanguageTag("ja-JP")
+        assertNotEquals("en-US and de-DE short time should differ", shortTimes[us], shortTimes[de])
+        assertNotEquals("en-US and de-DE date-time should differ", shortDateTimes[us], shortDateTimes[de])
+        assertNotEquals("de-DE and ja-JP date-time should differ", shortDateTimes[de], shortDateTimes[ja])
+        assertNotEquals("en-US and de-DE medium-time date-time should differ", mediumTimeDateTimes[us], mediumTimeDateTimes[de])
+    }
+
+    @Test
+    fun localizedDateTimeAndShortTimeRespondToLiveDefaultLocaleSwitches() {
+        val sampleInstant = Instant.parse("2026-06-15T15:04:05Z")
+        val epochMs = sampleInstant.toEpochMilli()
+        val us = Locale.forLanguageTag("en-US")
+        val de = Locale.forLanguageTag("de-DE")
+        val ja = Locale.forLanguageTag("ja-JP")
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(us)
+            val usShortTime = LocaleFormatters.formatLocalizedShortTime(epochMs, zoneId = ZoneOffset.UTC)
+            val usDateTime = LocaleFormatters.formatLocalizedDateTime(epochMs, zoneId = ZoneOffset.UTC)
+            assertEquals(LocaleFormatters.formatLocalizedShortTime(epochMs, zoneId = ZoneOffset.UTC, locale = us), usShortTime)
+            assertEquals(LocaleFormatters.formatLocalizedDateTime(epochMs, zoneId = ZoneOffset.UTC, locale = us), usDateTime)
+
+            Locale.setDefault(de)
+            val deShortTime = LocaleFormatters.formatLocalizedShortTime(epochMs, zoneId = ZoneOffset.UTC)
+            val deDateTime = LocaleFormatters.formatLocalizedDateTime(epochMs, zoneId = ZoneOffset.UTC)
+            assertEquals(LocaleFormatters.formatLocalizedShortTime(epochMs, zoneId = ZoneOffset.UTC, locale = de), deShortTime)
+            assertEquals(LocaleFormatters.formatLocalizedDateTime(epochMs, zoneId = ZoneOffset.UTC, locale = de), deDateTime)
+            assertNotEquals(usShortTime, deShortTime)
+            assertNotEquals(usDateTime, deDateTime)
+
+            Locale.setDefault(ja)
+            val jaDateTime = LocaleFormatters.formatLocalizedDateTime(epochMs, zoneId = ZoneOffset.UTC)
+            assertEquals(LocaleFormatters.formatLocalizedDateTime(epochMs, zoneId = ZoneOffset.UTC, locale = ja), jaDateTime)
+            assertNotEquals(deDateTime, jaDateTime)
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun formatBlacklistTimestampFormatsPerLocaleAndPreservesDashPlaceholder() {
+        assertEquals("—", formatBlacklistTimestamp(0L))
+        assertEquals("—", formatBlacklistTimestamp(-1_000L))
+
+        val sampleInstant = Instant.parse("2026-06-15T15:04:05Z")
+        val epochMs = sampleInstant.toEpochMilli()
+        val locales = listOf(
+            Locale.forLanguageTag("en-US"),
+            Locale.forLanguageTag("de-DE"),
+            Locale.forLanguageTag("ar"),
+            Locale.forLanguageTag("ja-JP"),
+        )
+        for (locale in locales) {
+            val expected = LocaleFormatters.formatLocalizedDateTime(
+                timestampMs = epochMs,
+                zoneId = ZoneOffset.UTC,
+                locale = locale,
+            )
+            assertEquals(
+                "Blacklist timestamp mismatch for $locale",
+                expected,
+                formatBlacklistTimestamp(epochMs, zoneId = ZoneOffset.UTC, locale = locale),
+            )
+        }
+
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            val usFormatted = formatBlacklistTimestamp(epochMs, zoneId = ZoneOffset.UTC)
+            Locale.setDefault(Locale.GERMANY)
+            val deFormatted = formatBlacklistTimestamp(epochMs, zoneId = ZoneOffset.UTC)
+            assertNotEquals(usFormatted, deFormatted)
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun formatReceiptTextUsesLocalizedMediumTimeDateTime() {
+        val sampleInstant = Instant.parse("2026-06-15T15:04:05Z")
+        val epochMs = sampleInstant.toEpochMilli()
+        val notice = PaymentNotice(
+            id = 42L,
+            direction = PaymentDirection.OUTGOING,
+            targetId = UUID.fromString("11111111-2222-3333-4444-555555555555"),
+            targetName = "Alice Resident",
+            isResident = true,
+            amount = 250,
+            status = PaymentStatus.CONFIRMED,
+            timestampMs = epochMs,
+            description = "Mesh outfit",
+            balanceAfter = 750,
+        )
+        val locales = listOf(
+            Locale.forLanguageTag("en-US"),
+            Locale.forLanguageTag("de-DE"),
+            Locale.forLanguageTag("ar"),
+            Locale.forLanguageTag("ja-JP"),
+        )
+
+        for (locale in locales) {
+            val expectedTimestamp = LocaleFormatters.formatLocalizedDateTime(
+                timestampMs = epochMs,
+                timeStyle = FormatStyle.MEDIUM,
+                zoneId = ZoneOffset.UTC,
+                locale = locale,
+            )
+            val receipt = TransactionsLogic.formatReceiptText(
+                notice = notice,
+                zoneId = ZoneOffset.UTC,
+                locale = locale,
+            )
+            assertTrue(
+                "Expected receipt for $locale to contain 'Timestamp: $expectedTimestamp' but was:\n$receipt",
+                receipt.contains("Timestamp: $expectedTimestamp"),
+            )
+        }
+
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            val usReceipt = TransactionsLogic.formatReceiptText(notice, zoneId = ZoneOffset.UTC)
+            Locale.setDefault(Locale.GERMANY)
+            val deReceipt = TransactionsLogic.formatReceiptText(notice, zoneId = ZoneOffset.UTC)
+            assertNotEquals(usReceipt, deReceipt)
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 }

@@ -28,12 +28,15 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
+import androidx.core.graphics.createBitmap
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.world.SnapshotFormat
+import app.linkpoint.viewer.world.SnapshotResolution
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -383,6 +386,121 @@ class SafeAreaInsetsComposeRobolectricTest {
         assertTrue(
             "PlacesDrawer bottom (${drawerBounds.bottom}) must clear IME (180.dp from ${dialogHeightDp}dp)",
             drawerBounds.bottom <= (dialogHeightDp - 179f).dp,
+        )
+    }
+
+    @Test
+    fun snapshotPreviewSheetClearsSystemBarsCutoutsCaptionBarAndIme() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        lateinit var hostView: View
+        val previewBitmap = createBitmap(64, 36)
+
+        composeRule.setContent {
+            hostView = LocalView.current
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                Box(Modifier.size(width = 400.dp, height = 600.dp)) {
+                    SnapshotPreviewSheet(
+                        host = app.host,
+                        rawBitmap = previewBitmap,
+                        selectedFormat = SnapshotFormat.PNG,
+                        selectedResolution = SnapshotResolution.NATIVE,
+                        hideHudBeforeCapture = false,
+                        retaking = false,
+                        onSelectFormat = {},
+                        onSelectResolution = {},
+                        onHideHudBeforeCaptureChange = {},
+                        onRetake = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val dialogDecorView = ShadowDialog.getLatestDialog()?.window?.decorView ?: hostView
+        val density = dialogDecorView.resources.displayMetrics.density
+        val dialogWidthDp = dialogDecorView.width / density
+        val dialogHeightDp = dialogDecorView.height / density
+
+        // First verify clearance with status bar, caption bar, side display cutouts, and navigation bar.
+        composeRule.runOnUiThread {
+            dispatchInsets(
+                view = dialogDecorView,
+                statusTop = (24f * density).toInt(),
+                captionTop = (44f * density).toInt(),
+                navBottom = (24f * density).toInt(),
+                cutoutLeft = (28f * density).toInt(),
+                cutoutRight = (36f * density).toInt(),
+            )
+        }
+        composeRule.waitForIdle()
+
+        val sheetBounds = composeRule.onNodeWithTag("snapshot_preview_sheet").getUnclippedBoundsInRoot()
+        val retakeBounds = composeRule.onNodeWithTag("snapshot_preview_retake").getUnclippedBoundsInRoot()
+        val closeBounds = composeRule.onNodeWithTag("snapshot_preview_close").getUnclippedBoundsInRoot()
+
+        assertTrue(
+            "SnapshotPreviewSheet top (${sheetBounds.top}) must clear captionBar (44.dp)",
+            sheetBounds.top >= 43.dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet left (${sheetBounds.left}) must clear start cutout (28.dp)",
+            sheetBounds.left >= 27.dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet right (${sheetBounds.right}) must clear end cutout (36.dp from ${dialogWidthDp}dp)",
+            sheetBounds.right <= (dialogWidthDp - 35f).dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet bottom (${sheetBounds.bottom}) must clear navBar (24.dp from ${dialogHeightDp}dp)",
+            sheetBounds.bottom <= (dialogHeightDp - 23f).dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet Retake button top (${retakeBounds.top}) must clear captionBar (44.dp)",
+            retakeBounds.top >= 43.dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet Close button top (${closeBounds.top}) must clear captionBar (44.dp)",
+            closeBounds.top >= 43.dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet Close button right (${closeBounds.right}) must clear end cutout (36.dp from ${dialogWidthDp}dp)",
+            closeBounds.right <= (dialogWidthDp - 35f).dp,
+        )
+
+        // Next verify clearance when soft keyboard (IME) is also open.
+        composeRule.runOnUiThread {
+            dispatchInsets(
+                view = dialogDecorView,
+                statusTop = (24f * density).toInt(),
+                captionTop = (44f * density).toInt(),
+                navBottom = (24f * density).toInt(),
+                cutoutLeft = (28f * density).toInt(),
+                cutoutRight = (36f * density).toInt(),
+                imeBottom = (180f * density).toInt(),
+            )
+        }
+        composeRule.waitForIdle()
+
+        val sheetBoundsWithIme = composeRule.onNodeWithTag("snapshot_preview_sheet").getUnclippedBoundsInRoot()
+        val retakeBoundsWithIme = composeRule.onNodeWithTag("snapshot_preview_retake").getUnclippedBoundsInRoot()
+        val closeBoundsWithIme = composeRule.onNodeWithTag("snapshot_preview_close").getUnclippedBoundsInRoot()
+
+        assertTrue(
+            "SnapshotPreviewSheet bottom (${sheetBoundsWithIme.bottom}) must clear IME (180.dp from ${dialogHeightDp}dp)",
+            sheetBoundsWithIme.bottom <= (dialogHeightDp - 179f).dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet Retake button top (${retakeBoundsWithIme.top}) must clear captionBar with IME open (44.dp)",
+            retakeBoundsWithIme.top >= 43.dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet Close button top (${closeBoundsWithIme.top}) must clear captionBar with IME open (44.dp)",
+            closeBoundsWithIme.top >= 43.dp,
+        )
+        assertTrue(
+            "SnapshotPreviewSheet Close button right (${closeBoundsWithIme.right}) must clear end cutout with IME open (36.dp from ${dialogWidthDp}dp)",
+            closeBoundsWithIme.right <= (dialogWidthDp - 35f).dp,
         )
     }
 }

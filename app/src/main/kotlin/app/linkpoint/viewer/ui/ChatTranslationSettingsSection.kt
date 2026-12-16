@@ -243,7 +243,7 @@ internal fun TranslationTargetLanguageSheet(
         ThemedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text(stringResource(R.string.settings_chat_translation_search_hint)) },
+            label = { Text(stringResource(R.string.settings_chat_translation_search_hint)) },
             singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()
@@ -327,7 +327,7 @@ private fun OfflineLanguagePacksSheet(
         ThemedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text(stringResource(R.string.settings_chat_translation_search_hint)) },
+            label = { Text(stringResource(R.string.settings_chat_translation_search_hint)) },
             singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()

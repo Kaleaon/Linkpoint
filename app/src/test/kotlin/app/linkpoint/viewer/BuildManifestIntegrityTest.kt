@@ -37,9 +37,10 @@ import javax.xml.parsers.DocumentBuilderFactory
  *    main; README.md links permanently to /releases/latest; local-build
  *    defaults and the ViewerIdentity fallback agree and pin no release number;
  *  - no-R8 build policy (Dec 15, 2026 directive): no Gradle script enables
- *    R8 minification/resource shrinking or declares ProGuard files, no *.pro
- *    files exist in the repository, and no workflow invokes audit_r8_outputs.py
- *    or minifiedDebug.
+ *    R8 minification/resource shrinking/postprocessing or declares ProGuard
+ *    files/getDefaultProguardFile, no gradle.properties sets android.enableR8*,
+ *    no *.pro files exist in the repository, and no workflow references
+ *    audit_r8_outputs.py, minifiedDebug, mapping.txt, mapping.zip, or retrace.
  */
 class BuildManifestIntegrityTest {
     private fun repoRoot(): File {
@@ -471,13 +472,71 @@ class BuildManifestIntegrityTest {
             "enables R8 minification (isMinifyEnabled = true)",
         Regex("""\b(?:is)?[Ss]hrinkResources\s*(?:=|\s)\s*true\b|\bsetShrinkResources\s*\(\s*true\s*\)""") to
             "enables R8 resource shrinking (isShrinkResources = true)",
+        Regex(
+            """\b(?:isRemoveUnusedCode|removeUnusedCode|isObfuscate|obfuscate|isRemoveUnusedResources|removeUnusedResources|isOptimizeCode|optimizeCode)\s*(?:=|\s)\s*true\b|\bset(?:RemoveUnusedCode|Obfuscate|RemoveUnusedResources|OptimizeCode)\s*\(\s*true\s*\)""",
+        ) to
+            "enables AGP postprocessing R8 minification/obfuscation",
         Regex("""\b(?:proguardFiles?|consumerProguardFiles?)\b""") to
             "declares ProGuard configuration (proguardFiles)",
         Regex("""\btestProguardFiles?\b""") to
             "declares test ProGuard configuration (testProguardFile)",
+        Regex("""\bgetDefaultProguardFile\s*\(""") to
+            "references default ProGuard rules (getDefaultProguardFile)",
         Regex("""\bminifiedDebug\b""") to
             "references prohibited minifiedDebug build type",
     )
+
+    private fun noR8WorkflowRules(): List<Pair<Regex, String>> = listOf(
+        Regex("""\baudit_r8_outputs\.py\b""") to
+            "invokes prohibited R8 audit script (audit_r8_outputs.py)",
+        Regex("""\bminifiedDebug\b""") to
+            "references prohibited minifiedDebug build type",
+        Regex("""\bmapping\.txt\b""") to
+            "references prohibited R8 mapping artifact (mapping.txt)",
+        Regex("""\bmapping\.zip\b""") to
+            "references prohibited R8 mapping archive (mapping.zip)",
+        Regex("""\bretrace\b""", RegexOption.IGNORE_CASE) to
+            "references prohibited R8 retrace tooling (retrace)",
+    )
+
+    private fun findWorkflowNoR8Violations(
+        rel: String,
+        raw: String,
+        policyNote: String,
+    ): List<String> {
+        val workflowRules = noR8WorkflowRules()
+        val violations = mutableListOf<String>()
+        raw.lines().forEachIndexed { idx, line ->
+            if (!line.trimStart().startsWith("#")) {
+                for ((pattern, reason) in workflowRules) {
+                    if (pattern.find(line) != null) {
+                        violations += "$rel:${idx + 1}: $reason. $policyNote"
+                    }
+                }
+            }
+        }
+        return violations
+    }
+
+    private fun findGradlePropertiesNoR8Violations(
+        rel: String,
+        raw: String,
+        policyNote: String,
+    ): List<String> {
+        val r8PropertyPattern = Regex("""^android\.enableR8[^\s=:]*""")
+        val violations = mutableListOf<String>()
+        raw.lines().forEachIndexed { idx, line ->
+            val trimmed = line.trimStart()
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith("!")) {
+                val match = r8PropertyPattern.find(trimmed)
+                if (match != null) {
+                    violations +=
+                        "$rel:${idx + 1}: configures prohibited R8 Gradle property (${match.value}). $policyNote"
+                }
+            }
+        }
+        return violations
+    }
 
     private fun findGradleNoR8Violations(
         rel: String,
@@ -555,15 +614,22 @@ class BuildManifestIntegrityTest {
             violations += findGradleNoR8Violations(rel, Files.readString(script.toPath()), policyNote)
         }
 
+        val allGradleProperties =
+            root
+                .walkTopDown()
+                .onEnter { it.name !in skipDirs }
+                .filter { it.isFile && it.name == "gradle.properties" }
+                .sortedBy { it.relativeTo(root).path.replace(File.separatorChar, '/') }
+                .toList()
+        assertTrue("Expected gradle.properties to scan for no-R8 policy", allGradleProperties.isNotEmpty())
+
+        for (propFile in allGradleProperties) {
+            val rel = propFile.relativeTo(root).path.replace(File.separatorChar, '/')
+            violations += findGradlePropertiesNoR8Violations(rel, Files.readString(propFile.toPath()), policyNote)
+        }
+
         violations += findProFileViolations(root, skipDirs, policyNote)
 
-        val workflowRules =
-            listOf(
-                Regex("""\baudit_r8_outputs\.py\b""") to
-                    "invokes prohibited R8 audit script (audit_r8_outputs.py)",
-                Regex("""\bminifiedDebug\b""") to
-                    "references prohibited minifiedDebug build type",
-            )
         val workflowsDir = File(root, ".github/workflows")
         if (workflowsDir.isDirectory) {
             workflowsDir
@@ -571,15 +637,7 @@ class BuildManifestIntegrityTest {
                 ?.sortedBy { it.name }
                 ?.forEach { wf ->
                     val rel = wf.relativeTo(root).path.replace(File.separatorChar, '/')
-                    Files.readString(wf.toPath()).lines().forEachIndexed { idx, line ->
-                        if (!line.trimStart().startsWith("#")) {
-                            for ((pattern, reason) in workflowRules) {
-                                if (pattern.find(line) != null) {
-                                    violations += "$rel:${idx + 1}: $reason. $policyNote"
-                                }
-                            }
-                        }
-                    }
+                    violations += findWorkflowNoR8Violations(rel, Files.readString(wf.toPath()), policyNote)
                 }
         }
 
@@ -688,5 +746,167 @@ class BuildManifestIntegrityTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun noR8ScannerCatchesPostprocessingFlagsAndGetDefaultProguardFile() {
+        val policyNote = "policy"
+        val positiveScript =
+            """
+            android {
+                buildTypes {
+                    release {
+                        postprocessing {
+                            isRemoveUnusedCode = true
+                            isObfuscate =
+                                true
+                            isRemoveUnusedResources
+                                = true
+                            isOptimizeCode = /* comment */ true
+                            removeUnusedCode true
+                            obfuscate true
+                            removeUnusedResources true
+                            optimizeCode true
+                            setObfuscate(true)
+                        }
+                        val defaultRules = getDefaultProguardFile("proguard-android-optimize.txt")
+                        val multilineRules = getDefaultProguardFile(
+                            "proguard-android.txt"
+                        )
+                    }
+                }
+            }
+            """.trimIndent()
+
+        val violations = findGradleNoR8Violations("app/build.gradle.kts", positiveScript, policyNote)
+        assertEquals(
+            listOf(
+                "app/build.gradle.kts:5: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:6: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:8: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:10: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:11: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:12: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:13: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:14: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:15: enables AGP postprocessing R8 minification/obfuscation. $policyNote",
+                "app/build.gradle.kts:17: references default ProGuard rules (getDefaultProguardFile). $policyNote",
+                "app/build.gradle.kts:18: references default ProGuard rules (getDefaultProguardFile). $policyNote",
+            ),
+            violations,
+        )
+
+        val negativeScript =
+            """
+            android {
+                buildTypes {
+                    release {
+                        postprocessing {
+                            isRemoveUnusedCode = false
+                            isObfuscate = false
+                            isRemoveUnusedResources = false
+                            isOptimizeCode = false
+                            removeUnusedCode false
+                            obfuscate false
+                            removeUnusedResources false
+                            optimizeCode false
+                            setObfuscate(false)
+                        }
+                        // Never call getDefaultProguardFile("proguard-android-optimize.txt")
+                        /* isObfuscate = true; removeUnusedCode = true; getDefaultProguardFile("x.txt") */
+                    }
+                }
+            }
+            """.trimIndent()
+        assertEquals(
+            emptyList<String>(),
+            findGradleNoR8Violations("app/build.gradle.kts", negativeScript, policyNote),
+        )
+    }
+
+    @Test
+    fun noR8WorkflowScannerCatchesMappingAndRetraceReferences() {
+        val policyNote = "policy"
+        val positiveWorkflow =
+            """
+            jobs:
+              release:
+                steps:
+                  - name: Upload mapping text
+                    run: cp app/build/outputs/mapping/release/mapping.txt dist/
+                  - name: Upload mapping archive
+                    run: zip -j mapping.zip dist/output
+                  - name: Run retrace
+                    run: retrace --help
+                  - name: Run ReTrace tool
+                    run: ReTrace.sh stacktrace.txt
+            """.trimIndent()
+
+        val violations =
+            findWorkflowNoR8Violations(".github/workflows/publish.yml", positiveWorkflow, policyNote)
+        assertEquals(
+            listOf(
+                ".github/workflows/publish.yml:5: references prohibited R8 mapping artifact (mapping.txt). $policyNote",
+                ".github/workflows/publish.yml:7: references prohibited R8 mapping archive (mapping.zip). $policyNote",
+                ".github/workflows/publish.yml:8: references prohibited R8 retrace tooling (retrace). $policyNote",
+                ".github/workflows/publish.yml:9: references prohibited R8 retrace tooling (retrace). $policyNote",
+                ".github/workflows/publish.yml:10: references prohibited R8 retrace tooling (retrace). $policyNote",
+                ".github/workflows/publish.yml:11: references prohibited R8 retrace tooling (retrace). $policyNote",
+            ),
+            violations,
+        )
+
+        val negativeWorkflow =
+            """
+            jobs:
+              release:
+                steps:
+                  # Do not upload mapping.txt, mapping.zip, or invoke retrace
+                  - name: Check retraceable diagnostics
+                    run: echo "retracing disabled for unminified builds"
+            """.trimIndent()
+        assertEquals(
+            emptyList<String>(),
+            findWorkflowNoR8Violations(".github/workflows/publish.yml", negativeWorkflow, policyNote),
+        )
+    }
+
+    @Test
+    fun noR8GradlePropertiesScannerCatchesEnableR8AndIgnoresComments() {
+        val policyNote = "policy"
+        val positiveProperties =
+            """
+            org.gradle.parallel=true
+            android.enableR8=true
+            android.enableR8.fullMode=true
+              android.enableR8.optimizedResourceShrinking = true
+            android.enableR8.fullMode: false
+            """.trimIndent()
+
+        val violations =
+            findGradlePropertiesNoR8Violations("gradle.properties", positiveProperties, policyNote)
+        assertEquals(
+            listOf(
+                "gradle.properties:2: configures prohibited R8 Gradle property (android.enableR8). $policyNote",
+                "gradle.properties:3: configures prohibited R8 Gradle property (android.enableR8.fullMode). $policyNote",
+                "gradle.properties:4: configures prohibited R8 Gradle property (android.enableR8.optimizedResourceShrinking). $policyNote",
+                "gradle.properties:5: configures prohibited R8 Gradle property (android.enableR8.fullMode). $policyNote",
+            ),
+            violations,
+        )
+
+        val negativeProperties =
+            """
+            # android.enableR8.fullMode=true
+              # android.enableR8=true
+            ! android.enableR8.optimizedResourceShrinking=true
+              !android.enableR8.fullMode=false
+            org.gradle.parallel=true
+            android.useAndroidX=true
+            """.trimIndent()
+        assertEquals(
+            emptyList<String>(),
+            findGradlePropertiesNoR8Violations("gradle.properties", negativeProperties, policyNote),
+        )
     }
 }

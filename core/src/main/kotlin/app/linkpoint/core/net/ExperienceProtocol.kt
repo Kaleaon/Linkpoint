@@ -3,6 +3,7 @@ package app.linkpoint.core.net
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdList
 import app.linkpoint.core.llsd.asLlsdMap
+import app.linkpoint.core.model.AgentExperienceAction
 import app.linkpoint.core.model.ExperiencePermissionDecision
 import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.ExperienceSummary
@@ -19,10 +20,16 @@ data class ExperienceNotice(
     val modal: Boolean = false,
 )
 
+/** Parsed `AgentExperiences` capability response containing allowed and blocked Experience UUIDs. */
+data class AgentExperiencesLists(
+    val allowed: List<UUID> = emptyList(),
+    val blocked: List<UUID> = emptyList(),
+)
+
 /**
  * Pure LLSD parsers and encoders for Second Life Experience `EventQueueGet` events
  * (`ExperiencePermissionRequest`, `ExperienceMessage`) and HTTP capabilities
- * (`GetExperienceInfo`, `UpdateAgentExperiences`).
+ * (`AgentExperiences`, `GetExperienceInfo`, `UpdateAgentExperiences`).
  */
 object ExperienceProtocol {
 
@@ -155,38 +162,78 @@ object ExperienceProtocol {
     }
 
     /**
+     * Parses an `AgentExperiences` LLSD response into deduplicated allowed and blocked Experience
+     * UUID lists. Supports canonical `"experiences"` / `"blocked"` keys as well as `"allowed"` /
+     * `"blocked_experiences"` aliases, filtering out nil or malformed UUIDs.
+     */
+    fun parseAgentExperiences(raw: Any?): AgentExperiencesLists? {
+        val rootMap = raw.asLlsdMap() ?: return null
+        val allowed = parseUuidList(rootMap["experiences"], rootMap["allowed"])
+        val blocked = parseUuidList(rootMap["blocked"], rootMap["blocked_experiences"])
+        return AgentExperiencesLists(
+            allowed = allowed,
+            blocked = blocked,
+        )
+    }
+
+    /**
+     * Parses a `GetExperienceInfo` LLSD response into a list of [ExperienceSummary] records.
+     * Supports both the canonical `{"experience_keys": [ { ... }, ... ]}` envelope and a flat map.
+     * When [requestedExperienceIds] is non-null, entries whose parsed UUID does not match one of
+     * the requested IDs are rejected.
+     */
+    fun parseExperienceSummaries(
+        raw: Any?,
+        requestedExperienceIds: Collection<UUID>? = null,
+    ): List<ExperienceSummary> {
+        val rootMap = raw.asLlsdMap() ?: return emptyList()
+        val allowedSet = requestedExperienceIds?.toSet()
+        val singleRequestedId = requestedExperienceIds?.singleOrNull()
+        val keysList = rootMap["experience_keys"].asLlsdList()
+        val entries: List<Map<String, Any?>> = if (keysList != null) {
+            keysList.mapNotNull { it.asLlsdMap() }
+        } else {
+            listOf(rootMap)
+        }
+        val seen = HashSet<UUID>()
+        val results = ArrayList<ExperienceSummary>(entries.size)
+        for (entry in entries) {
+            val summary = parseExperienceSummaryEntry(
+                entry = entry,
+                allowedSet = allowedSet,
+                fallbackExperienceId = if (keysList == null) singleRequestedId else null,
+            ) ?: continue
+            if (seen.add(summary.experienceId)) {
+                results += summary
+            }
+        }
+        return results
+    }
+
+    /**
      * Parses a `GetExperienceInfo` LLSD response into an [ExperienceSummary].
      * Supports both the canonical `{"experience_keys": [ { ... } ]}` envelope and a flat map.
      */
     fun parseExperienceSummary(
         raw: Any?,
         requestedExperienceId: UUID,
-    ): ExperienceSummary? {
-        val rootMap = raw.asLlsdMap() ?: return null
-        val keysList = rootMap["experience_keys"].asLlsdList()
-        val entry = if (keysList != null) {
-            keysList.mapNotNull { it.asLlsdMap() }.firstOrNull { m ->
-                parseUuid(
-                    m["public_id"]
-                        ?: m["experience_id"]
-                        ?: m["ExperienceID"]
-                        ?: m["id"],
-                ) == requestedExperienceId
-            }
-        } else {
-            rootMap
-        } ?: return null
+    ): ExperienceSummary? = parseExperienceSummaries(raw, listOf(requestedExperienceId)).firstOrNull()
 
+    private fun parseExperienceSummaryEntry(
+        entry: Map<String, Any?>,
+        allowedSet: Set<UUID>?,
+        fallbackExperienceId: UUID?,
+    ): ExperienceSummary? {
         val parsedEntryId = parseUuid(
             entry["public_id"]
                 ?: entry["experience_id"]
                 ?: entry["ExperienceID"]
                 ?: entry["id"],
         )
-        if (parsedEntryId != null && parsedEntryId != requestedExperienceId) {
+        if (parsedEntryId != null && allowedSet != null && parsedEntryId !in allowedSet) {
             return null
         }
-        val experienceId = parsedEntryId ?: requestedExperienceId
+        val experienceId = parsedEntryId ?: fallbackExperienceId ?: return null
 
         val name = firstNonBlankString(
             entry["name"],
@@ -234,10 +281,41 @@ object ExperienceProtocol {
     /**
      * Builds the `GetExperienceInfo` HTTP GET URL with the `experience_id` query parameter.
      */
-    fun buildGetExperienceInfoUrl(capUrl: String, experienceId: UUID): String {
+    fun buildGetExperienceInfoUrl(capUrl: String, experienceId: UUID): String = buildGetExperienceInfoBatchUrl(capUrl, listOf(experienceId))
+
+    /**
+     * Builds a batched `GetExperienceInfo` HTTP GET URL with repeated `experience_id` query
+     * parameters for all unique non-nil UUIDs in [experienceIds].
+     */
+    fun buildGetExperienceInfoBatchUrl(capUrl: String, experienceIds: Collection<UUID>): String {
+        val uniqueIds = LinkedHashSet<UUID>()
+        for (id in experienceIds) {
+            if (id != NIL_UUID) uniqueIds += id
+        }
+        if (uniqueIds.isEmpty()) return capUrl
         val separator = if ('?' in capUrl) '&' else '?'
-        val encodedId = URLEncoder.encode(experienceId.toString(), Charsets.UTF_8.name())
-        return "$capUrl${separator}experience_id=$encodedId"
+        val query = uniqueIds.joinToString("&") { id ->
+            "experience_id=${URLEncoder.encode(id.toString(), Charsets.UTF_8.name())}"
+        }
+        return "$capUrl$separator$query"
+    }
+
+    /**
+     * Encodes the LLSD XML payload for `UpdateAgentExperiences` management actions:
+     * - [AgentExperienceAction.ALLOW] -> `{"allowed": [<uuid>]}`
+     * - [AgentExperienceAction.BLOCK] -> `{"blocked": [<uuid>]}`
+     * - [AgentExperienceAction.FORGET] -> `{"forget": [<uuid>]}`
+     */
+    fun encodeUpdateAgentExperiencesPayload(
+        experienceId: UUID,
+        action: AgentExperienceAction,
+    ): ByteArray {
+        val key = when (action) {
+            AgentExperienceAction.ALLOW -> "allowed"
+            AgentExperienceAction.BLOCK -> "blocked"
+            AgentExperienceAction.FORGET -> "forget"
+        }
+        return Llsd.toXml(mapOf(key to listOf(experienceId))).toByteArray(Charsets.UTF_8)
     }
 
     /**
@@ -249,13 +327,21 @@ object ExperienceProtocol {
     fun encodeUpdateAgentExperiencesPayload(
         experienceId: UUID,
         decision: ExperiencePermissionDecision,
-    ): ByteArray? {
-        val payloadMap = when (decision) {
-            ExperiencePermissionDecision.ALLOW -> mapOf("allowed" to listOf(experienceId))
-            ExperiencePermissionDecision.BLOCK -> mapOf("blocked" to listOf(experienceId))
-            ExperiencePermissionDecision.IGNORE -> return null
+    ): ByteArray? = when (decision) {
+        ExperiencePermissionDecision.ALLOW -> encodeUpdateAgentExperiencesPayload(experienceId, AgentExperienceAction.ALLOW)
+        ExperiencePermissionDecision.BLOCK -> encodeUpdateAgentExperiencesPayload(experienceId, AgentExperienceAction.BLOCK)
+        ExperiencePermissionDecision.IGNORE -> null
+    }
+
+    private fun parseUuidList(vararg rawLists: Any?): List<UUID> {
+        val unique = LinkedHashSet<UUID>()
+        for (rawList in rawLists) {
+            val items = rawList.asLlsdList() ?: continue
+            for (item in items) {
+                parseUuid(item)?.let { unique += it }
+            }
         }
-        return Llsd.toXml(payloadMap).toByteArray(Charsets.UTF_8)
+        return unique.toList()
     }
 
     private fun unwrapEventMap(body: Map<String, Any?>): Map<String, Any?> {

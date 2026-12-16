@@ -6,11 +6,17 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -20,10 +26,12 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.voice.VoiceSessionState
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.audio.UiAudioPolicyCoordinator
+import app.linkpoint.viewer.theme.CustomThemeCodec
 import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
@@ -329,5 +337,59 @@ class ThemeStudioVoiceBarAndSwitchAudioCuesComposeTest {
             UiInteractionSound.TOGGLE_OFF
         }
         assertEquals(listOf(expectedGamepadCue), captured)
+    }
+
+    @Test
+    fun colorPickerQuickSwatchesExposeLocalizedDescriptionsButtonRoleSelectionAnd48DpTouchTargets() {
+        val expectedSwatches = listOf(
+            Triple("color_picker_swatch_22ff88", "#22FF88", "Select Neon green (#22FF88)"),
+            Triple("color_picker_swatch_00e477", "#00E477", "Select Emerald (#00E477)"),
+            Triple("color_picker_swatch_ffbd58", "#FFBD58", "Select Amber (#FFBD58)"),
+            Triple("color_picker_swatch_6ec1ff", "#6EC1FF", "Select Sky blue (#6EC1FF)"),
+            Triple("color_picker_swatch_d278ff", "#D278FF", "Select Violet (#D278FF)"),
+            Triple("color_picker_swatch_ff6b7a", "#FF6B7A", "Select Coral red (#FF6B7A)"),
+            Triple("color_picker_swatch_dfe3e1", "#DFE3E1", "Select Soft white (#DFE3E1)"),
+            Triple("color_picker_swatch_0a0f0e", "#0A0F0E", "Select Obsidian (#0A0F0E)"),
+        )
+        var latestHex = "#22FF88"
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                TokenColorPickerDialog(
+                    token = CustomThemeCodec.EDITABLE_THEME_TOKENS.first(),
+                    initialHex = "#22FF88",
+                    onColorChange = { latestHex = it },
+                    onDismiss = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Verify all 8 swatches have localized content descriptions, Role.Button, and >= 48.dp touch targets.
+        for ((tag, hex, label) in expectedSwatches) {
+            val node = composeRule.onNodeWithTag(tag)
+            val _ = node
+                .assertContentDescriptionEquals(label)
+                .assertWidthIsAtLeast(48.dp)
+                .assertHeightIsAtLeast(48.dp)
+            assertEquals(
+                Role.Button,
+                node.fetchSemanticsNode().config.getOrNull(SemanticsProperties.Role),
+            )
+            if (hex == "#22FF88") {
+                val _ = node.assertIsSelected()
+            } else {
+                val _ = node.assertIsNotSelected()
+            }
+        }
+
+        // Verify clicking another swatch updates the active color and selection semantics.
+        val _ = composeRule.onNodeWithContentDescription("Select Sky blue (#6EC1FF)")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals("#6EC1FF", latestHex)
+        val _ = composeRule.onNodeWithTag("color_picker_swatch_6ec1ff").assertIsSelected()
+        val _ = composeRule.onNodeWithTag("color_picker_swatch_22ff88").assertIsNotSelected()
     }
 }

@@ -252,4 +252,84 @@ class OutfitActionResultTest {
             }
         }
     }
+
+    @Test
+    fun cofOnlyMoveWearableLayerChecksBoundariesSingleLayerFolderLinksAndRlva() = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val session = ViewerSession(noopHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(buildLogin(sim))
+                val _ = sim.awaitPacket(Msg.CompleteAgentMovement)
+
+                val tat1 = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "COF Tat 1",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.TATTOO.code,
+                )
+                val tat2 = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "COF Tat 2",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.TATTOO.code,
+                )
+                val singleShirt = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "COF Single Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SHIRT.code,
+                )
+                val tat1Link = InventoryItem(UUID.randomUUID(), cofId, tat1.name, ViewerSession.AT_LINK, 18, "@1400", tat1.id, flags = tat1.flags)
+                val tat2Link = InventoryItem(UUID.randomUUID(), cofId, tat2.name, ViewerSession.AT_LINK, 18, "@1401", tat2.id, flags = tat2.flags)
+                val shirtLink = InventoryItem(UUID.randomUUID(), cofId, singleShirt.name, ViewerSession.AT_LINK, 18, "@400", singleShirt.id, flags = singleShirt.flags)
+                val folderLink = InventoryItem(UUID.randomUUID(), cofId, "Outfit Link", 25, 8, "", outfitsId)
+
+                val field = ViewerSession::class.java.getDeclaredField("_inventory")
+                field.isAccessible = true
+                @Suppress("UNCHECKED_CAST")
+                val invFlow = field.get(session) as kotlinx.coroutines.flow.MutableStateFlow<app.linkpoint.core.model.InventoryState>
+                invFlow.value = invFlow.value.copy(
+                    items = mapOf(
+                        rootId to listOf(tat1, tat2, singleShirt),
+                        cofId to listOf(folderLink, tat2Link, shirtLink, tat1Link),
+                    ),
+                    loaded = setOf(rootId, cofId),
+                )
+
+                // AT_LINK_FOLDER is skipped -> NotWorn
+                assertTrue(session.moveWearableLayerResult(folderLink.id, 1) is OutfitActionResult.NotWorn)
+
+                // Single COF-only layer -> Failed
+                assertTrue(session.moveWearableLayerResult(singleShirt.id, 1) is OutfitActionResult.Failed)
+
+                // Boundary checks on COF-only stack sorted by @1400 (bottom) and @1401 (top)
+                assertTrue(session.moveWearableLayerResult(tat1.id, -1) is OutfitActionResult.Failed)
+                assertTrue(session.moveWearableLayerResult(tat2.id, 1) is OutfitActionResult.Failed)
+                assertTrue(session.moveWearableLayerResult(tat1Link.id, -1) is OutfitActionResult.Failed)
+                assertTrue(session.moveWearableLayerResult(tat2Link.id, 1) is OutfitActionResult.Failed)
+
+                // RLVa restriction blocks reordering COF-only stacks
+                session.rlva.enabled = true
+                val rlvRelayId = UUID.randomUUID()
+                val _ = session.rlva.processCommand(rlvRelayId, "RLV Relay", "@remoutfit:tattoo=n")
+                assertTrue(session.moveWearableLayerResult(tat1.id, 1) is OutfitActionResult.BlockedByRlva)
+                assertTrue(session.moveWearableLayerResult(tat2Link.id, -1) is OutfitActionResult.BlockedByRlva)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
 }

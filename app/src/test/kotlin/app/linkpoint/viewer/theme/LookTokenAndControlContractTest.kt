@@ -6,6 +6,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -13,6 +14,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 
 /**
  * Exhaustive JVM contract tests for Linkpoint's semantic look token architecture:
@@ -36,6 +38,37 @@ class LookTokenAndControlContractTest {
     }
 
     private fun readAppSource(relPath: String): String = File(resolveAppDir(), relPath).readText()
+
+    private fun loadSkinContractsSurfaceTreatments(): Map<NavChrome, SurfaceTreatment> {
+        val file = File(resolveAppDir(), "src/main/design-tokens/skin-contracts.v1.json")
+        assertTrue("Expected checked-in skin-contracts.v1.json at ${file.path}", file.isFile)
+        val root = JSONObject(Files.readString(file.toPath(), Charsets.UTF_8))
+        val navChromeArray = root.getJSONArray("navChrome")
+        val result = linkedMapOf<NavChrome, SurfaceTreatment>()
+        for (i in 0 until navChromeArray.length()) {
+            val entry = navChromeArray.getJSONObject(i)
+            val chrome = NavChrome.valueOf(entry.getString("name"))
+            val treatment = SurfaceTreatment.valueOf(entry.getString("surfaceTreatment"))
+            val previous = result.put(chrome, treatment)
+            assertNull("Duplicate navChrome entry '$chrome' in skin-contracts.v1.json", previous)
+        }
+        return result
+    }
+
+    private fun loadCanonicalShadowPolicies(): Map<String, ShadowPolicy> {
+        val file = File(resolveAppDir(), "src/main/design-tokens/canonical-tokens.json")
+        assertTrue("Expected checked-in canonical-tokens.json at ${file.path}", file.isFile)
+        val root = JSONObject(Files.readString(file.toPath(), Charsets.UTF_8))
+        val layouts = root.getJSONArray("layouts")
+        val result = linkedMapOf<String, ShadowPolicy>()
+        for (i in 0 until layouts.length()) {
+            val entry = layouts.getJSONObject(i)
+            val key = entry.getString("androidKey")
+            val policy = ShadowPolicy.valueOf(entry.getString("shadowPolicy"))
+            result[key] = policy
+        }
+        return result
+    }
 
     @Test
     fun all21LayoutPacksProvideValidSemanticLookTokensMatchingCanonicalDefinitions() {
@@ -115,9 +148,85 @@ class LookTokenAndControlContractTest {
     }
 
     @Test
+    fun all21LayoutPacksMatchSkinContractsSurfaceTreatmentAndShadowPolicy() {
+        val expectedTreatments = loadSkinContractsSurfaceTreatments()
+        assertEquals(
+            "skin-contracts.v1.json must define every NavChrome value",
+            NavChrome.entries.toSet(),
+            expectedTreatments.keys,
+        )
+
+        val canonicalShadowPolicies = loadCanonicalShadowPolicies()
+        assertEquals(14, canonicalShadowPolicies.size)
+
+        val expectedNoneKeys = setOf(
+            LayoutPacks.BRUTALIST.key,
+            LayoutPacks.LCARS.key,
+            LayoutPacks.METRO.key,
+        )
+        val expectedBevelKeys = setOf(LayoutPacks.WIN95.key)
+        val palette = Palettes.ALL.first()
+
+        assertEquals(21, LayoutPacks.ALL.size)
+        for (pack in LayoutPacks.ALL) {
+            val contractTreatment = expectedTreatments.getValue(pack.navChrome)
+            assertEquals(
+                "${pack.key} (${pack.navChrome}) surfaceTreatmentFor must match skin-contracts.v1.json",
+                contractTreatment,
+                LookResolver.surfaceTreatmentFor(pack),
+            )
+
+            val expectedShadowPolicy = when (pack.key) {
+                in expectedNoneKeys -> ShadowPolicy.NONE
+                in expectedBevelKeys -> ShadowPolicy.BEVEL
+                else -> ShadowPolicy.ELEVATED
+            }
+            assertEquals(
+                "${pack.key} shadowPolicy must match layout-schema.v3.json contract",
+                expectedShadowPolicy,
+                pack.shadowPolicy,
+            )
+            canonicalShadowPolicies[pack.key]?.let { canonicalPolicy ->
+                assertEquals(
+                    "${pack.key} shadowPolicy must match canonical-tokens.json",
+                    canonicalPolicy,
+                    pack.shadowPolicy,
+                )
+            }
+
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val resolved = LookResolver.resolve(pack, scheme, extra)
+            assertEquals(
+                "${pack.key} resolved.surfaceTreatment must match skin-contracts.v1.json",
+                contractTreatment,
+                resolved.surfaceTreatment,
+            )
+            assertEquals(
+                "${pack.key} resolved.shadowPolicy must match pack.shadowPolicy",
+                expectedShadowPolicy,
+                resolved.shadowPolicy,
+            )
+            assertEquals(
+                "${pack.key} resolved.elevatedChrome must derive from shadowPolicy == ELEVATED",
+                expectedShadowPolicy == ShadowPolicy.ELEVATED,
+                resolved.elevatedChrome,
+            )
+        }
+
+        // Explicit checks for the 5 previously drifted SurfaceTreatment skins
+        assertEquals(SurfaceTreatment.FROSTED, LookResolver.surfaceTreatmentFor(LayoutPacks.ORBITAL))
+        assertEquals(SurfaceTreatment.FROSTED, LookResolver.surfaceTreatmentFor(LayoutPacks.PSP_XMB))
+        assertEquals(SurfaceTreatment.GLOSS, LookResolver.surfaceTreatmentFor(LayoutPacks.MAC_AQUA))
+        assertEquals(SurfaceTreatment.BEVEL, LookResolver.surfaceTreatmentFor(LayoutPacks.WIN95))
+        assertEquals(SurfaceTreatment.BEVEL, LookResolver.surfaceTreatmentFor(LayoutPacks.WINAMP))
+    }
+
+    @Test
     fun lookResolverEnforcesWcagContrastAcrossAll64PalettesBy21LayoutPacks() {
         assertEquals(64, Palettes.ALL.size)
         assertEquals(21, LayoutPacks.ALL.size)
+        val expectedTreatments = loadSkinContractsSurfaceTreatments()
         for (palette in Palettes.ALL) {
             for (layout in LayoutPacks.ALL) {
                 val tag = "${palette.key} × ${layout.key}"
@@ -127,13 +236,14 @@ class LookTokenAndControlContractTest {
 
                 assertEquals(layout.look, resolved.look)
                 assertEquals(layout.key, resolved.layoutKey)
-                val expectedTreatment = when (layout.look.card) {
-                    CardStyle.BEVEL -> SurfaceTreatment.BEVEL
-                    CardStyle.GLOSS -> SurfaceTreatment.GLOSS
-                    CardStyle.FROSTED -> SurfaceTreatment.FROSTED
-                    else -> SurfaceTreatment.STANDARD
-                }
-                assertEquals("$tag surfaceTreatment must match CardStyle", expectedTreatment, resolved.surfaceTreatment)
+                val expectedTreatment = expectedTreatments.getValue(layout.navChrome)
+                assertEquals("$tag surfaceTreatment must match skin-contracts.v1.json", expectedTreatment, resolved.surfaceTreatment)
+                assertEquals("$tag shadowPolicy must match LayoutPack", layout.shadowPolicy, resolved.shadowPolicy)
+                assertEquals(
+                    "$tag elevatedChrome must derive from shadowPolicy == ELEVATED",
+                    layout.shadowPolicy == ShadowPolicy.ELEVATED,
+                    resolved.elevatedChrome,
+                )
                 assertNotNull("$tag controlTrackShape must be resolved", resolved.controlTrackShape)
                 assertNotNull("$tag progressTrackShape must be resolved", resolved.progressTrackShape)
                 assertTrue("$tag controlBorderWidth must be >= 1dp", resolved.controlBorderWidth >= 1.dp)
@@ -189,7 +299,9 @@ class LookTokenAndControlContractTest {
         assertFalse("SkinNativeControls must not call stock Checkbox(", Regex("""(?<![A-Za-z0-9_])Checkbox\s*\(""").containsMatchIn(src))
         assertFalse("SkinNativeControls must not call stock RadioButton(", Regex("""(?<![A-Za-z0-9_])RadioButton\s*\(""").containsMatchIn(src))
         assertFalse("SkinSlider must not guard custom chrome behind usesCustomChrome fallback", src.contains("usesCustomChrome"))
+        assertFalse("SkinNativeControls must have zero else -> fallback branches", Regex("""\belse\s*->""").containsMatchIn(src))
         assertTrue("SkinNativeControls must consume LocalLinkpointLook", src.contains("LocalLinkpointLook"))
+        assertTrue("SkinNativeControls must consume resolved.controlProfile", src.contains("resolved.controlProfile"))
     }
 
     @Test
@@ -453,10 +565,41 @@ class LookTokenAndControlContractTest {
         assertEquals(LoginHeaderStyle.CYBERPUNK_HUD, cyberpunk.loginHeaderStyle)
         assertEquals(PreviewCardChrome.CYBERPUNK_CHAMFER, cyberpunk.previewCardChrome)
 
+        // Verify all 21 NavChrome packs resolve explicit controlProfile and non-NONE loginHeaderStyle
+        for (layout in LayoutPacks.ALL) {
+            val resolved = resolvedByKey.getValue(layout.key)
+            assertEquals(
+                "${layout.key} controlProfile must match LookResolver.controlProfileFor",
+                LookResolver.controlProfileFor(layout),
+                resolved.controlProfile,
+            )
+            assertEquals(
+                "${layout.key} controlProfile.sliderTrackStyle must match resolved.sliderTrackStyle",
+                resolved.sliderTrackStyle,
+                resolved.controlProfile.sliderTrackStyle,
+            )
+            assertTrue(
+                "${layout.key} must resolve an explicit non-NONE LoginHeaderStyle",
+                resolved.loginHeaderStyle != LoginHeaderStyle.NONE,
+            )
+        }
+
+        // Verify distinctive packs resolve non-generic PreviewCardChrome
+        assertEquals(PreviewCardChrome.LCARS_CAP, resolvedByKey.getValue(LayoutPacks.LCARS.key).previewCardChrome)
+        assertEquals(PreviewCardChrome.MAC_AQUA_PINSTRIPE, resolvedByKey.getValue(LayoutPacks.MAC_AQUA.key).previewCardChrome)
+        assertEquals(PreviewCardChrome.CRT_TERMINAL, resolvedByKey.getValue(LayoutPacks.PIP_BOY.key).previewCardChrome)
+        assertEquals(PreviewCardChrome.CRT_TERMINAL, resolvedByKey.getValue(LayoutPacks.TERMINAL.key).previewCardChrome)
+        assertEquals(PreviewCardChrome.CYBERPUNK_CHAMFER, resolvedByKey.getValue(LayoutPacks.STARGATE.key).previewCardChrome)
+        assertEquals(PreviewCardChrome.METRO_FLAT, resolvedByKey.getValue(LayoutPacks.METRO.key).previewCardChrome)
+        assertEquals(PreviewCardChrome.SWISS_HAIRLINE, resolvedByKey.getValue(LayoutPacks.RULE_RAIL.key).previewCardChrome)
+
         // Spot-check preserved existing packs & v3 surface treatments
         assertEquals(SliderTrackStyle.SEGMENTED_BLOCKS, resolvedByKey.getValue(LayoutPacks.PIP_BOY.key).sliderTrackStyle)
         assertEquals(SliderTrackStyle.SEGMENTED_PILLS, resolvedByKey.getValue(LayoutPacks.LCARS.key).sliderTrackStyle)
-        assertEquals(LoginHeaderStyle.NONE, resolvedByKey.getValue(LayoutPacks.POLISHED.key).loginHeaderStyle)
+        assertEquals(LoginHeaderStyle.DOCK_PILL, resolvedByKey.getValue(LayoutPacks.POLISHED.key).loginHeaderStyle)
+        assertEquals(LoginHeaderStyle.COMPACT_STRIP, resolvedByKey.getValue(LayoutPacks.COMPACT.key).loginHeaderStyle)
+        assertEquals(LoginHeaderStyle.ART_DECO_RULE, resolvedByKey.getValue(LayoutPacks.RULE_RAIL.key).loginHeaderStyle)
+        assertEquals(LoginHeaderStyle.METRO_PIVOT, resolvedByKey.getValue(LayoutPacks.METRO.key).loginHeaderStyle)
         assertEquals(PreviewCardChrome.STANDARD, resolvedByKey.getValue(LayoutPacks.POLISHED.key).previewCardChrome)
         assertEquals(PreviewCardChrome.LIQUID_GLASS, resolvedByKey.getValue(LayoutPacks.LIQUID_GLASS.key).previewCardChrome)
         assertEquals(SurfaceTreatment.BEVEL, resolvedByKey.getValue(LayoutPacks.SKEUOMORPH.key).surfaceTreatment)
@@ -525,11 +668,8 @@ class LookTokenAndControlContractTest {
         assertTrue("WorldScreen must use ThemedDockedSheetSurface on docked tool host", worldScreen.contains("ThemedDockedSheetSurface("))
 
         val skinControls = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/components/SkinNativeControls.kt")
-        val checkboxBody = skinControls.substringAfter("fun SkinCheckboxIndicator(").substringBefore("fun SkinRadioIndicator(")
-        val radioBody = skinControls.substringAfter("fun SkinRadioIndicator(").substringBefore("fun SkinSlider(")
-        for (pack in listOf("NavChrome.SWISS_GRID", "NavChrome.BRUTALIST", "NavChrome.SKEUOMORPH", "NavChrome.CYBERPUNK")) {
-            assertTrue("SkinCheckboxIndicator must have explicit $pack branch", checkboxBody.contains("$pack ->"))
-            assertTrue("SkinRadioIndicator must have explicit $pack branch", radioBody.contains("$pack ->"))
+        for (prop in listOf("switchStyle", "checkboxStyle", "radioStyle", "sliderThumbStyle")) {
+            assertTrue("SkinNativeControls must dispatch exhaustively on profile.$prop", skinControls.contains("when (profile.$prop)"))
         }
 
         val themedControls = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/components/ThemedControls.kt")

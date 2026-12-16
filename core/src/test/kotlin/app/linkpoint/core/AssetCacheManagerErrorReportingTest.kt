@@ -116,21 +116,109 @@ class AssetCacheManagerErrorReportingTest {
     }
 
     @Test
-    fun configureLocationThrowsIoExceptionWhenOldRootDeletionFails() {
+    fun configureLocationCompletesCutoverAndReportsCleanupWarningWhenOldRootDeletionFails() {
         val oldRoot = File(tempRoot, "internal").apply { mkdirs() }
         val newRoot = File(tempRoot, "external")
         val manager = AssetCacheManager(initialRootDir = oldRoot, initialGridKey = "agni")
         manager.sounds.put("s1", ByteArray(32) { 6 })
+        manager.textures.put("t1", ByteArray(32) { 7 })
         manager.deleteTreeAction = { false }
 
+        val result = manager.configureLocation(newRoot, isExternal = true, clearOldLocation = true)
+
+        assertTrue(result.changed)
+        assertEquals(1, result.cleanupWarnings.size)
+        assertTrue(
+            "Expected cleanup warning to mention old root directory, got: ${result.cleanupWarnings}",
+            result.cleanupWarnings.single().contains("Failed to remove previous cache directory"),
+        )
+        assertEquals(newRoot.absolutePath, manager.baseRootDirectory().absolutePath)
+        val expectedGridRoot = File(File(newRoot, AssetCacheManager.GRIDS_DIR_NAME), "agni")
+        assertEquals(expectedGridRoot.absolutePath, manager.rootDirectory().absolutePath)
+        assertTrue(manager.overview().externalLocation)
+        for ((bucket, cache) in manager.allDiskCaches()) {
+            assertEquals(
+                "Bucket ${bucket.dirName} must point to the new root",
+                File(expectedGridRoot, bucket.dirName).absolutePath,
+                cache.directory().absolutePath,
+            )
+        }
+        assertFalse(manager.overview().totalBytesUsed < 0L)
+    }
+
+    @Test
+    fun initialExternalLocationTrueReportsExternalLocationOnStartup() {
+        val externalRoot = File(tempRoot, "external-startup").apply { mkdirs() }
+        val manager = AssetCacheManager(
+            initialRootDir = externalRoot,
+            initialGridKey = "agni",
+            initialExternalLocation = true,
+        )
+
+        assertTrue(manager.initialOverview().externalLocation)
+        assertTrue(manager.overview().externalLocation)
+    }
+
+    @Test
+    fun configureLocationThrowsIoExceptionWithoutMutatingStateWhenTargetCreationFails() {
+        val oldRoot = File(tempRoot, "internal-keep").apply { mkdirs() }
+        val blockedTarget = File(tempRoot, "blocked-external").apply { writeText("not-a-directory") }
+        val manager = AssetCacheManager(
+            initialRootDir = oldRoot,
+            initialGridKey = "agni",
+            initialExternalLocation = false,
+        )
+        val originalGridRoot = manager.rootDirectory().absolutePath
+        var targetPreparedCalled = false
+
         try {
-            manager.configureLocation(newRoot, isExternal = true, clearOldLocation = true)
-            fail("Expected IOException when old root removal fails")
+            val _ = manager.configureLocation(
+                newRootDir = blockedTarget,
+                isExternal = true,
+                clearOldLocation = true,
+                onTargetPrepared = { targetPreparedCalled = true },
+            )
+            fail("Expected IOException when target root cannot be created as a directory")
         } catch (e: IOException) {
-            assertTrue(e.message.orEmpty().contains("Cache relocation completed with"))
+            assertTrue(
+                "Expected error message to mention directory creation failure, got: ${e.message}",
+                e.message.orEmpty().contains("Could not create"),
+            )
         }
 
-        assertEquals(newRoot.absolutePath, manager.baseRootDirectory().absolutePath)
-        assertFalse(manager.overview().totalBytesUsed < 0L)
+        assertFalse("onTargetPrepared must not run when target preparation fails", targetPreparedCalled)
+        assertEquals(oldRoot.absolutePath, manager.baseRootDirectory().absolutePath)
+        assertEquals(originalGridRoot, manager.rootDirectory().absolutePath)
+        assertFalse(manager.overview().externalLocation)
+        for ((bucket, cache) in manager.allDiskCaches()) {
+            assertEquals(
+                "Bucket ${bucket.dirName} must remain on original root",
+                File(originalGridRoot, bucket.dirName).absolutePath,
+                cache.directory().absolutePath,
+            )
+        }
+    }
+
+    @Test
+    fun configureLocationSamePathSyncsExternalFlagWithoutRunningPreparationHook() {
+        val root = File(tempRoot, "same-root").apply { mkdirs() }
+        val manager = AssetCacheManager(
+            initialRootDir = root,
+            initialGridKey = "agni",
+            initialExternalLocation = false,
+        )
+        var targetPreparedCalled = false
+
+        val result = manager.configureLocation(
+            newRootDir = root,
+            isExternal = true,
+            clearOldLocation = true,
+            onTargetPrepared = { targetPreparedCalled = true },
+        )
+
+        assertFalse(result.changed)
+        assertTrue(result.cleanupWarnings.isEmpty())
+        assertFalse(targetPreparedCalled)
+        assertTrue(manager.overview().externalLocation)
     }
 }

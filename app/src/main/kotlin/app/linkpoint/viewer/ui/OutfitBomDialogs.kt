@@ -79,7 +79,59 @@ import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import app.linkpoint.viewer.ui.crystal.CrystalLoader
 import app.linkpoint.viewer.ui.crystal.CrystalLoaderVariant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
+
+@Composable
+internal fun SaveOutfitDialogHost(
+    visible: Boolean,
+    host: ViewerHost,
+    candidateThumbnail: Bitmap?,
+    scope: CoroutineScope,
+    onDismiss: () -> Unit,
+    onStatus: (OutfitStatusMessage) -> Unit,
+) {
+    if (!visible) return
+    val pendingThumb = candidateThumbnail
+    SaveOutfitDialog(
+        host = host,
+        candidateThumbnail = pendingThumb,
+        onDismiss = onDismiss,
+        onSave = { outfitName, saveThumb ->
+            onDismiss()
+            scope.launch {
+                try {
+                    val result = host.session.saveCurrentOutfitResult(outfitName)
+                    val savedFolderId = extractSavedOutfitFolderId(result)
+                    if (saveThumb && pendingThumb != null && savedFolderId != null) {
+                        withContext(Dispatchers.IO) {
+                            val _ = host.saveOutfitThumbnail(savedFolderId, pendingThumb)
+                        }
+                    }
+                    onStatus(
+                        OutfitStatusMessage(
+                            text = InventoryActionLogic.formatSaveOutfitResult(result),
+                            isError = !result.isSuccess,
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onStatus(
+                        OutfitStatusMessage(
+                            text = e.message?.takeIf { it.isNotBlank() } ?: "Save failed",
+                            isError = true,
+                        ),
+                    )
+                }
+            }
+        },
+    )
+}
 
 @Composable
 fun SaveOutfitDialog(

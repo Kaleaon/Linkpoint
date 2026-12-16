@@ -15,6 +15,7 @@ import app.linkpoint.viewer.world.gles.GlesPlanetContext
 import app.linkpoint.viewer.world.gles.GlesPlanetGlOps
 import app.linkpoint.viewer.world.gles.GlesPlanetMeshBuffers
 import app.linkpoint.viewer.world.gles.GlesPlanetRenderer
+import app.linkpoint.viewer.world.gles.GlesPresentationPacingPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -36,6 +37,7 @@ class GlesPlanetContextRecoveryTest {
     private class FakeGlesPlanetContext : GlesPlanetContext {
         override var isInitialized: Boolean = false
         override var hasWindowSurface: Boolean = false
+        override var supportsPresentationTime: Boolean = false
         override var lastError: String? = null
 
         var nextAttachStatus: GlesEglStatus = GlesEglStatus.OK
@@ -52,6 +54,8 @@ class GlesPlanetContextRecoveryTest {
         var swapStatusCalls: Int = 0
         var destroyCalls: Int = 0
         var lastAttachedSurface: Surface? = null
+        val appliedSwapIntervals: MutableList<Int> = mutableListOf()
+        val recordedPresentationTimestamps: MutableList<Long?> = mutableListOf()
 
         override fun initialize(): Boolean {
             initializeCalls++
@@ -110,8 +114,15 @@ class GlesPlanetContextRecoveryTest {
 
         override fun makeCurrentOffscreen(): Boolean = isInitialized
 
-        override fun swapBuffersStatus(): GlesEglStatus {
+        override fun setSwapInterval(interval: Int): Boolean {
+            if (!isInitialized || !hasWindowSurface) return false
+            appliedSwapIntervals += interval.coerceAtLeast(1)
+            return true
+        }
+
+        override fun swapBuffersStatus(presentationTimeNanos: Long?): GlesEglStatus {
             swapStatusCalls++
+            recordedPresentationTimestamps += presentationTimeNanos
             val status = nextSwapStatus
             nextSwapStatus = GlesEglStatus.OK
             if (status != GlesEglStatus.OK) {
@@ -216,13 +227,14 @@ class GlesPlanetContextRecoveryTest {
     private fun createRenderer(
         glContext: FakeGlesPlanetContext,
         glOps: RecordingGlOps,
+        settings: PlanetRenderSettings = PlanetRenderSettings.DEFAULT,
     ): GlesPlanetRenderer {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val session = LocalWorldSession(PlanetParams(seed = 42L), "Tester")
         return GlesPlanetRenderer(
             context = context,
             session = session,
-            settings = PlanetRenderSettings.DEFAULT,
+            settings = settings,
             input = { MoveInput.NONE },
             glContext = glContext,
             glOps = glOps,
@@ -459,6 +471,97 @@ class GlesPlanetContextRecoveryTest {
             assertEquals("program deleted on destroy()", 1, glOps.deletedPrograms.size)
             assertEquals("glContext.destroy() called on destroy()", 1, glContext.destroyCalls)
         } finally {
+            surface.release()
+            tex.release()
+        }
+    }
+
+    @Test
+    fun `doFrame schedules monotonic presentation timestamps for 30 FPS and 24 FPS caps and bypasses uncapped`() {
+        val glContext = FakeGlesPlanetContext().apply { supportsPresentationTime = true }
+        val glOps = RecordingGlOps()
+        val renderer = createRenderer(
+            glContext = glContext,
+            glOps = glOps,
+            settings = PlanetRenderSettings(frameRateCap = FrameRateCap.FPS_30),
+        )
+        val (tex, surface) = createValidSurface()
+        val holder = FakeSurfaceHolder(surface)
+
+        try {
+            renderer.surfaceCreated(holder)
+            assertEquals("Swap interval stays 1 when presentation time is supported", listOf(1), glContext.appliedSwapIntervals)
+
+            val period30 = GlesPresentationPacingPolicy.targetFramePeriodNanos(30f)
+            renderer.doFrame(1_000_000_000L)
+            renderer.doFrame(1_033_333_333L)
+            renderer.doFrame(1_066_666_666L)
+
+            assertEquals(3, glContext.recordedPresentationTimestamps.size)
+            val ts0 = glContext.recordedPresentationTimestamps[0]!!
+            val ts1 = glContext.recordedPresentationTimestamps[1]!!
+            val ts2 = glContext.recordedPresentationTimestamps[2]!!
+            assertEquals(period30, ts1 - ts0)
+            assertEquals(period30, ts2 - ts1)
+
+            // Switching to 24 FPS resets anchor and paces at 41.67 ms intervals.
+            renderer.updateSettings(PlanetRenderSettings(frameRateCap = FrameRateCap.FPS_24))
+            val period24 = GlesPresentationPacingPolicy.targetFramePeriodNanos(24f)
+            renderer.doFrame(2_000_000_000L)
+            renderer.doFrame(2_050_000_000L)
+            val ts24a = glContext.recordedPresentationTimestamps[3]!!
+            val ts24b = glContext.recordedPresentationTimestamps[4]!!
+            assertEquals(period24, ts24b - ts24a)
+
+            // Context loss resets the pacing anchor so the next frame re-anchors cleanly.
+            renderer.handleContextLost(surface)
+            renderer.doFrame(3_000_000_000L)
+            val tsAfterRecovery = glContext.recordedPresentationTimestamps[5]!!
+            assertTrue("Recovered frame should re-anchor near 3_000_000_000L", tsAfterRecovery >= 3_000_000_000L)
+
+            // Uncapped native refresh rate bypasses presentation timestamp injection (passes null).
+            renderer.updateSettings(PlanetRenderSettings(frameRateCap = FrameRateCap.AUTO, vsyncMode = VSyncMode.LOW_LATENCY))
+            renderer.doFrame(3_050_000_000L)
+            assertNull("Uncapped LOW_LATENCY must pass null presentation timestamp", glContext.recordedPresentationTimestamps.last())
+        } finally {
+            renderer.destroy()
+            surface.release()
+            tex.release()
+        }
+    }
+
+    @Test
+    fun `falls back to dynamic setSwapInterval when EGL_ANDROID_presentation_time is absent`() {
+        val glContext = FakeGlesPlanetContext().apply { supportsPresentationTime = false }
+        val glOps = RecordingGlOps()
+        val renderer = createRenderer(
+            glContext = glContext,
+            glOps = glOps,
+            settings = PlanetRenderSettings(frameRateCap = FrameRateCap.FPS_30),
+        )
+        val (tex, surface) = createValidSurface()
+        val holder = FakeSurfaceHolder(surface)
+
+        try {
+            renderer.surfaceCreated(holder)
+            assertEquals(
+                "30 FPS on 60 Hz must forward swap interval 2 when presentation time is unsupported",
+                2,
+                glContext.appliedSwapIntervals.last(),
+            )
+
+            renderer.doFrame(1_000_000_000L)
+            assertNull(
+                "No presentation timestamp should be passed when extension is unsupported",
+                glContext.recordedPresentationTimestamps.single(),
+            )
+
+            // Switching to uncapped restores swap interval 1.
+            renderer.updateSettings(PlanetRenderSettings(frameRateCap = FrameRateCap.AUTO, vsyncMode = VSyncMode.LOW_LATENCY))
+            renderer.doFrame(1_050_000_000L)
+            assertEquals(1, glContext.appliedSwapIntervals.last())
+        } finally {
+            renderer.destroy()
             surface.release()
             tex.release()
         }

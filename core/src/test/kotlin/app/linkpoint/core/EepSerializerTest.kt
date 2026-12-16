@@ -50,6 +50,22 @@ class EepSerializerTest {
         assertEquals(32f, el, 0.5f)
     }
 
+    @Test fun withSunAnglesAppliesOptionalBlueDensityAndHazeHorizon() {
+        val sky = EnvironmentSerializer.withSunAngles(
+            base = Env.DEFAULT_SKY,
+            azimuthDeg = 245.0,
+            elevationDeg = 18.0,
+            blueDensity = doubleArrayOf(0.32, 0.42, 0.64),
+            hazeHorizon = 0.34,
+        )
+        assertEquals(0.32, sky.blueDensity[0], 1e-6)
+        assertEquals(0.42, sky.blueDensity[1], 1e-6)
+        assertEquals(0.64, sky.blueDensity[2], 1e-6)
+        assertEquals(0.34, sky.hazeHorizon, 1e-6)
+        assertEquals(Env.DEFAULT_SKY.hazeDensity, sky.hazeDensity, 1e-6)
+        assertEquals(Env.DEFAULT_SKY.starBrightness, sky.starBrightness, 1e-6)
+    }
+
     @Test fun waterAndDayCycleRoundTripThroughRegionEnvironment() {
         val cycle = EnvironmentSerializer.presetFourPointDayCycle(Env.DEFAULT_SKY, Env.DEFAULT_WATER)
         val payload = EnvironmentSerializer.extEnvironmentPayload(cycle, dayLength = 7200.0, dayOffset = 1800.0)

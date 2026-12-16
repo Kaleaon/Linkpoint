@@ -1,8 +1,10 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.ParcelFlags
 import app.linkpoint.core.net.AgentControl
 import app.linkpoint.core.net.BasicNetworkMonitor
 import app.linkpoint.core.net.ErrorRecoveryManager
@@ -34,7 +36,7 @@ class AutoPilotStepTest {
 
     private suspend fun connectSession(sim: FakeSim): Pair<ViewerSession, CoroutineScope> {
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val s = createTestViewerSession(noHttp, sc)
         s.connect(
             LoginResult(
                 agentId = sim.agent.toString(),
@@ -57,6 +59,72 @@ class AutoPilotStepTest {
         )
         val _ = s.region.awaitStateValue(what = "region handle") { it?.takeIf { r -> r.handle != 0L } }
         return s to sc
+    }
+
+    private suspend fun connectSessionWithEventQueue(sim: FakeSim): Triple<ViewerSession, CoroutineScope, ScriptedEventQueue> {
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val eq = ScriptedEventQueue()
+        val http = FakeHttp { url, _ ->
+            when {
+                url.endsWith("/seed") -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("EventQueueGet" to "http://caps.test/eq")).toByteArray(),
+                )
+
+                url.endsWith("/eq") -> eq.pollResponse()
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+        val s = createTestViewerSession(http, sc)
+        s.connect(
+            LoginResult(
+                agentId = sim.agent.toString(),
+                sessionId = UUID.randomUUID().toString(),
+                secureSessionId = "",
+                circuitCode = 99,
+                simIp = "127.0.0.1",
+                simPort = sim.socket.localPort,
+                seedCapability = "http://caps.test/seed",
+                firstName = "Test",
+                lastName = "Resident",
+                regionX = 256000,
+                regionY = 256256,
+                message = "",
+                buddies = emptyList(),
+                inventoryRootId = null,
+                mfaHash = null,
+                raw = emptyMap(),
+            ),
+        )
+        val _ = s.region.awaitStateValue(what = "region handle") { it?.takeIf { r -> r.handle != 0L } }
+        return Triple(s, sc, eq)
+    }
+
+    private fun parcelPropertiesEvent(localId: Int, name: String, parcelFlags: Long): Map<String, Any> = mapOf(
+        "message" to "ParcelProperties",
+        "body" to mapOf(
+            "ParcelData" to listOf(
+                mapOf(
+                    "LocalID" to localId,
+                    "Name" to name,
+                    "ParcelFlags" to parcelFlags,
+                ),
+            ),
+        ),
+    )
+
+    private fun avatarAnimationPacket(avatarId: UUID, vararg animIds: UUID): Outgoing {
+        val w = WireWriter()
+        w.uuid(avatarId)
+        w.u8(animIds.size)
+        animIds.forEachIndexed { idx, id ->
+            w.uuid(id)
+            w.s32(idx + 1)
+        }
+        w.u8(0)
+        w.u8(0)
+        return Outgoing(Msg.AvatarAnimation, w.toByteArray(), reliable = true)
     }
 
     @Test
@@ -338,7 +406,7 @@ class AutoPilotStepTest {
         val sim = FakeSim("AutoPilotReconnectSim")
         val monitor = BasicNetworkMonitor(initialOnline = true)
         val recovery = ErrorRecoveryManager(monitor, sc)
-        val s = ViewerSession(
+        val s = createTestViewerSession(
             http = noHttp,
             scope = sc,
             silenceTimeoutMs = 250L,
@@ -346,7 +414,6 @@ class AutoPilotStepTest {
             networkMonitor = monitor,
             errorRecoveryManager = recovery,
             reconnectProbeMs = 2_000L,
-            endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
         )
         try {
             // 1. Disconnected before login: must return false without throwing.
@@ -395,6 +462,9 @@ class AutoPilotStepTest {
                 "teleportLocal() must return false when reconnecting",
                 s.teleportLocal(140f, 140f, 25f),
             )
+
+            s.logout()
+            assertEquals(ConnectionState.DISCONNECTED, s.state.value)
         } finally {
             try {
                 sim.close()
@@ -487,6 +557,202 @@ class AutoPilotStepTest {
                 assertEquals("Following must pause forward motion at horizontal stop distance under @fly=n", 0, s.locomotion.value.forward)
                 assertEquals(0, s.locomotion.value.up)
             } finally {
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun stepAutoPilotDoesNotFlyOrStallOnNoFlyParcelForWalkFollowAndWalkToSit() = runBlocking {
+        FakeSim().use { sim ->
+            val (s, sc, eq) = connectSessionWithEventQueue(sim)
+            try {
+                assertTrue(s.parcelAllowsFly.value)
+                eq.enqueue(parcelPropertiesEvent(localId = 11, name = "No-Fly Courtyard", parcelFlags = 0L))
+                val _ = s.parcelAllowsFly.awaitState(what = "parcelAllowsFly false") { !it }
+                assertFalse(s.parcelAllowsFly.value)
+
+                // 1. 3D WalkingTo target 15m higher (> 3.5m tolerance) walks horizontally without flying.
+                s.setAgentPositionForTest(Vec3(128f, 128f, 30f))
+                val beforeWalkUpdates = sim.agentUpdates.size
+                assertTrue(s.startAutoPilotTo(140f, 128f, 45f, label = "Upper Balcony"))
+                assertTrue(s.autoPilot.value is AutoPilotState.WalkingTo)
+                assertFalse("Auto-Pilot must not enable flight on no-fly parcel", s.isFlying.value)
+                assertFalse("Auto-Pilot locomotion must stay grounded on no-fly parcel", s.locomotion.value.isFlying)
+                assertEquals("Auto-Pilot must keep up == 0 on no-fly parcel", 0, s.locomotion.value.up)
+                assertEquals("Auto-Pilot must still walk forward horizontally", 1, s.locomotion.value.forward)
+
+                val walkFlags = sim.awaitState(what = "no-fly walk AgentUpdate") {
+                    if (sim.agentUpdates.size > beforeWalkUpdates) {
+                        ByteBuffer.wrap(sim.agentUpdates.last()).order(ByteOrder.LITTLE_ENDIAN).getInt(109).toLong() and 0xFFFFFFFFL
+                    } else {
+                        null
+                    }
+                }
+                assertEquals("AgentControl.FLY must remain unset on no-fly parcel", 0L, walkFlags and AgentControl.FLY)
+
+                // Reaching horizontal stop distance completes WalkingTo cleanly despite |dz| > 3.5m.
+                s.setAgentPositionForTest(Vec3(139.5f, 128f, 30f))
+                s.stepAutoPilot()
+                assertEquals(
+                    "WalkingTo must complete on horizontal arrival on no-fly parcel",
+                    AutoPilotState.Idle,
+                    s.autoPilot.value,
+                )
+                assertFalse(s.isFlying.value)
+                assertEquals(0, s.locomotion.value.up)
+
+                // 2. 3D Following an avatar 15m higher walks horizontally and pauses at horizontal stop distance.
+                val targetId = UUID.randomUUID()
+                s.scene.putForTest(
+                    SimObject(
+                        localId = 810L,
+                        fullId = targetId,
+                        parentId = 0L,
+                        pcode = PCode.AVATAR,
+                        position = Vec3(140f, 128f, 45f),
+                        rotation = Quat.IDENTITY,
+                    ),
+                )
+                s.setAgentPositionForTest(Vec3(128f, 128f, 30f))
+                assertTrue(s.startFollowAvatar(targetId, "Balcony Friend"))
+                assertTrue(s.autoPilot.value is AutoPilotState.Following)
+                assertFalse(s.isFlying.value)
+                assertFalse(s.locomotion.value.isFlying)
+                assertEquals(1, s.locomotion.value.forward)
+                assertEquals(0, s.locomotion.value.up)
+
+                s.setAgentPositionForTest(Vec3(138.5f, 128f, 30f))
+                s.stepAutoPilot()
+                assertTrue(s.autoPilot.value is AutoPilotState.Following)
+                assertFalse(s.isFlying.value)
+                assertFalse(s.locomotion.value.isFlying)
+                assertEquals("Following must pause forward motion at horizontal stop distance on no-fly parcel", 0, s.locomotion.value.forward)
+                assertEquals(0, s.locomotion.value.up)
+                s.stopAutoPilot()
+
+                // 3. Walk-to-sit on a prim 15m higher walks horizontally without flying and confirms AgentSit on horizontal arrival.
+                val chairId = UUID.randomUUID()
+                s.scene.putForTest(
+                    SimObject(
+                        localId = 811L,
+                        fullId = chairId,
+                        parentId = 0L,
+                        pcode = PCode.PRIM,
+                        position = Vec3(140f, 128f, 45f),
+                        rotation = Quat.IDENTITY,
+                    ),
+                )
+                s.setAgentPositionForTest(Vec3(128f, 128f, 30f))
+                val beforeSitCount = sim.received.count { it == Msg.AgentSit }
+                assertTrue(s.sitOn(chairId))
+                sim.inject(
+                    Outgoing(
+                        Msg.AvatarSitResponse,
+                        WireWriter()
+                            .uuid(chairId)
+                            .bool(true)
+                            .vec3(0f, 0f, 0f)
+                            .quat(0f, 0f, 0f)
+                            .vec3(0f, 0f, 0f)
+                            .vec3(0f, 0f, 0f)
+                            .bool(false)
+                            .toByteArray(),
+                        reliable = true,
+                    ),
+                )
+                val _ = s.autoPilot.awaitStateValue(what = "walk-to-sit autopilot active") { it as? AutoPilotState.WalkingTo }
+                assertFalse("Walk-to-sit must not enable flight on no-fly parcel", s.isFlying.value)
+                assertFalse("Walk-to-sit locomotion must stay grounded on no-fly parcel", s.locomotion.value.isFlying)
+                assertEquals(0, s.locomotion.value.up)
+                assertEquals(1, s.locomotion.value.forward)
+                assertEquals("AgentSit must not fire before horizontal arrival", beforeSitCount, sim.received.count { it == Msg.AgentSit })
+
+                // Move within walk-to-sit horizontal stop distance (1.5m) while still 15m below chair.
+                s.setAgentPositionForTest(Vec3(139.0f, 128f, 30f))
+                s.stepAutoPilot()
+                assertEquals("Walk-to-sit must complete on horizontal arrival on no-fly parcel", AutoPilotState.Idle, s.autoPilot.value)
+                assertFalse(s.isFlying.value)
+                assertEquals(0, s.locomotion.value.up)
+                val _ = sim.awaitState(what = "AgentSit sent after horizontal arrival") { f ->
+                    if (f.received.count { it == Msg.AgentSit } > beforeSitCount) true else null
+                }
+            } finally {
+                eq.close()
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun airborneAutoPilotPreservesFlightCrossingIntoNoFlyParcelAndFallsBackWhenForceLanded() = runBlocking {
+        FakeSim().use { sim ->
+            val (s, sc, eq) = connectSessionWithEventQueue(sim)
+            try {
+                // Start on a fly-allowed parcel and launch 3D Auto-Pilot so avatar becomes airborne.
+                assertTrue(s.parcelAllowsFly.value)
+                s.setAgentPositionForTest(Vec3(100f, 128f, 50f))
+                assertTrue(s.startAutoPilotTo(140f, 128f, 60f, label = "Sky Bridge"))
+                assertTrue(s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+                assertEquals(1, s.locomotion.value.up)
+
+                // Simulator confirms airborne state (clears pendingFlyState grace window).
+                val hoverUuid = UUID.fromString("4ae8016b-31b9-03bb-c401-b1ea941db41d")
+                sim.inject(avatarAnimationPacket(sim.agent, hoverUuid))
+                val _ = s.isFlying.awaitState(what = "confirmed flying") { it }
+
+                // Cross into a no-fly parcel while already airborne: Auto-Pilot must NOT drop flight mid-air.
+                eq.enqueue(parcelPropertiesEvent(localId = 12, name = "No-Fly Estate", parcelFlags = 0L))
+                val _ = s.parcelAllowsFly.awaitState(what = "parcelAllowsFly false after crossing") { !it }
+                s.setAgentPositionForTest(Vec3(115f, 128f, 54f))
+                s.stepAutoPilot()
+                assertTrue(s.autoPilot.value is AutoPilotState.WalkingTo)
+                assertTrue("Already-airborne Auto-Pilot must not drop flight mid-air on no-fly parcel", s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+                assertEquals(1, s.locomotion.value.up)
+                assertEquals(1, s.locomotion.value.forward)
+
+                // Simulator force-lands the avatar via grounded STAND animation -> next stepAutoPilot falls back cleanly.
+                val standUuid = UUID.fromString("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f")
+                sim.inject(avatarAnimationPacket(sim.agent, standUuid))
+                val _ = s.isFlying.awaitState(what = "simulator force-landed avatar") { !it }
+                assertFalse(s.locomotion.value.isFlying)
+
+                s.setAgentPositionForTest(Vec3(125f, 128f, 30f))
+                s.stepAutoPilot()
+                assertTrue(s.autoPilot.value is AutoPilotState.WalkingTo)
+                assertFalse("After simulator force-land on no-fly parcel, Auto-Pilot must not re-engage flight", s.isFlying.value)
+                assertFalse(s.locomotion.value.isFlying)
+                assertEquals(0, s.locomotion.value.up)
+                assertEquals(1, s.locomotion.value.forward)
+
+                // Reaching horizontal stop distance completes cleanly despite 30m vertical gap.
+                s.setAgentPositionForTest(Vec3(139.5f, 128f, 30f))
+                s.stepAutoPilot()
+                assertEquals(
+                    "Auto-Pilot must complete on horizontal arrival after force-land on no-fly parcel",
+                    AutoPilotState.Idle,
+                    s.autoPilot.value,
+                )
+                assertFalse(s.isFlying.value)
+                assertEquals(0, s.locomotion.value.up)
+
+                // Sanity check: re-entering a fly-allowed parcel restores normal 3D flight initiation.
+                eq.enqueue(parcelPropertiesEvent(localId = 13, name = "Fly Plaza", parcelFlags = ParcelFlags.ALLOW_FLY))
+                val _ = s.parcelAllowsFly.awaitState(what = "parcelAllowsFly restored") { it }
+                s.setAgentPositionForTest(Vec3(128f, 128f, 30f))
+                assertTrue(s.startAutoPilotTo(128f, 128f, 45f, label = "High Deck"))
+                assertTrue("Auto-Pilot must resume flying on fly-allowed parcel", s.isFlying.value)
+                assertEquals(1, s.locomotion.value.up)
+            } finally {
+                eq.close()
                 if (s.state.value != ConnectionState.DISCONNECTED) {
                     s.logout()
                 }

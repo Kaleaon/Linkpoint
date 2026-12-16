@@ -23,7 +23,7 @@ name: OpenSim Live Tests
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   merge_group:
   schedule:
     - cron: '0 4 * * *'
@@ -45,7 +45,7 @@ concurrency:
 jobs:
   opensim-live-gate:
     name: OpenSim Live Gate
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action != 'closed')
     runs-on: ubuntu-latest
     timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.big_oar)) && 140 || 60 }}
     steps:

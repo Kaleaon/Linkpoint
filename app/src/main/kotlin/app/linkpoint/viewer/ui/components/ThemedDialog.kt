@@ -53,6 +53,7 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.theme.LookResolver
 import app.linkpoint.viewer.theme.NavChrome
 import app.linkpoint.viewer.theme.ResolvedLook
+import app.linkpoint.viewer.theme.SyncDialogWindowSystemBars
 import app.linkpoint.viewer.ui.safeAreaChromePadding
 
 /**
@@ -268,6 +269,7 @@ fun ThemedModalDialog(
         onDismissRequest = handleDismiss,
         properties = properties,
     ) {
+        SyncDialogWindowSystemBars()
         CompositionLocalProvider(LocalModalTransitionAudioActive provides playTransitionSound) {
             content(handleDismiss)
         }
@@ -354,6 +356,7 @@ fun ThemedDialog(
         onDismissRequest = handleDismiss,
         properties = properties,
     ) {
+        SyncDialogWindowSystemBars()
         CompositionLocalProvider(LocalModalTransitionAudioActive provides playTransitionSound) {
             NonModalPanelFocusEffect(
                 panelFocusRequester = headerFocusRequester,
@@ -461,14 +464,19 @@ fun ThemedDialog(
                 }
             }
 
+            val elevation = chromeElevationFor(
+                shadowPolicy = style.shadowPolicy,
+                elevatedShadow = 12.dp,
+                bevelShadow = 3.dp,
+            )
             Surface(
                 modifier = decoratedModifier,
                 shape = tokens.dialogShape,
                 color = tokens.surfaceColor,
                 contentColor = tokens.contentColor,
                 border = tokens.border,
-                tonalElevation = if (style.elevatedChrome) 6.dp else 0.dp,
-                shadowElevation = if (style.elevatedChrome) 12.dp else 4.dp,
+                tonalElevation = elevation.tonal,
+                shadowElevation = elevation.shadow,
             ) {
                 PanelSpineContainer(
                     spine = style.spine,

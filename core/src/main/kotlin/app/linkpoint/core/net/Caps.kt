@@ -53,6 +53,7 @@ object Caps {
         "UpdateScriptAgent",
         "UpdateNotecardTaskInventory",
         "UpdateNotecardAgentInventory",
+        "UpdateGestureAgentInventory",
         "ChatSessionRequest",
         "ReadOfflineMsgs",
         "SimulatorFeatures",

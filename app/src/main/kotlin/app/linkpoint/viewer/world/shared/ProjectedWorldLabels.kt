@@ -1,6 +1,10 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.scene.AssetBlacklistStore
+import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.AvatarPose
+import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
@@ -120,6 +124,8 @@ object WorldLabelProjector {
         maxDistanceMeters: Float = MAX_DISTANCE_METERS,
         viewportOffsetX: Int = 0,
         viewportWidth: Int = width,
+        avatarPoseProvider: (Long) -> AvatarPose? = { null },
+        hideSelfAttachments: Boolean = false,
     ): List<ProjectedWorldLabel> = projectLabels(
         scene = session.scene,
         selfAvatarId = session.selfId,
@@ -140,6 +146,8 @@ object WorldLabelProjector {
         maxDistanceMeters = maxDistanceMeters,
         viewportOffsetX = viewportOffsetX,
         viewportWidth = viewportWidth,
+        avatarPoseProvider = avatarPoseProvider,
+        hideSelfAttachments = hideSelfAttachments,
     )
 
     /**
@@ -166,6 +174,8 @@ object WorldLabelProjector {
         maxDistanceMeters: Float = MAX_DISTANCE_METERS,
         viewportOffsetX: Int = 0,
         viewportWidth: Int = width,
+        avatarPoseProvider: (Long) -> AvatarPose? = { null },
+        hideSelfAttachments: Boolean = false,
     ): List<ProjectedWorldLabel> {
         val includeNameplates = showAvatarNameplates && allowAvatarNames
         if (!showHoverText && !includeNameplates) return emptyList()
@@ -238,22 +248,43 @@ object WorldLabelProjector {
                 if (obj.localId == selfLocalId) continue
                 if (!obj.hasVisibleHoverText) continue
                 if (WaterPrim.isWaterMarker(obj.text)) continue
-                if (obj.fullId != null && obj.fullId in derenderedIds) continue
-                if (scene.attachmentRoot(obj) != null) continue
+                if (AssetBlacklistStore.isObjectDerendered(obj, scene, derenderedIds, selfAvatarId)) continue
+                val attachRoot = scene.attachmentRoot(obj)
+                if (attachRoot != null && AttachmentPoint.isHud(attachRoot.attachmentPoint)) continue
                 val sanitizedText = sanitizeHoverText(obj.text) ?: continue
 
-                val wt = scene.interpolatedWorldTransform(obj, nowNanos) ?: continue
-                val dx = wt.first.x - pose.eye.x
-                val dy = wt.first.y - pose.eye.y
-                val dz = wt.first.z - pose.eye.z
+                val worldPos = if (attachRoot != null) {
+                    val ownerAv = scene.get(attachRoot.parentId)?.takeIf { it.isAvatar }
+                    if (ownerAv != null) {
+                        val isSelfOwner = (selfLocalId != null && ownerAv.localId == selfLocalId) ||
+                            (selfAvatarId != null && ownerAv.fullId == selfAvatarId)
+                        if (hideSelfAttachments && isSelfOwner) continue
+                        val (avPos, avRot) = scene.interpolatedWorldTransform(ownerAv, nowNanos) ?: continue
+                        val ownerPose = avatarPoseProvider(ownerAv.localId) ?: AvatarRig.computePose(ownerAv.scale.z)
+                        val (bonePos, boneRot) = ownerPose.attachmentTransform(attachRoot.attachmentPoint)
+                        val relPos = if (obj.localId == attachRoot.localId) {
+                            attachRoot.position
+                        } else {
+                            scene.relativeTransform(obj, attachRoot)?.first ?: continue
+                        }
+                        avPos + avRot.rotate(bonePos + boneRot.rotate(relPos))
+                    } else {
+                        scene.interpolatedWorldTransform(obj, nowNanos)?.first ?: continue
+                    }
+                } else {
+                    scene.interpolatedWorldTransform(obj, nowNanos)?.first ?: continue
+                }
+                val dx = worldPos.x - pose.eye.x
+                val dy = worldPos.y - pose.eye.y
+                val dz = worldPos.z - pose.eye.z
                 val distSq = dx * dx + dy * dy + dz * dz
                 if (distSq > maxDistSq) continue
 
                 val halfHeight = (obj.scale.z * 0.5f).coerceIn(0.1f, MAX_OBJECT_HALF_HEIGHT)
                 val anchor = Vec3(
-                    wt.first.x,
-                    wt.first.y,
-                    wt.first.z + halfHeight + HOVER_TEXT_Z_OFFSET,
+                    worldPos.x,
+                    worldPos.y,
+                    worldPos.z + halfHeight + HOVER_TEXT_Z_OFFSET,
                 )
                 val projected = projectPointWithBasis(
                     worldPoint = anchor,

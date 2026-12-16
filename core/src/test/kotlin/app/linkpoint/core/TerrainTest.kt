@@ -6,7 +6,9 @@ import app.linkpoint.core.net.Incoming
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.Ray3
 import app.linkpoint.core.scene.TextureTransform
+import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.terrain.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -460,5 +462,61 @@ class TerrainTest {
         assertEquals(mat0, terrainInfo.materialIds[0])
         assertNull(terrainInfo.materialIds[1])
         assertEquals(mat2, terrainInfo.materialIds[2])
+    }
+
+    @Test fun heightmapRaycastHitsFlatAndSlopedTerrain() {
+        val h = Heightmap()
+        // Patch (2, 2) covers x in [32..47], y in [32..47] with a steady slope z = 20 + 0.5 * (x - 32).
+        val sloped = FloatArray(256) { idx ->
+            val lx = idx % 16
+            20f + 0.5f * lx
+        }
+        h.put(TerrainPatch(2, 2, sloped))
+
+        // Vertical downward ray at (36.5, 38.25): expected height = 20 + 0.5 * 4.5 = 22.25.
+        val verticalRay = Ray3(origin = Vec3(36.5f, 38.25f, 50f), dir = Vec3(0f, 0f, -1f))
+        val verticalHit = h.raycast(verticalRay)
+        assertNotNull("Vertical ray must hit loaded sloped patch", verticalHit)
+        assertEquals(27.75f, verticalHit!!.distance, 1e-3f)
+        assertEquals(36.5f, verticalHit.worldPoint.x, 1e-3f)
+        assertEquals(38.25f, verticalHit.worldPoint.y, 1e-3f)
+        assertEquals(22.25f, verticalHit.worldPoint.z, 1e-3f)
+
+        // Oblique ray descending toward the sloped patch from x=33, z=28 with direction (+1, 0, -0.5) normalized.
+        // Plane is z = 20 + 0.5*(x - 32) = 4 + 0.5x. Ray is z = 28 - 0.5*(x - 33) = 44.5 - 0.5x.
+        // Intersection: x = 40.5, z = 24.25.
+        val obliqueDir = Vec3(1f, 0f, -0.5f).normalized()
+        val obliqueRay = Ray3(origin = Vec3(33f, 35.5f, 28f), dir = obliqueDir)
+        val obliqueHit = h.raycast(obliqueRay)
+        assertNotNull("Oblique ray must intersect sloped terrain", obliqueHit)
+        assertEquals(40.5f, obliqueHit!!.worldPoint.x, 1e-2f)
+        assertEquals(35.5f, obliqueHit.worldPoint.y, 1e-2f)
+        assertEquals(24.25f, obliqueHit.worldPoint.z, 1e-2f)
+
+        // Ray pointing upward above terrain misses.
+        val skyRay = Ray3(origin = Vec3(36f, 36f, 40f), dir = Vec3(0f, 1f, 0.25f).normalized())
+        assertNull("Upward ray above terrain must miss", h.raycast(skyRay))
+    }
+
+    @Test fun heightmapRaycastRespectsMissingPatchesAndEmptyHeightmap() {
+        val h = Heightmap()
+        val downRay = Ray3(origin = Vec3(10f, 10f, 40f), dir = Vec3(0f, 0f, -1f))
+        assertNull("Empty heightmap must return null", h.raycast(downRay))
+
+        // Load only patch (2, 0) at x in [32..47], y in [0..15] with flat height 25m; leave patches (0,0) and (1,0) missing.
+        h.put(TerrainPatch(2, 0, FloatArray(256) { 25f }))
+
+        // Downward ray over unloaded patch (0, 0) must return null.
+        assertNull("Unloaded patch must not be intersected", h.raycast(downRay))
+
+        // Oblique ray traversing across unloaded patch (1, 0) into loaded patch (2, 0) must skip the gap and hit patch (2, 0).
+        val crossGapDir = Vec3(1f, 0f, -0.25f).normalized()
+        val crossGapRay = Ray3(origin = Vec3(18f, 8f, 30f), dir = crossGapDir)
+        // Ray reaches z = 25 at x = 18 + 5 / 0.25 = 38 (inside loaded patch (2, 0)).
+        val hit = h.raycast(crossGapRay)
+        assertNotNull("Ray crossing missing patch should hit loaded patch behind it", hit)
+        assertEquals(38f, hit!!.worldPoint.x, 1e-2f)
+        assertEquals(8f, hit.worldPoint.y, 1e-2f)
+        assertEquals(25f, hit.worldPoint.z, 1e-2f)
     }
 }

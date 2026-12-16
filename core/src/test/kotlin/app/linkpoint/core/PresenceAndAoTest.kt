@@ -213,11 +213,75 @@ class PresenceAndAoTest {
         tracker.onManualStatusSelected(PresenceStatus.BUSY, nowMs = 80_000L)
         assertNull(tracker.recordActivity(nowMs = 85_000L, currentStatus = PresenceStatus.BUSY))
 
-        // Background auto-away marks autoAwayActive and recovers on activity
+        // Background auto-away marks autoAwayActive + backgroundAutoAwayActive, ignores background
+        // recordActivity while updating lastActivityMs, and recovers on onForegrounded
         val bgCfg = PresenceConfig(status = PresenceStatus.ONLINE, autoAwayOnBackground = true)
+        assertTrue(tracker.inForeground)
         assertEquals(PresenceStatus.AWAY, tracker.onBackgrounded(bgCfg, PresenceStatus.ONLINE, nowMs = 90_000L))
+        assertFalse(tracker.inForeground)
         assertTrue(tracker.autoAwayActive)
-        assertEquals(PresenceStatus.ONLINE, tracker.recordActivity(nowMs = 95_000L, currentStatus = PresenceStatus.AWAY))
+        assertTrue(tracker.backgroundAutoAwayActive)
+        assertNull(tracker.recordActivity(nowMs = 95_000L, currentStatus = PresenceStatus.AWAY))
+        assertEquals(95_000L, tracker.lastActivityMs)
+        assertTrue(tracker.autoAwayActive)
+        assertTrue(tracker.backgroundAutoAwayActive)
+        assertEquals(PresenceStatus.ONLINE, tracker.onForegrounded(nowMs = 98_000L, currentStatus = PresenceStatus.AWAY))
+        assertTrue(tracker.inForeground)
+        assertFalse(tracker.autoAwayActive)
+        assertFalse(tracker.backgroundAutoAwayActive)
+        assertEquals(98_000L, tracker.lastActivityMs)
+    }
+
+    @Test
+    fun `PresenceInactivityTracker preserves foreground state across reset, re-evaluates background away, and preserves manual status`() {
+        val tracker = PresenceInactivityTracker(initialActivityMs = 1_000L)
+        val bgEnabled = PresenceConfig(status = PresenceStatus.ONLINE, autoAwayOnBackground = true)
+        val bgDisabled = PresenceConfig(status = PresenceStatus.ONLINE, autoAwayOnBackground = false, autoAwayTimeoutSeconds = 60)
+
+        // Backgrounded with autoAwayOnBackground disabled -> inactivity timeout is NOT background-triggered
+        assertNull(tracker.onBackgrounded(bgDisabled, PresenceStatus.ONLINE, nowMs = 2_000L))
+        assertFalse(tracker.inForeground)
+        assertFalse(tracker.autoAwayActive)
+        assertFalse(tracker.backgroundAutoAwayActive)
+
+        assertEquals(PresenceStatus.AWAY, tracker.evaluateTimeout(bgDisabled, PresenceStatus.ONLINE, nowMs = 62_000L))
+        assertTrue(tracker.autoAwayActive)
+        assertFalse(tracker.backgroundAutoAwayActive)
+        // Inactivity-triggered auto-away (not background-triggered) still clears on recordActivity
+        assertEquals(PresenceStatus.ONLINE, tracker.recordActivity(nowMs = 65_000L, currentStatus = PresenceStatus.AWAY))
+        assertFalse(tracker.autoAwayActive)
+        assertFalse(tracker.inForeground)
+
+        // Enabling autoAwayOnBackground while already backgrounded evaluates immediately
+        assertEquals(PresenceStatus.AWAY, tracker.evaluateBackgroundAutoAway(bgEnabled, PresenceStatus.ONLINE, nowMs = 70_000L))
+        assertTrue(tracker.autoAwayActive)
+        assertTrue(tracker.backgroundAutoAwayActive)
+
+        // Reset preserves inForeground = false; subsequent reconnect re-evaluation re-enters background auto-away
+        tracker.reset(nowMs = 75_000L)
+        assertFalse(tracker.inForeground)
+        assertFalse(tracker.autoAwayActive)
+        assertFalse(tracker.backgroundAutoAwayActive)
+        assertEquals(PresenceStatus.AWAY, tracker.evaluateBackgroundAutoAway(bgEnabled, PresenceStatus.ONLINE, nowMs = 76_000L))
+        assertTrue(tracker.autoAwayActive)
+        assertTrue(tracker.backgroundAutoAwayActive)
+
+        // Manual AWAY and manual BUSY are untouched across background/foreground transitions and evaluateBackgroundAutoAway
+        tracker.onManualStatusSelected(PresenceStatus.AWAY, nowMs = 80_000L)
+        assertFalse(tracker.autoAwayActive)
+        assertFalse(tracker.backgroundAutoAwayActive)
+        assertNull(tracker.evaluateBackgroundAutoAway(bgEnabled, PresenceStatus.AWAY, nowMs = 81_000L))
+        assertFalse(tracker.autoAwayActive)
+        assertNull(tracker.onForegrounded(nowMs = 82_000L, currentStatus = PresenceStatus.AWAY))
+        assertTrue(tracker.inForeground)
+        assertFalse(tracker.autoAwayActive)
+
+        tracker.onManualStatusSelected(PresenceStatus.BUSY, nowMs = 85_000L)
+        assertNull(tracker.onBackgrounded(bgEnabled, PresenceStatus.BUSY, nowMs = 86_000L))
+        assertFalse(tracker.inForeground)
+        assertFalse(tracker.autoAwayActive)
+        assertNull(tracker.onForegrounded(nowMs = 87_000L, currentStatus = PresenceStatus.BUSY))
+        assertTrue(tracker.inForeground)
         assertFalse(tracker.autoAwayActive)
     }
 

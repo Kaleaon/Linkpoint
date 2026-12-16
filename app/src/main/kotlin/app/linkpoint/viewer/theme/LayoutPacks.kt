@@ -168,6 +168,15 @@ enum class MotionProfile(val label: String) {
 }
 
 /**
+ * Floater and panel shadow policy from linkpoint-design `layout-schema.v3.json`.
+ */
+enum class ShadowPolicy(val label: String) {
+    NONE("None"),
+    BEVEL("Bevel"),
+    ELEVATED("Elevated"),
+}
+
+/**
  * Immutable structural geometry & typography contract for a layout pack.
  * Every layout pack pairs orthogonally with every Ktheme palette.
  */
@@ -191,6 +200,7 @@ data class LayoutPack(
     val cornerProfile: CornerProfile = CornerProfile.ROUNDED,
     val densityProfile: DensityProfile = DensityProfile.STANDARD,
     val motionProfile: MotionProfile = MotionProfile.STANDARD,
+    val shadowPolicy: ShadowPolicy = ShadowPolicy.ELEVATED,
     val look: LayoutLook,
 ) {
     /** True when this layout pack defines a strictly sharp 0dp corner profile (e.g. Metro, Windows 95). */

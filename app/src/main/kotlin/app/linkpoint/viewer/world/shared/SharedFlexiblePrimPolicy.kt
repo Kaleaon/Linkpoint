@@ -19,6 +19,10 @@ internal class FlexiScratchBuffers {
         private set
     var normals: FloatArray = FloatArray(0)
         private set
+    var tangents: FloatArray = FloatArray(0)
+        private set
+    var bitangents: FloatArray = FloatArray(0)
+        private set
     val boundsMinMax: FloatArray = FloatArray(6)
 
     fun ensureCapacity(vertexCount: Int) {
@@ -26,6 +30,8 @@ internal class FlexiScratchBuffers {
         if (positions.size < needed) {
             positions = FloatArray(needed)
             normals = FloatArray(needed)
+            tangents = FloatArray(needed)
+            bitangents = FloatArray(needed)
         }
     }
 }

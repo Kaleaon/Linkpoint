@@ -366,13 +366,23 @@ class FollowCamController {
         val pitchRad = params.pitchDegrees * DEG_TO_RAD
 
         if (!initialized) {
-            currentFocus = params.explicitFocus ?: targetFocus
-            currentPosition = params.explicitPosition ?: trailingPosition(
-                focus = currentFocus,
-                yaw = safeHeading,
-                pitchRad = pitchRad,
-                distance = effDistance,
-            )
+            val explicitFocus = params.explicitFocus
+            currentFocus = if (explicitFocus != null && (params.focusLocked || params.explicitFocusSeq != appliedFocusSeq)) {
+                explicitFocus
+            } else {
+                targetFocus
+            }
+            val explicitPos = params.explicitPosition
+            currentPosition = if (explicitPos != null && (params.positionLocked || params.explicitPositionSeq != appliedPositionSeq)) {
+                explicitPos
+            } else {
+                trailingPosition(
+                    focus = currentFocus,
+                    yaw = safeHeading,
+                    pitchRad = pitchRad,
+                    distance = effDistance,
+                )
+            }
             appliedPositionSeq = params.explicitPositionSeq
             appliedFocusSeq = params.explicitFocusSeq
             initialized = true

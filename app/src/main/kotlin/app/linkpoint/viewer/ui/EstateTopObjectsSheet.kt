@@ -340,7 +340,7 @@ internal fun EstateTopObjectsContent(
         ThemedTextField(
             value = filterText,
             onValueChange = onFilterChange,
-            placeholder = { Text(stringResource(R.string.settings_estate_top_objects_filter_placeholder)) },
+            label = { Text(stringResource(R.string.settings_estate_top_objects_filter_placeholder)) },
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Filled.Search,

@@ -97,6 +97,7 @@ class BoxUnpackCoordinatorTest {
         val fetchHistory = mutableListOf<Pair<UUID, Boolean>>()
         var fetchCalls: Int = 0
 
+        var onResolveInventoryItem: (InventoryItem) -> InventoryItem = { it }
         var onIsWritableUnpackParent: (InventoryItem) -> Boolean = { true }
         var onRez: (InventoryItem) -> Vec3 = { Vec3(128f, 128f, 30f) }
         var onCreateFolder: suspend (UUID, String) -> UUID = { _, _ ->
@@ -113,6 +114,7 @@ class BoxUnpackCoordinatorTest {
         override fun taskInventories(): Map<UUID, List<TaskInventoryItem>> = taskInvs.toMap()
         override val inventoryDeliveries: SharedFlow<InventoryDeliveryEvent> = deliveriesFlow
         override fun folderItemIds(folderId: UUID): Set<UUID> = folderItems[folderId]?.toSet().orEmpty()
+        override fun resolveInventoryItem(item: InventoryItem): InventoryItem = onResolveInventoryItem(item)
         override fun isWritableUnpackParent(item: InventoryItem): Boolean = onIsWritableUnpackParent(item)
         override fun receivedItemsOrObjectsFolderId(): UUID = receivedFolder
 
@@ -734,6 +736,227 @@ class BoxUnpackCoordinatorTest {
                 "Expected Done state for $label, got ${coordinator.unpackProgress.value}",
                 coordinator.unpackProgress.value is UnpackProgressState.Done,
             )
+        }
+    }
+
+    @Test
+    fun loadTaskInventoryCapturesLateFullIdFromSceneSnapshotDuringPolling() = runTest {
+        val gateway = FakeBoxUnpackGateway(selfUuid = selfId, receivedFolder = receivedFolderId)
+        val lateFullId = UUID.randomUUID()
+        val initialObj = SimObject(
+            localId = 900L,
+            fullId = null,
+            ownerId = selfId,
+            position = Vec3(128f, 128f, 30f),
+        )
+        gateway.sceneObjects += initialObj
+        gateway.onCreateFolder = { _, _ -> destFolderId }
+        gateway.onFetchFolder = { folderId, _ ->
+            val _ = gateway.addFolderItem(folderId)
+            val _ = gateway.addFolderItem(folderId)
+        }
+
+        val coordinator = BoxUnpackCoordinator(
+            scope = this,
+            gateway = gateway,
+            timing = testTiming(),
+        )
+
+        coordinator.unpackRezzedObject(initialObj, displayName = "Late UUID Box")
+        // Advance past the first poll attempt while fullId is still null.
+        advanceTimeBy(150L)
+        assertTrue(coordinator.isBusy())
+
+        // Populate fullId in sceneSnapshot and task inventory before the next poll attempt.
+        gateway.sceneObjects.clear()
+        gateway.sceneObjects += initialObj.copy(fullId = lateFullId)
+        gateway.taskStates[lateFullId] = TaskInventoryLoadState.Loaded(sampleTaskItems(count = 2))
+
+        advanceUntilIdle()
+
+        val state = coordinator.unpackProgress.value
+        assertTrue("Expected Done state after late fullId arrival, got $state", state is UnpackProgressState.Done)
+        assertEquals(2, gateway.copyCalls.size)
+        assertTrue("Must never take already-rezzed world object", gateway.takeCalls.isEmpty())
+    }
+
+    @Test
+    fun resetAfterRezCallsTakeObjectOnceWhenConnected() = runTest {
+        val gateway = FakeBoxUnpackGateway(selfUuid = selfId, receivedFolder = receivedFolderId)
+        val rezzedFullId = UUID.randomUUID()
+        val rezzedObj = SimObject(
+            localId = 901L,
+            fullId = rezzedFullId,
+            ownerId = selfId,
+            position = Vec3(128f, 128f, 30f),
+        )
+        gateway.onRez = {
+            gateway.sceneObjects += rezzedObj
+            gateway.props[rezzedFullId] = ObjectPropertiesInfo(
+                objectId = rezzedFullId,
+                name = "Cancelled Box",
+                ownerId = selfId,
+            )
+            // Leave task inventory loading so the coroutine suspends inside loadTaskInventory.
+            gateway.taskStates[rezzedFullId] = TaskInventoryLoadState.Loading
+            Vec3(128f, 128f, 30f)
+        }
+
+        val coordinator = BoxUnpackCoordinator(
+            scope = this,
+            gateway = gateway,
+            timing = testTiming(),
+        )
+
+        coordinator.unpackBoxItem(sampleBoxItem("Cancelled Box"))
+        // Advance past the first rez poll (100ms) so targetObj is matched and task inventory polling begins.
+        advanceTimeBy(150L)
+        assertTrue(coordinator.isBusy())
+        assertTrue(gateway.takeCalls.isEmpty())
+
+        coordinator.reset()
+        advanceUntilIdle()
+
+        assertEquals(
+            "Cancelling post-rez unpack while connected must return the box once via takeObject",
+            listOf(901L),
+            gateway.takeCalls,
+        )
+        assertEquals(UnpackProgressState.Idle, coordinator.unpackProgress.value)
+        assertFalse(coordinator.isBusy())
+    }
+
+    @Test
+    fun resetAfterRezSkipsTakeObjectWhenDisconnected() = runTest {
+        val gateway = FakeBoxUnpackGateway(selfUuid = selfId, receivedFolder = receivedFolderId)
+        val rezzedFullId = UUID.randomUUID()
+        val rezzedObj = SimObject(
+            localId = 902L,
+            fullId = rezzedFullId,
+            ownerId = selfId,
+            position = Vec3(128f, 128f, 30f),
+        )
+        gateway.onRez = {
+            gateway.sceneObjects += rezzedObj
+            gateway.props[rezzedFullId] = ObjectPropertiesInfo(
+                objectId = rezzedFullId,
+                name = "Disconnected Box",
+                ownerId = selfId,
+            )
+            gateway.taskStates[rezzedFullId] = TaskInventoryLoadState.Loading
+            Vec3(128f, 128f, 30f)
+        }
+
+        val coordinator = BoxUnpackCoordinator(
+            scope = this,
+            gateway = gateway,
+            timing = testTiming(),
+        )
+
+        coordinator.unpackBoxItem(sampleBoxItem("Disconnected Box"))
+        advanceTimeBy(150L)
+        assertTrue(coordinator.isBusy())
+
+        gateway.connected = false
+        coordinator.reset()
+        advanceUntilIdle()
+
+        assertTrue(
+            "Cancelling post-rez unpack after disconnect must skip takeObject",
+            gateway.takeCalls.isEmpty(),
+        )
+        assertEquals(UnpackProgressState.Idle, coordinator.unpackProgress.value)
+    }
+
+    @Test
+    fun unpackBoxItemRezTimeoutRefreshesResolvedAtLinkTargetParentFolder() = runTest {
+        val linkFolderId = UUID.fromString("55555555-5555-4555-8555-555555555555")
+        val targetFolderId = UUID.fromString("66666666-6666-4666-8666-666666666666")
+        val targetItemId = UUID.randomUUID()
+        val targetItem = InventoryItem(
+            id = targetItemId,
+            parentId = targetFolderId,
+            name = "No-Copy Linked Box",
+            assetType = 6,
+            invType = 6,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerMask = 0x00082000L, // no-copy
+        )
+        val linkItem = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = linkFolderId,
+            name = "No-Copy Linked Box",
+            assetType = 24, // AT_LINK
+            invType = 6,
+            description = "",
+            assetId = targetItemId,
+            ownerMask = InventoryItem.PERM_COPY,
+        )
+
+        val gateway = FakeBoxUnpackGateway(selfUuid = selfId, receivedFolder = receivedFolderId)
+        gateway.onResolveInventoryItem = { candidate ->
+            if (candidate.id == linkItem.id) targetItem else candidate
+        }
+
+        val coordinator = BoxUnpackCoordinator(
+            scope = this,
+            gateway = gateway,
+            timing = testTiming(),
+        )
+
+        coordinator.unpackBoxItem(linkItem)
+        advanceUntilIdle()
+
+        assertEquals(
+            "Must force-refresh the resolved target's parent folder rather than the link's parent folder",
+            listOf(targetFolderId to true),
+            gateway.fetchHistory,
+        )
+        val state = coordinator.unpackProgress.value
+        assertTrue("Expected Error state, got $state", state is UnpackProgressState.Error)
+    }
+
+    @Test
+    fun unpackBoxItemRezTimeoutSkipsFolderRefreshForUnresolvedAtLinkOrZeroParent() = runTest {
+        val linkFolderId = UUID.fromString("77777777-7777-4777-8777-777777777777")
+        val unresolvedLink = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = linkFolderId,
+            name = "Unresolved Link Box",
+            assetType = 24, // AT_LINK
+            invType = 6,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerMask = 0x00082000L,
+        )
+        val zeroParentTarget = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = UUID(0L, 0L),
+            name = "Zero Parent Box",
+            assetType = 6,
+            invType = 6,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerMask = 0x00082000L,
+        )
+
+        for (candidate in listOf(unresolvedLink, zeroParentTarget)) {
+            val gateway = FakeBoxUnpackGateway(selfUuid = selfId, receivedFolder = receivedFolderId)
+            val coordinator = BoxUnpackCoordinator(
+                scope = this,
+                gateway = gateway,
+                timing = testTiming(),
+            )
+
+            coordinator.unpackBoxItem(candidate)
+            advanceUntilIdle()
+
+            assertTrue(
+                "Must skip fetchInventoryFolder for ${candidate.name}",
+                gateway.fetchHistory.isEmpty(),
+            )
+            assertTrue(coordinator.unpackProgress.value is UnpackProgressState.Error)
         }
     }
 }

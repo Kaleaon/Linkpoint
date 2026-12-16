@@ -52,10 +52,19 @@ class TerrainMaterialTest {
             "material.roughness = clamp(mrAo.x, 0.04, 1.0);",
             "material.metallic = clamp(mrAo.y, 0.0, 1.0);",
             "material.ambientOcclusion = clamp(mrAo.z, 0.0, 1.0);",
+            "{ type : float4, name : uBaseOffset01 }",
+            "{ type : float4, name : uBaseOffset23 }",
+            "{ type : float4, name : uNormalOffset01 }",
+            "{ type : float4, name : uNormalOffset23 }",
+            "{ type : float4, name : uMrOffset01 }",
+            "{ type : float4, name : uMrOffset23 }",
         )
         for (snippet in pbrRequired) {
             assertTrue("terrain.mat missing PBR snippet: $snippet", snippet in src)
         }
+        assertFalse("terrain.mat must not use legacy scalar rotation uniform uBaseRot", "uBaseRot" in src)
+        assertFalse("terrain.mat must not use legacy scalar rotation uniform uNormalRot", "uNormalRot" in src)
+        assertFalse("terrain.mat must not use legacy scalar rotation uniform uMrRot", "uMrRot" in src)
 
         // Stay within Filament Feature Level 1 / OpenGL ES 3.0 budget (<= 10 user samplers).
         val samplerCount = Regex("""\{\s*type\s*:\s*sampler2d(?:Array)?\b""").findAll(src).count()
@@ -229,7 +238,23 @@ class TerrainMaterialTest {
                 terrainFilamat.contains(fogUniform),
             )
         }
-        for (pbrUniform in listOf("uNormalArray", "uMrArray", "uNormalUse", "uMrUse", "uRoughnessFactors", "uMetallicFactors", "uNormalScales", "uOcclusionStrengths", "uBaseXform0")) {
+        for (
+        pbrUniform in listOf(
+            "uNormalArray",
+            "uMrArray",
+            "uNormalUse",
+            "uMrUse",
+            "uRoughnessFactors",
+            "uMetallicFactors",
+            "uNormalScales",
+            "uOcclusionStrengths",
+            "uBaseXform0",
+            "uBaseOffset01",
+            "uBaseOffset23",
+            "uNormalOffset01",
+            "uMrOffset01",
+        )
+        ) {
             assertTrue(
                 "terrain.filamat is stale or missing PBR terrain uniform '$pbrUniform'",
                 terrainFilamat.contains(pbrUniform),

@@ -12,6 +12,7 @@ import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.data.StreamingCacheController
 import app.linkpoint.viewer.media.ActiveExoPlayerRegistry
 import app.linkpoint.viewer.media.MediaPlayerFactory
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -138,6 +139,8 @@ class ParcelAudioPlayer(
     private val audioFocusCoordinator: AppAudioFocusCoordinator? = null,
     private val dataSaverActive: StateFlow<Boolean> = MutableStateFlow(false),
     mediaPlayerFactory: MediaPlayerFactory? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
     private val appContext = context.applicationContext
     private val resolvedMediaPlayerFactory: MediaPlayerFactory = mediaPlayerFactory ?: MediaPlayerFactory(
@@ -173,7 +176,7 @@ class ParcelAudioPlayer(
     val mediaNotificationState: StateFlow<ParcelMediaNotificationState> =
         mediaSessionController.notificationState
 
-    private val music = StreamPlayer(
+    internal val music = StreamPlayer(
         context = context,
         scope = scope,
         mediaPlayerFactory = resolvedMediaPlayerFactory,
@@ -181,11 +184,13 @@ class ParcelAudioPlayer(
         cacheController = cacheController,
         onPlayerChanged = { syncMediaSession() },
         onAudioBecomingNoisy = ::handleAudioBecomingNoisy,
+        ioDispatcher = ioDispatcher,
+        mainDispatcher = mainDispatcher,
     ) { s, m, meta ->
         _state.value = _state.value.copy(music = s, musicMessage = m, musicMeta = meta)
         syncMediaSession()
     }
-    private val media = StreamPlayer(
+    internal val media = StreamPlayer(
         context = context,
         scope = scope,
         mediaPlayerFactory = resolvedMediaPlayerFactory,
@@ -193,6 +198,8 @@ class ParcelAudioPlayer(
         cacheController = cacheController,
         onPlayerChanged = { syncMediaSession() },
         onAudioBecomingNoisy = ::handleAudioBecomingNoisy,
+        ioDispatcher = ioDispatcher,
+        mainDispatcher = mainDispatcher,
     ) { s, m, meta ->
         _state.value = _state.value.copy(mediaStatus = s, mediaMessage = m, mediaMeta = meta)
         syncMediaSession()
@@ -202,11 +209,12 @@ class ParcelAudioPlayer(
     private var lastEffectiveMusicUrl: String? = null
     private var lastMusicConfigured = false
     private var lastMediaConfigured = false
+    private var suspendedForCacheReset = false
 
     init {
         val focusFlow: StateFlow<MediaFocusState> =
             audioFocusCoordinator?.mediaFocusState ?: MutableStateFlow(MediaFocusState.GAINED)
-        scope.launch(Dispatchers.Main) {
+        scope.launch(mainDispatcher) {
             val baseInputs = combine(
                 session.state,
                 session.parcel,
@@ -358,6 +366,7 @@ class ParcelAudioPlayer(
         }
         lastMusicConfigured = false
         lastMediaConfigured = false
+        suspendedForCacheReset = false
         mediaSessionController.release()
         music.release()
         media.release()
@@ -403,13 +412,26 @@ class ParcelAudioPlayer(
     }
 
     fun releaseActivePlayersForCacheReset() {
+        suspendedForCacheReset = true
         mediaSessionController.release()
-        music.release()
-        media.release()
+        music.releaseForCacheReset()
+        media.releaseForCacheReset()
         val _ = audioFocusCoordinator?.setMediaPlaybackWanted(false)
     }
 
     fun reconnectActiveStreams() {
+        suspendedForCacheReset = false
+        if (!music.canReconnect && !media.canReconnect) return
+        val focusState = audioFocusCoordinator?.setMediaPlaybackWanted(true) ?: MediaFocusState.GAINED
+        if (focusState == MediaFocusState.PAUSED) return
+        val volumeScale = if (focusState == MediaFocusState.DUCKED) {
+            AppAudioFocusCoordinator.DUCK_VOLUME_MULTIPLIER
+        } else {
+            1f
+        }
+        val cfg = settings.value
+        music.setVolume(cfg.effectiveMusicVolume * volumeScale)
+        media.setVolume(cfg.effectiveMediaVolume * volumeScale)
         music.reconnect()
         media.reconnect()
     }
@@ -434,6 +456,7 @@ class ParcelAudioPlayer(
         saverActive: Boolean,
         meteredOverride: Boolean,
     ) {
+        if (suspendedForCacheReset) return
         val meteredBlocked = ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
             dataSaverActive = saverActive,
             meteredOverrideActive = meteredOverride,
@@ -595,12 +618,13 @@ class ParcelAudioPlayer(
      * so fallback strings like [R.string.media_default_title] reflect the active locale.
      */
     fun refreshLocale() {
-        scope.launch(Dispatchers.Main) {
+        scope.launch(mainDispatcher) {
             syncMediaSession()
         }
     }
 
     fun release() {
+        suspendedForCacheReset = false
         mediaSessionController.release()
         music.release()
         media.release()

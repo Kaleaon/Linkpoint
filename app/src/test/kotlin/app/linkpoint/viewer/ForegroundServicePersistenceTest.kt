@@ -424,17 +424,17 @@ class ForegroundServicePersistenceTest {
 
         var held = false
 
-        // Repeated RECONNECTING emissions only acquire once.
-        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, held, manager)
+        // Repeated RECONNECTING emissions while online only acquire once.
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = true, held, manager)
         nowMs += 1_000L
-        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, held, manager)
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = true, held, manager)
         assertTrue(held)
         assertTrue(manager.isWakeLockHeld)
         assertEquals(setOf(SESSION_RECONNECTING_WAKE_LOCK_REASON), manager.activeWakeLockReasons)
         assertEquals(1, fakeWake.acquireCalls)
 
         // Transition to LOGGING_OUT releases the wake lock cleanly.
-        held = syncReconnectWakeLockForState(ConnectionState.LOGGING_OUT, held, manager)
+        held = syncReconnectWakeLockForState(ConnectionState.LOGGING_OUT, isOnline = true, held, manager)
         assertFalse(held)
         assertFalse(manager.isWakeLockHeld)
         assertTrue(manager.activeWakeLockReasons.isEmpty())
@@ -442,23 +442,106 @@ class ForegroundServicePersistenceTest {
 
         // Re-entering RECONNECTING and transitioning to CONNECTING also releases cleanly.
         nowMs += 1_000L
-        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, held, manager)
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = true, held, manager)
         assertTrue(held)
         assertTrue(manager.isWakeLockHeld)
         assertEquals(2, fakeWake.acquireCalls)
 
-        held = syncReconnectWakeLockForState(ConnectionState.CONNECTING, held, manager)
+        held = syncReconnectWakeLockForState(ConnectionState.CONNECTING, isOnline = true, held, manager)
         assertFalse(held)
         assertFalse(manager.isWakeLockHeld)
         assertTrue(manager.activeWakeLockReasons.isEmpty())
         assertEquals(2, fakeWake.releaseCalls)
 
         // Transitioning to CONNECTED and DISCONNECTED when not held does not leak or underflow.
-        held = syncReconnectWakeLockForState(ConnectionState.CONNECTED, held, manager)
-        held = syncReconnectWakeLockForState(ConnectionState.DISCONNECTED, held, manager)
+        held = syncReconnectWakeLockForState(ConnectionState.CONNECTED, isOnline = true, held, manager)
+        held = syncReconnectWakeLockForState(ConnectionState.DISCONNECTED, isOnline = false, held, manager)
         assertFalse(held)
         assertFalse(manager.isWakeLockHeld)
         assertEquals(2, fakeWake.releaseCalls)
+    }
+
+    @Test
+    fun sessionReconnectingWakeLockGatesOnConnectivityAndStaysBalancedAcrossRapidFlaps() {
+        class FakeWakeLock : WakeLockHandle {
+            override var isHeld: Boolean = false
+            var acquireCalls = 0
+            var releaseCalls = 0
+            val acquiredTimeouts = mutableListOf<Long>()
+            override fun acquire(timeoutMs: Long) {
+                isHeld = true
+                acquireCalls++
+                acquiredTimeouts += timeoutMs
+            }
+            override fun release() {
+                isHeld = false
+                releaseCalls++
+            }
+        }
+
+        val fakeWake = FakeWakeLock()
+        var nowMs = 1_000L
+        val manager = PowerAndWifiLockManager(
+            wifiLockFactory = { null },
+            wakeLockFactory = { fakeWake },
+            clockMs = { nowMs },
+        )
+
+        var held = false
+
+        // Entering RECONNECTING while offline must acquire zero partial wake locks.
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = false, held, manager)
+        nowMs += 1_000L
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = false, held, manager)
+        assertFalse(held)
+        assertFalse(manager.isWakeLockHeld)
+        assertTrue(manager.activeWakeLockReasons.isEmpty())
+        assertEquals(0, fakeWake.acquireCalls)
+        assertEquals(0, fakeWake.releaseCalls)
+
+        // Connectivity returns while still RECONNECTING -> acquires bounded wake lock once.
+        nowMs += 1_000L
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = true, held, manager)
+        assertTrue(held)
+        assertTrue(manager.isWakeLockHeld)
+        assertEquals(setOf(SESSION_RECONNECTING_WAKE_LOCK_REASON), manager.activeWakeLockReasons)
+        assertEquals(1, fakeWake.acquireCalls)
+        assertEquals(listOf(PowerAndWifiLockManager.DEFAULT_WAKE_LOCK_TIMEOUT_MS), fakeWake.acquiredTimeouts)
+
+        // Connectivity drops mid-recovery while still RECONNECTING -> releases immediately.
+        nowMs += 1_000L
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = false, held, manager)
+        assertFalse(held)
+        assertFalse(manager.isWakeLockHeld)
+        assertTrue(manager.activeWakeLockReasons.isEmpty())
+        assertEquals(1, fakeWake.releaseCalls)
+
+        // Rapid online/offline flaps while in RECONNECTING keep reference counting balanced.
+        repeat(5) {
+            nowMs += 500L
+            held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = true, held, manager)
+            assertTrue(held)
+            assertTrue(manager.isWakeLockHeld)
+            nowMs += 500L
+            held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = false, held, manager)
+            assertFalse(held)
+            assertFalse(manager.isWakeLockHeld)
+        }
+        assertEquals(6, fakeWake.acquireCalls)
+        assertEquals(6, fakeWake.releaseCalls)
+        assertTrue(manager.activeWakeLockReasons.isEmpty())
+
+        // Final online recovery followed by CONNECTED releases cleanly.
+        nowMs += 500L
+        held = syncReconnectWakeLockForState(ConnectionState.RECONNECTING, isOnline = true, held, manager)
+        assertTrue(held)
+        assertTrue(manager.isWakeLockHeld)
+        held = syncReconnectWakeLockForState(ConnectionState.CONNECTED, isOnline = true, held, manager)
+        assertFalse(held)
+        assertFalse(manager.isWakeLockHeld)
+        assertEquals(7, fakeWake.acquireCalls)
+        assertEquals(7, fakeWake.releaseCalls)
+        assertTrue(manager.activeWakeLockReasons.isEmpty())
     }
 
     @Test

@@ -655,9 +655,17 @@ object MobileMaterialCompiler {
             .colorWrite(parsed.colorWrite)
             .flipUV(parsed.flipUV)
             .linearFog(parsed.linearFog)
+            .specularAntiAliasing(parsed.specularAntiAliasing)
+            .multiBounceAmbientOcclusion(parsed.multiBounceAmbientOcclusion)
 
+        parsed.postLightingBlending?.let { builder.postLightingBlending(mapBlending(it)) }
         parsed.depthWrite?.let { builder.depthWrite(it) }
         parsed.maskThreshold?.let { builder.maskThreshold(it) }
+        parsed.specularAntiAliasingVariance?.let { builder.specularAntiAliasingVariance(it) }
+        parsed.specularAntiAliasingThreshold?.let { builder.specularAntiAliasingThreshold(it) }
+        parsed.specularAmbientOcclusion?.let {
+            builder.specularAmbientOcclusion(mapSpecularAmbientOcclusion(it))
+        }
         val variantFilterMask = mapVariantFilterMask(parsed.variantFilter)
         if (variantFilterMask != 0) {
             builder.variantFilter(variantFilterMask)
@@ -749,7 +757,7 @@ object MobileMaterialCompiler {
         return mask
     }
 
-    private fun mapBlending(raw: String): MaterialBuilder.BlendingMode = when (raw.lowercase()) {
+    internal fun mapBlending(raw: String): MaterialBuilder.BlendingMode = when (raw.lowercase()) {
         "transparent" -> MaterialBuilder.BlendingMode.TRANSPARENT
         "add" -> MaterialBuilder.BlendingMode.ADD
         "masked" -> MaterialBuilder.BlendingMode.MASKED
@@ -757,6 +765,12 @@ object MobileMaterialCompiler {
         "multiply" -> MaterialBuilder.BlendingMode.MULTIPLY
         "screen" -> MaterialBuilder.BlendingMode.SCREEN
         else -> MaterialBuilder.BlendingMode.OPAQUE
+    }
+
+    internal fun mapSpecularAmbientOcclusion(raw: String): MaterialBuilder.SpecularAmbientOcclusion = when (raw.trim().lowercase()) {
+        "simple" -> MaterialBuilder.SpecularAmbientOcclusion.SIMPLE
+        "bentnormals", "bent_normals" -> MaterialBuilder.SpecularAmbientOcclusion.BENT_NORMALS
+        else -> MaterialBuilder.SpecularAmbientOcclusion.NONE
     }
 
     private fun mapTransparencyMode(raw: String): MaterialBuilder.TransparencyMode = when (raw.lowercase()) {

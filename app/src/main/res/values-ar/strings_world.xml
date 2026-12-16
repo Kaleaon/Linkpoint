@@ -114,7 +114,6 @@
     <string name="hud_layout_reset_button">إعادة تعيين تخطيط HUD</string>
     <string name="hud_layout_section_title">تراكبات HUD والهوامش</string>
     <string name="offline_grid_cached_grids_active_summary">%1$s · نشطة</string>
-    <string name="offline_grid_cached_grids_cleared_notice">تم مسح ذاكرة التخزين المؤقت لشبكة %1$s.</string>
     <string name="offline_grid_cached_grids_title">الشبكات المخزنة مؤقتًا</string>
     <string name="outfits_avatar_health_card_subtitle">أوقف الحركات العالقة أو ألغِ صلاحيات النصوص البرمجية أو أعد ضبط الهيكل المشوه</string>
     <string name="outfits_avatar_health_open_button">فتح</string>
@@ -142,6 +141,8 @@
     <string name="planet_readout_grounded">على الأرض</string>
     <string name="planet_readout_position">%1$.1f، %2$.1f، %3$.1f م · %4$s</string>
     <string name="planet_status_subtitle">%1$s · البذرة %2$d · %3$s</string>
+    <string name="privacy_shield_redacted_chat_body">الرسالة مخفية أثناء تفعيل درع الخصوصية</string>
+    <string name="privacy_shield_redacted_chat_sender">دردشة خاصة</string>
     <string name="quick_routines_cancelled_banner">تم إيقاف %1$s (%2$s)</string>
     <string name="quick_routines_dismiss_button">إغلاق</string>
     <string name="quick_routines_failed_banner">فشل %1$s في الخطوة %2$d (%3$s): %4$s</string>
@@ -273,6 +274,8 @@
         <item quantity="other">عنصر تحكم محتجز</item>
     </plurals>
     <string name="world_avatar_health_close_cd">إغلاق حالة الصورة الرمزية</string>
+    <string name="world_avatar_health_experiences_subtitle">مراجعة أو إلغاء التجارب المسموح بها التي تحرك صورتك الرمزية أو تنقلها</string>
+    <string name="world_avatar_health_experiences_title">إدارة التجارب</string>
     <string name="world_avatar_health_force_appearance_subtitle">إعادة معالجة طبقات Bakes on Mesh والملابس الكلاسيكية</string>
     <string name="world_avatar_health_force_appearance_title">فرض تحديث المظهر</string>
     <string name="world_avatar_health_full_reset_button">إعادة ضبط كاملة للصورة الرمزية</string>
@@ -322,6 +325,9 @@
     <string name="world_build_studio_close">إغلاق</string>
     <string name="world_build_studio_copy_all_to_inventory">نسخ كلّ إلى المخزون</string>
     <string name="world_build_studio_copy_and_wear">نسخة من الموقع</string>
+    <string name="world_build_studio_copy_position_cd">نسخ الموضع</string>
+    <string name="world_build_studio_copy_rotation_cd">نسخ الدوران</string>
+    <string name="world_build_studio_copy_size_cd">نسخ الحجم</string>
     <string name="world_build_studio_custom_uuid">UUID مخصص</string>
     <string name="world_build_studio_delink">فك الربط</string>
     <string name="world_build_studio_description">الوصف</string>
@@ -403,6 +409,9 @@
     <string name="world_build_studio_open_full_perms">فتحة كاملة من طراز BL</string>
     <string name="world_build_studio_part_child_badge">الجزء الفرعي %1$d من %2$d</string>
     <string name="world_build_studio_part_root_badge">الجذر (1 من %1$d)</string>
+    <string name="world_build_studio_paste_position_cd">لصق الموضع</string>
+    <string name="world_build_studio_paste_rotation_cd">لصق الدوران</string>
+    <string name="world_build_studio_paste_size_cd">لصق الحجم</string>
     <string name="world_build_studio_pbr_alpha_blend">مزج</string>
     <string name="world_build_studio_pbr_alpha_cutoff">ألفا كشوف</string>
     <string name="world_build_studio_pbr_alpha_mask">قناع</string>
@@ -459,6 +468,8 @@
     <string name="world_build_studio_picker_title_material">المخلفات PBR</string>
     <string name="world_build_studio_picker_title_texture">النسيج</string>
     <string name="world_build_studio_picker_up">فوق</string>
+    <string name="world_build_studio_position_copied">تم نسخ الموضع</string>
+    <string name="world_build_studio_position_pasted">تم لصق الموضع</string>
     <string name="world_build_studio_position_section">المنصب (م)</string>
     <string name="world_build_studio_prev_part">الجزء السابق</string>
     <string name="world_build_studio_price_l">السعر (L$)</string>
@@ -474,6 +485,8 @@
     <string name="world_build_studio_rot_y">دوران Y</string>
     <string name="world_build_studio_rot_z">دوران Z</string>
     <string name="world_build_studio_rotation">التناوب</string>
+    <string name="world_build_studio_rotation_copied">تم نسخ الدوران</string>
+    <string name="world_build_studio_rotation_pasted">تم لصق الدوران</string>
     <string name="world_build_studio_rotation_section">التناوب (الرقيق)</string>
     <string name="world_build_studio_script_reset">إعادة تعيين السكربت</string>
     <string name="world_build_studio_script_reset_status">تمت إعادة تعيين %1$s</string>
@@ -538,6 +551,8 @@
         <item quantity="other">تم تحديد %1$d مجسم · الجذر #%2$d</item>
     </plurals>
     <string name="world_build_studio_set_sale">مجموعة البيع</string>
+    <string name="world_build_studio_size_copied">تم نسخ الحجم</string>
+    <string name="world_build_studio_size_pasted">تم لصق الحجم</string>
     <string name="world_build_studio_size_section">الحجم (م)</string>
     <string name="world_build_studio_size_x">الحجم X</string>
     <string name="world_build_studio_size_y">الحجم Y</string>
@@ -714,6 +729,15 @@
     <string name="world_map_landmarks_resolving">جارٍ تحديد الإحداثيات…</string>
     <string name="world_map_landmarks_teleport">انتقال فوري</string>
     <string name="world_map_landmarks_unresolved">الإحداثيات معلّقة — انقر على انتقال فوري لاستخدام المعلم</string>
+    <string name="world_map_legend_button_cd">وسيلة إيضاح الخريطة والطبقات</string>
+    <string name="world_map_legend_layer_adult_events">فعاليات للبالغين</string>
+    <string name="world_map_legend_layer_general_events">فعاليات عامة</string>
+    <string name="world_map_legend_layer_infohubs">مراكز المعلومات والنقل</string>
+    <string name="world_map_legend_layer_land_for_sale">أراضٍ للبيع</string>
+    <string name="world_map_legend_layer_moderate_events">فعاليات متوسطة</string>
+    <string name="world_map_legend_layer_people">الأشخاص</string>
+    <string name="world_map_legend_reset">إعادة تعيين</string>
+    <string name="world_map_legend_title">وسيلة الإيضاح والطبقات</string>
     <string name="world_map_mini_bookmark">علامة الكتاب</string>
     <string name="world_map_mini_coords">&lt;%1$d, %2$d, %3$d&gt;</string>
     <string name="world_map_mini_home">انتقال فوري للمنزل</string>
@@ -753,11 +777,25 @@
     <string name="world_map_teleport_home">انتقال فوري للمنزل</string>
     <string name="world_map_teleport_to">انتقال فوري إلى %1$s</string>
     <string name="world_map_teleport_to_region_or_slurl">الانتقال الفوري إلى منطقة أو SLurl</string>
+    <string name="world_minimap_about_land">حول الأرض</string>
     <string name="world_minimap_altitude_above">أعلى (+%1$dم)</string>
     <string name="world_minimap_altitude_below">أسفل (-%1$dم)</string>
     <string name="world_minimap_altitude_level">نفس المستوى</string>
+    <string name="world_minimap_auto_center">توسيط تلقائي</string>
     <string name="world_minimap_callout_dismiss_cd">إغلاق بطاقة المقيم</string>
     <string name="world_minimap_callout_walk">مشي</string>
+    <string name="world_minimap_chat_rings">حلقات مسافة الدردشة</string>
+    <string name="world_minimap_menu_cd">خيارات الخريطة المصغّرة</string>
+    <string name="world_minimap_recenter">إعادة التوسيط</string>
+    <string name="world_minimap_ring_chat">حلقة الدردشة</string>
+    <string name="world_minimap_ring_shout">حلقة الصياح</string>
+    <string name="world_minimap_ring_whisper">حلقة الهمس</string>
+    <string name="world_minimap_show_objects">إظهار الكائنات</string>
+    <string name="world_minimap_show_parcels_for_sale">إظهار الأراضي المعروضة للبيع</string>
+    <string name="world_minimap_show_property_lines">إظهار حدود الملكية</string>
+    <string name="world_minimap_stop_tracking">إيقاف التتبع</string>
+    <string name="world_minimap_track">تتبع</string>
+    <string name="world_minimap_world_map">خريطة العالم</string>
     <string name="world_movement_hide_cd">حركة الاختباء</string>
     <string name="world_movement_reveal_cd">محرك العرض</string>
     <string name="world_outfit_lookbook_add">إضافة</string>
@@ -802,7 +840,7 @@
     <string name="world_phototools_precipitation_intensity">كثافة التهطال</string>
     <string name="world_phototools_quality_aa_label">تنعيم الحواف</string>
     <string name="world_phototools_quality_battery_saver_note">يتم إيقاف SSAO وTAA وSSR مؤقتاً أثناء تفعيل موفر البطارية.</string>
-    <string name="world_phototools_quality_gles_note">Filament PBR مطلوبة لـ SSAO, TAA/MSA, and SSR overrides.</string>
+    <string name="world_phototools_quality_gles_note">يتطلب تفعيل تجاوزات SSAO وTAA/MSAA وSSR استخدام Filament PBR.</string>
     <string name="world_phototools_quality_overrides">تخطي نوعية الطلقات</string>
     <string name="world_phototools_quality_ssao_label">الإطباق المحيطي (SSAO)</string>
     <string name="world_phototools_quality_ssr_summary">ازدهار للطلقات (يحتاج إلى سكاي ديناميكي IBL)</string>
@@ -816,8 +854,13 @@
     <string name="world_phototools_shadows">الظلال</string>
     <string name="world_phototools_sky_aurora">شفق السماء</string>
     <string name="world_phototools_sky_env_locked_rlva">تعديلات السماء والبيئة مقفلة بواسطة RLVa (@setenv=n)</string>
+    <string name="world_phototools_studio_portrait_backdrop">بورتريه الاستوديو والخلفية</string>
     <string name="world_phototools_sun_azimuth">سمت الشمس</string>
     <string name="world_phototools_sun_elevation">ارتفاع الشمس</string>
+    <string name="world_phototools_tab_camera">الكاميرا</string>
+    <string name="world_phototools_tab_capture">التقاط</string>
+    <string name="world_phototools_tab_environment">السماء</string>
+    <string name="world_phototools_tab_look">المظهر</string>
     <string name="world_phototools_temperature">درجة الحرارة</string>
     <string name="world_phototools_three_way_color_grading">تدرج الألوان الثلاثي</string>
     <string name="world_phototools_tint">الصبغة</string>
@@ -892,6 +935,10 @@
     <string name="world_quick_prefs_hover_text">النص العائم</string>
     <string name="world_quick_prefs_joystick_horizontal_section">عصا التحكم الأفقية</string>
     <string name="world_quick_prefs_labels_section">التسميات ولوحات الأسماء</string>
+    <string name="world_quick_prefs_privacy_section">الخصوصية</string>
+    <string name="world_quick_prefs_privacy_shield_recording_summary">نشط تلقائياً أثناء تسجيل الشاشة</string>
+    <string name="world_quick_prefs_privacy_shield_summary">إخفاء رصيد L$ واسم المنطقة وبطاقات الأسماء والنص العائم ومعاينات التنبيهات</string>
+    <string name="world_quick_prefs_privacy_shield_title">درع الخصوصية</string>
     <string name="world_quick_prefs_reset_0_00m">إعادة تعيين 0.00 م</string>
     <string name="world_quick_prefs_subtitle">الإجراءات · التواجد · الإضاءة · الرسوميات</string>
     <string name="world_quick_prefs_thumbstick_section">التنسيب الإبهام</string>

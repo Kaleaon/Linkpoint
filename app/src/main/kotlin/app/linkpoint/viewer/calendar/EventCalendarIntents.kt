@@ -9,7 +9,9 @@ import app.linkpoint.core.model.EventDirectoryInfo
 import app.linkpoint.core.model.GroupNotice
 import app.linkpoint.core.tools.Ics
 import app.linkpoint.core.tools.IcsEvent
+import app.linkpoint.core.tools.SlurlDestination
 import app.linkpoint.core.tools.SlurlParser
+import app.linkpoint.core.tools.ViewerUriAction
 import app.linkpoint.viewer.ui.shareCalendarIcs
 import java.time.Instant
 import java.time.ZoneId
@@ -68,7 +70,7 @@ data class CalendarEventDraft(
         stamp: Instant = Instant.now(),
     ): IcsEvent {
         val safeStart = Instant.ofEpochMilli(startTimeUtcMs)
-        val safeEndMs = endTimeUtcMs.coerceAtLeast(startTimeUtcMs + 15L * 60_000L)
+        val safeEndMs = endTimeUtcMs.coerceAtLeast(startTimeUtcMs + 60_000L)
         return IcsEvent(
             uid = "${id.ifBlank { UUID.randomUUID().toString() }}@linkpoint",
             summary = title.ifBlank { "Second Life Event" },
@@ -88,25 +90,54 @@ data class CalendarEventDraft(
  */
 object EventCalendarIntents {
     private const val DEFAULT_DURATION_MINUTES = 60L
-    private const val MIN_DURATION_MINUTES = 15L
+    private const val MIN_DURATION_MINUTES = 1L
     private const val MS_PER_MINUTE = 60_000L
     private const val MS_PER_SECOND = 1_000L
 
-    /** Formats a canonical `secondlife://<region>/<x>/<y>/<z>` SLURL with RFC 3986 path encoding. */
-    fun formatAppSlurl(regionName: String, localX: Int, localY: Int, localZ: Int): String {
+    private fun isSecondLifeMainGrid(gridHost: String?): Boolean {
+        val normalized = gridHost?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        return SlurlParser.matchKnownGridKey(normalized) == "agni"
+    }
+
+    /**
+     * Formats a canonical `secondlife://<region>/<x>/<y>/<z>` SLURL for Second Life Agni, or
+     * `hop://<gridHost>/<region>/<x>/<y>/<z>` when [gridHost] targets a non-Agni / OpenSim grid.
+     */
+    fun formatAppSlurl(
+        regionName: String,
+        localX: Int,
+        localY: Int,
+        localZ: Int,
+        gridHost: String? = null,
+    ): String {
         val trimmed = regionName.trim()
         if (trimmed.isEmpty()) return ""
         val encoded = encodeSlurlRegion(trimmed)
         val cx = localX.coerceIn(SlurlParser.MIN_XY, SlurlParser.MAX_XY)
         val cy = localY.coerceIn(SlurlParser.MIN_XY, SlurlParser.MAX_XY)
         val cz = localZ.coerceIn(SlurlParser.MIN_Z, SlurlParser.MAX_Z)
-        return "secondlife://$encoded/$cx/$cy/$cz"
+        val normalizedHost = gridHost?.trim()?.takeIf { it.isNotEmpty() }
+        return if (normalizedHost != null && !isSecondLifeMainGrid(normalizedHost)) {
+            "hop://$normalizedHost/$encoded/$cx/$cy/$cz"
+        } else {
+            "secondlife://$encoded/$cx/$cy/$cz"
+        }
     }
 
-    /** Formats a clickable `https://maps.secondlife.com/secondlife/<region>/<x>/<y>/<z>` SLURL. */
-    fun formatWebSlurl(regionName: String, localX: Int, localY: Int, localZ: Int): String {
+    /**
+     * Formats a clickable `https://maps.secondlife.com/secondlife/<region>/<x>/<y>/<z>` SLURL
+     * for Second Life Agni, or returns `""` when [gridHost] targets a non-Agni / OpenSim grid.
+     */
+    fun formatWebSlurl(
+        regionName: String,
+        localX: Int,
+        localY: Int,
+        localZ: Int,
+        gridHost: String? = null,
+    ): String {
         val trimmed = regionName.trim()
         if (trimmed.isEmpty()) return ""
+        if (!isSecondLifeMainGrid(gridHost)) return ""
         val encoded = encodeSlurlRegion(trimmed)
         val cx = localX.coerceIn(SlurlParser.MIN_XY, SlurlParser.MAX_XY)
         val cy = localY.coerceIn(SlurlParser.MIN_XY, SlurlParser.MAX_XY)
@@ -116,12 +147,23 @@ object EventCalendarIntents {
 
     private fun encodeSlurlRegion(regionName: String): String = Uri.encode(regionName).replace("+", "%20")
 
-    /** Builds a [CalendarEventDraft] from an Event Directory [EventDirectoryInfo] record. */
+    private fun extractFirstLocationDestination(text: String): SlurlDestination? = SlurlParser.extractInlineLinks(text).firstNotNullOfOrNull { link ->
+        when (val action = link.action) {
+            is ViewerUriAction.Teleport -> action.destination
+            is ViewerUriAction.WorldMap -> action.destination
+            else -> null
+        }
+    }
+
+    /**
+     * Builds a [CalendarEventDraft] from an Event Directory [EventDirectoryInfo] record.
+     * Returns `null` when [EventDirectoryInfo.dateUtc] is missing (`<= 0L`) rather than inventing a timestamp.
+     */
     fun fromEventDirectoryInfo(
         info: EventDirectoryInfo,
-        nowMs: Long = System.currentTimeMillis(),
-    ): CalendarEventDraft {
-        val startMs = if (info.dateUtc > 0L) info.dateUtc * MS_PER_SECOND else nowMs
+    ): CalendarEventDraft? {
+        if (info.dateUtc <= 0L) return null
+        val startMs = info.dateUtc * MS_PER_SECOND
         val durationMin = if (info.durationMinutes > 0L) {
             info.durationMinutes.coerceAtLeast(MIN_DURATION_MINUTES)
         } else {
@@ -170,18 +212,19 @@ object EventCalendarIntents {
     ): CalendarEventDraft {
         val icsEvent = Ics.fromGroupNotice(notice, now = now, defaultZone = defaultZone)
         val parsedDest = icsEvent.location?.let { SlurlParser.parseUrl(it) }
-            ?: SlurlParser.parseUrl("${notice.subject}\n${notice.body}")
+            ?: extractFirstLocationDestination("${notice.subject}\n${notice.body}")
         val region = parsedDest?.region?.trim().orEmpty()
+        val gridHost = parsedDest?.gridHost
         val x = parsedDest?.x ?: SlurlParser.DEFAULT_X
         val y = parsedDest?.y ?: SlurlParser.DEFAULT_Y
         val z = parsedDest?.z ?: SlurlParser.DEFAULT_Z
         val appSlurl = if (region.isNotBlank()) {
-            formatAppSlurl(region, x, y, z)
+            formatAppSlurl(region, x, y, z, gridHost)
         } else {
             icsEvent.location.orEmpty()
         }
         val webSlurl = if (region.isNotBlank()) {
-            formatWebSlurl(region, x, y, z)
+            formatWebSlurl(region, x, y, z, gridHost)
         } else {
             ""
         }
@@ -215,11 +258,12 @@ object EventCalendarIntents {
         val trimmedWhere = where.trim()
         val parsedDest = if (trimmedWhere.isNotEmpty()) SlurlParser.parse(trimmedWhere) else null
         val region = parsedDest?.region?.trim().orEmpty()
+        val gridHost = parsedDest?.gridHost
         val x = parsedDest?.x ?: SlurlParser.DEFAULT_X
         val y = parsedDest?.y ?: SlurlParser.DEFAULT_Y
         val z = parsedDest?.z ?: SlurlParser.DEFAULT_Z
-        val appSlurl = if (region.isNotBlank()) formatAppSlurl(region, x, y, z) else ""
-        val webSlurl = if (region.isNotBlank()) formatWebSlurl(region, x, y, z) else ""
+        val appSlurl = if (region.isNotBlank()) formatAppSlurl(region, x, y, z, gridHost) else ""
+        val webSlurl = if (region.isNotBlank()) formatWebSlurl(region, x, y, z, gridHost) else ""
         return CalendarEventDraft(
             id = id,
             title = title.trim(),
@@ -238,8 +282,9 @@ object EventCalendarIntents {
 
     /** Builds a [CalendarEventDraft] from a persisted [ScheduledEventReminder]. */
     fun fromReminder(reminder: ScheduledEventReminder): CalendarEventDraft {
+        val gridHost = reminder.slurl.takeIf { it.isNotBlank() }?.let { SlurlParser.parseUrl(it)?.gridHost }
         val webSlurl = if (reminder.regionName.isNotBlank()) {
-            formatWebSlurl(reminder.regionName, reminder.localX, reminder.localY, reminder.localZ)
+            formatWebSlurl(reminder.regionName, reminder.localX, reminder.localY, reminder.localZ, gridHost)
         } else {
             ""
         }
@@ -255,6 +300,7 @@ object EventCalendarIntents {
             localZ = reminder.localZ,
             slurl = reminder.slurl,
             webSlurl = webSlurl,
+            rawLocation = reminder.rawLocation,
         )
     }
 

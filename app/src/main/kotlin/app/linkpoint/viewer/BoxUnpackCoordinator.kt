@@ -49,6 +49,7 @@ internal interface BoxUnpackGateway {
     fun taskInventories(): Map<UUID, List<TaskInventoryItem>>
     val inventoryDeliveries: SharedFlow<InventoryDeliveryEvent>
     fun folderItemIds(folderId: UUID): Set<UUID>
+    fun resolveInventoryItem(item: InventoryItem): InventoryItem = item
     fun isWritableUnpackParent(item: InventoryItem): Boolean = true
     fun receivedItemsOrObjectsFolderId(): UUID
     fun rezInventoryItem(item: InventoryItem): Vec3
@@ -244,9 +245,10 @@ internal class BoxUnpackCoordinator(
 
         val targetObj = rezzedObj
         if (targetObj == null) {
-            if (!item.canOwnerCopy && item.parentId != UUID(0, 0)) {
+            val resolvedItem = gateway.resolveInventoryItem(item)
+            if (resolvedItem.assetType != AT_LINK && !resolvedItem.canOwnerCopy && resolvedItem.parentId != ZERO_UUID) {
                 try {
-                    gateway.fetchInventoryFolder(item.parentId, force = true)
+                    gateway.fetchInventoryFolder(resolvedItem.parentId, force = true)
                 } catch (err: CancellationException) {
                     throw err
                 } catch (_: Exception) {
@@ -260,83 +262,98 @@ internal class BoxUnpackCoordinator(
             return
         }
 
-        _unpackProgress.value = UnpackProgressState.Working(boxName, "Reading contents inside box…")
-        gateway.inspectObject(targetObj.localId)
-        val loadResult = loadTaskInventory(targetObj, reuseCached = false)
-        if (loadResult.failureReason != null) {
-            val _ = runCatching { gateway.takeObject(targetObj.localId) }
-            _unpackProgress.value = UnpackProgressState.Error(
-                boxName,
-                "${loadResult.failureReason} Box returned to Inventory.",
-            )
-            return
+        var boxReturned = false
+        fun returnBoxToInventory() {
+            if (!boxReturned) {
+                boxReturned = true
+                val _ = runCatching { gateway.takeObject(targetObj.localId) }
+            }
         }
 
-        val resolvedContents = loadResult.items
-        if (resolvedContents == null) {
-            val _ = runCatching { gateway.takeObject(targetObj.localId) }
-            _unpackProgress.value = UnpackProgressState.Error(
-                boxName,
-                "Timed out reading contents of \"$boxName\". Box returned to Inventory.",
-            )
-            return
-        }
+        try {
+            _unpackProgress.value = UnpackProgressState.Working(boxName, "Reading contents inside box…")
+            gateway.inspectObject(targetObj.localId)
+            val loadResult = loadTaskInventory(targetObj, reuseCached = false)
+            if (loadResult.failureReason != null) {
+                returnBoxToInventory()
+                _unpackProgress.value = UnpackProgressState.Error(
+                    boxName,
+                    "${loadResult.failureReason} Box returned to Inventory.",
+                )
+                return
+            }
 
-        if (resolvedContents.isEmpty()) {
-            val _ = runCatching { gateway.takeObject(targetObj.localId) }
-            _unpackProgress.value = UnpackProgressState.Error(
-                boxName,
-                "No copyable items were found inside \"$boxName\" (it may use a touch-to-unpack script — try wearing or touching it in-world). Box returned to Inventory.",
-            )
-            return
-        }
+            val resolvedContents = loadResult.items
+            if (resolvedContents == null) {
+                returnBoxToInventory()
+                _unpackProgress.value = UnpackProgressState.Error(
+                    boxName,
+                    "Timed out reading contents of \"$boxName\". Box returned to Inventory.",
+                )
+                return
+            }
 
-        val expectedCount = resolvedContents.size
-        _unpackProgress.value = UnpackProgressState.Working(
-            boxName,
-            "Creating folder & copying $expectedCount item${if (expectedCount == 1) "" else "s"}…",
-        )
-        val parentId = if (gateway.isWritableUnpackParent(item)) {
-            item.parentId
-        } else {
-            gateway.receivedItemsOrObjectsFolderId()
-        }
-        val destFolderId = try {
-            gateway.createInventoryFolderAsync(parentId, boxName)
-        } catch (err: CancellationException) {
-            throw err
-        } catch (_: Exception) {
-            val _ = runCatching { gateway.takeObject(targetObj.localId) }
-            _unpackProgress.value = UnpackProgressState.Error(
-                boxName,
-                "${messages.folderCreateFailed(boxName)} Box returned to Inventory.",
-            )
-            return
-        }
+            if (resolvedContents.isEmpty()) {
+                returnBoxToInventory()
+                _unpackProgress.value = UnpackProgressState.Error(
+                    boxName,
+                    "No copyable items were found inside \"$boxName\" (it may use a touch-to-unpack script — try wearing or touching it in-world). Box returned to Inventory.",
+                )
+                return
+            }
 
-        val verification = copyAndVerifyDelivery(
-            boxLocalId = targetObj.localId,
-            boxName = boxName,
-            destFolderId = destFolderId,
-            contents = resolvedContents,
-        )
-
-        if (verification.verifiedCount >= expectedCount) {
-            _unpackProgress.value = UnpackProgressState.Working(boxName, "Returning box to Inventory…")
-            val _ = runCatching { gateway.takeObject(targetObj.localId) }
-            _unpackProgress.value = UnpackProgressState.Done(
+            val expectedCount = resolvedContents.size
+            _unpackProgress.value = UnpackProgressState.Working(
                 boxName,
-                "Copied ${verification.verifiedCount} item${if (verification.verifiedCount == 1) "" else "s"} into \"$boxName\" and returned the box to Inventory.",
+                "Creating folder & copying $expectedCount item${if (expectedCount == 1) "" else "s"}…",
             )
-            onUnpackSucceeded()
-        } else {
-            val hasNoCopyContents = resolvedContents.any { (it.ownerMask and InventoryItem.PERM_COPY) == 0L }
-            _unpackProgress.value = UnpackProgressState.Unconfirmed(
-                itemName = boxName,
-                reason = "Verified ${verification.verifiedCount} of $expectedCount item${if (expectedCount == 1) "" else "s"} in \"$boxName\" before timeout, so the box stayed in-world.",
+            val parentId = if (gateway.isWritableUnpackParent(item)) {
+                item.parentId
+            } else {
+                gateway.receivedItemsOrObjectsFolderId()
+            }
+            val destFolderId = try {
+                gateway.createInventoryFolderAsync(parentId, boxName)
+            } catch (err: CancellationException) {
+                throw err
+            } catch (_: Exception) {
+                returnBoxToInventory()
+                _unpackProgress.value = UnpackProgressState.Error(
+                    boxName,
+                    "${messages.folderCreateFailed(boxName)} Box returned to Inventory.",
+                )
+                return
+            }
+
+            val verification = copyAndVerifyDelivery(
                 boxLocalId = targetObj.localId,
-                hasNoCopyContents = hasNoCopyContents,
+                boxName = boxName,
+                destFolderId = destFolderId,
+                contents = resolvedContents,
             )
+
+            if (verification.verifiedCount >= expectedCount) {
+                _unpackProgress.value = UnpackProgressState.Working(boxName, "Returning box to Inventory…")
+                returnBoxToInventory()
+                _unpackProgress.value = UnpackProgressState.Done(
+                    boxName,
+                    "Copied ${verification.verifiedCount} item${if (verification.verifiedCount == 1) "" else "s"} into \"$boxName\" and returned the box to Inventory.",
+                )
+                onUnpackSucceeded()
+            } else {
+                val hasNoCopyContents = resolvedContents.any { (it.ownerMask and InventoryItem.PERM_COPY) == 0L }
+                _unpackProgress.value = UnpackProgressState.Unconfirmed(
+                    itemName = boxName,
+                    reason = "Verified ${verification.verifiedCount} of $expectedCount item${if (expectedCount == 1) "" else "s"} in \"$boxName\" before timeout, so the box stayed in-world.",
+                    boxLocalId = targetObj.localId,
+                    hasNoCopyContents = hasNoCopyContents,
+                )
+            }
+        } catch (err: CancellationException) {
+            if (!boxReturned && gateway.isConnected()) {
+                returnBoxToInventory()
+            }
+            throw err
         }
     }
 
@@ -444,7 +461,8 @@ internal class BoxUnpackCoordinator(
         obj: SimObject,
         reuseCached: Boolean,
     ): TaskInventoryLoadOutcome {
-        val objId = obj.fullId
+        var objId = obj.fullId
+            ?: gateway.sceneSnapshot().firstOrNull { it.localId == obj.localId }?.fullId
         if (reuseCached && objId != null) {
             val cached = (gateway.taskInventoryStates()[objId] as? TaskInventoryLoadState.Loaded)?.items
                 ?: gateway.taskInventories()[objId]?.takeIf { it.isNotEmpty() }
@@ -455,8 +473,12 @@ internal class BoxUnpackCoordinator(
         gateway.requestTaskInventory(obj.localId)
         for (attempt in 0 until timing.taskInventoryPollAttempts) {
             delay(timing.taskInventoryPollDelayMs)
-            if (objId != null) {
-                when (val st = gateway.taskInventoryStates()[objId]) {
+            if (objId == null) {
+                objId = gateway.sceneSnapshot().firstOrNull { it.localId == obj.localId }?.fullId
+            }
+            val resolvedObjId = objId
+            if (resolvedObjId != null) {
+                when (val st = gateway.taskInventoryStates()[resolvedObjId]) {
                     is TaskInventoryLoadState.Loaded -> {
                         return TaskInventoryLoadOutcome(items = st.items, failureReason = null)
                     }
@@ -466,7 +488,7 @@ internal class BoxUnpackCoordinator(
                     }
 
                     TaskInventoryLoadState.Loading, null -> {
-                        val fetched = gateway.taskInventories()[objId]
+                        val fetched = gateway.taskInventories()[resolvedObjId]
                         if (!fetched.isNullOrEmpty()) {
                             return TaskInventoryLoadOutcome(items = fetched, failureReason = null)
                         }
@@ -587,6 +609,7 @@ internal class BoxUnpackCoordinator(
 }
 
 private val ZERO_UUID: UUID = UUID(0L, 0L)
+private const val AT_LINK: Int = 24
 
 /**
  * True when [item]'s parent folder can host a newly created unpack destination folder.

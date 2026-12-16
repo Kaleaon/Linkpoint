@@ -90,8 +90,8 @@ data class ThemeValidationResult(
 
 /**
  * Pure Kotlin/Compose implementation of the upstream Linkpoint v1 custom theme schema,
- * validator (`themeValidator.js`), 18-pair WCAG AA contrast auditor (`customTheme.js`),
- * base64url share codec, and [PaletteDef] merge helper.
+ * validator (`themeValidator.js`), 25-pair WCAG AA contrast auditor and surface token
+ * derivation (`customTheme.js`), base64url share codec, and [PaletteDef] merge helper.
  */
 object CustomThemeCodec {
     const val SCHEMA_VERSION: Int = 1
@@ -133,9 +133,40 @@ object CustomThemeCodec {
         ThemeContrastPair(R.string.theme_studio_contrast_ink_bg, "ink", "bg"),
         ThemeContrastPair(R.string.theme_studio_contrast_ink_surf, "ink", "surf"),
         ThemeContrastPair(R.string.theme_studio_contrast_ink_surf2, "ink", "surf2"),
+        ThemeContrastPair(
+            R.string.theme_studio_contrast_ink_surface_container_low,
+            "ink",
+            "surfaceContainerLow",
+        ),
+        ThemeContrastPair(
+            R.string.theme_studio_contrast_ink_surface_container,
+            "ink",
+            "surfaceContainer",
+        ),
+        ThemeContrastPair(
+            R.string.theme_studio_contrast_ink_surface_container_high,
+            "ink",
+            "surfaceContainerHigh",
+        ),
+        ThemeContrastPair(R.string.theme_studio_contrast_ink_pric, "ink", "priC"),
         ThemeContrastPair(R.string.theme_studio_contrast_ink2_bg, "ink2", "bg"),
         ThemeContrastPair(R.string.theme_studio_contrast_ink2_surf, "ink2", "surf"),
         ThemeContrastPair(R.string.theme_studio_contrast_ink2_surf2, "ink2", "surf2"),
+        ThemeContrastPair(
+            R.string.theme_studio_contrast_ink2_surface_container_low,
+            "ink2",
+            "surfaceContainerLow",
+        ),
+        ThemeContrastPair(
+            R.string.theme_studio_contrast_ink2_surface_container,
+            "ink2",
+            "surfaceContainer",
+        ),
+        ThemeContrastPair(
+            R.string.theme_studio_contrast_ink2_surface_container_high,
+            "ink2",
+            "surfaceContainerHigh",
+        ),
         ThemeContrastPair(R.string.theme_studio_contrast_muted_bg, "muted", "bg"),
         ThemeContrastPair(R.string.theme_studio_contrast_muted_surf, "muted", "surf"),
         ThemeContrastPair(R.string.theme_studio_contrast_muted_surf2, "muted", "surf2"),
@@ -463,7 +494,110 @@ object CustomThemeCodec {
     )
 
     /**
-     * Audits raw token values across all 18 upstream WCAG AA contrast pairs
+     * Derives Material 3 tonal surface container tokens (`surfaceDim` through `surfaceBright`)
+     * plus `priC`, `onpriC`, and `outv` from custom theme colors, matching upstream
+     * `deriveCustomSurfaceTokens` in `linkpoint-design/docs/react/src/theme/customTheme.js`.
+     */
+    fun deriveCustomSurfaceTokens(colors: Map<String, String>): Map<String, String> {
+        val bgHex = colors["bg"]?.takeIf(::isValidHexColor)
+            ?: colors["surf"]?.takeIf(::isValidHexColor)
+        val surfHex = colors["surf"]?.takeIf(::isValidHexColor) ?: bgHex
+        val surf2Hex = colors["surf2"]?.takeIf(::isValidHexColor) ?: surfHex
+
+        if (bgHex == null || surfHex == null || surf2Hex == null) return emptyMap()
+
+        val bg = parseHexToColor(bgHex) ?: return emptyMap()
+        val surf = parseHexToColor(surfHex) ?: return emptyMap()
+        val surf2 = parseHexToColor(surf2Hex) ?: return emptyMap()
+        val pri = colors["pri"]?.let(::parseHexToColor)
+        val ink = colors["ink"]?.let(::parseHexToColor)
+        val ink2 = colors["ink2"]?.let(::parseHexToColor) ?: ink
+
+        val isLight = ColorContrast.relativeLuminance(bg) >= 0.5
+        val surfLum = ColorContrast.relativeLuminance(surf)
+        val surf2Lum = ColorContrast.relativeLuminance(surf2)
+        val sameSurface = normalizeHexColor(surfHex) == normalizeHexColor(surf2Hex)
+
+        val surfaceDim: Color
+        val surfaceBright: Color
+        val surfaceContainerLowest: Color
+        val surfaceContainerLow: Color
+        val surfaceContainer: Color
+        val surfaceContainerHigh: Color
+        val surfaceContainerHighest: Color
+
+        if (isLight) {
+            val lightAnchor = if (surfLum >= surf2Lum) surf else surf2
+            val darkAnchor = if (surfLum >= surf2Lum) surf2 else surf
+            surfaceBright = ColorContrast.blend(lightAnchor, Color.White, 0.35f)
+            surfaceContainerLowest = ColorContrast.blend(lightAnchor, Color.White, 0.5f)
+            if (sameSurface) {
+                surfaceContainerLow = ColorContrast.blend(lightAnchor, Color.Black, 0.02f)
+                surfaceContainer = ColorContrast.blend(lightAnchor, Color.Black, 0.04f)
+                surfaceContainerHigh = ColorContrast.blend(lightAnchor, Color.Black, 0.07f)
+                surfaceContainerHighest = ColorContrast.blend(darkAnchor, Color.Black, 0.10f)
+                surfaceDim = ColorContrast.blend(darkAnchor, Color.Black, 0.12f)
+            } else {
+                surfaceContainerLow = ColorContrast.blend(lightAnchor, darkAnchor, 0.18f)
+                surfaceContainer = ColorContrast.blend(lightAnchor, darkAnchor, 0.45f)
+                surfaceContainerHigh = ColorContrast.blend(lightAnchor, darkAnchor, 0.78f)
+                surfaceContainerHighest = ColorContrast.blend(darkAnchor, Color.Black, 0.04f)
+                surfaceDim = ColorContrast.blend(darkAnchor, Color.Black, 0.08f)
+            }
+        } else {
+            val lowAnchor = if (surfLum <= surf2Lum) surf else surf2
+            val highAnchor = if (surfLum <= surf2Lum) surf2 else surf
+            surfaceDim = ColorContrast.blend(bg, Color.Black, 0.15f)
+            surfaceContainerLowest = ColorContrast.blend(bg, Color.Black, 0.20f)
+            if (sameSurface) {
+                surfaceContainerLow = ColorContrast.blend(lowAnchor, Color.White, 0.02f)
+                surfaceContainer = ColorContrast.blend(lowAnchor, Color.White, 0.05f)
+                surfaceContainerHigh = ColorContrast.blend(lowAnchor, Color.White, 0.09f)
+                surfaceContainerHighest = ColorContrast.blend(highAnchor, Color.White, 0.12f)
+                surfaceBright = ColorContrast.blend(highAnchor, Color.White, 0.16f)
+            } else {
+                surfaceContainerLow = ColorContrast.blend(lowAnchor, highAnchor, 0.12f)
+                surfaceContainer = ColorContrast.blend(lowAnchor, highAnchor, 0.45f)
+                surfaceContainerHigh = ColorContrast.blend(lowAnchor, highAnchor, 0.82f)
+                surfaceContainerHighest = ColorContrast.blend(highAnchor, Color.White, 0.06f)
+                surfaceBright = ColorContrast.blend(highAnchor, Color.White, 0.12f)
+            }
+        }
+
+        val derived = LinkedHashMap<String, String>(10)
+        derived["surfaceDim"] = colorToHex(surfaceDim)
+        derived["surfaceBright"] = colorToHex(surfaceBright)
+        derived["surfaceContainerLowest"] = colorToHex(surfaceContainerLowest)
+        derived["surfaceContainerLow"] = colorToHex(surfaceContainerLow)
+        derived["surfaceContainer"] = colorToHex(surfaceContainer)
+        derived["surfaceContainerHigh"] = colorToHex(surfaceContainerHigh)
+        derived["surfaceContainerHighest"] = colorToHex(surfaceContainerHighest)
+
+        if (pri != null) {
+            val priC = ColorContrast.blend(surf, pri, if (isLight) 0.16f else 0.22f)
+            derived["priC"] = colorToHex(priC)
+            val candidates = listOfNotNull(ink, ink2, Color.White, Color.Black)
+            var bestInk = candidates.first()
+            var bestScore = -1.0
+            for (candidate in candidates) {
+                val score = ColorContrast.contrastRatio(priC, candidate)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestInk = candidate
+                }
+            }
+            derived["onpriC"] = colorToHex(bestInk)
+        }
+
+        if (ink2 != null) {
+            derived["outv"] = colorToHex(ColorContrast.blend(surf, ink2, if (isLight) 0.35f else 0.32f))
+        }
+
+        return derived
+    }
+
+    /**
+     * Audits raw and derived token values across all 25 upstream WCAG AA contrast pairs
      * using [ColorContrast.contrastRatio]. Returns warnings for every pair below [minRatio].
      */
     fun auditCustomThemeContrast(
@@ -472,10 +606,20 @@ object CustomThemeCodec {
         minRatio: Double = CONTRAST_AA_MIN,
     ): List<ThemeContrastWarning> {
         if (colors == null) return emptyList()
+        val merged = LinkedHashMap<String, String>(fallbackColors.size + colors.size)
+        merged.putAll(fallbackColors)
+        merged.putAll(colors)
+        val derived = deriveCustomSurfaceTokens(merged)
         val warnings = mutableListOf<ThemeContrastWarning>()
         for (pair in CUSTOM_THEME_CONTRAST_PAIRS) {
-            val fgHex = colors[pair.foregroundKey] ?: fallbackColors[pair.foregroundKey] ?: continue
-            val bgHex = colors[pair.backgroundKey] ?: fallbackColors[pair.backgroundKey] ?: continue
+            val fgHex = colors[pair.foregroundKey]
+                ?: derived[pair.foregroundKey]
+                ?: fallbackColors[pair.foregroundKey]
+                ?: continue
+            val bgHex = colors[pair.backgroundKey]
+                ?: derived[pair.backgroundKey]
+                ?: fallbackColors[pair.backgroundKey]
+                ?: continue
             val fg = parseHexToColor(fgHex) ?: continue
             val bg = parseHexToColor(bgHex) ?: continue
             val ratio = ColorContrast.contrastRatio(fg, bg)
@@ -492,10 +636,8 @@ object CustomThemeCodec {
     }
 
     /**
-     * Merges active [customTheme] token overrides onto [base].
-     *
-     * Clears explicit canonical `surfaceDim..surfaceBright` overrides when surface tokens
-     * are customized so Material 3 surface containers reflect live custom `bg`/`surf`/`surf2`.
+     * Merges active [customTheme] token overrides onto [base] and derives tonal surface
+     * containers (`surfaceDim`..`surfaceBright`) plus `priC`, `onpriC`, and `outv`.
      */
     fun mergeWithPalette(
         base: PaletteDef,
@@ -512,12 +654,18 @@ object CustomThemeCodec {
             mergedColors[key] = argb
         }
 
-        val surfaceCustomized = "bg" in customTheme.colors ||
-            "surf" in customTheme.colors ||
-            "surf2" in customTheme.colors
+        val mergedHexColors = LinkedHashMap<String, String>(mergedColors.size)
+        for ((key, argb) in mergedColors) {
+            mergedHexColors[key] = argbLongToHex(argb)
+        }
+        val derived = deriveCustomSurfaceTokens(mergedHexColors)
+        derived["priC"]?.let(::parseHexToArgbLong)?.let { mergedColors["priC"] = it }
+        derived["onpriC"]?.let(::parseHexToArgbLong)?.let { mergedColors["onpriC"] = it }
+        derived["outv"]?.let(::parseHexToArgbLong)?.let { mergedColors["outv"] = it }
+
         val mergedBg = mergedColors["bg"]?.let(::Color) ?: Color(base.c.getValue("bg"))
-        val effectiveLight = if ("bg" in customTheme.colors) {
-            ColorContrast.relativeLuminance(mergedBg) > 0.45
+        val effectiveLight = if (customTheme.colors["bg"]?.let(::parseHexToArgbLong) != null) {
+            ColorContrast.relativeLuminance(mergedBg) >= 0.5
         } else {
             base.light
         }
@@ -528,13 +676,18 @@ object CustomThemeCodec {
             light = effectiveLight,
             note = base.note,
             c = mergedColors,
-            surfaceDim = if (surfaceCustomized) null else base.surfaceDim,
-            surfaceContainerLowest = if (surfaceCustomized) null else base.surfaceContainerLowest,
-            surfaceContainerLow = if (surfaceCustomized) null else base.surfaceContainerLow,
-            surfaceContainer = if (surfaceCustomized) null else base.surfaceContainer,
-            surfaceContainerHigh = if (surfaceCustomized) null else base.surfaceContainerHigh,
-            surfaceContainerHighest = if (surfaceCustomized) null else base.surfaceContainerHighest,
-            surfaceBright = if (surfaceCustomized) null else base.surfaceBright,
+            surfaceDim = derived["surfaceDim"]?.let(::parseHexToArgbLong) ?: base.surfaceDim,
+            surfaceContainerLowest = derived["surfaceContainerLowest"]?.let(::parseHexToArgbLong)
+                ?: base.surfaceContainerLowest,
+            surfaceContainerLow = derived["surfaceContainerLow"]?.let(::parseHexToArgbLong)
+                ?: base.surfaceContainerLow,
+            surfaceContainer = derived["surfaceContainer"]?.let(::parseHexToArgbLong)
+                ?: base.surfaceContainer,
+            surfaceContainerHigh = derived["surfaceContainerHigh"]?.let(::parseHexToArgbLong)
+                ?: base.surfaceContainerHigh,
+            surfaceContainerHighest = derived["surfaceContainerHighest"]?.let(::parseHexToArgbLong)
+                ?: base.surfaceContainerHighest,
+            surfaceBright = derived["surfaceBright"]?.let(::parseHexToArgbLong) ?: base.surfaceBright,
         )
     }
 

@@ -269,23 +269,28 @@ class WaterRefractionMaterialTest {
         // be the wrong fix (it leaves FXAA/dithering/gamma-encoding
         // running on the target).
         val r = renderer("RefractionPass.kt")
+        val t = renderer("OffscreenRenderTarget2D.kt")
         assertTrue(
             "refraction View disables post-processing",
             r.contains("view.isPostProcessingEnabled = false"),
         )
         assertTrue(
-            "RefractionPass checks color renderability via isTextureFormatMipmappable before choosing R11F_G11F_B10F with RGBA8 fallback",
-            r.contains("Texture.isTextureFormatMipmappable(engine, Texture.InternalFormat.R11F_G11F_B10F)") &&
-                r.contains("Texture.InternalFormat.R11F_G11F_B10F") &&
-                r.contains("Texture.InternalFormat.RGBA8") &&
-                r.contains("resolvedColorFormat = Texture.InternalFormat.RGBA8"),
+            "RefractionPass delegates offscreen 2D target lifecycle to OffscreenRenderTarget2D",
+            "OffscreenRenderTarget2D(engine, view, textureDestroyer)" in r,
         )
         assertTrue(
-            "RefractionPass cleans up partial target resources and resets dimensions on allocation failure",
-            r.contains("color?.let { engine.destroyTexture(it) }") &&
-                r.contains("depth?.let { engine.destroyTexture(it) }") &&
-                r.contains("targetWidth = 0") &&
-                r.contains("targetHeight = 0"),
+            "OffscreenRenderTarget2D checks color renderability via isTextureFormatMipmappable before choosing R11F_G11F_B10F with RGBA8 fallback",
+            t.contains("Texture.isTextureFormatMipmappable(engine, Texture.InternalFormat.R11F_G11F_B10F)") &&
+                t.contains("Texture.InternalFormat.R11F_G11F_B10F") &&
+                t.contains("Texture.InternalFormat.RGBA8") &&
+                t.contains("resolvedColorFormat = Texture.InternalFormat.RGBA8"),
+        )
+        assertTrue(
+            "OffscreenRenderTarget2D cleans up partial target resources and resets dimensions on allocation failure",
+            t.contains("color?.let { engine.destroyTexture(it) }") &&
+                t.contains("depth?.let { engine.destroyTexture(it) }") &&
+                t.contains("targetWidth = 0") &&
+                t.contains("targetHeight = 0"),
         )
     }
 
@@ -392,23 +397,39 @@ class WaterRefractionMaterialTest {
 
     @Test fun refractionPassAllocatesLazilyAndReleasesTargetsAfterUnbind() {
         val passSrc = renderer("RefractionPass.kt")
+        val targetSrc = renderer("OffscreenRenderTarget2D.kt")
         val resizeStart = passSrc.indexOf("fun resize(")
-        val ensureStart = passSrc.indexOf("private fun ensureTarget()")
         val renderStart = passSrc.indexOf("fun render(")
         val releaseStart = passSrc.indexOf("fun releaseTarget()")
         assertTrue(
-            "RefractionPass defines resize(), ensureTarget(), render(), and releaseTarget()",
-            resizeStart in 0 until ensureStart && ensureStart < renderStart && renderStart < releaseStart,
+            "RefractionPass defines resize(), render(), and releaseTarget()",
+            resizeStart in 0 until renderStart && renderStart < releaseStart,
         )
-        val resizeBody = passSrc.substring(resizeStart, ensureStart)
+        val resizeBody = passSrc.substring(resizeStart, renderStart)
+        assertTrue(
+            "RefractionPass.resize() delegates dimension recording to OffscreenRenderTarget2D.setRequestedSize()",
+            "target.setRequestedSize(" in resizeBody,
+        )
         assertFalse(
             "RefractionPass.resize() must not eagerly build Texture or RenderTarget handles",
-            resizeBody.contains("Texture.Builder()") || resizeBody.contains("RenderTarget.Builder()"),
+            "Texture.Builder()" in resizeBody || "RenderTarget.Builder()" in resizeBody,
         )
         val renderBody = passSrc.substring(renderStart, releaseStart)
         assertTrue(
-            "RefractionPass.render() lazily allocates targets via ensureTarget()",
-            renderBody.contains("ensureTarget()"),
+            "RefractionPass.render() lazily allocates targets via OffscreenRenderTarget2D.ensureTarget()",
+            renderBody.contains("target.ensureTarget()"),
+        )
+
+        val setSizeStart = targetSrc.indexOf("fun setRequestedSize(")
+        val ensureStart = targetSrc.indexOf("fun ensureTarget()")
+        assertTrue(
+            "OffscreenRenderTarget2D defines setRequestedSize() before ensureTarget()",
+            setSizeStart in 0 until ensureStart,
+        )
+        val setSizeBody = targetSrc.slice(setSizeStart until ensureStart)
+        assertFalse(
+            "OffscreenRenderTarget2D.setRequestedSize() must not eagerly build Texture or RenderTarget handles",
+            "Texture.Builder()" in setSizeBody || "RenderTarget.Builder()" in setSizeBody,
         )
 
         val worldSrc = renderer("WorldRenderer.kt")

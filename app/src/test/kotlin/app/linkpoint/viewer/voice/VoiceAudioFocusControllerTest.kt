@@ -34,6 +34,8 @@ class VoiceAudioFocusControllerTest {
         var availableOutputDevices: List<Int> = emptyList()
         var selectedCommDeviceType: Int? = null
         var clearCommDeviceCount: Int = 0
+        var failingCommDeviceTypes: Set<Int> = emptySet()
+        val setCommDeviceAttempts: MutableList<Int> = mutableListOf()
         var scoAvailableOffCall: Boolean = true
         var scoStartedCount: Int = 0
         var scoStoppedCount: Int = 0
@@ -81,7 +83,8 @@ class VoiceAudioFocusControllerTest {
         override fun getAvailableCommunicationDeviceTypes(): List<Int> = availableCommDevices
 
         override fun setCommunicationDeviceByType(type: Int): Boolean {
-            if (type !in availableCommDevices) return false
+            setCommDeviceAttempts += type
+            if (type !in availableCommDevices || type in failingCommDeviceTypes) return false
             selectedCommDeviceType = type
             return true
         }
@@ -377,8 +380,8 @@ class VoiceAudioFocusControllerTest {
         assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, bridge.selectedCommDeviceType)
         assertEquals(0, bridge.clearCommDeviceCount)
 
-        // Headset disconnects on an earpiece-less tablet (only speaker remains).
-        bridge.availableCommDevices = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        // Headset disconnects and no supported communication device remains.
+        bridge.availableCommDevices = emptyList()
         bridge.dispatchDevicesChanged()
         assertEquals(1, bridge.clearCommDeviceCount)
         assertNull(bridge.selectedCommDeviceType)
@@ -1394,5 +1397,279 @@ class VoiceAudioFocusControllerTest {
         assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, speakerBridge.selectedCommDeviceType)
         assertTrue(speakerController.routingState.value.isSpeakerActive)
         speakerController.release()
+    }
+
+    @Test
+    fun releaseClearsUserPreferredRouteSoNextCallRoutesToBluetooth() {
+        // API 31+
+        val api31Bridge = FakeAudioBridge().apply {
+            availableCommDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            )
+        }
+        val api31Controller = VoiceAudioFocusController(
+            bridge = api31Bridge,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+        )
+
+        assertTrue(api31Controller.acquire())
+        assertEquals(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, api31Bridge.selectedCommDeviceType)
+
+        // User toggles speakerphone during call 1.
+        assertTrue(api31Controller.toggleSpeakerphone())
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, api31Bridge.selectedCommDeviceType)
+        assertEquals(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            api31Controller.routingState.value.userPreferredDeviceType,
+        )
+
+        // Ending call 1 clears userPreferredDeviceType.
+        api31Controller.release()
+        assertNull(api31Controller.routingState.value.userPreferredDeviceType)
+
+        // Starting call 2 with Bluetooth connected routes to Bluetooth instead of stale speaker.
+        assertTrue(api31Controller.acquire())
+        assertEquals(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, api31Bridge.selectedCommDeviceType)
+        assertEquals(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, api31Controller.activeCommunicationDeviceType)
+        assertNull(api31Controller.routingState.value.userPreferredDeviceType)
+
+        // Releasing while transiently suspended also clears userPreferredDeviceType in routingState.
+        assertTrue(api31Controller.selectRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER))
+        api31Bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        api31Controller.release()
+        assertNull(api31Controller.routingState.value.userPreferredDeviceType)
+
+        // Legacy API 26-30
+        val api29Bridge = FakeAudioBridge().apply {
+            availableOutputDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            )
+            scoAvailableOffCall = true
+        }
+        val api29Controller = VoiceAudioFocusController(
+            bridge = api29Bridge,
+            sdkInt = Build.VERSION_CODES.Q,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+        )
+
+        assertTrue(api29Controller.acquire())
+        assertTrue(api29Controller.toggleSpeakerphone())
+        assertTrue(api29Bridge.currentSpeakerphoneOn)
+        assertEquals(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            api29Controller.routingState.value.userPreferredDeviceType,
+        )
+
+        api29Controller.release()
+        assertNull(api29Controller.routingState.value.userPreferredDeviceType)
+
+        assertTrue(api29Controller.acquire())
+        assertEquals(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, api29Controller.activeCommunicationDeviceType)
+        assertTrue(api29Bridge.currentBluetoothScoOn)
+        assertFalse(api29Bridge.currentSpeakerphoneOn)
+        api29Controller.release()
+    }
+
+    @Test
+    fun midCallHeadsetPluginClearsHandheldOverrideWhilePreservingPreCallAndExistingHeadsetOverrides() {
+        // API 31+: pre-call speaker selection is honored on acquire even if Bluetooth is already connected.
+        val preCallBridge = FakeAudioBridge().apply {
+            availableCommDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            )
+        }
+        val preCallController = VoiceAudioFocusController(
+            bridge = preCallBridge,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+        )
+        assertTrue(preCallController.selectRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER))
+        assertTrue(preCallController.acquire())
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, preCallBridge.selectedCommDeviceType)
+        assertEquals(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            preCallController.routingState.value.userPreferredDeviceType,
+        )
+
+        // Device callback with the same already-observed headset keeps speaker active.
+        preCallBridge.dispatchDevicesChanged()
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, preCallBridge.selectedCommDeviceType)
+        preCallController.release()
+
+        // API 31+: active call starts handheld, user toggles speaker, then plugs in wired headset mid-call.
+        val midCallBridge = FakeAudioBridge().apply {
+            availableCommDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            )
+        }
+        val midCallController = VoiceAudioFocusController(
+            bridge = midCallBridge,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+        )
+        assertTrue(midCallController.acquire())
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, midCallBridge.selectedCommDeviceType)
+        assertTrue(midCallController.toggleSpeakerphone())
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, midCallBridge.selectedCommDeviceType)
+        assertEquals(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            midCallController.routingState.value.userPreferredDeviceType,
+        )
+
+        // Plugging in a new headset clears the stale handheld override and routes to the headset.
+        midCallBridge.availableCommDevices = listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        )
+        midCallBridge.dispatchDevicesChanged()
+        assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, midCallBridge.selectedCommDeviceType)
+        assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, midCallController.activeCommunicationDeviceType)
+        assertNull(midCallController.routingState.value.userPreferredDeviceType)
+
+        // Explicit mid-call speaker toggle while wired headset remains connected stays on speaker.
+        assertTrue(midCallController.toggleSpeakerphone())
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, midCallBridge.selectedCommDeviceType)
+        midCallBridge.dispatchDevicesChanged()
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, midCallBridge.selectedCommDeviceType)
+        midCallController.release()
+
+        // Legacy API 26-30: mid-call Bluetooth headset connect clears handheld speaker override.
+        val legacyBridge = FakeAudioBridge().apply {
+            availableOutputDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            )
+            scoAvailableOffCall = true
+        }
+        val legacyController = VoiceAudioFocusController(
+            bridge = legacyBridge,
+            sdkInt = Build.VERSION_CODES.Q,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+        )
+        assertTrue(legacyController.acquire())
+        assertTrue(legacyController.toggleSpeakerphone())
+        assertTrue(legacyBridge.currentSpeakerphoneOn)
+
+        legacyBridge.availableOutputDevices = listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        )
+        legacyBridge.dispatchDevicesChanged()
+        assertEquals(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, legacyController.activeCommunicationDeviceType)
+        assertTrue(legacyBridge.currentBluetoothScoOn)
+        assertFalse(legacyBridge.currentSpeakerphoneOn)
+        assertNull(legacyController.routingState.value.userPreferredDeviceType)
+        legacyController.release()
+    }
+
+    @Test
+    fun api31FallsBackThroughCandidatesWhenSetCommunicationDeviceFailsAndClearsIfAllFail() {
+        val bridge = FakeAudioBridge().apply {
+            availableCommDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            )
+            failingCommDeviceTypes = setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        }
+        val controller = VoiceAudioFocusController(
+            bridge = bridge,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+        )
+
+        // Pre-select Bluetooth SCO which fails setCommunicationDeviceByType -> clears user preference
+        // and falls back in priority order to wired headset.
+        assertTrue(controller.selectRoute(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(controller.acquire())
+        assertEquals(
+            listOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_WIRED_HEADSET),
+            bridge.setCommDeviceAttempts,
+        )
+        assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, bridge.selectedCommDeviceType)
+        assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, controller.activeCommunicationDeviceType)
+        assertNull(controller.routingState.value.userPreferredDeviceType)
+
+        // When every available candidate returns false, clearCommunicationDevice() is called and
+        // activeCommunicationDeviceType is reset to null so no stale route remains.
+        bridge.setCommDeviceAttempts.clear()
+        bridge.failingCommDeviceTypes = setOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        )
+        bridge.dispatchDevicesChanged()
+        assertEquals(
+            listOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            ),
+            bridge.setCommDeviceAttempts,
+        )
+        assertEquals(1, bridge.clearCommDeviceCount)
+        assertNull(bridge.selectedCommDeviceType)
+        assertNull(controller.activeCommunicationDeviceType)
+        assertNull(controller.routingState.value.activeRoute)
+
+        controller.release()
+    }
+
+    @Test
+    fun api31EarpieceLessTabletFallsBackToBuiltInSpeaker() {
+        val bridge = FakeAudioBridge().apply {
+            availableCommDevices = listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            )
+        }
+        val controller = VoiceAudioFocusController(
+            bridge = bridge,
+            sdkInt = Build.VERSION_CODES.S,
+            onFocusSuspended = {},
+            onFocusRestored = {},
+            defaultHandheldSpeaker = false,
+        )
+
+        assertTrue(controller.acquire())
+        assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, bridge.selectedCommDeviceType)
+
+        // Headset disconnects on an earpiece-less tablet (only speaker remains) -> selects speaker.
+        bridge.availableCommDevices = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        bridge.dispatchDevicesChanged()
+        assertEquals(0, bridge.clearCommDeviceCount)
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, bridge.selectedCommDeviceType)
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, controller.activeCommunicationDeviceType)
+        assertTrue(controller.routingState.value.isSpeakerActive)
+
+        // Direct priority helper also selects speaker when earpiece is absent.
+        assertEquals(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            VoiceAudioFocusController.selectPreferredDeviceType(
+                availableTypes = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
+                defaultHandheldSpeaker = false,
+            ),
+        )
+
+        controller.release()
     }
 }

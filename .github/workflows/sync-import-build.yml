@@ -1,0 +1,237 @@
+name: Sync Import Build & Test Suite
+
+# Automated slim production export (`import-build`, strictly < 1,000 files) and
+# separated test-suite export (`tests-only`, plus optional sync to an external
+# test repository when LINKPOINT_TESTS_REPO and TESTS_REPO_TOKEN are configured).
+# Runs on pushes to `main` and manual `workflow_dispatch`; never modifies `main`
+# or affects open pull requests.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      push_branches:
+        description: 'Push updated import-build and tests-only branches to GitHub (set false for dry-run verification)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-import-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-import-build:
+    name: Export, Verify & Sync import-build (< 1,000 files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+
+      - name: Export slim import-build tree and enforce < 1,000 file limit
+        id: export
+        run: |
+          set -euo pipefail
+          EXPORT_DIR="${RUNNER_TEMP}/import-build"
+          VERIFY_DIR="${RUNNER_TEMP}/import-build-verify"
+          LOG_FILE="${RUNNER_TEMP}/import-build-export.log"
+
+          ./scripts/export-import-build.sh --output "${EXPORT_DIR}" | tee "${LOG_FILE}"
+
+          FILE_COUNT="$(find "${EXPORT_DIR}" -type f | wc -l | tr -d '[:space:]')"
+          if [ "${FILE_COUNT}" -ge 1000 ]; then
+            echo "Exported file count (${FILE_COUNT}) must be strictly < 1000." >&2
+            exit 1
+          fi
+
+          rm -rf "${VERIFY_DIR}"
+          cp -a "${EXPORT_DIR}" "${VERIFY_DIR}"
+
+          echo "export_dir=${EXPORT_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "verify_dir=${VERIFY_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "file_count=${FILE_COUNT}" >> "${GITHUB_OUTPUT}"
+          echo "log_file=${LOG_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Verify Gradle compilation of slim import-build tree
+        working-directory: ${{ steps.export.outputs.verify_dir }}
+        run: >-
+          ./gradlew
+          :core:compileKotlin
+          :app:compileDebugKotlin
+          --dependency-verification=strict
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Push import-build branch
+        env:
+          EXPORT_DIR: ${{ steps.export.outputs.export_dir }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUSH_BRANCHES: ${{ inputs.push_branches }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHOULD_PUSH="true"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PUSH_BRANCHES:-true}" != "true" ]; then
+            SHOULD_PUSH="false"
+          fi
+
+          cd "${EXPORT_DIR}"
+          git init -b import-build
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          TRACKED_COUNT="$(git ls-files | wc -l | tr -d '[:space:]')"
+          if [ "${TRACKED_COUNT}" -ge 1000 ]; then
+            echo "Tracked git file count (${TRACKED_COUNT}) must be strictly < 1000." >&2
+            exit 1
+          fi
+
+          git commit -m "chore(import-build): sync slim build from main@${SOURCE_SHA:0:12} (${TRACKED_COUNT} files)"
+
+          if [ "${SHOULD_PUSH}" = "true" ]; then
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git"
+            git push --force origin HEAD:refs/heads/import-build
+            echo "Pushed import-build (${TRACKED_COUNT} tracked files) from main@${SOURCE_SHA}."
+          else
+            echo "Dry-run: skipped pushing import-build (${TRACKED_COUNT} tracked files)."
+          fi
+
+      - name: Write import-build step summary
+        if: always()
+        env:
+          LOG_FILE: ${{ steps.export.outputs.log_file }}
+          FILE_COUNT: ${{ steps.export.outputs.file_count }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "### Slim Import Build (\`import-build\`)"
+            echo ""
+            echo "- **Source commit:** \`${SOURCE_SHA}\`"
+            echo "- **Exported files:** \`${FILE_COUNT}\` (strict limit: \`< 1000\`)"
+            echo "- **Verified tasks:** \`:core:compileKotlin :app:compileDebugKotlin\`"
+            echo ""
+            if [ -n "${LOG_FILE:-}" ] && [ -f "${LOG_FILE}" ]; then
+              echo '```text'
+              cat "${LOG_FILE}"
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  sync-tests-only:
+    name: Export & Sync tests-only Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+
+      - name: Export separated test-suite tree
+        id: export
+        run: |
+          set -euo pipefail
+          EXPORT_DIR="${RUNNER_TEMP}/tests-only"
+          LOG_FILE="${RUNNER_TEMP}/tests-only-export.log"
+
+          ./scripts/export-test-suite.sh \
+            --output "${EXPORT_DIR}" \
+            --source-ref "${GITHUB_SHA}" | tee "${LOG_FILE}"
+
+          FILE_COUNT="$(find "${EXPORT_DIR}" -type f | wc -l | tr -d '[:space:]')"
+          echo "export_dir=${EXPORT_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "file_count=${FILE_COUNT}" >> "${GITHUB_OUTPUT}"
+          echo "log_file=${LOG_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Push tests-only branch and optional external test repo
+        env:
+          EXPORT_DIR: ${{ steps.export.outputs.export_dir }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUSH_BRANCHES: ${{ inputs.push_branches }}
+          SOURCE_SHA: ${{ github.sha }}
+          LINKPOINT_TESTS_REPO: ${{ vars.LINKPOINT_TESTS_REPO }}
+          TESTS_REPO_TOKEN: ${{ secrets.TESTS_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHOULD_PUSH="true"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PUSH_BRANCHES:-true}" != "true" ]; then
+            SHOULD_PUSH="false"
+          fi
+
+          cd "${EXPORT_DIR}"
+          git init -b tests-only
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          TRACKED_COUNT="$(git ls-files | wc -l | tr -d '[:space:]')"
+          git commit -m "chore(tests-only): sync test suite from main@${SOURCE_SHA:0:12} (${TRACKED_COUNT} files)"
+
+          if [ "${SHOULD_PUSH}" = "true" ]; then
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git"
+            git push --force origin HEAD:refs/heads/tests-only
+            echo "Pushed tests-only (${TRACKED_COUNT} tracked files) from main@${SOURCE_SHA}."
+
+            if [ -n "${LINKPOINT_TESTS_REPO}" ] && [ -n "${TESTS_REPO_TOKEN}" ]; then
+              git remote add tests-repo "https://x-access-token:${TESTS_REPO_TOKEN}@github.com/${LINKPOINT_TESTS_REPO}.git"
+              git push --force tests-repo HEAD:refs/heads/main
+              echo "Synced tests-only to external repo '${LINKPOINT_TESTS_REPO}' (main)."
+            else
+              echo "External test repo sync skipped (set repo variable LINKPOINT_TESTS_REPO and secret TESTS_REPO_TOKEN to enable)."
+            fi
+          else
+            echo "Dry-run: skipped pushing tests-only (${TRACKED_COUNT} tracked files)."
+          fi
+
+      - name: Write tests-only step summary
+        if: always()
+        env:
+          LOG_FILE: ${{ steps.export.outputs.log_file }}
+          FILE_COUNT: ${{ steps.export.outputs.file_count }}
+          SOURCE_SHA: ${{ github.sha }}
+          LINKPOINT_TESTS_REPO: ${{ vars.LINKPOINT_TESTS_REPO }}
+        run: |
+          {
+            echo "### Separated Test Suite (\`tests-only\`)"
+            echo ""
+            echo "- **Source commit:** \`${SOURCE_SHA}\`"
+            echo "- **Exported files:** \`${FILE_COUNT}\`"
+            if [ -n "${LINKPOINT_TESTS_REPO:-}" ]; then
+              echo "- **External test repo:** \`${LINKPOINT_TESTS_REPO}\`"
+            else
+              echo "- **External test repo:** not configured (optional via \`LINKPOINT_TESTS_REPO\` + \`TESTS_REPO_TOKEN\`)"
+            fi
+            echo ""
+            if [ -n "${LOG_FILE:-}" ] && [ -f "${LOG_FILE}" ]; then
+              echo '```text'
+              cat "${LOG_FILE}"
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

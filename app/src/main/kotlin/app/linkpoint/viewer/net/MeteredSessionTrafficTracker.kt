@@ -50,6 +50,12 @@ class MeteredSessionTrafficTracker(
         }
     }
 
+    internal fun recordMeteredBytesForTest(bytes: Long) {
+        synchronized(lock) {
+            _meteredSessionBytes.value = (_meteredSessionBytes.value + bytes).coerceAtLeast(0L)
+        }
+    }
+
     companion object {
         internal fun readCurrentUidTotalBytes(): Long? {
             val uid = Process.myUid()

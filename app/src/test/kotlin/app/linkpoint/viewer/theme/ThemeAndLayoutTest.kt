@@ -1,5 +1,10 @@
 package app.linkpoint.viewer.theme
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.TweenSpec
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Typography
 import androidx.compose.ui.geometry.Size
@@ -17,6 +22,7 @@ import app.linkpoint.viewer.ui.components.panelChromeStyle
 import app.linkpoint.viewer.ui.components.panelHeaderColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -918,6 +924,191 @@ class ThemeAndLayoutTest {
                 ColorContrast.isStatusTriadDistinct(ok = ok, warn = warn, error = err),
             )
         }
+    }
+
+    @Test
+    fun all21LayoutPacksResolveMonotonicDensityTokensWith48DpTouchFloor() {
+        assertEquals(21, LayoutPacks.ALL.size)
+
+        val compact = LookResolver.densityTokensFor(DensityProfile.COMPACT)
+        val standard = LookResolver.densityTokensFor(DensityProfile.STANDARD)
+        val comfortable = LookResolver.densityTokensFor(DensityProfile.COMFORTABLE)
+
+        assertTrue(compact.controlHorizontalPadding < standard.controlHorizontalPadding)
+        assertTrue(standard.controlHorizontalPadding < comfortable.controlHorizontalPadding)
+        assertTrue(compact.controlVerticalPadding < standard.controlVerticalPadding)
+        assertTrue(standard.controlVerticalPadding < comfortable.controlVerticalPadding)
+        assertTrue(compact.menuItemHorizontalPadding < standard.menuItemHorizontalPadding)
+        assertTrue(standard.menuItemHorizontalPadding < comfortable.menuItemHorizontalPadding)
+        assertTrue(compact.menuItemVerticalPadding < standard.menuItemVerticalPadding)
+        assertTrue(standard.menuItemVerticalPadding < comfortable.menuItemVerticalPadding)
+        assertTrue(compact.rowVerticalPadding < standard.rowVerticalPadding)
+        assertTrue(standard.rowVerticalPadding < comfortable.rowVerticalPadding)
+        assertTrue(compact.listSpacing < standard.listSpacing)
+        assertTrue(standard.listSpacing < comfortable.listSpacing)
+
+        val palette = Palettes.ALL.first()
+        val byProfile = mutableMapOf<DensityProfile, Int>()
+        for (pack in LayoutPacks.ALL) {
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val resolved = LookResolver.resolve(pack, scheme, extra)
+            val tokens = resolved.densityTokens
+
+            assertEquals("${pack.key} densityProfile", pack.densityProfile, tokens.densityProfile)
+            assertEquals(
+                "${pack.key} densityTokens match resolver",
+                LookResolver.densityTokensFor(pack.densityProfile),
+                tokens,
+            )
+            assertTrue(
+                "${pack.key} must preserve >= 48.dp minimum touch target",
+                tokens.minTouchTarget >= 48.dp,
+            )
+            byProfile[pack.densityProfile] = (byProfile[pack.densityProfile] ?: 0) + 1
+        }
+
+        assertEquals(9, byProfile[DensityProfile.COMPACT])
+        assertEquals(7, byProfile[DensityProfile.STANDARD])
+        assertEquals(5, byProfile[DensityProfile.COMFORTABLE])
+    }
+
+    @Test
+    fun all21LayoutPacksDifferentiateStandardAndExpressiveMotionProfiles() {
+        assertEquals(21, LayoutPacks.ALL.size)
+
+        val standardTokens = MotionResolver.resolve(MotionProfile.STANDARD)
+        assertEquals(MotionProfile.STANDARD, standardTokens.requestedProfile)
+        assertEquals(MotionProfile.STANDARD, standardTokens.effectiveProfile)
+        assertFalse(standardTokens.isExpressiveActive)
+        assertFalse(standardTokens.isMotionCollapsed)
+        assertFalse(standardTokens.isSpringSettle)
+        assertEquals(280, standardTokens.settleDurationMs)
+        assertEquals(120, standardTokens.pressDurationMs)
+        assertTrue("Standard press duration must be in 80..150 ms", standardTokens.pressDurationMs in 80..150)
+        assertEquals(200, standardTokens.reflowDurationMs)
+        assertEquals(180, standardTokens.toggleSlideDurationMs)
+        assertEquals(MotionResolver.STANDARD_SETTLE_EASING, standardTokens.settleEasing)
+        assertTrue(standardTokens.settleSpec<Float>() is TweenSpec<Float>)
+
+        val expressiveKeys = mutableSetOf<String>()
+        val standardKeys = mutableSetOf<String>()
+        for (pack in LayoutPacks.ALL) {
+            val resolved = MotionResolver.resolve(pack)
+            assertFalse("${pack.key} should not collapse under normal conditions", resolved.isMotionCollapsed)
+            if (pack.motionProfile == MotionProfile.EXPRESSIVE) {
+                expressiveKeys += pack.key
+                assertTrue("${pack.key} must activate expressive motion", resolved.isExpressiveActive)
+                assertEquals(MotionProfile.EXPRESSIVE, resolved.effectiveProfile)
+                assertTrue("${pack.key} must use spring-backed settle", resolved.isSpringSettle)
+                assertTrue("${pack.key} settleSpec must be SpringSpec", resolved.settleSpec<Float>() is SpringSpec<Float>)
+                assertNotEquals(
+                    "${pack.key} expressive tokens must differ from standard",
+                    standardTokens.settleDurationMs,
+                    resolved.settleDurationMs,
+                )
+            } else {
+                standardKeys += pack.key
+                assertFalse("${pack.key} must use standard motion", resolved.isExpressiveActive)
+                assertEquals(MotionProfile.STANDARD, resolved.effectiveProfile)
+                assertFalse("${pack.key} must not use spring settle", resolved.isSpringSettle)
+                assertEquals(standardTokens, resolved)
+            }
+        }
+
+        assertEquals(5, expressiveKeys.size)
+        assertEquals(16, standardKeys.size)
+        assertEquals(
+            setOf("liquid_glass", "cyberpunk", "orbital", "stargate", "psp_xmb"),
+            expressiveKeys,
+        )
+    }
+
+    @Test
+    fun reducedMotionAndPowerSuspensionCollapseMotionToZeroAcrossAll21Packs() {
+        for (pack in LayoutPacks.ALL) {
+            val reduced = MotionResolver.resolve(pack.motionProfile, reducedMotion = true)
+            val powerSuspended = MotionResolver.resolve(pack.motionProfile, powerOrThermalSuspended = true)
+
+            for (collapsed in listOf(reduced, powerSuspended)) {
+                assertTrue("${pack.key} must be collapsed", collapsed.isMotionCollapsed)
+                assertFalse("${pack.key} expressive must be disabled when collapsed", collapsed.isExpressiveActive)
+                assertFalse("${pack.key} spring settle must be disabled when collapsed", collapsed.isSpringSettle)
+                assertEquals("${pack.key} settleDurationMs == 0", 0, collapsed.settleDurationMs)
+                assertEquals("${pack.key} pressDurationMs == 0", 0, collapsed.pressDurationMs)
+                assertEquals("${pack.key} reflowDurationMs == 0", 0, collapsed.reflowDurationMs)
+                assertEquals("${pack.key} toggleSlideDurationMs == 0", 0, collapsed.toggleSlideDurationMs)
+                assertEquals("${pack.key} settleSpec == snap()", snap<Float>(), collapsed.settleSpec<Float>())
+                assertEquals("${pack.key} pressSpec == snap()", snap<Float>(), collapsed.pressSpec<Float>())
+                assertEquals("${pack.key} reflowSpec == snap()", snap<Float>(), collapsed.reflowSpec<Float>())
+                assertEquals("${pack.key} toggleSlideSpec == snap()", snap<Float>(), collapsed.toggleSlideSpec<Float>())
+                assertEquals(EnterTransition.None, collapsed.expandEnterTransition())
+                assertEquals(ExitTransition.None, collapsed.shrinkExitTransition())
+                assertEquals(EnterTransition.None, collapsed.bannerEnterTransition())
+                assertEquals(ExitTransition.None, collapsed.bannerExitTransition())
+            }
+        }
+    }
+
+    @Test
+    fun uiEffectsPolicyTracksExpressiveMotionActiveAndDowngradedStates() {
+        val activeExpressive = UiEffectsPolicy.resolve(
+            crtPreference = true,
+            glassPreference = true,
+            hardwareTier = DeviceHardwareTier.STANDARD,
+            motionProfile = MotionProfile.EXPRESSIVE,
+        )
+        assertTrue(activeExpressive.expressiveMotionEnabled)
+        assertFalse(activeExpressive.expressiveMotionDowngraded)
+
+        val constrained = UiEffectsPolicy.resolve(
+            crtPreference = true,
+            glassPreference = true,
+            hardwareTier = DeviceHardwareTier.CONSTRAINED,
+            motionProfile = MotionProfile.EXPRESSIVE,
+        )
+        assertFalse(constrained.expressiveMotionEnabled)
+        assertTrue(constrained.expressiveMotionDowngraded)
+
+        val powerSuspended = UiEffectsPolicy.resolve(
+            crtPreference = true,
+            glassPreference = true,
+            hardwareTier = DeviceHardwareTier.STANDARD,
+            appBatterySaver = true,
+            motionProfile = MotionProfile.EXPRESSIVE,
+        )
+        assertFalse(powerSuspended.expressiveMotionEnabled)
+        assertTrue(powerSuspended.expressiveMotionDowngraded)
+
+        val reducedMotion = UiEffectsPolicy.resolve(
+            crtPreference = true,
+            glassPreference = true,
+            hardwareTier = DeviceHardwareTier.STANDARD,
+            reducedMotion = true,
+            motionProfile = MotionProfile.EXPRESSIVE,
+        )
+        assertFalse(reducedMotion.expressiveMotionEnabled)
+        assertTrue(reducedMotion.expressiveMotionDowngraded)
+
+        val standardPack = UiEffectsPolicy.resolve(
+            crtPreference = true,
+            glassPreference = true,
+            hardwareTier = DeviceHardwareTier.CONSTRAINED,
+            motionProfile = MotionProfile.STANDARD,
+        )
+        assertFalse(standardPack.expressiveMotionEnabled)
+        assertFalse(standardPack.expressiveMotionDowngraded)
+
+        // Constrained hardware downgrades EXPRESSIVE layout packs to STANDARD non-collapsed motion
+        val downgradedTokens = MotionResolver.resolve(
+            layout = LayoutPacks.CYBERPUNK,
+            uiEffectsState = constrained,
+            reducedMotion = false,
+        )
+        assertFalse(downgradedTokens.isMotionCollapsed)
+        assertFalse(downgradedTokens.isExpressiveActive)
+        assertEquals(MotionProfile.STANDARD, downgradedTokens.effectiveProfile)
+        assertEquals(MotionResolver.STANDARD_SETTLE_DURATION_MS, downgradedTokens.settleDurationMs)
     }
 
     private fun assertContrast(label: String, fg: Color, bg: Color, minRatio: Double) {

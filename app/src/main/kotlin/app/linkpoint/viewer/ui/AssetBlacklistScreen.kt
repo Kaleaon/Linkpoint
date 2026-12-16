@@ -35,14 +35,14 @@ import app.linkpoint.core.scene.AssetBlacklistType
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.SafeListItem
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedTextField
-import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 private enum class BlacklistScopeFilter {
     ALL,
@@ -55,14 +55,20 @@ internal data class BlacklistDisplayRow(
     val isPermanent: Boolean,
 )
 
-private val BLACKLIST_TIME_FORMATTER: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
-
-internal fun formatBlacklistTimestamp(timestampMs: Long): String = if (timestampMs <= 0L) {
+internal fun formatBlacklistTimestamp(
+    timestampMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.getDefault(),
+): String = if (timestampMs <= 0L) {
     "—"
 } else {
-    runCatching { BLACKLIST_TIME_FORMATTER.format(Instant.ofEpochMilli(timestampMs)) }
-        .getOrDefault("—")
+    runCatching {
+        LocaleFormatters.formatLocalizedDateTime(
+            timestampMs = timestampMs,
+            zoneId = zoneId,
+            locale = locale,
+        )
+    }.getOrDefault("—")
 }
 
 /**

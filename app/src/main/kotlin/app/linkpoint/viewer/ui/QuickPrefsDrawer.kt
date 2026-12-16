@@ -36,6 +36,7 @@ import app.linkpoint.core.tools.PresenceStatus
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.audio.UiSoundCategory
+import app.linkpoint.viewer.data.DoubleTapLandAction
 import app.linkpoint.viewer.data.JoystickHorizontalMode
 import app.linkpoint.viewer.data.ThumbstickPlacement
 import app.linkpoint.viewer.ui.components.SliderValueUnit
@@ -71,6 +72,7 @@ fun QuickPrefsDrawer(
     val cs = MaterialTheme.colorScheme
     val thumbstickPlacement by host.thumbstickPlacement.collectAsState()
     val joystickHorizontalMode by host.joystickHorizontalMode.collectAsState()
+    val doubleTapLandAction by host.doubleTapLandAction.collectAsState()
     val hudOverlayLayout by host.hudOverlayLayoutSettings.collectAsState()
     val handheldGyroEnabled by host.handheldGyroEnabled.collectAsState()
     val drawDistance by host.drawDistanceMeters.collectAsState()
@@ -80,6 +82,7 @@ fun QuickPrefsDrawer(
     val frameRateCap by host.frameRateCap.collectAsState()
     val showHoverText by host.showHoverText.collectAsState()
     val showAvatarNameplates by host.showAvatarNameplates.collectAsState()
+    val privacyShield by host.privacyShieldState.collectAsState()
     val renderDebugFilter by host.renderDebugFilter.collectAsState()
     val presenceCfg by host.session.presenceConfig.collectAsState()
     val phototoolsSky by host.phototoolsSkyState.collectAsState()
@@ -124,6 +127,23 @@ fun QuickPrefsDrawer(
         ) {
             // Curated on-device Quick Routines strip
             QuickRoutinesSection(host = host)
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+
+            // Unified Privacy Shield one-tap toggle
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_privacy_section))
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_quick_prefs_privacy_shield_title),
+                summary = if (privacyShield.screenRecordingActive) {
+                    stringResource(R.string.world_quick_prefs_privacy_shield_recording_summary)
+                } else {
+                    stringResource(R.string.world_quick_prefs_privacy_shield_summary)
+                },
+                checked = privacyShield.isActive,
+                enabled = !privacyShield.screenRecordingActive,
+                onCheckedChange = host::setPrivacyShieldManualEnabled,
+                modifier = Modifier.testTag("quick_prefs_privacy_shield"),
+            )
 
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
 
@@ -308,6 +328,27 @@ fun QuickPrefsDrawer(
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("quick_prefs_joystick_horizontal_${mode.name.lowercase()}"),
+                    )
+                }
+            }
+
+            // Double-Tap on Land (None / Auto-pilot Walk / Local Teleport)
+            ThemedSectionTitle(stringResource(R.string.world_quick_prefs_double_tap_land_section))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (action in DoubleTapLandAction.entries) {
+                    ThemedChip(
+                        selected = doubleTapLandAction == action,
+                        onClick = { host.setDoubleTapLandAction(action) },
+                        label = { Text(action.label) },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("quick_prefs_double_tap_land_${action.name.lowercase()}"),
                     )
                 }
             }

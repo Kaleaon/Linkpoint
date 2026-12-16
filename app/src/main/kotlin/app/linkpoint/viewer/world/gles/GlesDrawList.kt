@@ -61,6 +61,8 @@ data class GlesDrawItem<T>(
     val emissiveR: Float = 0f,
     val emissiveG: Float = 0f,
     val emissiveB: Float = 0f,
+    val normalScale: Float = 1f,
+    val occlusionStrength: Float = 0f,
     val doubleSided: Boolean = false,
     val normalTexGlId: Int = 0,
     val mrTexGlId: Int = 0,
@@ -92,6 +94,12 @@ data class GlesDrawItem<T>(
     val textureAnim: TextureAnimParams? = null,
     val faceIndex: Int = -1,
     val baseRotation: Float = 0f,
+    /** World-space bounding center X/Y/Z for shadow-volume culling (`NaN` = bounds unknown). */
+    val worldCenterX: Float = Float.NaN,
+    val worldCenterY: Float = Float.NaN,
+    val worldCenterZ: Float = Float.NaN,
+    /** World-space bounding sphere radius in meters (`POSITIVE_INFINITY` = bounds unknown). */
+    val worldBoundingRadius: Float = Float.POSITIVE_INFINITY,
 )
 
 internal const val DRAW_UV_REPEAT_U = 0

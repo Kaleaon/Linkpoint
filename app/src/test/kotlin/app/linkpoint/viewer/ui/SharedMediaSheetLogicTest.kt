@@ -5,6 +5,9 @@ import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaPlaybackState
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaPlugin
 import app.linkpoint.core.scene.SimObject
+import app.linkpoint.viewer.net.ParcelMediaHttpGuard
+import kotlinx.coroutines.runBlocking
+import okhttp3.Dns
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -12,6 +15,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.UUID
 
 class SharedMediaSheetLogicTest {
@@ -169,8 +174,76 @@ class SharedMediaSheetLogicTest {
 
         assertTrue(SharedMediaLogic.isAllowedWebViewScheme("https://example.com"))
         assertTrue(SharedMediaLogic.isAllowedWebViewScheme("http://example.com"))
+        assertTrue(SharedMediaLogic.isAllowedWebViewScheme("about:blank"))
+        assertFalse(SharedMediaLogic.isAllowedWebViewScheme("about:srcdoc"))
+        assertFalse(SharedMediaLogic.isAllowedWebViewScheme("data:text/html,<script>alert(1)</script>"))
         assertFalse(SharedMediaLogic.isAllowedWebViewScheme("file:///etc/passwd"))
+        assertFalse(SharedMediaLogic.isAllowedWebViewScheme("javascript:alert(1)"))
+        assertFalse(SharedMediaLogic.isAllowedWebViewScheme("content://com.android.contacts/data"))
         assertFalse(SharedMediaLogic.isAllowedWebViewScheme("intent://scan/#Intent;end"))
+    }
+
+    @Test
+    fun proberAndWebViewGuardRejectDataFileAndNonPublicTargets() = runBlocking {
+        val fakeRecords = mapOf(
+            "loopback4.example" to listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))),
+            "rfc1918.example" to listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 10))),
+            "linklocal.example" to listOf(InetAddress.getByAddress(byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte()))),
+            "cgnat.example" to listOf(InetAddress.getByAddress(byteArrayOf(100, 64, 0, 1))),
+            "ula6.example" to listOf(InetAddress.getByAddress(byteArrayOf(0xFD.toByte(), 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))),
+            "multicast4.example" to listOf(InetAddress.getByAddress(byteArrayOf(224.toByte(), 0, 0, 1))),
+            "mixed.example" to listOf(
+                InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
+                InetAddress.getByAddress(byteArrayOf(10, 0, 0, 5)),
+            ),
+            "public4.example" to listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34))),
+        )
+        val dns = ParcelMediaHttpGuard.PublicOnlyDns(
+            delegate = Dns { host -> fakeRecords[host] ?: throw UnknownHostException(host) },
+        )
+
+        val blockedUrls = listOf(
+            "data:text/html,<script>fetch('http://127.0.0.1')</script>",
+            "file:///etc/passwd",
+            "about:srcdoc",
+            "http://127.0.0.1/secret",
+            "http://localhost/admin",
+            "http://10.0.0.1/router",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/status",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
+            "http://[::1]/",
+            "http://[fd12::1]/ula",
+            "http://224.0.0.1/multicast",
+            "https://loopback4.example/page",
+            "https://rfc1918.example/page",
+            "https://linklocal.example/page",
+            "https://cgnat.example/page",
+            "https://ula6.example/page",
+            "https://multicast4.example/page",
+            "https://mixed.example/page",
+        )
+        for (url in blockedUrls) {
+            val result = SharedMediaProber.probe(url, dns = dns)
+            assertTrue("Expected probe to block $url", result.blockedByGuard)
+            assertEquals("Expected UNKNOWN plugin for blocked $url", MediaPlugin.UNKNOWN, result.plugin)
+            assertFalse("Expected intercept guard to reject $url", SharedMediaWebViewGuard.isAllowedInterceptRequestUrl(url, dns))
+        }
+
+        val blankResult = SharedMediaProber.probe("about:blank", dns = dns)
+        assertFalse(blankResult.blockedByGuard)
+        assertEquals(MediaPlugin.WEB, blankResult.plugin)
+
+        assertTrue(SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl("about:blank"))
+        assertTrue(SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl("https://public4.example/kiosk"))
+        assertFalse(SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl("data:text/html,hi"))
+        assertFalse(SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl("file:///etc/passwd"))
+        assertFalse(SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl("http://127.0.0.1/"))
+        assertFalse(SharedMediaWebViewGuard.isSyntacticallyAllowedNavigationUrl("http://192.168.0.1/"))
+
+        assertTrue(SharedMediaWebViewGuard.isAllowedInterceptRequestUrl("https://public4.example/script.js", dns))
+        assertFalse(SharedMediaWebViewGuard.isAllowedInterceptRequestUrl("about:blank", dns))
     }
 
     @Test

@@ -1,6 +1,11 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.TextureTransform
+import app.linkpoint.viewer.world.gles.GLES_RIGGED_SHADOW_RADIUS_PADDING_METERS
+import app.linkpoint.viewer.world.gles.GLES_SUN_SHADOW_FAR
+import app.linkpoint.viewer.world.gles.GLES_SUN_SHADOW_HALF_EXTENT
+import app.linkpoint.viewer.world.gles.GLES_SUN_SHADOW_LIGHT_DIST
+import app.linkpoint.viewer.world.gles.GLES_SUN_SHADOW_NEAR
 import app.linkpoint.viewer.world.gles.GlesDrawItem
 import app.linkpoint.viewer.world.gles.GlesDrawListPlanner
 import app.linkpoint.viewer.world.gles.GlesDrawShadowState
@@ -8,6 +13,9 @@ import app.linkpoint.viewer.world.gles.GlesProgram
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
 import app.linkpoint.viewer.world.gles.GlesShaderLibrary
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
+import app.linkpoint.viewer.world.gles.buildGlesSunShadowLightView
+import app.linkpoint.viewer.world.gles.isDrawItemInGlesSunShadowVolume
+import app.linkpoint.viewer.world.gles.isSphereInGlesSunShadowVolume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -305,5 +313,85 @@ class GlesAlphaMaskedShadowTest {
         assertTrue(state.shouldUploadTexFlipY(loc = 5, flipY = true))
         assertTrue(state.shouldUploadColor(loc = 2, r = 1f, g = 1f, b = 1f, a = 1f))
         assertTrue(state.shouldUploadAlphaCutoff(loc = 6, alphaCutoff = 0.5f))
+    }
+
+    @Test
+    fun sunShadowVolumeCullsOutsideSpheresPreservesStraddlingAndPadsRiggedCasters() {
+        val lightView = FloatArray(16)
+        // Overhead sun (dir = 0, 0, 1) centered at (128, 128, 25) with 1024px shadow map.
+        buildGlesSunShadowLightView(
+            focusX = 128f,
+            focusY = 128f,
+            focusZ = 25f,
+            dirX = 0f,
+            dirY = 0f,
+            dirZ = 1f,
+            shadowSize = 1024,
+            outLightView = lightView,
+        )
+
+        fun itemAt(
+            x: Float,
+            y: Float,
+            z: Float,
+            radius: Float,
+            isRigged: Boolean = false,
+        ): GlesDrawItem<String> = GlesDrawItem(
+            localId = 1L,
+            mesh = "box",
+            modelMatrix = FloatArray(16),
+            textureGlId = 7,
+            colorR = 1f,
+            colorG = 1f,
+            colorB = 1f,
+            colorA = 1f,
+            isRigged = isRigged,
+            worldCenterX = x,
+            worldCenterY = y,
+            worldCenterZ = z,
+            worldBoundingRadius = radius,
+        )
+
+        // Centered caster inside the 96 m box is included.
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(128f, 128f, 25f, 1.0f), lightView))
+
+        // Distant casters outside X, Y, near, and far planes are culled.
+        assertFalse(isDrawItemInGlesSunShadowVolume(itemAt(128f + GLES_SUN_SHADOW_HALF_EXTENT + 5f, 128f, 25f, 1.0f), lightView))
+        assertFalse(isDrawItemInGlesSunShadowVolume(itemAt(128f - GLES_SUN_SHADOW_HALF_EXTENT - 5f, 128f, 25f, 1.0f), lightView))
+        assertFalse(isDrawItemInGlesSunShadowVolume(itemAt(128f, 128f + GLES_SUN_SHADOW_HALF_EXTENT + 5f, 25f, 1.0f), lightView))
+        assertFalse(isDrawItemInGlesSunShadowVolume(itemAt(128f, 128f, 25f + GLES_SUN_SHADOW_LIGHT_DIST + 2f, 1.0f), lightView))
+        assertFalse(
+            isDrawItemInGlesSunShadowVolume(
+                itemAt(128f, 128f, 25f + GLES_SUN_SHADOW_LIGHT_DIST - GLES_SUN_SHADOW_FAR - 5f, 1.0f),
+                lightView,
+            ),
+        )
+
+        // Caster straddling the X boundary remains included (no shadow clipping).
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(128f + GLES_SUN_SHADOW_HALF_EXTENT + 1.5f, 128f, 25f, 2.0f), lightView))
+        // Caster straddling the near plane (light eye at Z = 121, near = 2 -> Z = 119) remains included.
+        assertTrue(
+            isDrawItemInGlesSunShadowVolume(
+                itemAt(128f, 128f, 25f + GLES_SUN_SHADOW_LIGHT_DIST - GLES_SUN_SHADOW_NEAR + 0.5f, 1.0f),
+                lightView,
+            ),
+        )
+
+        // Rigged caster just outside static radius receives conservative padding so limbs/attachments are not clipped.
+        val edgeX = 128f + GLES_SUN_SHADOW_HALF_EXTENT + 1.0f + GLES_RIGGED_SHADOW_RADIUS_PADDING_METERS * 0.5f
+        assertFalse(isDrawItemInGlesSunShadowVolume(itemAt(edgeX, 128f, 25f, 1.0f, isRigged = false), lightView))
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(edgeX, 128f, 25f, 1.0f, isRigged = true), lightView))
+        // Distant rigged caster well outside the padded radius is still culled.
+        assertFalse(
+            isDrawItemInGlesSunShadowVolume(
+                itemAt(128f + GLES_SUN_SHADOW_HALF_EXTENT + 10f, 128f, 25f, 1.0f, isRigged = true),
+                lightView,
+            ),
+        )
+
+        // Unknown / default bounds conservatively remain included.
+        assertTrue(isDrawItemInGlesSunShadowVolume(drawItem("unknown_bounds"), lightView))
+        assertTrue(isSphereInGlesSunShadowVolume(lightView, Float.NaN, 0f, 0f, 1f))
+        assertTrue(isSphereInGlesSunShadowVolume(lightView, 0f, 0f, 0f, -1f))
     }
 }

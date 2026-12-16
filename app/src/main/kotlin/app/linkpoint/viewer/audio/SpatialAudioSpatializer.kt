@@ -413,6 +413,8 @@ internal interface SpatialAudioEngine {
 
     fun trimMemory(aggressive: Boolean)
 
+    fun updateCacheLimits(maxPcmCacheBytes: Long) = Unit
+
     fun release()
 }
 
@@ -459,7 +461,8 @@ internal class AndroidSpatialAudioEngine(
     private val decodeOgg: (File) -> ShortArray? = ::decodeOggToMono48kPlatform,
     private val enableRenderThread: Boolean = true,
 ) : SpatialAudioEngine {
-    internal val maxPcmCacheBytesLimit: Long = maxPcmCacheBytes.coerceAtLeast(0L)
+    @Volatile
+    internal var maxPcmCacheBytesLimit: Long = maxPcmCacheBytes.coerceAtLeast(0L)
 
     private class ActiveVoice(
         val channel: Int,
@@ -539,6 +542,25 @@ internal class AndroidSpatialAudioEngine(
         synchronized(lock) {
             pcmCache.clear()
             pcmCacheBytes = 0L
+        }
+    }
+
+    override fun updateCacheLimits(maxPcmCacheBytes: Long) {
+        val clamped = maxPcmCacheBytes.coerceAtLeast(0L)
+        synchronized(lock) {
+            maxPcmCacheBytesLimit = clamped
+            if (released || pcmCache.isEmpty() || pcmCacheBytes <= clamped) return
+            val busy = HashSet<UUID>(voices.size)
+            for (v in voices.values) {
+                busy += v.soundId
+            }
+            val it = pcmCache.entries.iterator()
+            while (pcmCacheBytes > clamped && it.hasNext()) {
+                val (id, buf) = it.next()
+                if (id in busy) continue
+                pcmCacheBytes = (pcmCacheBytes - buf.size.toLong() * 2L).coerceAtLeast(0L)
+                it.remove()
+            }
         }
     }
 

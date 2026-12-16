@@ -11,6 +11,9 @@ material {
     blending : opaque,
     doubleSided : false,
     postLightingBlending : add,
+    specularAntiAliasing : true,
+    specularAmbientOcclusion : bentNormals,
+    multiBounceAmbientOcclusion : true,
     variantFilter : [ skinning, vsm, stereo ],
     parameters : [
         { type : float4, name : uColor },

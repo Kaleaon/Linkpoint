@@ -12,11 +12,13 @@ import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.tools.PresenceStatus
 import app.linkpoint.viewer.LinkpointApp
 import app.linkpoint.viewer.LocalizedContextProvider
+import app.linkpoint.viewer.PrivacyShieldState
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.SessionPresenceSnapshot
 import app.linkpoint.viewer.SessionPresenceStore
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ViewerService
+import app.linkpoint.viewer.data.Prefs
 
 /** Pure, JVM-testable representation of an Android Quick Settings [Tile] update. */
 internal data class QuickSettingsTileModel(
@@ -144,7 +146,36 @@ internal fun handleAwayTileClick(
     return next
 }
 
-/** Requests the Android system shade to re-query both Linkpoint Quick Settings tiles. */
+/** Maps [PrivacyShieldState] into the Quick Settings tile state for **Privacy Shield**. */
+internal fun mapPrivacyShieldTileState(state: PrivacyShieldState): QuickSettingsTileModel {
+    val subtitleRes = when {
+        state.screenRecordingActive -> R.string.qs_tile_privacy_shield_recording
+        state.manualEnabled -> R.string.qs_tile_privacy_shield_on
+        else -> R.string.qs_tile_privacy_shield_off
+    }
+    return QuickSettingsTileModel(
+        state = if (state.isActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
+        labelRes = R.string.qs_tile_privacy_shield_label,
+        subtitleRes = subtitleRes,
+        iconRes = R.drawable.ic_qs_privacy_shield,
+    )
+}
+
+/** Pure click handler for the Privacy Shield Quick Settings tile. */
+internal fun handlePrivacyShieldTileClick(
+    currentState: PrivacyShieldState,
+    onSetManualEnabled: (Boolean) -> Unit,
+): PrivacyShieldState {
+    if (currentState.screenRecordingActive) return currentState
+    val nextManual = !currentState.manualEnabled
+    onSetManualEnabled(nextManual)
+    return currentState.copy(
+        manualEnabled = nextManual,
+        screenshotNoticeVisible = if (nextManual) false else currentState.screenshotNoticeVisible,
+    )
+}
+
+/** Requests the Android system shade to re-query all Linkpoint Quick Settings tiles. */
 internal fun requestQuickSettingsTilesRefresh(context: Context) {
     val appContext = context.applicationContext ?: context
     val _ = runCatching {
@@ -157,6 +188,12 @@ internal fun requestQuickSettingsTilesRefresh(context: Context) {
         TileService.requestListeningState(
             appContext,
             ComponentName(appContext, LinkpointAwayTileService::class.java),
+        )
+    }
+    val _ = runCatching {
+        TileService.requestListeningState(
+            appContext,
+            ComponentName(appContext, LinkpointPrivacyShieldTileService::class.java),
         )
     }
 }
@@ -265,5 +302,37 @@ class LinkpointAwayTileService : TileService() {
     private fun syncTile() {
         val snapshot = resolveEffectiveSnapshot()
         qsTile?.applyModel(this, mapAwayTileState(snapshot))
+    }
+}
+
+/**
+ * Android Quick Settings tile for toggling Linkpoint's unified Privacy Shield from the system shade.
+ */
+class LinkpointPrivacyShieldTileService : TileService() {
+    override fun onStartListening() {
+        super.onStartListening()
+        syncTile()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val host = resolveViewerHost()
+        val currentState = host?.privacyShieldState?.value
+            ?: PrivacyShieldState(manualEnabled = Prefs(this).privacyShieldManualEnabled)
+        val updatedState = handlePrivacyShieldTileClick(currentState) { enabled ->
+            if (host != null) {
+                host.setPrivacyShieldManualEnabled(enabled)
+            } else {
+                Prefs(this).privacyShieldManualEnabled = enabled
+            }
+        }
+        qsTile?.applyModel(this, mapPrivacyShieldTileState(updatedState))
+    }
+
+    private fun syncTile() {
+        val host = resolveViewerHost()
+        val state = host?.privacyShieldState?.value
+            ?: PrivacyShieldState(manualEnabled = Prefs(this).privacyShieldManualEnabled)
+        qsTile?.applyModel(this, mapPrivacyShieldTileState(state))
     }
 }

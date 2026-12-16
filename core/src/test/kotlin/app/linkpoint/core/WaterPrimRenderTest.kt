@@ -155,6 +155,68 @@ class WaterPrimRenderTest {
         assertTrue(eyeInside(obj, Vec3(10f, 20f, 30f)))
     }
 
+    @Test fun isPointInsideAabbChecksInclusiveBoundsAndRejectsOutside() {
+        val aabb = floatArrayOf(9f, 18f, 29.5f, 11f, 22f, 30.5f)
+        assertTrue(WaterPrimRender.isPointInsideAabb(Vec3(10f, 20f, 30f), aabb))
+        assertTrue(WaterPrimRender.isPointInsideAabb(Vec3(9f, 18f, 29.5f), aabb))
+        assertTrue(WaterPrimRender.isPointInsideAabb(Vec3(11f, 22f, 30.5f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(8.99f, 20f, 30f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(11.01f, 20f, 30f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(10f, 17.99f, 30f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(10f, 22.01f, 30f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(10f, 20f, 29.49f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(10f, 20f, 30.51f), aabb))
+        assertFalse(WaterPrimRender.isPointInsideAabb(Vec3(10f, 20f, 30f), floatArrayOf(0f, 0f)))
+    }
+
+    @Test fun eyeOutsideExplicitWorldAabbSkipsTriangleIterationInConstantTime() {
+        // Sentinel mesh with an out-of-bounds vertex index: if isEyeInsideVolume iterated
+        // triangles instead of rejecting on worldAabb, indexing positions would throw.
+        val sentinelFace = MeshFace(
+            faceIndex = 0,
+            positions = floatArrayOf(0f, 0f, 0f),
+            normals = floatArrayOf(0f, 0f, 1f),
+            uvs = floatArrayOf(0f, 0f),
+            indices = intArrayOf(0, 1, 2),
+        )
+        val sentinelMesh = PrimMesh(listOf(sentinelFace))
+        val obj = boxObj()
+        val aabb = floatArrayOf(9f, 18f, 29.5f, 11f, 22f, 30.5f)
+        assertFalse(
+            WaterPrimRender.isEyeInsideVolume(
+                mesh = sentinelMesh,
+                eye = Vec3(50f, 20f, 30f),
+                waterLevel = 30.5f,
+                worldPosition = obj.position,
+                worldRotation = obj.rotation,
+                scale = obj.scale,
+                worldAabb = aabb,
+            ),
+        )
+    }
+
+    @Test fun eyeInsideWithExplicitWorldAabbMatchesParityResults() {
+        val yawed = boxObj(rotation = Quat.aroundZ((PI / 4).toFloat()))
+        val yawedMesh = PrimVolume.build(yawed.params)
+        val yawedPlan = WaterPrimRender.planFor(yawed, WaterPrim.parseDescription(""), yawedMesh, Env.DEFAULT_WATER) as WaterPrimRender.Plan.Water
+        val yawedAabb = yawedPlan.boxBounds!!
+        assertTrue(
+            WaterPrimRender.isEyeInsideVolume(yawedMesh, Vec3(10f, 20f, 30f), yawedPlan.waterLevel, yawed.position, yawed.rotation, yawed.scale, yawedAabb),
+        )
+        // Inside the AABB corner but outside the rotated box -> parity still rejects.
+        assertFalse(
+            WaterPrimRender.isEyeInsideVolume(yawedMesh, Vec3(11.5f, 21.5f, 30f), yawedPlan.waterLevel, yawed.position, yawed.rotation, yawed.scale, yawedAabb),
+        )
+
+        val hollow = boxObj(params = PrimParams(profileHollow = 0.5f))
+        val hollowMesh = PrimVolume.build(hollow.params)
+        val hollowPlan = WaterPrimRender.planFor(hollow, WaterPrim.parseDescription(""), hollowMesh, Env.DEFAULT_WATER) as WaterPrimRender.Plan.Water
+        val hollowAabb = WaterPrimRender.worldBounds(hollowMesh, hollow.scale, hollow.position, hollow.rotation)!!
+        assertFalse(
+            WaterPrimRender.isEyeInsideVolume(hollowMesh, Vec3(10f, 20f, 30f), hollowPlan.waterLevel, hollow.position, hollow.rotation, hollow.scale, hollowAabb),
+        )
+    }
+
     // Cylinder: flat top face, same surface rule.
 
     @Test fun cylinderSurfaceIsTopFaceOnly() {

@@ -18,6 +18,7 @@ import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.SceneStore
+import app.linkpoint.core.scene.SculptInfo
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.Vec3
@@ -167,6 +168,173 @@ class BackgroundPowerProfileTest {
         assertEquals(16f, bg.clampFarMeters(16f), 0.001f)
         assertEquals(fg, BackgroundPowerProfile.forPausedState(false))
         assertEquals(bg, BackgroundPowerProfile.forPausedState(true))
+
+        assertEquals(BackgroundPowerProfile.FOREGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, fg.idleAgentUpdateIntervalMs)
+        assertEquals(BackgroundPowerProfile.BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, bg.idleAgentUpdateIntervalMs)
+        assertTrue(
+            "Paused AgentUpdate interval must be in 20..30s to allow cellular radio dormancy",
+            bg.idleAgentUpdateIntervalMs in 20_000L..30_000L,
+        )
+        assertEquals(BackgroundPowerProfile.FOREGROUND_WATCHDOG_INTERVAL_MS, fg.watchdogIntervalMs)
+        assertEquals(BackgroundPowerProfile.BACKGROUND_WATCHDOG_INTERVAL_MS, bg.watchdogIntervalMs)
+        assertTrue(
+            "Paused watchdog interval must be in 20..30s",
+            bg.watchdogIntervalMs in 20_000L..30_000L,
+        )
+        assertEquals(BackgroundPowerProfile.FOREGROUND_CIRCUIT_PING_SILENCE_MS, fg.circuitPingSilenceMs)
+        assertEquals(BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS, bg.circuitPingSilenceMs)
+        assertTrue(
+            "Paused Circuit ping silence must be in 20..30s and allow 3x5s ping retries before 60s silenceTimeoutMs",
+            bg.circuitPingSilenceMs in 20_000L..30_000L && bg.circuitPingSilenceMs + 15_000L < 60_000L,
+        )
+    }
+
+    @Test
+    fun defaultPausedIntervalsAdaptToPowerProfileAndSkipPeriodicChildAgentUpdates(): Unit = runBlocking {
+        FakeSim("RootDefaultPowerSim", 1000, 1001).use { root ->
+            FakeSim("ChildDefaultPowerSim", 1001, 1001).use { child ->
+                val caps = ScriptedCaps()
+                val fakeMono = AtomicLong(5_000L)
+                val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val createdCircuits = ConcurrentHashMap<Int, app.linkpoint.core.net.Circuit>()
+                val session = ViewerSession(
+                    http = caps.http(),
+                    scope = sc,
+                    circuitFactory = { s, h, p ->
+                        app.linkpoint.core.net.Circuit(
+                            scope = s,
+                            remote = java.net.InetSocketAddress(java.net.InetAddress.getByName(h), p),
+                            resendIntervalMs = 60_000L,
+                            ackIntervalMs = 20L,
+                            monotonicClock = fakeMono::get,
+                            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                        ).also { createdCircuits[p] = it }
+                    },
+                    monotonicClock = fakeMono::get,
+                    backgroundPauseDelayMs = 10_000L,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                    logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
+                )
+                try {
+                    session.connect(loginResult(root, caps.seed("root")))
+                    assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+                    caps.queue("root").add(
+                        mapOf(
+                            "message" to "EnableSimulator",
+                            "body" to mapOf(
+                                "SimulatorInfo" to listOf(
+                                    mapOf(
+                                        "Handle" to ByteArray(8),
+                                        "IP" to byteArrayOf(127, 0, 0, 1),
+                                        "Port" to child.socket.localPort,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    val _ = child.awaitPacket(Msg.UseCircuitCode)
+
+                    val rootCircuit = createdCircuits.getValue(root.socket.localPort)
+                    val childCircuit = createdCircuits.getValue(child.socket.localPort)
+
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_CIRCUIT_PING_SILENCE_MS, rootCircuit.currentPingSilenceMs)
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_CIRCUIT_PING_SILENCE_MS, childCircuit.currentPingSilenceMs)
+
+                    // Transition to background pause -> default intervals adapt to BACKGROUND_PAUSED (25s).
+                    session.setForeground(false)
+                    fakeMono.addAndGet(10_000L)
+                    val _ = session.powerProfile.awaitState(what = "background power profile") { it.isBackgroundPaused }
+
+                    assertEquals(BackgroundPowerProfile.BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
+                    assertEquals(BackgroundPowerProfile.BACKGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
+                    assertEquals(BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS, rootCircuit.currentPingSilenceMs)
+                    assertEquals(BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS, childCircuit.currentPingSilenceMs)
+
+                    // Returning to foreground immediately restores foreground intervals on session and circuits.
+                    session.setForeground(true)
+                    val _ = session.powerProfile.awaitState(what = "foreground power profile") { !it.isBackgroundPaused }
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_CIRCUIT_PING_SILENCE_MS, rootCircuit.currentPingSilenceMs)
+                    assertEquals(BackgroundPowerProfile.FOREGROUND_CIRCUIT_PING_SILENCE_MS, childCircuit.currentPingSilenceMs)
+                } finally {
+                    session.logout()
+                    sc.cancel()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pausedPeriodicAgentUpdatesTargetOnlyRootCircuitAndResumeRestoresChildBroadcasts(): Unit = runBlocking {
+        FakeSim("RootPausedOnlySim", 1000, 1001).use { root ->
+            FakeSim("ChildPausedOnlySim", 1001, 1001).use { child ->
+                val caps = ScriptedCaps()
+                val fakeMono = AtomicLong(5_000L)
+                val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val session = ViewerSession(
+                    http = caps.http(),
+                    scope = sc,
+                    monotonicClock = fakeMono::get,
+                    backgroundPauseDelayMs = 10_000L,
+                    foregroundIdleUpdateIntervalMs = 80L,
+                    backgroundIdleUpdateIntervalMs = 80L,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                    logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
+                )
+                try {
+                    session.connect(loginResult(root, caps.seed("root")))
+                    assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+                    caps.queue("root").add(
+                        mapOf(
+                            "message" to "EnableSimulator",
+                            "body" to mapOf(
+                                "SimulatorInfo" to listOf(
+                                    mapOf(
+                                        "Handle" to ByteArray(8),
+                                        "IP" to byteArrayOf(127, 0, 0, 1),
+                                        "Port" to child.socket.localPort,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    val _ = child.awaitPacket(Msg.UseCircuitCode)
+
+                    // Enter background pause and wait for the one-shot pause transition AgentUpdate on child.
+                    child.agentUpdates.clear()
+                    session.setForeground(false)
+                    fakeMono.addAndGet(10_000L)
+                    val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
+                    val _ = child.awaitState(what = "initial paused child Far clamp") { sim ->
+                        sim.agentUpdates
+                            .map(::decodeAgentUpdateFarMeters)
+                            .lastOrNull { abs(it - BackgroundPowerProfile.BACKGROUND_MAX_FAR_METERS) < 0.1f }
+                    }
+
+                    // Clear both buffers and verify periodic paused AgentUpdates go ONLY to root, never child.
+                    root.agentUpdates.clear()
+                    child.agentUpdates.clear()
+                    root.awaitCondition(what = "three paused periodic AgentUpdates on root") { it.agentUpdates.size >= 3 }
+                    assertEquals(
+                        "Paused periodic AgentUpdate ticks must skip child circuits",
+                        0,
+                        child.agentUpdates.size,
+                    )
+
+                    // Resuming to foreground immediately restores child AgentUpdate broadcasts.
+                    session.setForeground(true)
+                    child.awaitCondition(what = "resumed child AgentUpdate") { it.agentUpdates.isNotEmpty() }
+                } finally {
+                    session.logout()
+                    sc.cancel()
+                }
+            }
+        }
     }
 
     @Test
@@ -703,6 +871,141 @@ class BackgroundPowerProfileTest {
             for (i in 4 until avatarTextures.size) {
                 assertFalse("Farther avatar #$i texture must not be prefetched beyond cap", requestedTextures.contains(avatarTextures[i]))
             }
+
+            engine.stop()
+        } finally {
+            sc.cancel()
+            val _ = tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startAvatarPrefetcherZeroCapSkipsWorkAndNonZeroWarmsBodyLinksetsOnly(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("prefetch-zero-cap-test").toFile()
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val manager = AssetCacheManager(
+                initialRootDir = tempDir,
+                initialTotalLimitBytes = 16L * 1024L * 1024L,
+                freeSpaceProvider = { 2L * 1024L * 1024L * 1024L },
+            )
+            val engine = BackgroundAssetCacheEngine(
+                cacheManager = manager,
+                scope = sc,
+                ioDispatcher = Dispatchers.Default,
+                sweepIntervalMs = 60_000L,
+            )
+
+            val scene = SceneStore()
+            val selfId = UUID.randomUUID()
+            val selfRootMesh = UUID.randomUUID()
+            val selfChildMesh = UUID.randomUUID()
+            val hudMesh = UUID.randomUUID()
+            val nearMesh = UUID.randomUUID()
+            val farMesh = UUID.randomUUID()
+
+            scene.putForTest(
+                SimObject(
+                    localId = 1L,
+                    fullId = selfId,
+                    pcode = PCode.AVATAR,
+                    position = Vec3(128f, 128f, 25f),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 2L,
+                    fullId = UUID.randomUUID(),
+                    pcode = PCode.AVATAR,
+                    position = Vec3(132f, 128f, 25f),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 3L,
+                    fullId = UUID.randomUUID(),
+                    pcode = PCode.AVATAR,
+                    position = Vec3(160f, 128f, 25f),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 10L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 1L,
+                    attachmentPoint = 1,
+                    sculpt = SculptInfo(selfRootMesh, 5),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 11L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 10L,
+                    sculpt = SculptInfo(selfChildMesh, 5),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 12L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 1L,
+                    attachmentPoint = 35,
+                    sculpt = SculptInfo(hudMesh, 5),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 20L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 2L,
+                    attachmentPoint = 2,
+                    sculpt = SculptInfo(nearMesh, 5),
+                ),
+            )
+            scene.putForTest(
+                SimObject(
+                    localId = 30L,
+                    fullId = UUID.randomUUID(),
+                    parentId = 3L,
+                    attachmentPoint = 2,
+                    sculpt = SculptInfo(farMesh, 5),
+                ),
+            )
+
+            // Direct zero-cap call must return 0 without touching hooks or telemetry.
+            val zeroMeshes = ConcurrentHashMap.newKeySet<UUID>()
+            assertEquals(
+                0,
+                engine.prefetchAvatarAssets(
+                    scene = scene,
+                    selfId = selfId,
+                    hooks = AvatarPrefetchHooks(requestMesh = { val _ = zeroMeshes.add(it) }),
+                    maxAvatars = 0,
+                ),
+            )
+            assertTrue(zeroMeshes.isEmpty())
+            assertEquals(0L, engine.telemetry.value.avatarAssetsPrefetched)
+
+            val requestedMeshes = ConcurrentHashMap.newKeySet<UUID>()
+            engine.startAvatarPrefetcher(
+                sceneProvider = { scene },
+                selfIdProvider = { selfId },
+                hooks = AvatarPrefetchHooks(
+                    requestMesh = { val _ = requestedMeshes.add(it) },
+                ),
+                pollIntervalMs = 60_000L,
+                enabled = MutableStateFlow(true),
+                maxAvatars = 2,
+            )
+
+            val _ = withTimeout(5_000L) {
+                engine.telemetry.first { it.avatarAssetsPrefetched >= 3L }
+            }
+
+            assertEquals(setOf(selfRootMesh, selfChildMesh, nearMesh), requestedMeshes)
+            assertFalse("HUD attachment must not be prefetched", requestedMeshes.contains(hudMesh))
+            assertFalse("Far avatar beyond maxAvatars=2 must not be prefetched", requestedMeshes.contains(farMesh))
 
             engine.stop()
         } finally {

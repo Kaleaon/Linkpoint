@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.env.DynamicSH
 import app.linkpoint.core.scene.AlphaMode
 import app.linkpoint.core.scene.AlphaResolver
 import app.linkpoint.core.scene.AvatarTextureSlots
@@ -343,6 +344,11 @@ class GlesHudPassTest {
             textures = emptyMap(),
             transforms = mapOf(TextureSlot.BASE_COLOR to khrTransform),
         )
+        val pbrIdentityBase = pbrMaterial(
+            baseColor = floatArrayOf(1f, 1f, 1f, 1f),
+            alphaMode = AlphaMode.OPAQUE,
+            textures = mapOf(TextureSlot.BASE_COLOR to pbrTexId),
+        )
         val pbrInvisibleBase = pbrMaterial(
             alphaMode = AlphaMode.OPAQUE,
             textures = mapOf(TextureSlot.BASE_COLOR to AvatarTextureSlots.IMG_INVISIBLE),
@@ -363,6 +369,8 @@ class GlesHudPassTest {
             candidates = listOf(
                 GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-base-tex", faceApp, pbr = pbrWithBaseTex),
                 GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-no-base-tex", faceApp, pbr = pbrWithoutBaseTex),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-identity", faceApp, pbr = pbrIdentityBase),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "legacy-no-pbr", faceApp, pbr = null),
                 GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-invisible", faceApp, pbr = pbrInvisibleBase),
                 GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-transparent", faceApp, pbr = pbrTransparentBase),
             ),
@@ -376,26 +384,39 @@ class GlesHudPassTest {
             },
         )
 
+        fun expectedLinearTint(srgb: Float, linearFactor: Float): Float = DynamicSH.linearToSrgb(DynamicSH.srgbToLinear(srgb.toDouble()) * linearFactor.toDouble()).toFloat()
+
         assertTrue(plan.blended.isEmpty())
         val byMesh = plan.opaque.associateBy { it.mesh }
-        assertEquals(setOf("pbr-base-tex", "pbr-no-base-tex"), byMesh.keys)
+        assertEquals(setOf("pbr-base-tex", "pbr-no-base-tex", "pbr-identity", "legacy-no-pbr"), byMesh.keys)
 
-        // PBR BASE_COLOR wins over face texture, multiplies tint, and attaches KHR_texture_transform.
+        // PBR BASE_COLOR wins over face texture, multiplies tint in linear space, and attaches KHR_texture_transform.
         val pbrCmd = byMesh["pbr-base-tex"]!!
         assertEquals(301, pbrCmd.glTextureId)
-        assertEquals(0.4f, pbrCmd.r, 1e-5f)
-        assertEquals(0.2f, pbrCmd.g, 1e-5f)
-        assertEquals(0.2f, pbrCmd.b, 1e-5f)
+        assertEquals(expectedLinearTint(0.8f, 0.5f), pbrCmd.r, 1e-5f)
+        assertEquals(expectedLinearTint(0.5f, 0.4f), pbrCmd.g, 1e-5f)
+        assertEquals(expectedLinearTint(0.25f, 0.8f), pbrCmd.b, 1e-5f)
         assertEquals(1f, pbrCmd.a, 1e-5f)
         assertEquals(khrTransform, pbrCmd.khrBase)
 
         // Without PBR BASE_COLOR texture, face texture is used and stray KHR transform is NOT attached.
         val fallbackCmd = byMesh["pbr-no-base-tex"]!!
         assertEquals(302, fallbackCmd.glTextureId)
-        assertEquals(0.4f, fallbackCmd.r, 1e-5f)
-        assertEquals(0.25f, fallbackCmd.g, 1e-5f)
-        assertEquals(0.125f, fallbackCmd.b, 1e-5f)
+        assertEquals(expectedLinearTint(0.8f, 0.5f), fallbackCmd.r, 1e-5f)
+        assertEquals(expectedLinearTint(0.5f, 0.5f), fallbackCmd.g, 1e-5f)
+        assertEquals(expectedLinearTint(0.25f, 0.5f), fallbackCmd.b, 1e-5f)
         assertNull(fallbackCmd.khrBase)
+
+        // Identity PBR baseColor (1, 1, 1) and null PBR skip the sRGB round-trip with zero floating-point drift.
+        val identityCmd = byMesh["pbr-identity"]!!
+        assertEquals(0.8f, identityCmd.r, 0f)
+        assertEquals(0.5f, identityCmd.g, 0f)
+        assertEquals(0.25f, identityCmd.b, 0f)
+
+        val legacyCmd = byMesh["legacy-no-pbr"]!!
+        assertEquals(0.8f, legacyCmd.r, 0f)
+        assertEquals(0.5f, legacyCmd.g, 0f)
+        assertEquals(0.25f, legacyCmd.b, 0f)
     }
 
     @Test
@@ -415,6 +436,24 @@ class GlesHudPassTest {
             alphaCutoff = 0.42f,
             textures = mapOf(TextureSlot.BASE_COLOR to alphaTexId),
         )
+        val maskZeroCutoffPbr = pbrMaterial(
+            baseColor = floatArrayOf(1f, 1f, 1f, 0f),
+            alphaMode = AlphaMode.MASK,
+            alphaCutoff = 0f,
+            textures = mapOf(TextureSlot.BASE_COLOR to transparentTexId),
+        )
+        val maskLowAlphaPbr = pbrMaterial(
+            baseColor = floatArrayOf(1f, 1f, 1f, 1f),
+            alphaMode = AlphaMode.MASK,
+            alphaCutoff = 0.005f,
+            textures = mapOf(TextureSlot.BASE_COLOR to alphaTexId),
+        )
+        val maskTransparentCulledPbr = pbrMaterial(
+            baseColor = floatArrayOf(1f, 1f, 1f, 1f),
+            alphaMode = AlphaMode.MASK,
+            alphaCutoff = 0.42f,
+            textures = mapOf(TextureSlot.BASE_COLOR to transparentTexId),
+        )
         val blendPbr = pbrMaterial(
             baseColor = floatArrayOf(1f, 1f, 1f, 0.5f),
             alphaMode = AlphaMode.BLEND,
@@ -424,7 +463,11 @@ class GlesHudPassTest {
         val plan = GlesHudDrawPlanner.plan(
             candidates = listOf(
                 GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-opaque", faceApp(FaceAppearance.NULL_ID, alpha = 0.0f), pbr = opaquePbr),
-                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask", faceApp(FaceAppearance.NULL_ID, alpha = 0.5f), pbr = maskPbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask", faceApp(FaceAppearance.NULL_ID, alpha = 0.75f), pbr = maskPbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask-zero-cutoff", faceApp(FaceAppearance.NULL_ID, alpha = 0.0f), pbr = maskZeroCutoffPbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask-low-alpha", faceApp(FaceAppearance.NULL_ID, alpha = 0.008f), pbr = maskLowAlphaPbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask-below-cutoff", faceApp(FaceAppearance.NULL_ID, alpha = 0.5f), pbr = maskPbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask-transparent-culled", faceApp(FaceAppearance.NULL_ID, alpha = 1.0f), pbr = maskTransparentCulledPbr),
                 GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-blend", faceApp(FaceAppearance.NULL_ID, alpha = 0.6f), pbr = blendPbr),
             ),
             whiteTextureId = 888,
@@ -439,7 +482,10 @@ class GlesHudPassTest {
         )
 
         val opaqueByMesh = plan.opaque.associateBy { it.mesh }
-        assertEquals(setOf("hud-pbr-opaque", "hud-pbr-mask"), opaqueByMesh.keys)
+        assertEquals(
+            setOf("hud-pbr-opaque", "hud-pbr-mask", "hud-pbr-mask-zero-cutoff", "hud-pbr-mask-low-alpha"),
+            opaqueByMesh.keys,
+        )
 
         // AlphaMode.OPAQUE stays in opaque list with alphaCutoff=0 and clamped alpha=1 even when texture/color alpha is 0.
         val opaqueCmd = opaqueByMesh["hud-pbr-opaque"]!!
@@ -451,7 +497,19 @@ class GlesHudPassTest {
         val maskCmd = opaqueByMesh["hud-pbr-mask"]!!
         assertEquals(402, maskCmd.glTextureId)
         assertEquals(0.42f, maskCmd.alphaCutoff, 1e-6f)
-        assertEquals(0.4f, maskCmd.a, 1e-5f)
+        assertEquals(0.6f, maskCmd.a, 1e-5f)
+
+        // AlphaMode.MASK with alphaCutoff=0f stays visible even when face alpha is 0 and texture is fully transparent.
+        val zeroCutoffCmd = opaqueByMesh["hud-pbr-mask-zero-cutoff"]!!
+        assertEquals(401, zeroCutoffCmd.glTextureId)
+        assertEquals(0f, zeroCutoffCmd.alphaCutoff, 1e-6f)
+        assertEquals(0f, zeroCutoffCmd.a, 1e-6f)
+
+        // AlphaMode.MASK with low alpha (< 0.01f) still above alphaCutoff bypasses blend-only culling.
+        val lowAlphaMaskCmd = opaqueByMesh["hud-pbr-mask-low-alpha"]!!
+        assertEquals(402, lowAlphaMaskCmd.glTextureId)
+        assertEquals(0.005f, lowAlphaMaskCmd.alphaCutoff, 1e-6f)
+        assertEquals(0.008f, lowAlphaMaskCmd.a, 1e-6f)
 
         // AlphaMode.BLEND emits in blended list with multiplied alpha and 0.01f discard threshold.
         assertEquals(listOf("hud-pbr-blend"), plan.blended.map { it.mesh })
@@ -460,7 +518,7 @@ class GlesHudPassTest {
         assertEquals(0.01f, blendCmd.alphaCutoff, 1e-6f)
         assertEquals(0.3f, blendCmd.a, 1e-5f)
 
-        // Verify Filament shader selection routes HUD MASK to UNLIT_BLEND and HUD OPAQUE to UNLIT_OPAQUE.
+        // Verify Filament shader selection routes HUD MASK to UNLIT_MASK, HUD BLEND to UNLIT_BLEND, and HUD OPAQUE to UNLIT_OPAQUE.
         val resolvedOpaque = AlphaResolver.resolve(hud = true, pbrAlphaMode = AlphaMode.OPAQUE)
         val resolvedMask = AlphaResolver.resolve(hud = true, pbrAlphaMode = AlphaMode.MASK, pbrAlphaCutoff = 0.42f)
         val resolvedBlend = AlphaResolver.resolve(hud = true, pbrAlphaMode = AlphaMode.BLEND)
@@ -469,7 +527,7 @@ class GlesHudPassTest {
             WorldRenderOptimization.selectFilamentFaceShader(resolvedOpaque, fullbright = false, hud = true),
         )
         assertEquals(
-            WorldRenderOptimization.FilamentFaceShader.UNLIT_BLEND,
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_MASK,
             WorldRenderOptimization.selectFilamentFaceShader(resolvedMask, fullbright = false, hud = true),
         )
         assertEquals(

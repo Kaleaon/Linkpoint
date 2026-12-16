@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,14 +58,18 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import app.linkpoint.viewer.ui.components.LinkpointInlineStatusBanner
+import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.UiInteractionSound
 import app.linkpoint.viewer.ui.components.linkpointHeading
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -91,9 +96,22 @@ internal object InventorySharePickerLogic {
     ): Boolean = isConnected && recipientId != Messages.NULL_UUID && recipientId != selfId
 
     /**
+     * Resolves the active personal folder to display, falling back to [InventoryState.rootId]
+     * when [currentFolderId] is `null`, belongs to the grid Library, or is absent from
+     * [InventoryState.folders].
+     */
+    fun resolveActiveFolderId(
+        state: InventoryState,
+        currentFolderId: UUID?,
+    ): UUID? = currentFolderId
+        ?.takeUnless { state.isLibraryFolder(it) || it !in state.folders }
+        ?: state.rootId
+
+    /**
      * Resolves visible folders and items for [InventorySharePickerSheet]:
      * - When [query] is blank, shows direct child folders and direct items inside [currentFolderId].
-     * - When [query] is non-blank, searches across all loaded folders (excluding root) and items.
+     * - When [query] is non-blank, searches across loaded personal inventory folders and items
+     *   (excluding root, Library, Trash, and Current Outfit subtrees).
      */
     fun filterEntries(
         state: InventoryState,
@@ -110,17 +128,30 @@ internal object InventorySharePickerLogic {
             )
         } else {
             val needle = trimmed.lowercase(Locale.ROOT)
+            val trashId = state.trashFolderId()
             val matchingFolders = state.folders.values
                 .asSequence()
-                .filter { it.id != state.rootId && it.name.lowercase(Locale.ROOT).contains(needle) }
+                .filter { folder ->
+                    folder.id != state.rootId &&
+                        !state.isLibraryFolder(folder.id) &&
+                        folder.id != trashId &&
+                        !state.isFolderInTrash(folder.id) &&
+                        !state.isCurrentOutfitFolder(folder.id) &&
+                        folder.name.lowercase(Locale.ROOT).contains(needle)
+                }
                 .sortedBy { it.name.lowercase(Locale.ROOT) }
                 .toList()
             val matchingItems = state.items.values
                 .asSequence()
                 .flatten()
                 .filter { item ->
-                    item.name.lowercase(Locale.ROOT).contains(needle) ||
-                        item.description.lowercase(Locale.ROOT).contains(needle)
+                    !state.isLibraryItem(item) &&
+                        !state.isItemInTrash(item) &&
+                        !state.isItemInCurrentOutfit(item) &&
+                        (
+                            item.name.lowercase(Locale.ROOT).contains(needle) ||
+                                item.description.lowercase(Locale.ROOT).contains(needle)
+                            )
                 }
                 .sortedBy { it.name.lowercase(Locale.ROOT) }
                 .toList()
@@ -257,6 +288,7 @@ internal fun InventorySharePickerSheetContent(
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val performUiAudio = rememberUiAudioPerformer()
     val title = stringResource(R.string.inventory_share_picker_title, recipientName)
     val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
     val invalidRecipientMsg = stringResource(R.string.inventory_share_picker_invalid_recipient)
@@ -282,9 +314,11 @@ internal fun InventorySharePickerSheetContent(
         else -> null
     }
 
-    LaunchedEffect(currentFolderId, refreshNonce, isConnected) {
+    val activeFolderId = InventorySharePickerLogic.resolveActiveFolderId(inv, currentFolderId)
+
+    LaunchedEffect(activeFolderId, refreshNonce, isConnected) {
         if (!isConnected) return@LaunchedEffect
-        val folderId = currentFolderId ?: return@LaunchedEffect
+        val folderId = activeFolderId ?: return@LaunchedEffect
         val shouldFetch = refreshNonce > 0 || folderId !in inv.loaded
         if (!shouldFetch) return@LaunchedEffect
         loadingFolder = true
@@ -299,7 +333,6 @@ internal fun InventorySharePickerSheetContent(
         }
     }
 
-    val activeFolderId = currentFolderId ?: inv.rootId
     val visible = remember(inv, activeFolderId, searchQuery) {
         if (activeFolderId == null) {
             InventoryVisibleEntries(isGlobalSearch = false, folders = emptyList(), items = emptyList())
@@ -407,9 +440,10 @@ internal fun InventorySharePickerSheetContent(
                     },
                 ) {
                     if (blocked != null) {
-                        Text(
-                            text = blocked,
-                            color = cs.error,
+                        ThemedInlineStatusBanner(
+                            message = blocked,
+                            tone = StatusBadgeTone.ERROR,
+                            liveRegionMode = LiveRegionMode.Assertive,
                             modifier = Modifier.testTag("inventory_share_picker_confirm_blocked"),
                         )
                     } else {
@@ -513,9 +547,10 @@ internal fun InventorySharePickerSheetContent(
                         }
 
                         blocked != null -> {
-                            Text(
-                                text = blocked,
-                                color = cs.error,
+                            ThemedInlineStatusBanner(
+                                message = blocked,
+                                tone = StatusBadgeTone.ERROR,
+                                liveRegionMode = LiveRegionMode.Assertive,
                                 modifier = Modifier.testTag("inventory_share_picker_confirm_blocked"),
                             )
                         }
@@ -599,7 +634,7 @@ internal fun InventorySharePickerSheetContent(
         ThemedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text(stringResource(R.string.inventory_share_picker_search_hint)) },
+            label = { Text(stringResource(R.string.inventory_share_picker_search_hint)) },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
             singleLine = true,
             modifier = Modifier
@@ -614,9 +649,9 @@ internal fun InventorySharePickerSheetContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (parentFolderId != null && activeFolderId != inv.rootId) {
+                if (activeFolderId != inv.rootId) {
                     ThemedIconButton(
-                        onClick = { currentFolderId = parentFolderId },
+                        onClick = { currentFolderId = parentFolderId ?: inv.rootId },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("inventory_share_picker_up"),
@@ -712,6 +747,7 @@ internal fun InventorySharePickerSheetContent(
                                     .weight(1f)
                                     .defaultMinSize(minHeight = 48.dp)
                                     .clickable(role = Role.Button) {
+                                        performUiAudio(UiInteractionSound.BUTTON_TAP)
                                         currentFolderId = folder.id
                                         searchQuery = ""
                                     },
@@ -791,6 +827,7 @@ internal fun InventorySharePickerSheetContent(
                             .fillMaxWidth()
                             .defaultMinSize(minHeight = 48.dp)
                             .clickable(enabled = !sending, role = Role.Button) {
+                                performUiAudio(UiInteractionSound.BUTTON_TAP)
                                 if (guardMessage != null) {
                                     inlineFeedback = AsyncActionFeedback.Error(guardMessage)
                                 } else if (!itemEval.canShare) {

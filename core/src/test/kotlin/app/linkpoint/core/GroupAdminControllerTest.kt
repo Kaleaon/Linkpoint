@@ -516,6 +516,16 @@ class GroupAdminControllerTest {
                             ),
                         )
                     }
+
+                    Msg.LogoutRequest -> {
+                        sendUdp(
+                            Outgoing(
+                                Msg.LogoutReply,
+                                WireWriter().uuid(agentId).uuid(sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
+                                true,
+                            ),
+                        )
+                    }
                 }
             }
         }.apply {
@@ -536,7 +546,7 @@ class GroupAdminControllerTest {
                 maxResponseBytes: Int,
             ) = HttpResponse(404, ByteArray(0))
         }
-        val session = ViewerSession(scope = scope, http = dummyHttp, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        val session = createTestViewerSession(http = dummyHttp, scope = scope)
         try {
             session.connect(
                 LoginResult(
@@ -581,5 +591,160 @@ class GroupAdminControllerTest {
             val _ = runCatching { socket.close() }
             simThread.join(1_000)
         }
+    }
+
+    @Test
+    fun groupRoleMembersBoundsGroupsWithLruAndCapsMembersPerGroup() {
+        val dummyHttp = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+        }
+        val controller = GroupAdminController(
+            http = dummyHttp,
+            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            banListCapUrl = { null },
+            requireConnected = {},
+            agentId = { agentId },
+            sessionId = { sessionId },
+            sendPacket = {},
+            requestNames = {},
+            requestGroupProfile = {},
+            requestGroupRoles = {},
+            requestAgentDataUpdate = {},
+            onMembersBanned = { _, _ -> },
+            onSystemMessage = {},
+            onErrorNotice = {},
+            maxCachedGroups = 2,
+            maxMembersPerGroup = 5,
+        )
+
+        val role1 = UUID.randomUUID()
+        val g1 = UUID.randomUUID()
+        val g2 = UUID.randomUUID()
+        val g3 = UUID.randomUUID()
+
+        // Feed 20 distinct members into g1 across two packets: cap is 5, but completion still triggers at 20 pairs.
+        val g1Req = UUID.randomUUID()
+        controller.onGroupRoleMembersReply(
+            Incoming.GroupRoleMembersReply(
+                groupId = g1,
+                requestId = g1Req,
+                totalPairs = 20,
+                pairs = (1..10).map { GroupRoleMemberPair(roleId = role1, memberId = UUID(0x3000L, it.toLong())) },
+            ),
+        )
+        assertNull("Intermediate packet should not complete before totalPairs", controller.groupRoleMembers.value[g1])
+
+        controller.onGroupRoleMembersReply(
+            Incoming.GroupRoleMembersReply(
+                groupId = g1,
+                requestId = g1Req,
+                totalPairs = 20,
+                pairs = (11..20).map { GroupRoleMemberPair(roleId = role1, memberId = UUID(0x3000L, it.toLong())) },
+            ),
+        )
+        val g1Members = controller.groupRoleMembers.value[g1]!!
+        assertEquals("Per-group member cap must bound retained role-member entries", 5, g1Members.size)
+
+        // Populate g2 and g3 to trigger cross-group LRU eviction (maxCachedGroups = 2).
+        for (gid in listOf(g2, g3)) {
+            controller.onGroupRoleMembersReply(
+                Incoming.GroupRoleMembersReply(
+                    groupId = gid,
+                    requestId = UUID.randomUUID(),
+                    totalPairs = 1,
+                    pairs = listOf(GroupRoleMemberPair(roleId = role1, memberId = UUID.randomUUID())),
+                ),
+            )
+        }
+        assertEquals(2, controller.groupRoleMembers.value.size)
+        assertNull("Oldest group should be LRU-evicted", controller.groupRoleMembers.value[g1])
+        assertTrue(controller.groupRoleMembers.value.containsKey(g2))
+        assertTrue(controller.groupRoleMembers.value.containsKey(g3))
+    }
+
+    @Test
+    fun trimCachesEvictsRoleMembersAcrossModerateNormalAndAggressiveTiers() {
+        val dummyHttp = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+        }
+        val controller = GroupAdminController(
+            http = dummyHttp,
+            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            banListCapUrl = { null },
+            requireConnected = {},
+            agentId = { agentId },
+            sessionId = { sessionId },
+            sendPacket = {},
+            requestNames = {},
+            requestGroupProfile = {},
+            requestGroupRoles = {},
+            requestAgentDataUpdate = {},
+            onMembersBanned = { _, _ -> },
+            onSystemMessage = {},
+            onErrorNotice = {},
+            maxCachedGroups = 4,
+            maxMembersPerGroup = 100,
+        )
+
+        val role1 = UUID.randomUUID()
+        val g1 = UUID.randomUUID()
+        val g2 = UUID.randomUUID()
+        val g3 = UUID.randomUUID()
+        val g4 = UUID.randomUUID()
+        for (gid in listOf(g1, g2, g3, g4)) {
+            controller.onGroupRoleMembersReply(
+                Incoming.GroupRoleMembersReply(
+                    groupId = gid,
+                    requestId = UUID.randomUUID(),
+                    totalPairs = 1,
+                    pairs = listOf(GroupRoleMemberPair(roleId = role1, memberId = UUID.randomUUID())),
+                ),
+            )
+        }
+        assertEquals(4, controller.groupRoleMembers.value.size)
+
+        // MODERATE trims to half capacity (2), preserving protected g1.
+        controller.trimCaches(MemoryTrimTier.MODERATE, protectedGroupIds = setOf(g1))
+        assertEquals(2, controller.groupRoleMembers.value.size)
+        assertTrue("Protected group g1 must survive MODERATE trim", controller.groupRoleMembers.value.containsKey(g1))
+
+        // Add an in-flight group g5 and flush it progressively.
+        val g5 = UUID.randomUUID()
+        controller.onGroupRoleMembersReply(
+            Incoming.GroupRoleMembersReply(
+                groupId = g5,
+                requestId = UUID.randomUUID(),
+                totalPairs = 5,
+                pairs = listOf(GroupRoleMemberPair(roleId = role1, memberId = UUID.randomUUID())),
+            ),
+        )
+        controller.flushPendingRoleMembers()
+        assertTrue(controller.groupRoleMembers.value.containsKey(g5))
+
+        // NORMAL evicts unprotected idle groups, preserving protected g1 and in-flight g5.
+        controller.trimCaches(MemoryTrimTier.NORMAL, protectedGroupIds = setOf(g1))
+        assertEquals(setOf(g1, g5), controller.groupRoleMembers.value.keys)
+
+        // AGGRESSIVE clears idle g1 while preserving in-flight g5.
+        controller.trimCaches(MemoryTrimTier.AGGRESSIVE, protectedGroupIds = setOf(g1))
+        assertEquals(setOf(g5), controller.groupRoleMembers.value.keys)
     }
 }

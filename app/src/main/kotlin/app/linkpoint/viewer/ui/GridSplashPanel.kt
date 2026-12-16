@@ -890,16 +890,16 @@ internal fun SlurlWebView(
     val latestCallback by rememberUpdatedState(onSlurlSelected)
     val resolvedContentDescription = contentDescription?.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.shell_slurl_webview_default_cd)
-    var lastLoaded by remember { mutableStateOf("") }
-    var retryCount by remember(reloadKey, url) { mutableIntStateOf(0) }
-    var crashOrErrorMessage by remember(reloadKey, url, retryCount) { mutableStateOf<String?>(null) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastLoaded by remember(gridCacheKey) { mutableStateOf("") }
+    var retryCount by remember(reloadKey, url, gridCacheKey) { mutableIntStateOf(0) }
+    var crashOrErrorMessage by remember(reloadKey, url, retryCount, gridCacheKey) { mutableStateOf<String?>(null) }
+    var webViewRef by remember(reloadKey, url, retryCount, gridCacheKey) { mutableStateOf<WebView?>(null) }
 
     BackHandler(enabled = controller.canGoBack) {
         controller.goBack()
     }
 
-    DisposableEffect(controller) {
+    DisposableEffect(controller, reloadKey, url, retryCount, gridCacheKey) {
         controller.onGoBack = {
             webViewRef?.let { wv ->
                 if (wv.canGoBack()) {
@@ -925,7 +925,7 @@ internal fun SlurlWebView(
         }
     }
 
-    DisposableEffect(reloadKey, url, retryCount) {
+    DisposableEffect(reloadKey, url, retryCount, gridCacheKey) {
         onDispose {
             webViewRef?.let { wv ->
                 val _ = runCatching {
@@ -1070,7 +1070,7 @@ internal fun SlurlWebView(
                 },
                 update = { webView ->
                     webView.contentDescription = resolvedContentDescription
-                    val loadKey = "$reloadKey|$url|$retryCount"
+                    val loadKey = "$reloadKey|$url|$retryCount|$gridCacheKey"
                     if (lastLoaded != loadKey && !shouldBlockSplashNavigation(url)) {
                         lastLoaded = loadKey
                         webView.loadUrl(url)

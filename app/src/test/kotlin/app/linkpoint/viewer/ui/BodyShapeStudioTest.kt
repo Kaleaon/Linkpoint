@@ -1709,4 +1709,86 @@ class BodyShapeStudioTest {
         assertEquals(VisualParams.STANDARD_PARAM_COUNT, restoredFromShort.params.size)
         assertEquals("Short previousParams must not wipe concurrent Skin byte", concurrentSkinByte, restoredFromShort.params[skinSpec.paramIndex])
     }
+
+    @Test
+    fun appearanceDraftControllerCanUndoTracksActiveDragAndUndoDuringDrag() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555574")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val initialParams = VisualParams.defaultParams()
+        val initialHeightByte = initialParams[VisualParams.IDX_HEIGHT]
+
+        val controller = AppearanceDraftController(setSessionEditingDirty = {})
+        controller.bindSelfId(
+            avatarId,
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+        assertFalse(controller.canUndo.value)
+        assertFalse(controller.canRedo.value)
+        assertEquals(controller.state.value.canUndo, controller.canUndo.value)
+        assertEquals(controller.state.value.canRedo, controller.canRedo.value)
+
+        // First drag tick must enable canUndo immediately and stay in sync with state.canUndo.
+        val dragged = controller.onSliderChanged(heightSpec, 0.85f)
+        assertTrue("canUndo flow must turn true during an active first drag", controller.canUndo.value)
+        assertEquals(dragged.canUndo, controller.canUndo.value)
+        assertFalse(controller.canRedo.value)
+        assertEquals(dragged.canRedo, controller.canRedo.value)
+        assertTrue("Active drag should not push to undoStack before release", dragged.undoStack.isEmpty())
+
+        // Calling undo() during an active drag restores pre-drag params and updates both flows.
+        val undone = controller.undo()
+        assertNotNull("undo() must succeed during an active drag", undone)
+        assertEquals(initialHeightByte, undone!!.params[VisualParams.IDX_HEIGHT])
+        assertFalse(controller.canUndo.value)
+        assertEquals(undone.canUndo, controller.canUndo.value)
+        assertTrue(controller.canRedo.value)
+        assertEquals(undone.canRedo, controller.canRedo.value)
+
+        // Redoing re-applies the undone drag value and updates flows accordingly.
+        val redone = controller.redo()
+        assertNotNull(redone)
+        assertEquals(dragged.params[VisualParams.IDX_HEIGHT], redone!!.params[VisualParams.IDX_HEIGHT])
+        assertTrue(controller.canUndo.value)
+        assertEquals(redone.canUndo, controller.canUndo.value)
+        assertFalse(controller.canRedo.value)
+        assertEquals(redone.canRedo, controller.canRedo.value)
+    }
+
+    @Test
+    fun appearanceDraftControllerCanUndoClearsOnNoOpDragAndStaysFalseWhenUnhydrated() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555575")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val initialParams = VisualParams.defaultParams()
+        val startNormalized = VisualParams.readSlider(initialParams, heightSpec)
+
+        // Unhydrated controller must keep canUndo/canRedo false even when a slider drag sets dragStartSnapshot.
+        val unhydratedController = AppearanceDraftController(setSessionEditingDirty = {})
+        val unhydratedDragged = unhydratedController.onSliderChanged(heightSpec, 0.9f)
+        assertNotNull(unhydratedDragged.dragStartSnapshot)
+        assertFalse("Unhydrated state must keep canUndo false during drag", unhydratedController.canUndo.value)
+        assertEquals(unhydratedDragged.canUndo, unhydratedController.canUndo.value)
+        assertFalse(unhydratedController.canRedo.value)
+        assertEquals(unhydratedDragged.canRedo, unhydratedController.canRedo.value)
+
+        // Hydrated no-op drag: drag away, return to starting value, then release -> canUndo returns to false.
+        val controller = AppearanceDraftController(setSessionEditingDirty = {})
+        controller.bindSelfId(
+            avatarId,
+            AvatarAppearanceState(avatarId = avatarId, visualParams = initialParams, revision = 1L),
+        )
+        val _ = controller.onSliderChanged(heightSpec, 0.9f)
+        assertTrue(controller.canUndo.value)
+        assertEquals(controller.state.value.canUndo, controller.canUndo.value)
+
+        val _ = controller.onSliderChanged(heightSpec, startNormalized)
+        assertTrue("canUndo remains true while dragStartSnapshot is active", controller.canUndo.value)
+
+        controller.onSliderDragFinished()
+        assertNull(controller.state.value.dragStartSnapshot)
+        assertTrue("No-op drag must not push an undo step", controller.state.value.undoStack.isEmpty())
+        assertFalse("canUndo must return to false after a no-op drag finishes", controller.canUndo.value)
+        assertEquals(controller.state.value.canUndo, controller.canUndo.value)
+        assertFalse(controller.canRedo.value)
+        assertEquals(controller.state.value.canRedo, controller.canRedo.value)
+    }
 }

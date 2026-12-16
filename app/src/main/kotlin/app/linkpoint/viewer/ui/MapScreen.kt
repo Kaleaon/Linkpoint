@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Person
@@ -850,10 +851,27 @@ fun MapScreen(host: ViewerHost) {
         )
     }
 
-    // Load detailed sim info (agent dots, telehubs, infohubs, events, classifieds) for selected/current region.
+    // Persisted World Map overlay layer toggles & legend sheet visibility.
+    var overlayLayers by remember(host.prefs) {
+        mutableStateOf(WorldMapOverlayLayers.fromPrefs(host.prefs))
+    }
+    var showLegendSheet by remember { mutableStateOf(false) }
+    val updateOverlayLayers: ((WorldMapOverlayLayers) -> WorldMapOverlayLayers) -> Unit = { transform ->
+        val next = transform(overlayLayers)
+        overlayLayers = next
+        WorldMapOverlayLayers.saveToPrefs(host.prefs, next)
+    }
+    val activeMapItemTypes = remember(overlayLayers) { overlayLayers.activeMapItemTypes() }
+
+    // Load detailed sim info (agent dots, telehubs, infohubs, land sales, events) for selected/current region.
     val inspectedRegionHandle = selectedTarget?.regionHandle ?: r.handle
-    LaunchedEffect(inspectedRegionHandle) {
-        val _ = host.session.requestRegionMapItems(inspectedRegionHandle)
+    LaunchedEffect(inspectedRegionHandle, activeMapItemTypes) {
+        if (activeMapItemTypes.isNotEmpty()) {
+            val _ = host.session.requestRegionMapItems(
+                regionHandle = inspectedRegionHandle,
+                itemTypes = activeMapItemTypes,
+            )
+        }
     }
     val sharedTerrainTile: ImageBitmap? = if (mapServerUrl == null) {
         host.terrainTileBitmap.collectAsState().value
@@ -1009,6 +1027,7 @@ fun MapScreen(host: ViewerHost) {
                 nearbyFlow = host.session.nearby,
                 mapItems = mapItems,
                 displayTileSizePx = viewport.tileSizePx,
+                overlayLayers = overlayLayers,
             )
 
             // Live Friend Beacon Pin when a friend has been located via FindAgent
@@ -1264,7 +1283,29 @@ fun MapScreen(host: ViewerHost) {
                     ) {
                         Icon(Icons.Filled.MyLocation, contentDescription = "Recenter map", tint = cs.primary)
                     }
+                    HorizontalDivider(modifier = Modifier.width(36.dp), color = cs.outlineVariant)
+                    ThemedIconButton(
+                        onClick = { showLegendSheet = true },
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("map_legend_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Layers,
+                            contentDescription = stringResource(R.string.world_map_legend_button_cd),
+                            tint = if (showLegendSheet) cs.primary else cs.onSurface,
+                        )
+                    }
                 }
+            }
+
+            if (showLegendSheet) {
+                WorldMapLegendSheet(
+                    layers = overlayLayers,
+                    onUpdateLayers = updateOverlayLayers,
+                    onReset = { updateOverlayLayers { WorldMapOverlayLayers.DEFAULT } },
+                    onDismiss = { showLegendSheet = false },
+                )
             }
 
             // 4. Accessible Directional Pan Step Controls (48.dp targets for keyboard & TalkBack)
@@ -2030,6 +2071,7 @@ fun MapScreen(host: ViewerHost) {
                             nearbyFlow = host.session.nearby,
                             mapBlocks = mapBlocks,
                             mapItems = mapItems,
+                            overlayLayers = overlayLayers,
                             activeBeacon = activeBeacon,
                             mapDestinationBeacon = mapDestinationBeacon,
                             onTeleport = { simInfoSnapshot ->
@@ -2105,10 +2147,13 @@ fun MapScreen(host: ViewerHost) {
                                     centerY = simInfoSnapshot.gridY + 0.5f,
                                     forceRefresh = true,
                                 )
-                                val _ = host.session.requestRegionMapItems(
-                                    regionHandle = simInfoSnapshot.regionHandle,
-                                    forceRefresh = true,
-                                )
+                                if (activeMapItemTypes.isNotEmpty()) {
+                                    val _ = host.session.requestRegionMapItems(
+                                        regionHandle = simInfoSnapshot.regionHandle,
+                                        itemTypes = activeMapItemTypes,
+                                        forceRefresh = true,
+                                    )
+                                }
                             },
                             onSelectMapItem = { simInfoSnapshot, item ->
                                 val hit = MapTapResult.OnlineRegion(
@@ -2154,7 +2199,12 @@ fun MapScreen(host: ViewerHost) {
                                 syncSelectedCoords(lm.localX, lm.localY, lm.localZ)
                                 destination = "$regionName/${lm.localX.toInt()}/${lm.localY.toInt()}/${lm.localZ.toInt()}"
                                 val _ = host.session.requestMapBlocksForViewport(gx, gx, gy, gy, gx + 0.5f, gy + 0.5f)
-                                val _ = host.session.requestRegionMapItems(handle)
+                                if (activeMapItemTypes.isNotEmpty()) {
+                                    val _ = host.session.requestRegionMapItems(
+                                        regionHandle = handle,
+                                        itemTypes = activeMapItemTypes,
+                                    )
+                                }
                                 activeInspectorTab = "sim_info"
                             },
                             onTeleportLandmark = { lm: ResolvedLandmark ->
@@ -3029,6 +3079,7 @@ internal fun WorldMapLiveOverlay(
     nearbyFlow: StateFlow<List<NearbyAvatar>>,
     mapItems: Map<Long, Map<Int, List<MapItemInfo>>> = emptyMap(),
     displayTileSizePx: Float = viewport.tileSizePx,
+    overlayLayers: WorldMapOverlayLayers = WorldMapOverlayLayers.DEFAULT,
     onComposed: (() -> Unit)? = null,
     overlayContent: @Composable (
         agentPosState: State<Vec3?>,
@@ -3043,6 +3094,7 @@ internal fun WorldMapLiveOverlay(
             nearbyState = nearbyState,
             mapItems = mapItems,
             displayTileSizePx = displayTileSizePx,
+            overlayLayers = overlayLayers,
         )
     },
 ) {
@@ -3062,13 +3114,13 @@ private fun WorldMapLiveOverlayContent(
     nearbyState: State<List<NearbyAvatar>>,
     mapItems: Map<Long, Map<Int, List<MapItemInfo>>>,
     displayTileSizePx: Float,
+    overlayLayers: WorldMapOverlayLayers = WorldMapOverlayLayers.DEFAULT,
 ) {
     val cs = MaterialTheme.colorScheme
-    val okColor = LocalLinkpoint.current.ok
-    val reticleHalo = cs.surface
+    val pinPalette = rememberWorldMapPinPalette()
+    val reticleHalo = pinPalette.halo
     val reticleInk = cs.primary
     val friendBeaconInk = cs.tertiary
-    val poiInk = cs.secondary
 
     Canvas(
         modifier = Modifier
@@ -3078,46 +3130,134 @@ private fun WorldMapLiveOverlayContent(
         val cw = size.width
         val ch = size.height
 
-        // Nearby avatars rendered as glowing green dots on the current region
-        for (a in nearbyState.value) {
-            val ax = region.gridX + (a.x / 256f).coerceIn(0f, 1f)
-            val ay = region.gridY + (a.y / 256f).coerceIn(0f, 1f)
-            val pt = viewport.gridToScreen(ax, ay, cw, ch)
-            drawCircle(reticleHalo, radius = 5.5f, center = pt)
-            drawCircle(okColor, radius = 3.8f, center = pt)
+        // Nearby avatars rendered as green circles on the current region
+        if (overlayLayers.showPeople) {
+            for (a in nearbyState.value) {
+                val ax = region.gridX + (a.x / 256f).coerceIn(0f, 1f)
+                val ay = region.gridY + (a.y / 256f).coerceIn(0f, 1f)
+                val pt = viewport.gridToScreen(ax, ay, cw, ch)
+                drawWorldMapPin(
+                    center = pt,
+                    shape = WorldMapPinShape.CIRCLE,
+                    fillColor = pinPalette.people,
+                    haloColor = reticleHalo,
+                    radius = 3.8f,
+                )
+            }
         }
 
-        // Remote region agent dots & telehub/infohub/event markers from MapItemReply
+        // Remote region agent dots, infohubs/telehubs, land-for-sale, and rated event markers from MapItemReply
         for ((_, itemsByType) in mapItems) {
-            val remoteAgents = itemsByType[MapItemType.AGENT_LOCATIONS].orEmpty()
-            for (item in remoteAgents) {
-                if (item.gridX == region.gridX && item.gridY == region.gridY) continue
-                val pt = viewport.gridToScreen(
-                    item.gridX + (item.localX / 256f).coerceIn(0f, 1f),
-                    item.gridY + (item.localY / 256f).coerceIn(0f, 1f),
-                    cw,
-                    ch,
-                )
-                drawCircle(reticleHalo, radius = 5f, center = pt)
-                drawCircle(okColor, radius = 3.4f, center = pt)
-            }
-            val poiTypes = listOf(
-                MapItemType.TELEHUB,
-                MapItemType.INFOHUB,
-                MapItemType.PG_EVENT,
-                MapItemType.MATURE_EVENT,
-                MapItemType.ADULT_EVENT,
-            )
-            for (poiType in poiTypes) {
-                for (poi in itemsByType[poiType].orEmpty()) {
+            if (overlayLayers.showPeople) {
+                val remoteAgents = itemsByType[MapItemType.AGENT_LOCATIONS].orEmpty()
+                for (item in remoteAgents) {
+                    if (item.gridX == region.gridX && item.gridY == region.gridY) continue
                     val pt = viewport.gridToScreen(
-                        poi.gridX + (poi.localX / 256f).coerceIn(0f, 1f),
-                        poi.gridY + (poi.localY / 256f).coerceIn(0f, 1f),
+                        item.gridX + (item.localX / 256f).coerceIn(0f, 1f),
+                        item.gridY + (item.localY / 256f).coerceIn(0f, 1f),
                         cw,
                         ch,
                     )
-                    drawCircle(reticleHalo, radius = 6f, center = pt)
-                    drawCircle(poiInk, radius = 4f, center = pt)
+                    drawWorldMapPin(
+                        center = pt,
+                        shape = WorldMapPinShape.CIRCLE,
+                        fillColor = pinPalette.people,
+                        haloColor = reticleHalo,
+                        radius = 3.4f,
+                    )
+                }
+            }
+            if (overlayLayers.showInfohubs) {
+                for (hubType in listOf(MapItemType.TELEHUB, MapItemType.INFOHUB)) {
+                    for (hub in itemsByType[hubType].orEmpty()) {
+                        val pt = viewport.gridToScreen(
+                            hub.gridX + (hub.localX / 256f).coerceIn(0f, 1f),
+                            hub.gridY + (hub.localY / 256f).coerceIn(0f, 1f),
+                            cw,
+                            ch,
+                        )
+                        drawWorldMapPin(
+                            center = pt,
+                            shape = WorldMapPinShape.DIAMOND,
+                            fillColor = pinPalette.infohub,
+                            haloColor = reticleHalo,
+                            radius = 5.2f,
+                        )
+                    }
+                }
+            }
+            if (overlayLayers.showLandForSale) {
+                for (landType in listOf(
+                    MapItemType.LAND_FOR_SALE,
+                    MapItemType.LAND_FOR_SALE_OLD,
+                    MapItemType.ADULT_LAND_FOR_SALE,
+                )) {
+                    for (land in itemsByType[landType].orEmpty()) {
+                        val pt = viewport.gridToScreen(
+                            land.gridX + (land.localX / 256f).coerceIn(0f, 1f),
+                            land.gridY + (land.localY / 256f).coerceIn(0f, 1f),
+                            cw,
+                            ch,
+                        )
+                        drawWorldMapPin(
+                            center = pt,
+                            shape = WorldMapPinShape.SQUARE,
+                            fillColor = pinPalette.landForSale,
+                            haloColor = reticleHalo,
+                            radius = 4.5f,
+                        )
+                    }
+                }
+            }
+            if (overlayLayers.showGeneralEvents) {
+                for (ev in itemsByType[MapItemType.PG_EVENT].orEmpty()) {
+                    val pt = viewport.gridToScreen(
+                        ev.gridX + (ev.localX / 256f).coerceIn(0f, 1f),
+                        ev.gridY + (ev.localY / 256f).coerceIn(0f, 1f),
+                        cw,
+                        ch,
+                    )
+                    drawWorldMapPin(
+                        center = pt,
+                        shape = WorldMapPinShape.TRIANGLE,
+                        fillColor = pinPalette.generalEvent,
+                        haloColor = reticleHalo,
+                        radius = 5.4f,
+                    )
+                }
+            }
+            if (overlayLayers.showModerateEvents) {
+                for (ev in itemsByType[MapItemType.MATURE_EVENT].orEmpty()) {
+                    val pt = viewport.gridToScreen(
+                        ev.gridX + (ev.localX / 256f).coerceIn(0f, 1f),
+                        ev.gridY + (ev.localY / 256f).coerceIn(0f, 1f),
+                        cw,
+                        ch,
+                    )
+                    drawWorldMapPin(
+                        center = pt,
+                        shape = WorldMapPinShape.TRIANGLE,
+                        fillColor = pinPalette.moderateEvent,
+                        haloColor = reticleHalo,
+                        radius = 5.4f,
+                    )
+                }
+            }
+            if (overlayLayers.showAdultEvents) {
+                for (ev in itemsByType[MapItemType.ADULT_EVENT].orEmpty()) {
+                    val pt = viewport.gridToScreen(
+                        ev.gridX + (ev.localX / 256f).coerceIn(0f, 1f),
+                        ev.gridY + (ev.localY / 256f).coerceIn(0f, 1f),
+                        cw,
+                        ch,
+                    )
+                    drawWorldMapPin(
+                        center = pt,
+                        shape = WorldMapPinShape.TRIANGLE,
+                        fillColor = pinPalette.adultEvent,
+                        haloColor = reticleHalo,
+                        radius = 5.4f,
+                    )
                 }
             }
         }
@@ -3474,6 +3614,7 @@ private fun WorldMapSimInfoSection(
     nearbyFlow: StateFlow<List<NearbyAvatar>>,
     mapBlocks: Map<Pair<Int, Int>, MapBlockInfo>,
     mapItems: Map<Long, Map<Int, List<MapItemInfo>>>,
+    overlayLayers: WorldMapOverlayLayers = WorldMapOverlayLayers.DEFAULT,
     activeBeacon: WorldBeacon?,
     mapDestinationBeacon: MapTapResult.OnlineRegion?,
     onTeleport: (WorldMapSimInfoSnapshot) -> Unit,
@@ -3498,7 +3639,17 @@ private fun WorldMapSimInfoSection(
         derivedStateOf { nearbyState.value.size }
     }
     val (agentX, agentY, agentZ) = integerAgentCoords
-    val simInfoSnapshot = remember(selectedTarget, region, agentX, agentY, agentZ, nearbyCount, mapBlocks, mapItems) {
+    val simInfoSnapshot = remember(
+        selectedTarget,
+        region,
+        agentX,
+        agentY,
+        agentZ,
+        nearbyCount,
+        mapBlocks,
+        mapItems,
+        overlayLayers,
+    ) {
         WorldMapSimInfoFormatter.buildSnapshot(
             selectedTarget = selectedTarget,
             currentRegion = region,
@@ -3508,6 +3659,7 @@ private fun WorldMapSimInfoSection(
             nearbyCount = nearbyCount,
             mapBlocks = mapBlocks,
             mapItemsByRegion = mapItems,
+            overlayLayers = overlayLayers,
         )
     }
     val isBeaconHere = (activeBeacon != null && simInfoSnapshot.isCurrentRegion) ||

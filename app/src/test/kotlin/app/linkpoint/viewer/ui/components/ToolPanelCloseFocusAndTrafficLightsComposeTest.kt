@@ -1,6 +1,5 @@
 package app.linkpoint.viewer.ui.components
 
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -29,6 +28,7 @@ import app.linkpoint.viewer.theme.DEFAULT_FOCUS_HALO_WIDTH
 import app.linkpoint.viewer.theme.DEFAULT_FOCUS_RING_WIDTH
 import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.LinkpointTheme
+import app.linkpoint.viewer.theme.LookResolver
 import app.linkpoint.viewer.theme.NavChrome
 import app.linkpoint.viewer.theme.Palettes
 import org.junit.Assert.assertEquals
@@ -125,7 +125,7 @@ class ToolPanelCloseFocusAndTrafficLightsComposeTest {
             val _ = closeNode.assertIsFocused()
 
             // For all 19 ICON_BUTTON packs, verify linkpointFocusRingIndicator is attached with
-            // CircleShape and default 2dp ring + 1dp halo dimensions.
+            // LookResolver.buttonShapeFor(pack) and default 2dp ring + 1dp halo dimensions.
             if (pack.navChrome !in beveledChrome) {
                 val semanticsNode = closeNode.fetchSemanticsNode()
                 val focusRingModifiers = semanticsNode.layoutInfo
@@ -136,10 +136,11 @@ class ToolPanelCloseFocusAndTrafficLightsComposeTest {
                     "${pack.key} ICON_BUTTON must attach linkpointFocusRingIndicator",
                     focusRingModifiers.isNotEmpty(),
                 )
+                val expectedButtonShape = LookResolver.buttonShapeFor(pack)
                 val ringElementDesc = focusRingModifiers.first().toString()
                 assertTrue(
-                    "${pack.key} focus ring must use CircleShape, got: $ringElementDesc",
-                    ringElementDesc.contains("shapeOverride=$CircleShape"),
+                    "${pack.key} focus ring must use LookResolver.buttonShapeFor(pack) ($expectedButtonShape), got: $ringElementDesc",
+                    ringElementDesc.contains("shapeOverride=$expectedButtonShape"),
                 )
                 assertTrue(
                     "${pack.key} focus ring must use DEFAULT_FOCUS_RING_WIDTH ($DEFAULT_FOCUS_RING_WIDTH), got: $ringElementDesc",

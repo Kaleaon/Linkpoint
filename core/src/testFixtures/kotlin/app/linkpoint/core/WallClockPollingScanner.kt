@@ -4,15 +4,15 @@ import java.io.File
 
 /**
  * Static token-based scanner preventing non-live unit tests across `:core`, `:app`, and `:mockgrid`
- * from introducing wall-clock polling loops, local `eventually` / `waitUntil` / `waitFor` /
- * `awaitUntil` polling helpers, or tight `System.nanoTime()` latency/speedup microbenchmark
- * assertions.
+ * from introducing wall-clock polling loops, standalone `Thread.sleep()` calls, local `eventually` /
+ * `waitUntil` / `waitFor` / `awaitUntil` polling helpers, or tight `System.nanoTime()`
+ * latency/speedup microbenchmark assertions.
  *
  * Non-live tests must use the shared event-driven harness in [EventDrivenTestHarness.kt]
  * (`TestSignal`, `awaitState`, `awaitStateValue`, `awaitIdle`, `awaitEvent`, `recordIn`,
- * `ScriptedEventQueue`, `FakeSim.awaitPacket`, `FakeSim.awaitState`, `MockGrid.awaitState`, etc.)
- * or deterministic executor barriers. Wall-clock microbenchmarks belong in the `benchmarkTest`
- * source set.
+ * `ScriptedEventQueue`, `FakeSim.awaitPacket`, `FakeSim.awaitState`, `MockGrid.awaitState`, etc.),
+ * deterministic synchronization barriers (`CountDownLatch`), or `kotlinx-coroutines-test` `runTest`
+ * virtual time. Wall-clock microbenchmarks belong in the `benchmarkTest` source set.
  */
 object WallClockPollingScanner {
 
@@ -227,14 +227,16 @@ object WallClockPollingScanner {
             if (ceiling == null) {
                 errors +=
                     "Unlisted file '$repoPath' has ${fileViolations.size} violation(s). " +
-                    "Use EventDrivenTestHarness helpers (TestSignal, awaitState, awaitIdle) or move " +
+                    "Use EventDrivenTestHarness helpers (TestSignal, awaitState, awaitIdle), " +
+                    "CountDownLatch, or kotlinx-coroutines-test runTest virtual time, or move " +
                     "wall-clock microbenchmarks to benchmarkTest:\n" +
                     fileViolations.joinToString("\n") { "  $it" }
             } else if (fileViolations.size > ceiling) {
                 errors +=
                     "Baselined file '$repoPath' increased violations from ceiling $ceiling to ${fileViolations.size}. " +
-                    "Do not add new polling loops or tight System.nanoTime() benchmark assertions; " +
-                    "use EventDrivenTestHarness helpers (TestSignal, awaitState, awaitIdle) instead:\n" +
+                    "Do not add new polling loops, standalone Thread.sleep() calls, or tight System.nanoTime() benchmark assertions; " +
+                    "use EventDrivenTestHarness helpers (TestSignal, awaitState, awaitIdle), CountDownLatch, " +
+                    "or kotlinx-coroutines-test runTest virtual time instead:\n" +
                     fileViolations.joinToString("\n") { "  $it" }
             } else if (fileViolations.size < ceiling) {
                 errors +=
@@ -281,7 +283,8 @@ object WallClockPollingScanner {
         val violations = mutableListOf<Violation>()
 
         scanLocalHelpers(filePath, lines, tokens, violations)
-        scanPollingLoops(filePath, lines, tokens, violations)
+        val flaggedLoopRanges = scanPollingLoops(filePath, lines, tokens, violations)
+        scanStandaloneThreadSleeps(filePath, lines, tokens, flaggedLoopRanges, violations)
         scanNanoTimeBenchmarkAssertions(filePath, lines, tokens, violations)
 
         return violations.sortedWith(compareBy<Violation>({ it.lineNumber }, { it.reason }))
@@ -334,7 +337,8 @@ object WallClockPollingScanner {
         lines: List<String>,
         tokens: List<Token>,
         out: MutableList<Violation>,
-    ) {
+    ): List<IntRange> {
+        val flaggedLoopRanges = mutableListOf<IntRange>()
         var i = 0
         while (i < tokens.size) {
             val tok = tokens[i]
@@ -346,8 +350,10 @@ object WallClockPollingScanner {
                             if (closeParen != -1) {
                                 val condTokens = tokens.subList(i + 2, closeParen)
                                 if (containsWallClockCall(condTokens)) {
-                                    val bodyTokens = extractLoopBodyTokens(tokens, closeParen + 1)
+                                    val bodyRange = extractLoopBodyRange(tokens, closeParen + 1)
+                                    val bodyTokens = tokensInRange(tokens, bodyRange)
                                     if (containsSleepOrDelay(bodyTokens)) {
+                                        flaggedLoopRanges += bodyRange
                                         val lineNo = tok.lineNumber
                                         out +=
                                             Violation(
@@ -368,13 +374,11 @@ object WallClockPollingScanner {
                             val closeParen = findMatching(tokens, i + 1, TokenKind.LPAREN, TokenKind.RPAREN)
                             if (closeParen != -1 && closeParen + 1 < tokens.size && tokens[closeParen + 1].kind == TokenKind.LBRACE) {
                                 val closeBrace = findMatching(tokens, closeParen + 1, TokenKind.LBRACE, TokenKind.RBRACE)
-                                val bodyTokens =
-                                    if (closeBrace != -1) {
-                                        tokens.subList(closeParen + 2, closeBrace)
-                                    } else {
-                                        tokens.subList(closeParen + 2, tokens.size)
-                                    }
+                                val bodyEndExclusive = if (closeBrace != -1) closeBrace else tokens.size
+                                val bodyRange = (closeParen + 2) until bodyEndExclusive
+                                val bodyTokens = tokensInRange(tokens, bodyRange)
                                 if (containsSleepOrDelay(bodyTokens) && containsRepeatEarlyExit(bodyTokens)) {
+                                    flaggedLoopRanges += bodyRange
                                     val lineNo = tok.lineNumber
                                     out +=
                                         Violation(
@@ -394,13 +398,11 @@ object WallClockPollingScanner {
                             val closeParen = findMatching(tokens, i + 1, TokenKind.LPAREN, TokenKind.RPAREN)
                             if (closeParen != -1 && closeParen + 1 < tokens.size && tokens[closeParen + 1].kind == TokenKind.LBRACE) {
                                 val closeBrace = findMatching(tokens, closeParen + 1, TokenKind.LBRACE, TokenKind.RBRACE)
-                                val bodyTokens =
-                                    if (closeBrace != -1) {
-                                        tokens.subList(closeParen + 2, closeBrace)
-                                    } else {
-                                        tokens.subList(closeParen + 2, tokens.size)
-                                    }
+                                val bodyEndExclusive = if (closeBrace != -1) closeBrace else tokens.size
+                                val bodyRange = (closeParen + 2) until bodyEndExclusive
+                                val bodyTokens = tokensInRange(tokens, bodyRange)
                                 if (containsWhileWithSleepOrDelay(bodyTokens)) {
+                                    flaggedLoopRanges += bodyRange
                                     val lineNo = tok.lineNumber
                                     out +=
                                         Violation(
@@ -414,6 +416,42 @@ object WallClockPollingScanner {
                         }
                     }
                 }
+            }
+            i++
+        }
+        return flaggedLoopRanges
+    }
+
+    private fun scanStandaloneThreadSleeps(
+        filePath: String,
+        lines: List<String>,
+        tokens: List<Token>,
+        flaggedLoopRanges: List<IntRange>,
+        out: MutableList<Violation>,
+    ) {
+        var i = 0
+        while (i + 3 < tokens.size) {
+            if (
+                tokens[i].kind == TokenKind.IDENT &&
+                tokens[i].text == "Thread" &&
+                tokens[i + 1].kind == TokenKind.DOT &&
+                tokens[i + 2].kind == TokenKind.IDENT &&
+                tokens[i + 2].text == "sleep" &&
+                tokens[i + 3].kind == TokenKind.LPAREN
+            ) {
+                val insideFlaggedLoop = flaggedLoopRanges.any { range -> i in range }
+                if (!insideFlaggedLoop) {
+                    val lineNo = tokens[i].lineNumber
+                    out +=
+                        Violation(
+                            filePath = filePath,
+                            lineNumber = lineNo,
+                            reason = "Standalone Thread.sleep() call",
+                            line = lines.getOrElse(lineNo - 1) { "" },
+                        )
+                }
+                i += 4
+                continue
             }
             i++
         }
@@ -718,17 +756,17 @@ object WallClockPollingScanner {
 
     private fun parseNumericValue(raw: String): Double? = raw.replace("_", "").trimEnd('L', 'l', 'F', 'f', 'D', 'd').toDoubleOrNull()
 
-    private fun extractLoopBodyTokens(
+    private fun extractLoopBodyRange(
         tokens: List<Token>,
         bodyStart: Int,
-    ): List<Token> {
-        if (bodyStart >= tokens.size) return emptyList()
+    ): IntRange {
+        if (bodyStart >= tokens.size) return IntRange.EMPTY
         if (tokens[bodyStart].kind == TokenKind.LBRACE) {
             val closeBrace = findMatching(tokens, bodyStart, TokenKind.LBRACE, TokenKind.RBRACE)
             return if (closeBrace != -1) {
-                tokens.subList(bodyStart + 1, closeBrace)
+                (bodyStart + 1) until closeBrace
             } else {
-                tokens.subList(bodyStart + 1, tokens.size)
+                (bodyStart + 1) until tokens.size
             }
         }
         // Single-statement loop body: capture the entire statement on its starting line (extending
@@ -747,8 +785,18 @@ object WallClockPollingScanner {
             }
             end++
         }
-        return tokens.subList(bodyStart, end)
+        return bodyStart until end
     }
+
+    private fun tokensInRange(
+        tokens: List<Token>,
+        range: IntRange,
+    ): List<Token> = if (range.isEmpty()) emptyList() else tokens.subList(range.first, range.last + 1)
+
+    private fun extractLoopBodyTokens(
+        tokens: List<Token>,
+        bodyStart: Int,
+    ): List<Token> = tokensInRange(tokens, extractLoopBodyRange(tokens, bodyStart))
 
     private fun containsWallClockCall(tokens: List<Token>): Boolean {
         for (i in 0 until tokens.size - 3) {

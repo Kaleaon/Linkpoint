@@ -103,15 +103,17 @@ class InventoryMediaPreviewCoreTest {
         assertEquals(listOf(standAnim), before!!.animations)
         assertNull(store.localPreviewAnimation(avatarId))
 
-        // Starting local preview overlays previewAnim with highest sequence number.
+        // Starting local preview overlays previewAnim with a monotonic high-range sequence number.
         store.setLocalPreviewAnimation(avatarId, previewAnim)
         assertEquals(previewAnim, store.localPreviewAnimation(avatarId))
         val during = store.avatarAppearance(avatarId)!!
+        val firstPreviewSeq = SceneStore.LOCAL_PREVIEW_SEQ_BASE
         assertEquals(listOf(standAnim, previewAnim), during.animations)
-        assertEquals(listOf(standAnim to 10, previewAnim to 11), during.animationSequences)
+        assertEquals(listOf(standAnim to 10, previewAnim to firstPreviewSeq), during.animationSequences)
         assertEquals(listOf(sourceObj), during.animationSources)
 
-        // Incoming server AvatarAnimation updates keep the local preview overlay active on top.
+        // Incoming server AvatarAnimation updates keep the local preview overlay active on top
+        // with the exact same preview sequence ID so playback does not restart.
         store.applyAvatarAnimation(
             avatarId = avatarId,
             animations = listOf(standAnim, blinkAnim),
@@ -120,7 +122,19 @@ class InventoryMediaPreviewCoreTest {
         )
         val afterServerUpdate = store.avatarAppearance(avatarId)!!
         assertEquals(listOf(standAnim, blinkAnim, previewAnim), afterServerUpdate.animations)
-        assertEquals(listOf(standAnim to 10, blinkAnim to 12, previewAnim to 13), afterServerUpdate.animationSequences)
+        assertEquals(
+            listOf(standAnim to 10, blinkAnim to 12, previewAnim to firstPreviewSeq),
+            afterServerUpdate.animationSequences,
+        )
+
+        // Explicitly re-triggering setLocalPreviewAnimation advances the preview sequence ID.
+        store.setLocalPreviewAnimation(avatarId, previewAnim)
+        val afterRetrigger = store.avatarAppearance(avatarId)!!
+        assertEquals(listOf(standAnim, blinkAnim, previewAnim), afterRetrigger.animations)
+        assertEquals(
+            listOf(standAnim to 10, blinkAnim to 12, previewAnim to (firstPreviewSeq + 1)),
+            afterRetrigger.animationSequences,
+        )
 
         // Clearing local preview restores exact server animations and sequences.
         store.clearLocalPreviewAnimation(avatarId)

@@ -94,8 +94,7 @@ class RegionEnvironment(
             // scroll moves (LLEnvironment::updateCloudScroll), and the trunk already accumulates
             // that per frame from the sampled sky's scroll rate. The pre-W-6 WindLight estimate
             // (wall-clock presets) is gone — the viewer never shows it.
-            val sky = Env.DEFAULT_SKY
-            return EnvSample(sky, Env.DEFAULT_WATER, Env.skyState(sky), false)
+            return DEFAULT_SAMPLE
         }
         val f = Env.dayFraction(nowSeconds, dayLength, dayOffset)
         val sky = Env.skyAt(cycle, f)
@@ -108,6 +107,12 @@ class RegionEnvironment(
     }
 
     companion object {
+        /** Cached static default sample (W-6) shared across all FALLBACK.sample() calls. */
+        private val DEFAULT_SAMPLE: EnvSample by lazy {
+            val sky = Env.DEFAULT_SKY
+            EnvSample(sky, Env.DEFAULT_WATER, Env.skyState(sky), false)
+        }
+
         /** Used before the region has answered: the built-in default (W-6), not an estimate. */
         val FALLBACK = RegionEnvironment(null, 14400.0, 0.0)
 

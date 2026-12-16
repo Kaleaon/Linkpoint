@@ -204,7 +204,9 @@ class CacheOverviewOffLockTest {
         val newBaseDir = File(tempRoot, "relocated-root")
         val relocatedInactiveDir = File(File(newBaseDir, AssetCacheManager.GRIDS_DIR_NAME), agniKey).apply { mkdirs() }
         File(relocatedInactiveDir, "preseeded.dat").writeBytes(ByteArray(3072) { 7 })
-        manager.configureLocation(newBaseDir, isExternal = true, clearOldLocation = false)
+        val relocateNoClear = manager.configureLocation(newBaseDir, isExternal = true, clearOldLocation = false)
+        assertTrue(relocateNoClear.changed)
+        assertTrue(relocateNoClear.cleanupWarnings.isEmpty())
         repeat(2) {
             val ov = manager.overview()
             assertEquals(0L, ov.totalBytesUsed)
@@ -555,7 +557,8 @@ class CacheOverviewOffLockTest {
         assertFalse(manager.gridDirectory(osgridKey).exists())
 
         assertReadersStayUnstalledDuring("configureLocation") {
-            manager.configureLocation(relocatedDir, isExternal = true, clearOldLocation = true)
+            val result = manager.configureLocation(relocatedDir, isExternal = true, clearOldLocation = true)
+            assertTrue(result.changed)
         }
         assertEquals(relocatedDir.absolutePath, manager.baseRootDirectory().absolutePath)
         assertFalse(baseDir.exists())

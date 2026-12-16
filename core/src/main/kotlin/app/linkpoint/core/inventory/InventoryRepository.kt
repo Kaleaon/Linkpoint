@@ -114,10 +114,18 @@ class InventoryRepository(
     suspend fun moveCategory(
         folderId: String,
         targetFolderId: String,
+        sourceParentFolderId: String? = null,
     ): String = withFallback(
         operation = AisOperation.MOVE_CATEGORY,
         aisCall = { it.moveCategory(folderId, targetFolderId) },
-        udpCall = { udpDataSource.moveFolder(folderId, targetFolderId).also { onUdpFolderMutated?.invoke(targetFolderId) } },
+        udpCall = {
+            udpDataSource.moveFolder(folderId, targetFolderId).also {
+                if (sourceParentFolderId != null && sourceParentFolderId != targetFolderId) {
+                    onUdpFolderMutated?.invoke(sourceParentFolderId)
+                }
+                onUdpFolderMutated?.invoke(targetFolderId)
+            }
+        },
     )
 
     suspend fun createFolder(
@@ -142,10 +150,19 @@ class InventoryRepository(
         udpCall = { udpDataSource.renameFolder(folderId, parentId, newName, folderType).also { onUdpFolderMutated?.invoke(folderId) } },
     )
 
-    suspend fun deleteFolder(folderId: String): Boolean = withFallback(
+    suspend fun deleteFolder(
+        folderId: String,
+        parentFolderId: String? = null,
+    ): Boolean = withFallback(
         operation = AisOperation.DELETE_FOLDER,
         aisCall = { it.deleteFolder(folderId) },
-        udpCall = { udpDataSource.deleteFolder(folderId) },
+        udpCall = {
+            udpDataSource.deleteFolder(folderId).also { deleted ->
+                if (deleted && parentFolderId != null) {
+                    onUdpFolderMutated?.invoke(parentFolderId)
+                }
+            }
+        },
     )
 
     suspend fun purgeFolder(folderId: String): Boolean = withFallback(
@@ -158,10 +175,18 @@ class InventoryRepository(
         itemId: String,
         targetFolderId: String,
         newName: String = "",
+        sourceParentFolderId: String? = null,
     ): String = withFallback(
         operation = AisOperation.MOVE_ITEM,
         aisCall = { it.moveItem(itemId, targetFolderId, newName) },
-        udpCall = { udpDataSource.moveItem(itemId, targetFolderId, newName).also { onUdpFolderMutated?.invoke(targetFolderId) } },
+        udpCall = {
+            udpDataSource.moveItem(itemId, targetFolderId, newName).also {
+                if (sourceParentFolderId != null && sourceParentFolderId != targetFolderId) {
+                    onUdpFolderMutated?.invoke(sourceParentFolderId)
+                }
+                onUdpFolderMutated?.invoke(targetFolderId)
+            }
+        },
     )
 
     suspend fun copyItem(

@@ -124,7 +124,7 @@ class NavigationBoundsAndAreaSearchTest {
     fun constrainedSessionEnforcesLruCapsAndPreservesActiveRegionMapBlock() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val session = ViewerSession(stubHttp(), scope, deviceTier = DeviceTier.CONSTRAINED)
+            val session = createTestViewerSession(stubHttp(), scope, deviceTier = DeviceTier.CONSTRAINED)
             val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
             val agentId = UUID.randomUUID()
 
@@ -195,7 +195,7 @@ class NavigationBoundsAndAreaSearchTest {
     fun trimNavigationCachesEvictsMapItemsNonCurrentBlocksAndStaleTaskInventories() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val session = ViewerSession(stubHttp(), scope, deviceTier = DeviceTier.STANDARD)
+            val session = createTestViewerSession(stubHttp(), scope, deviceTier = DeviceTier.STANDARD)
             val agentId = UUID.randomUUID()
             val activeHandle = MapTiles.regionHandle(1000, 1000)
             session.setRegionForTest(RegionInfo(name = "Active Sim", access = 13, handle = activeHandle))
@@ -252,10 +252,9 @@ class NavigationBoundsAndAreaSearchTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "region-clear-test"),
                 )
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     http,
                     scope,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                     deviceTier = DeviceTier.CONSTRAINED,
                 )
                 session.connect(login)
@@ -363,10 +362,9 @@ class NavigationBoundsAndAreaSearchTest {
                     http,
                     LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "prefetch-cap-test"),
                 )
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     http,
                     scope,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                     deviceTier = DeviceTier.CONSTRAINED,
                 )
                 session.connect(login)

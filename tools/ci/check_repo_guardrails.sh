@@ -11,8 +11,11 @@
 #   5. Validates .github/rulesets/main-protection.json (including pull_request
 #      review thread resolution and stale review dismissal),
 #      .github/rulesets/shared-branches-protection.json (non_fast_forward on shared
-#      branches without deletion or pull_request rules), .coderabbit.yaml
-#      request_changes_workflow, and .githooks/pre-push ancestry checks.
+#      branches without deletion or pull_request rules),
+#      .github/rulesets/sync-branches-protection.json (deletion protection on
+#      import-build and tests-only without pull_request or non_fast_forward rules,
+#      matching BASE_PROTECTED_BRANCHES in tools/ci/prune_merged_branches.py),
+#      .coderabbit.yaml request_changes_workflow, and .githooks/pre-push ancestry checks.
 #   6. Validates every .github/workflows/*.yml actions/upload-artifact step scopes
 #      its artifact name with github.run_attempt (directly or via a step output)
 #      or sets overwrite: true so workflow reruns do not fail with HTTP 409.
@@ -46,6 +49,12 @@
 #      files, and audit_r8_outputs.py / minifiedDebug references in .github/workflows/*.yml.
 #  15. Rejects bare apt-get invocations in .github/workflows/*.yml so Linux package
 #      installation uses retried noninteractive helper scripts.
+#  16. Enforces the minimal import-build file budget (<= 999 files, warning >= 900)
+#      via tools/ci/check_import_build_budget.py.
+#  17. Validates .github/workflows/ruleset-sync.yml is manual workflow_dispatch-only,
+#      keeps top-level permissions at contents: read, pins every external action by
+#      40-character SHA, defaults dry_run to true, restricts execution to
+#      refs/heads/main, and targets the ruleset-admin environment for live apply.
 
 set -euo pipefail
 
@@ -65,6 +74,7 @@ REQUIRED_EXECUTABLES=(
     "tools/ci/check_main_merge_commit.sh"
     "tools/ci/sort_string_catalogs.py"
     "tools/ci/audit_open_prs.py"
+    "tools/ci/check_import_build_budget.py"
     "tools/ci/check_source_scraping_tests.py"
     "tools/ci/prune_merged_branches.py"
     "tools/ci/prune_merged_branches.sh"
@@ -243,6 +253,7 @@ fi
 
 ./tools/ci/check_pinned_actions.sh
 ./tools/ci/check_source_scraping_tests.py --repo-root "$REPO_ROOT"
+./tools/ci/check_import_build_budget.py --repo-root "$REPO_ROOT"
 
 python3 ./tools/ci/sort_string_catalogs.py --check
 
@@ -604,6 +615,57 @@ else
   end
 end
 
+# 2b2. Validate .github/rulesets/sync-branches-protection.json and prune allowlist parity
+sync_branch_refs = %w[
+  refs/heads/import-build
+  refs/heads/tests-only
+]
+sync_ruleset_path = File.join(repo_root, ".github", "rulesets", "sync-branches-protection.json")
+if !File.exist?(sync_ruleset_path)
+  errors << "sync-branches-protection.json: file not found"
+else
+  sync_ruleset = JSON.parse(File.read(sync_ruleset_path))
+  errors << "sync-branches-protection.json: target must be branch" unless sync_ruleset["target"] == "branch"
+  errors << "sync-branches-protection.json: enforcement must be active" unless sync_ruleset["enforcement"] == "active"
+  errors << "sync-branches-protection.json: bypass_actors must be empty" unless sync_ruleset["bypass_actors"] == []
+
+  sync_includes = sync_ruleset.dig("conditions", "ref_name", "include") || []
+  sync_branch_refs.each do |ref|
+    unless sync_includes.include?(ref)
+      errors << "sync-branches-protection.json: ref_name.include missing #{ref.inspect}"
+    end
+  end
+
+  sync_rules = sync_ruleset["rules"] || []
+  sync_rule_types = sync_rules.map { |r| r["type"] }
+  unless sync_rule_types.include?("deletion")
+    errors << "sync-branches-protection.json: missing required rule \"deletion\""
+  end
+  %w[pull_request non_fast_forward].each do |forbidden_type|
+    if sync_rule_types.include?(forbidden_type)
+      errors << "sync-branches-protection.json: must exclude rule #{forbidden_type.inspect}"
+    end
+  end
+end
+
+prune_py_path = File.join(repo_root, "tools", "ci", "prune_merged_branches.py")
+if !File.exist?(prune_py_path)
+  errors << "tools/ci/prune_merged_branches.py: file not found"
+else
+  prune_py_text = File.read(prune_py_path, encoding: "UTF-8")
+  base_protected_match = prune_py_text.match(/BASE_PROTECTED_BRANCHES[^=]*=\s*frozenset\(\s*\{(.*?)\}\s*\)/m)
+  if !base_protected_match
+    errors << "tools/ci/prune_merged_branches.py: missing BASE_PROTECTED_BRANCHES frozenset definition"
+  else
+    protected_entries = base_protected_match[1].gsub(/#.*$/, "").scan(/["\x27]([^"\x27]*)["\x27]/).flatten
+    %w[import-build tests-only].each do |branch_name|
+      unless protected_entries.include?(branch_name)
+        errors << "tools/ci/prune_merged_branches.py: BASE_PROTECTED_BRANCHES missing #{branch_name.inspect}"
+      end
+    end
+  end
+end
+
 # 2c. Validate .coderabbit.yaml review gating settings
 coderabbit_path = File.join(repo_root, ".coderabbit.yaml")
 if !File.exist?(coderabbit_path)
@@ -720,10 +782,21 @@ else
       if sec_paths.is_a?(Array)
         %w[
           .github/workflows/
+          .github/actions/
           .github/rulesets/
+          .revyl/
           tools/ci/
+          tools/opensim/
+          tools/compile_materials.sh
+          build.gradle.kts
+          settings.gradle.kts
+          gradlew
+          gradlew.bat
+          gradle/wrapper/
           gradle/verification-metadata.xml
           gradle/verification-keyring.keys
+          core/build.gradle.kts
+          mockgrid/build.gradle.kts
           .github/CODEOWNERS
           .github/sensitive-paths.json
         ].each do |req_sec_path|
@@ -936,6 +1009,18 @@ else
       errors << "reusable-verify.yml (job #{job_id}): must declare needs: [preflight] (got #{raw_needs.inspect})"
     end
   end
+
+  verify_gate_job = reusable_jobs["verify-gate"]
+  if !verify_gate_job.is_a?(Hash)
+    errors << "reusable-verify.yml: must define a verify-gate job"
+  else
+    verify_gate_if = verify_gate_job["if"]
+    if !verify_gate_job.key?("if") || !verify_gate_if.is_a?(String) || verify_gate_if.strip.empty?
+      errors << "reusable-verify.yml (job verify-gate): must declare a job-level \"if\" condition using !cancelled() (got #{verify_gate_if.inspect})"
+    elsif verify_gate_if.match?(/\balways\s*\(\s*\)/) || !verify_gate_if.match?(/!\s*cancelled\s*\(\s*\)/)
+      errors << "reusable-verify.yml (job verify-gate): job-level \"if\" condition must use !cancelled() and must not use always() (got #{verify_gate_if.inspect})"
+    end
+  end
 end
 
 ci_run_scripts = reusable_jobs.values.flat_map do |job|
@@ -985,6 +1070,8 @@ else
 end
 
 required_ci_tasks = %w[
+  :core:compileBenchmarkTestKotlin
+  :core:compileLiveTestKotlin
   :mockgrid:test
   :mockgrid:runOar
   :app:verifyDesignTokensParity
@@ -1029,6 +1116,12 @@ if pre_commit_uncommented.match?(/\bgrep\b[^\n#]*(?:\s-[A-Za-z]*P[A-Za-z]*\b|\s-
   errors << ".githooks/pre-commit: must not use non-portable GNU grep -P / --perl-regexp flags"
 end
 
+required_verification_tasks = %w[
+  :core:compileBenchmarkTestKotlin
+  :core:compileLiveTestKotlin
+  :app:assembleDebugAndroidTest
+]
+
 ["AGENTS.md", "docs/AUTO-PUBLISH.md"].each do |rel_path|
   file_text = File.read(File.join(repo_root, rel_path), encoding: "UTF-8")
   unfolded = file_text.gsub(/\\\r?\n/, " ")
@@ -1040,8 +1133,13 @@ end
   end
   if write_cmd_matches.empty?
     errors << "#{rel_path}: missing local ./gradlew --write-verification-metadata command"
-  elsif write_cmd_matches.any? { |cmd| !cmd.match?(/(?:^|\s):app:assembleDebugAndroidTest(?:\s|$)/) }
-    errors << "#{rel_path}: local --write-verification-metadata command must include :app:assembleDebugAndroidTest"
+  else
+    required_verification_tasks.each do |task|
+      task_re = /(?:^|\s)#{Regexp.escape(task)}(?:\s|$)/
+      if write_cmd_matches.any? { |cmd| !cmd.match?(task_re) }
+        errors << "#{rel_path}: local --write-verification-metadata command must include #{task}"
+      end
+    end
   end
 end
 
@@ -1138,6 +1236,18 @@ else
         errors << "publish.yml (job build, #{step_label.inspect}): release actions/upload-artifact must specify a non-empty name"
       else
         release_upload_names << upload_name
+        preceding_steps = build_steps[0...idx]
+        encoded_in_output = upload_name.scan(/\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}/).any? do |step_id, output_key|
+          step_output_encodes_run_attempt.call(preceding_steps, step_id, output_key)
+        end
+        if upload_name.include?("github.run_attempt") || encoded_in_output
+          errors << "publish.yml (job build, #{step_label.inspect}): release actions/upload-artifact name must not include github.run_attempt (got #{upload_name.inspect}); use a run-scoped name with overwrite: true so Re-run failed jobs can download the artifact from attempt 1"
+        end
+      end
+
+      overwrite = with_cfg["overwrite"]
+      unless overwrite == true || overwrite.to_s.strip.downcase == "true"
+        errors << "publish.yml (job build, #{step_label.inspect}): release actions/upload-artifact must set overwrite: true so full workflow reruns replace the cross-job artifact cleanly"
       end
     end
   end
@@ -1197,8 +1307,17 @@ else
       download_name = with_cfg["name"].to_s.strip
       if download_name.empty?
         errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact must specify a non-empty name"
-      elsif !download_name.include?("needs.build.outputs.") && !release_upload_names.empty? && !release_upload_names.include?(download_name)
-        errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact name #{download_name.inspect} must match jobs.build release upload name (#{release_upload_names.map(&:inspect).join(", ")})"
+      else
+        preceding_steps = release_steps[0...idx]
+        encoded_in_output = download_name.scan(/\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}/).any? do |step_id, output_key|
+          step_output_encodes_run_attempt.call(preceding_steps, step_id, output_key)
+        end
+        if download_name.include?("github.run_attempt") || encoded_in_output
+          errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact name must not include github.run_attempt (got #{download_name.inspect}); use a run-scoped name so Re-run failed jobs can download the artifact from attempt 1"
+        end
+        if !download_name.include?("needs.build.outputs.") && !release_upload_names.empty? && !release_upload_names.include?(download_name)
+          errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact name #{download_name.inspect} must match jobs.build release upload name (#{release_upload_names.map(&:inspect).join(", ")})"
+        end
       end
     end
   end
@@ -1291,7 +1410,7 @@ workflow_paths.each do |wf_path|
   end
 end
 
-# 7. Ensure refresh-verification-metadata.yml resolves and strictly re-verifies :app:assembleDebugAndroidTest.
+# 7. Ensure refresh-verification-metadata.yml resolves and strictly re-verifies required test/compile tasks.
 refresh_wf_path = File.join(repo_root, ".github", "workflows", "refresh-verification-metadata.yml")
 refresh_wf = YAML.safe_load(File.read(refresh_wf_path, encoding: "UTF-8"), permitted_classes: [Symbol], aliases: true)
 refresh_job = refresh_wf.is_a?(Hash) ? (refresh_wf["jobs"] || {})["refresh-verification"] : nil
@@ -1314,12 +1433,15 @@ else
     strict_cmds.concat(cmds.select { |cmd| cmd.include?("--dependency-verification=strict") })
   end
 
-  if write_cmds.none? { |cmd| cmd.match?(/(?:^|\s):app:assembleDebugAndroidTest(?:\s|$)/) }
-    errors << "refresh-verification-metadata.yml (job refresh-verification): write-verification-metadata step must include :app:assembleDebugAndroidTest"
-  end
+  required_verification_tasks.each do |task|
+    task_re = /(?:^|\s)#{Regexp.escape(task)}(?:\s|$)/
+    if write_cmds.none? { |cmd| cmd.match?(task_re) }
+      errors << "refresh-verification-metadata.yml (job refresh-verification): write-verification-metadata step must include #{task}"
+    end
 
-  if strict_cmds.none? { |cmd| cmd.match?(/(?:^|\s):app:assembleDebugAndroidTest(?:\s|$)/) }
-    errors << "refresh-verification-metadata.yml (job refresh-verification): strict re-verification step must include :app:assembleDebugAndroidTest"
+    if strict_cmds.none? { |cmd| cmd.match?(task_re) }
+      errors << "refresh-verification-metadata.yml (job refresh-verification): strict re-verification step must include #{task}"
+    end
   end
 end
 
@@ -1491,6 +1613,143 @@ else
   end
 end
 
+# 11. Validate .github/workflows/ruleset-sync.yml manual gated sync contract.
+sync_wf_path = File.join(repo_root, ".github", "workflows", "ruleset-sync.yml")
+if !File.exist?(sync_wf_path)
+  errors << "ruleset-sync.yml: file not found"
+else
+  sync_wf = YAML.safe_load(File.read(sync_wf_path, encoding: "UTF-8"), permitted_classes: [Symbol], aliases: true)
+  if !sync_wf.is_a?(Hash)
+    errors << "ruleset-sync.yml: workflow YAML must parse to a mapping"
+  else
+    sync_triggers = sync_wf.key?("on") ? sync_wf["on"] : sync_wf[true]
+    sync_trigger_names = case sync_triggers
+                         when Hash then sync_triggers.keys.map(&:to_s)
+                         when Array then sync_triggers.map(&:to_s)
+                         when String, Symbol then [sync_triggers.to_s]
+                         else []
+                         end
+    unless sync_trigger_names == ["workflow_dispatch"]
+      errors << "ruleset-sync.yml: must declare only workflow_dispatch trigger (got #{sync_trigger_names.inspect})"
+    end
+
+    sync_perms = sync_wf["permissions"]
+    unless sync_perms == { "contents" => "read" }
+      errors << "ruleset-sync.yml: top-level permissions must be {contents: read} (got #{sync_perms.inspect})"
+    end
+
+    wd_cfg = sync_triggers.is_a?(Hash) ? sync_triggers["workflow_dispatch"] : nil
+    dry_run_input = wd_cfg.is_a?(Hash) && wd_cfg["inputs"].is_a?(Hash) ? wd_cfg["inputs"]["dry_run"] : nil
+    if !dry_run_input.is_a?(Hash)
+      errors << "ruleset-sync.yml: workflow_dispatch.inputs.dry_run must be defined"
+    else
+      unless dry_run_input["type"].to_s == "boolean"
+        errors << "ruleset-sync.yml: workflow_dispatch.inputs.dry_run.type must be boolean (got #{dry_run_input["type"].inspect})"
+      end
+      unless dry_run_input["default"] == true
+        errors << "ruleset-sync.yml: workflow_dispatch.inputs.dry_run.default must be true (got #{dry_run_input["default"].inspect})"
+      end
+    end
+
+    sync_jobs = sync_wf["jobs"]
+    if !sync_jobs.is_a?(Hash) || sync_jobs.empty?
+      errors << "ruleset-sync.yml: must define jobs"
+    else
+      sync_jobs.each do |job_id, job|
+        next unless job.is_a?(Hash)
+
+        job_if = job["if"].to_s.strip
+        unless job_if.include?("github.ref == '\''refs/heads/main'\''")
+          errors << "ruleset-sync.yml (job #{job_id}): must restrict execution to refs/heads/main via github.ref == '\''refs/heads/main'\'' (got #{job["if"].inspect})"
+        end
+
+        job_steps = job["steps"].is_a?(Array) ? job["steps"] : []
+        job_steps.each_with_index do |step, idx|
+          next unless step.is_a?(Hash)
+
+          uses = step["uses"].to_s.strip
+          next if uses.empty? || uses.start_with?("./")
+
+          unless uses =~ /\A[^[:space:]@]+@[0-9a-f]{40}\z/
+            step_label = step["name"] || "step ##{idx + 1}"
+            errors << "ruleset-sync.yml (job #{job_id}, #{step_label.inspect}): action reference #{uses.inspect} must pin a 40-character lowercase hex commit SHA"
+          end
+        end
+      end
+
+      dry_run_job = sync_jobs["dry-run"]
+      if !dry_run_job.is_a?(Hash)
+        errors << "ruleset-sync.yml: missing dry-run job"
+      else
+        dry_env = dry_run_job["environment"]
+        unless dry_env.nil?
+          errors << "ruleset-sync.yml (job dry-run): must not target an environment (got #{dry_env.inspect})"
+        end
+        dry_scripts = (dry_run_job["steps"].is_a?(Array) ? dry_run_job["steps"] : []).map { |s| s.is_a?(Hash) ? s["run"].to_s : "" }.join("\n")
+        unless dry_scripts.match?(/tools\/ci\/apply_main_ruleset\.sh[^\n]*--dry-run(?:\s|$)/)
+          errors << "ruleset-sync.yml (job dry-run): must invoke tools/ci/apply_main_ruleset.sh with --dry-run"
+        end
+      end
+
+      apply_job = sync_jobs["apply-rulesets"]
+      if !apply_job.is_a?(Hash)
+        errors << "ruleset-sync.yml: missing apply-rulesets job"
+      else
+        apply_needs = case apply_job["needs"]
+                      when Array then apply_job["needs"].map(&:to_s)
+                      when String then [apply_job["needs"]]
+                      else []
+                      end
+        unless apply_needs.include?("dry-run")
+          errors << "ruleset-sync.yml (job apply-rulesets): must declare needs: [dry-run] (got #{apply_job["needs"].inspect})"
+        end
+
+        apply_if = apply_job["if"].to_s.strip
+        unless apply_if.include?("inputs.dry_run == false")
+          errors << "ruleset-sync.yml (job apply-rulesets): must guard live apply with inputs.dry_run == false (got #{apply_job["if"].inspect})"
+        end
+
+        raw_sync_env = apply_job["environment"]
+        sync_env_name = raw_sync_env.is_a?(Hash) ? raw_sync_env["name"].to_s.strip : raw_sync_env.to_s.strip
+        unless sync_env_name == "ruleset-admin"
+          errors << "ruleset-sync.yml (job apply-rulesets): must target environment: ruleset-admin (got #{raw_sync_env.inspect})"
+        end
+
+        apply_steps = apply_job["steps"].is_a?(Array) ? apply_job["steps"] : []
+        apply_scripts = apply_steps.map { |s| s.is_a?(Hash) ? s["run"].to_s : "" }.join("\n")
+        apply_step_envs = apply_steps.select { |s| s.is_a?(Hash) && s["env"].is_a?(Hash) }.map { |s| s["env"] }
+
+        uses_admin_token = apply_step_envs.any? { |e| e["RULESET_ADMIN_TOKEN"].to_s.strip == "${{ secrets.RULESET_ADMIN_TOKEN }}" }
+        unless uses_admin_token
+          errors << "ruleset-sync.yml (job apply-rulesets): must pass RULESET_ADMIN_TOKEN from secrets.RULESET_ADMIN_TOKEN without falling back to github.token"
+        end
+
+        invokes_apply = apply_scripts.lines.any? do |line|
+          stripped = line.strip
+          next false if stripped.start_with?("#", "echo ")
+
+          stripped.include?("tools/ci/apply_main_ruleset.sh") &&
+            !stripped.include?("--dry-run") &&
+            !stripped.include?("--verify")
+        end
+        unless invokes_apply
+          errors << "ruleset-sync.yml (job apply-rulesets): must invoke tools/ci/apply_main_ruleset.sh to apply live rulesets"
+        end
+
+        invokes_post_verify = apply_scripts.lines.any? do |line|
+          stripped = line.strip
+          next false if stripped.start_with?("#", "echo ")
+
+          stripped.match?(/tools\/ci\/apply_main_ruleset\.sh[^\n]*--verify(?:\s|$)/)
+        end
+        unless invokes_post_verify
+          errors << "ruleset-sync.yml (job apply-rulesets): must invoke tools/ci/apply_main_ruleset.sh with --verify after apply"
+        end
+      end
+    end
+  end
+end
+
 unless errors.empty?
   errors.each { |e| STDERR.puts "check_repo_guardrails error: #{e}" }
   exit 1
@@ -1656,12 +1915,24 @@ gradle_rules = (
         "enables R8 resource shrinking (isShrinkResources = true)",
     ),
     (
+        re.compile(
+            r"\b(?:isRemoveUnusedCode|removeUnusedCode|isObfuscate|obfuscate"
+            r"|isRemoveUnusedResources|removeUnusedResources|isOptimizeCode|optimizeCode)\s*(?:=|\s)\s*true\b"
+            r"|\bset(?:RemoveUnusedCode|Obfuscate|RemoveUnusedResources|OptimizeCode)\s*\(\s*true\s*\)"
+        ),
+        "enables AGP postprocessing R8 minification/obfuscation",
+    ),
+    (
         re.compile(r"\b(?:proguardFiles?|consumerProguardFiles?)\b"),
         "declares ProGuard configuration (proguardFiles)",
     ),
     (
         re.compile(r"\btestProguardFiles?\b"),
         "declares test ProGuard configuration (testProguardFile)",
+    ),
+    (
+        re.compile(r"\bgetDefaultProguardFile\s*\("),
+        "references default ProGuard rules (getDefaultProguardFile)",
     ),
     (
         re.compile(r"\bminifiedDebug\b"),
@@ -1678,7 +1949,21 @@ workflow_rules = (
         re.compile(r"\bminifiedDebug\b"),
         "references prohibited minifiedDebug build type",
     ),
+    (
+        re.compile(r"\bmapping\.txt\b"),
+        "references prohibited R8 mapping artifact (mapping.txt)",
+    ),
+    (
+        re.compile(r"\bmapping\.zip\b"),
+        "references prohibited R8 mapping archive (mapping.zip)",
+    ),
+    (
+        re.compile(r"\bretrace\b", re.IGNORECASE),
+        "references prohibited R8 retrace tooling (retrace)",
+    ),
 )
+
+gradle_properties_r8_rule = re.compile(r"^android\.enableR8[^\s=:]*")
 
 errors: list[str] = []
 
@@ -1704,7 +1989,28 @@ for gradle_file in sorted(gradle_files, key=lambda p: p.relative_to(repo_root).a
             f"check_repo_guardrails error: {rel}:{line_no}: {reason}. {policy_note}"
         )
 
-# 2. Reject any tracked or working-tree *.pro files across the repository.
+# 2. Scan gradle.properties files outside skip_dirs for active android.enableR8* properties.
+gradle_properties_files: list[Path] = []
+for dirpath, dirnames, filenames in os.walk(repo_root):
+    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+    for name in sorted(filenames):
+        if name == "gradle.properties":
+            gradle_properties_files.append(Path(dirpath) / name)
+
+for prop_file in sorted(gradle_properties_files, key=lambda p: p.relative_to(repo_root).as_posix()):
+    rel = prop_file.relative_to(repo_root).as_posix()
+    for line_no, line in enumerate(prop_file.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped_line = line.lstrip()
+        if not stripped_line or stripped_line.startswith("#") or stripped_line.startswith("!"):
+            continue
+        match = gradle_properties_r8_rule.match(stripped_line)
+        if match:
+            prop_name = match.group(0)
+            errors.append(
+                f"check_repo_guardrails error: {rel}:{line_no}: configures prohibited R8 Gradle property ({prop_name}). {policy_note}"
+            )
+
+# 3. Reject any tracked or working-tree *.pro files across the repository.
 pro_files: set[str] = set()
 for dirpath, dirnames, filenames in os.walk(repo_root):
     dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
@@ -1732,7 +2038,7 @@ for pro_rel in sorted(pro_files):
         f"check_repo_guardrails error: {pro_rel}: ProGuard rule file is not allowed. {policy_note}"
     )
 
-# 3. Reject R8 audit invocations and minifiedDebug references in GitHub workflows.
+# 4. Reject R8 audit, mapping, retrace, and minifiedDebug references in GitHub workflows.
 workflows_dir = repo_root / ".github" / "workflows"
 workflow_files: list[Path] = []
 if workflows_dir.is_dir():
@@ -1758,6 +2064,6 @@ if errors:
 
 print(
     f"[check_repo_guardrails] OK: no-R8 policy verified ({len(gradle_files)} Gradle script(s), "
-    f"0 *.pro files, {len(workflow_files)} workflow(s))."
+    f"{len(gradle_properties_files)} gradle.properties file(s), 0 *.pro files, {len(workflow_files)} workflow(s))."
 )
 ' "$REPO_ROOT"

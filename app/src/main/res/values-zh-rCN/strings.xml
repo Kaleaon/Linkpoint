@@ -169,6 +169,7 @@
     <string name="group_land_accounting_panel_title">群组 L$ 账目</string>
     <string name="group_land_accounting_period_current">本周</string>
     <string name="group_land_accounting_period_weeks_ago">%1$d周前</string>
+    <string name="group_land_accounting_planning_empty">未加载此周期的规划摘要。</string>
     <string name="group_land_accounting_prev_period_cd">上一周期</string>
     <string name="group_land_accounting_projected_stipend">预计分红</string>
     <string name="group_land_accounting_sales_empty">该周期暂无交易记录。</string>
@@ -181,10 +182,12 @@
     <string name="group_land_apply_button">应用</string>
     <string name="group_land_area_sqm">%1$s 平方米</string>
     <string name="group_land_contribution_invalid">请输入 0 或更大的整数平方米数。</string>
+    <string name="group_land_contribution_offline">未连接到模拟器。请先重新连接，再更新您的贡献。</string>
     <string name="group_land_contribution_saved">土地贡献更新已发送至模拟器。</string>
     <string name="group_land_metric_available">可用</string>
     <string name="group_land_metric_contributed">已贡献</string>
     <string name="group_land_metric_in_use">已使用</string>
+    <string name="group_land_offline_error">未连接到模拟器。请重新连接并点击“刷新”重试。</string>
     <string name="group_land_parcels_empty">此群组尚未拥有任何地块。</string>
     <string name="group_land_parcels_loading">正在加载群组地块…</string>
     <string name="group_land_parcels_panel_title">群组地块</string>
@@ -276,10 +279,17 @@
     <string name="group_roles_panel_subtitle">管理角色头衔、描述和成员权限</string>
     <string name="group_roles_panel_title">群组角色</string>
     <string name="group_roles_this_group">此群组</string>
+    <string name="group_search_clear_cd">清除群组搜索</string>
+    <string name="group_search_empty_title">没有匹配“%1$s”的群组。</string>
     <string name="group_search_members_generic">搜索成员…</string>
     <plurals name="group_search_members_hint">
         <item quantity="other">搜索 %1$d 成员…</item>
     </plurals>
+    <string name="group_search_placeholder">筛选群组…</string>
+    <string name="group_search_reset_action">清除筛选</string>
+    <string name="group_sort_alphabetical">按字母排序</string>
+    <string name="group_sort_recent_activity">最近活动</string>
+    <string name="group_sort_unread_first">未读优先</string>
     <string name="group_tab_bans">封禁</string>
     <string name="group_tab_land_and_money">土地与 L$</string>
     <string name="group_tab_members">成员</string>
@@ -413,6 +423,7 @@
     <string name="inventory_multi_select_done">退出选择模式</string>
     <string name="inventory_multi_select_select_all">全部选择</string>
     <string name="inventory_multi_select_toggle">选择项目</string>
+    <string name="inventory_picker_root_my_inventory">我的物品栏</string>
     <string name="inventory_properties_acquired">获得</string>
     <string name="inventory_properties_asset_uuid">资产 UUID</string>
     <string name="inventory_properties_copied_uuid">已将 %1$s 复制到剪贴板。</string>
@@ -663,6 +674,13 @@
     <string name="phototools_status_saved_2d">保存到图片/链接点的 %1$s</string>
     <string name="phototools_status_snapshot_failed">抓图失败</string>
     <string name="phototools_status_upload_failed">上传失败: %1$s</string>
+    <string name="phototools_video_block_battery_saver">开启省电模式时已禁用视频录制</string>
+    <string name="phototools_video_block_conserve_budget">渲染器处于节能模式时已禁用视频录制</string>
+    <string name="phototools_video_block_constrained_device">受限设备上已禁用视频录制</string>
+    <string name="phototools_video_block_gpu_overloaded">GPU 过载时已禁用视频录制</string>
+    <string name="phototools_video_block_insufficient_storage">可用缓存存储空间不足，无法开始视频录制</string>
+    <string name="phototools_video_block_low_graphics_preset">低画质预设下已禁用视频录制</string>
+    <string name="phototools_video_block_thermal_throttling">设备处于过热降频状态时已禁用视频录制</string>
     <string name="phototools_video_fps_note">无 HUD H.264 MP4 · 最高 30 fps</string>
     <string name="phototools_video_record">录制片段</string>
     <string name="phototools_video_share_chooser">分享视频片段</string>
@@ -706,6 +724,10 @@
     <string name="qs_tile_away_label">Linkpoint 远去</string>
     <string name="qs_tile_busy_label">Linkpoint 忙碌</string>
     <string name="qs_tile_content_description">%1$s，%2$s</string>
+    <string name="qs_tile_privacy_shield_label">隐私护盾</string>
+    <string name="qs_tile_privacy_shield_off">已关闭</string>
+    <string name="qs_tile_privacy_shield_on">已保护</string>
+    <string name="qs_tile_privacy_shield_recording">自动（录屏中）</string>
     <string name="qs_tile_voice_mic_live">麦克风开启</string>
     <string name="qs_tile_voice_mute_label">Linkpoint 语音</string>
     <string name="qs_tile_voice_off">语音关闭</string>
@@ -797,6 +819,7 @@
     <plurals name="settings_backup_restore_success_undo">
         <item quantity="other">已恢复 %1$d 项设置</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">备份文件过大（最大 %1$d MB）。</string>
     <string name="settings_backup_security_note">已保存的密码、MFA 设备哈希、MCP 令牌、设备 ID 和服务条款标记绝不会被导出、覆盖或重置。</string>
     <string name="settings_backup_select_all">全选</string>
     <string name="settings_backup_select_none">全不选</string>

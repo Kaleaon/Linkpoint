@@ -1,6 +1,7 @@
 package app.linkpoint.core.mcp
 
 import app.linkpoint.core.awaitStateValue
+import app.linkpoint.core.net.EndpointPolicy
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -161,5 +162,54 @@ class McpRelayProtocolTest {
         val formatted = McpRelayProtocol.formatRelayClientName(null, "Internet WSS Relay")
         assertEquals("Internet WSS Relay (untrusted)", formatted)
         assertTrue(McpRelayProtocol.isUntrustedRelayClientName(formatted))
+    }
+
+    @Test
+    fun `validateRelayUrl rejects non-public and metadata targets under default PUBLIC_ONLY policy`() {
+        val nonPublicTargets = listOf(
+            "wss://127.0.0.1:8443/relay",
+            "ws://127.0.0.1:8443/relay",
+            "wss://localhost:8443/relay",
+            "ws://localhost:8443/relay",
+            "wss://[::1]:8443/relay",
+            "wss://10.0.2.2/relay",
+            "wss://10.0.0.1/relay",
+            "wss://172.16.0.1/relay",
+            "wss://192.168.1.1/relay",
+            "wss://100.64.0.1/relay",
+            "wss://169.254.169.254/relay",
+            "wss://metadata.google.internal/relay",
+            "wss://[::ffff:169.254.169.254]/relay",
+            "wss://[fe80::1]/relay",
+            "wss://[fd00::1]/relay",
+        )
+        for (url in nonPublicTargets) {
+            val validation = McpRelayProtocol.validateRelayUrl(url)
+            assertTrue("Expected Invalid under PUBLIC_ONLY for $url, got $validation", validation is McpUrlValidation.Invalid)
+        }
+
+        val publicValid = McpRelayProtocol.validateRelayUrl("wss://relay.example.com/relay")
+        assertTrue("Expected Valid for public wss:// relay, got $publicValid", publicValid is McpUrlValidation.Valid)
+    }
+
+    @Test
+    fun `validateRelayUrl permits loopback ws and wss only under ALLOW_LOCAL while keeping metadata hosts blocked`() {
+        val localWs = McpRelayProtocol.validateRelayUrl("ws://127.0.0.1:8443/relay", EndpointPolicy.ALLOW_LOCAL)
+        assertTrue("Expected loopback ws:// valid under ALLOW_LOCAL, got $localWs", localWs is McpUrlValidation.Valid)
+
+        val localWss = McpRelayProtocol.validateRelayUrl("wss://127.0.0.1:8443/relay", EndpointPolicy.ALLOW_LOCAL)
+        assertTrue("Expected loopback wss:// valid under ALLOW_LOCAL, got $localWss", localWss is McpUrlValidation.Valid)
+
+        val nonLoopbackWs = McpRelayProtocol.validateRelayUrl("ws://192.168.1.1/relay", EndpointPolicy.ALLOW_LOCAL)
+        assertTrue("Expected non-loopback ws:// rejected even under ALLOW_LOCAL", nonLoopbackWs is McpUrlValidation.Invalid)
+
+        val publicWs = McpRelayProtocol.validateRelayUrl("ws://relay.example.com/relay", EndpointPolicy.ALLOW_LOCAL)
+        assertTrue("Expected public cleartext ws:// rejected even under ALLOW_LOCAL", publicWs is McpUrlValidation.Invalid)
+
+        val metadataHost = McpRelayProtocol.validateRelayUrl("wss://metadata.google.internal/relay", EndpointPolicy.ALLOW_LOCAL)
+        assertTrue("Expected cloud metadata host blocked even under ALLOW_LOCAL", metadataHost is McpUrlValidation.Invalid)
+
+        val metadataIp = McpRelayProtocol.validateRelayUrl("wss://169.254.169.254/relay", EndpointPolicy.ALLOW_LOCAL)
+        assertTrue("Expected link-local metadata IP blocked even under ALLOW_LOCAL", metadataIp is McpUrlValidation.Invalid)
     }
 }

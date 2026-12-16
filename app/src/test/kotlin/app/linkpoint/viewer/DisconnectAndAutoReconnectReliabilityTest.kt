@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -182,9 +183,9 @@ class DisconnectAndAutoReconnectReliabilityTest {
                     }
 
                     val result = awaitReconnectAttempt(
-                        isUserWantingConnected = { true },
-                        connectionState = { connectionState.value },
-                        loginUiState = { loginUi.value },
+                        userWantsConnected = MutableStateFlow(true),
+                        connectionState = connectionState,
+                        loginUiState = loginUi,
                         onNeedsMfa = {},
                         onTimeoutCleanup = {
                             loginJob?.cancel()
@@ -194,7 +195,6 @@ class DisconnectAndAutoReconnectReliabilityTest {
                             loginUi.value = LoginUi.Idle
                         },
                         timeoutMs = 60L,
-                        pollIntervalMs = 10L,
                     )
                     if (result == ReconnectAttemptResult.CONNECTED) {
                         connected.complete(Unit)
@@ -332,14 +332,13 @@ class DisconnectAndAutoReconnectReliabilityTest {
             val abortedCodes = ArrayList<String?>()
             val timeoutCleanups = AtomicInteger(0)
             val result = awaitReconnectAttempt(
-                isUserWantingConnected = { true },
-                connectionState = { ConnectionState.DISCONNECTED },
-                loginUiState = { LoginUi.Failed(message = "Failed: $code", code = code) },
+                userWantsConnected = MutableStateFlow(true),
+                connectionState = MutableStateFlow(ConnectionState.DISCONNECTED),
+                loginUiState = MutableStateFlow<LoginUi>(LoginUi.Failed(message = "Failed: $code", code = code)),
                 onNeedsMfa = {},
                 onPermanentFailure = { failedCode -> abortedCodes += failedCode },
                 onTimeoutCleanup = { timeoutCleanups.incrementAndGet() },
                 timeoutMs = 200L,
-                pollIntervalMs = 10L,
             )
             assertEquals(
                 "Expected ABORT on first '$code' failure",
@@ -354,14 +353,13 @@ class DisconnectAndAutoReconnectReliabilityTest {
         for (code in retryableCodes) {
             val aborted = AtomicInteger(0)
             val result = awaitReconnectAttempt(
-                isUserWantingConnected = { true },
-                connectionState = { ConnectionState.DISCONNECTED },
-                loginUiState = { LoginUi.Failed(message = "Retryable: $code", code = code) },
+                userWantsConnected = MutableStateFlow(true),
+                connectionState = MutableStateFlow(ConnectionState.DISCONNECTED),
+                loginUiState = MutableStateFlow<LoginUi>(LoginUi.Failed(message = "Retryable: $code", code = code)),
                 onNeedsMfa = {},
                 onPermanentFailure = { aborted.incrementAndGet() },
                 onTimeoutCleanup = {},
                 timeoutMs = 200L,
-                pollIntervalMs = 10L,
             )
             assertEquals(
                 "Expected RETRY for '$code'",
@@ -640,5 +638,223 @@ class DisconnectAndAutoReconnectReliabilityTest {
             voiceContinuityActive = true,
         )
         assertFalse("AutoReconnectState.Exhausted must release Wi-Fi lock", lockManager.isWifiLockHeld)
+    }
+
+    @Test
+    fun awaitReconnectAttemptReturnsRetryImmediatelyOnPostHttpHandshakeFailureAndReleasesWakeLock() = runBlocking {
+        val userWantsConnected = MutableStateFlow(true)
+        val connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+        val loginUi = MutableStateFlow<LoginUi>(LoginUi.Working)
+        val timeoutCleanups = AtomicInteger(0)
+
+        var wakeHeld = false
+        var wakeAcquireCount = 0
+        var wakeReleaseCount = 0
+        val lockManager = PowerAndWifiLockManager(
+            wifiLockFactory = { null },
+            wakeLockFactory = {
+                object : WakeLockHandle {
+                    override val isHeld: Boolean get() = wakeHeld
+                    override fun acquire(timeoutMs: Long) {
+                        wakeHeld = true
+                        wakeAcquireCount++
+                    }
+
+                    override fun release() {
+                        wakeHeld = false
+                        wakeReleaseCount++
+                    }
+                }
+            },
+        )
+
+        val driver = launch(Dispatchers.Default) {
+            userWantsConnected.subscriptionCount.first { it > 0 }
+            connectionState.subscriptionCount.first { it > 0 }
+            loginUi.subscriptionCount.first { it > 0 }
+            delay(20L)
+            // HTTP login succeeds, session enters CONNECTING, loginUi resets to Idle.
+            connectionState.value = ConnectionState.CONNECTING
+            loginUi.value = LoginUi.Idle
+            delay(20L)
+            // Region simulator rejects/drops the UDP handshake -> session returns to DISCONNECTED.
+            connectionState.value = ConnectionState.DISCONNECTED
+        }
+
+        val startNanos = System.nanoTime()
+        val result = lockManager.withWakeLock("auto_reconnect_attempt") {
+            assertTrue("Partial wake lock should be held while awaiting handshake", lockManager.isWakeLockHeld)
+            awaitReconnectAttempt(
+                userWantsConnected = userWantsConnected,
+                connectionState = connectionState,
+                loginUiState = loginUi,
+                onNeedsMfa = {},
+                onTimeoutCleanup = { timeoutCleanups.incrementAndGet() },
+                timeoutMs = 45_000L,
+            )
+        }
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+        driver.join()
+
+        assertEquals(ReconnectAttemptResult.RETRY, result)
+        assertEquals("Fast handshake failure must not run timeout cleanup", 0, timeoutCleanups.get())
+        assertTrue("Expected fast failure detection well under 1s, took ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertFalse("Partial wake lock must be released immediately after handshake failure", lockManager.isWakeLockHeld)
+        assertEquals(1, wakeAcquireCount)
+        assertEquals(1, wakeReleaseCount)
+    }
+
+    @Test
+    fun awaitReconnectAttemptIgnoresInitialIdleDisconnectedRaceWindowUntilAttemptProgresses() = runBlocking {
+        val userWantsConnected = MutableStateFlow(true)
+        val connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+        val loginUi = MutableStateFlow<LoginUi>(LoginUi.Idle)
+        val timeoutCleanups = AtomicInteger(0)
+
+        val driver = launch(Dispatchers.Default) {
+            userWantsConnected.subscriptionCount.first { it > 0 }
+            connectionState.subscriptionCount.first { it > 0 }
+            loginUi.subscriptionCount.first { it > 0 }
+            delay(30L)
+            loginUi.value = LoginUi.Working
+            delay(20L)
+            connectionState.value = ConnectionState.CONNECTING
+            loginUi.value = LoginUi.Idle
+            delay(20L)
+            connectionState.value = ConnectionState.CONNECTED
+        }
+
+        val result = awaitReconnectAttempt(
+            userWantsConnected = userWantsConnected,
+            connectionState = connectionState,
+            loginUiState = loginUi,
+            onNeedsMfa = {},
+            onTimeoutCleanup = { timeoutCleanups.incrementAndGet() },
+            timeoutMs = 5_000L,
+        )
+        driver.join()
+
+        assertEquals(ReconnectAttemptResult.CONNECTED, result)
+        assertEquals(0, timeoutCleanups.get())
+    }
+
+    @Test
+    fun awaitReconnectAttemptAbortsImmediatelyOnUserDisconnectReleasesWakeLockAndStopsController() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val controller = AutoReconnectController(
+                scope = scope,
+                networkMonitor = monitor,
+                baseDelayMs = 10L,
+                maxDelayMs = 10L,
+            )
+            val userWantsConnected = MutableStateFlow(true)
+            val connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+            val loginUi = MutableStateFlow<LoginUi>(LoginUi.Idle)
+            val timeoutCleanups = AtomicInteger(0)
+            val attemptsStarted = AtomicInteger(0)
+            val attemptStarted = CompletableDeferred<Unit>()
+            val attemptResult = CompletableDeferred<ReconnectAttemptResult>()
+
+            var wakeHeld = false
+            var wakeReleaseCount = 0
+            val lockManager = PowerAndWifiLockManager(
+                wifiLockFactory = { null },
+                wakeLockFactory = {
+                    object : WakeLockHandle {
+                        override val isHeld: Boolean get() = wakeHeld
+                        override fun acquire(timeoutMs: Long) {
+                            wakeHeld = true
+                        }
+
+                        override fun release() {
+                            wakeHeld = false
+                            wakeReleaseCount++
+                        }
+                    }
+                },
+            )
+
+            val started = controller.start(
+                shouldContinue = { userWantsConnected.value && connectionState.value != ConnectionState.CONNECTED },
+                attemptReconnect = {
+                    attemptsStarted.incrementAndGet()
+                    loginUi.value = LoginUi.Working
+                    connectionState.value = ConnectionState.CONNECTING
+                    attemptStarted.complete(Unit)
+                    val res = lockManager.withWakeLock("auto_reconnect_attempt") {
+                        awaitReconnectAttempt(
+                            userWantsConnected = userWantsConnected,
+                            connectionState = connectionState,
+                            loginUiState = loginUi,
+                            onNeedsMfa = {},
+                            onTimeoutCleanup = {
+                                timeoutCleanups.incrementAndGet()
+                                connectionState.value = ConnectionState.DISCONNECTED
+                                loginUi.value = LoginUi.Idle
+                            },
+                            timeoutMs = 45_000L,
+                        )
+                    }
+                    attemptResult.complete(res)
+                    res
+                },
+            )
+            assertTrue(started)
+
+            withTimeout(2_000L) { attemptStarted.await() }
+            val startNanos = System.nanoTime()
+            userWantsConnected.value = false
+
+            val result = withTimeout(2_000L) { attemptResult.await() }
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+            delay(50L)
+
+            assertEquals(ReconnectAttemptResult.ABORT, result)
+            assertTrue("Expected immediate abort on user disconnect, took ${elapsedMs}ms", elapsedMs < 1_000L)
+            assertEquals("onTimeoutCleanup must run once on user abort", 1, timeoutCleanups.get())
+            assertFalse("Partial wake lock must be released immediately on user abort", lockManager.isWakeLockHeld)
+            assertEquals(1, wakeReleaseCount)
+            assertEquals("AutoReconnectController must stop after ABORT", AutoReconnectState.Idle, controller.state.value)
+            assertEquals("No second reconnect attempt may start after ABORT", 1, attemptsStarted.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun awaitReconnectAttemptAbortsOnNeedsMfaAndCleansUpOnHungSocketTimeout() = runBlocking {
+        val mfaCallbacks = AtomicInteger(0)
+        val mfaCleanups = AtomicInteger(0)
+        val mfaResult = awaitReconnectAttempt(
+            userWantsConnected = MutableStateFlow(true),
+            connectionState = MutableStateFlow(ConnectionState.DISCONNECTED),
+            loginUiState = MutableStateFlow<LoginUi>(LoginUi.NeedsMfa("Enter 2FA code")),
+            onNeedsMfa = { mfaCallbacks.incrementAndGet() },
+            onTimeoutCleanup = { mfaCleanups.incrementAndGet() },
+            timeoutMs = 5_000L,
+        )
+        assertEquals(ReconnectAttemptResult.ABORT, mfaResult)
+        assertEquals(1, mfaCallbacks.get())
+        assertEquals(0, mfaCleanups.get())
+
+        val hungCleanups = AtomicInteger(0)
+        val hungConnectionState = MutableStateFlow(ConnectionState.CONNECTING)
+        val hungLoginUi = MutableStateFlow<LoginUi>(LoginUi.Idle)
+        val hungResult = awaitReconnectAttempt(
+            userWantsConnected = MutableStateFlow(true),
+            connectionState = hungConnectionState,
+            loginUiState = hungLoginUi,
+            onNeedsMfa = {},
+            onTimeoutCleanup = {
+                hungCleanups.incrementAndGet()
+                hungConnectionState.value = ConnectionState.DISCONNECTED
+            },
+            timeoutMs = 80L,
+        )
+        assertEquals(ReconnectAttemptResult.RETRY, hungResult)
+        assertEquals(1, hungCleanups.get())
+        assertEquals(ConnectionState.DISCONNECTED, hungConnectionState.value)
     }
 }

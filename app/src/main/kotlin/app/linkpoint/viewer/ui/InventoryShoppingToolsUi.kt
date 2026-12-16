@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.inventory.NotecardEmbeddedItem
+import app.linkpoint.core.inventory.NotecardParser
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.UnpackProgressState
@@ -132,7 +133,11 @@ internal object NotecardEditorLogic {
         title: String,
         body: String,
     ): Boolean = when (mode) {
-        is NotecardEditMode.Edit -> body != mode.initialText
+        is NotecardEditMode.Edit -> body != NotecardParser.encodeBodyForEditing(
+            bodyText = mode.initialText,
+            embeddedItems = mode.embeddedItems,
+        )
+
         is NotecardEditMode.Create -> body.isNotEmpty() || title.trim() != DEFAULT_NEW_NOTECARD_TITLE
     }
 
@@ -684,9 +689,15 @@ fun NotecardEditorDialog(
     val scope = rememberCoroutineScope()
     val cs = MaterialTheme.colorScheme
     val isCreate = mode is NotecardEditMode.Create
-    val initialBody = when (mode) {
-        is NotecardEditMode.Create -> ""
-        is NotecardEditMode.Edit -> mode.initialText
+    val initialBody = remember(mode) {
+        when (mode) {
+            is NotecardEditMode.Create -> ""
+
+            is NotecardEditMode.Edit -> NotecardParser.encodeBodyForEditing(
+                bodyText = mode.initialText,
+                embeddedItems = mode.embeddedItems,
+            )
+        }
     }
     var title by remember(mode) {
         mutableStateOf(
@@ -701,7 +712,18 @@ fun NotecardEditorDialog(
     var error by remember { mutableStateOf<String?>(null) }
     var showDiscardConfirm by remember(mode) { mutableStateOf(false) }
 
-    val byteCount = remember(body) { body.toByteArray(Charsets.UTF_8).size }
+    val byteCount = remember(mode, body) {
+        val payloadText = when (mode) {
+            is NotecardEditMode.Create -> body
+
+            is NotecardEditMode.Edit -> NotecardParser.restoreEmbeddedMarkers(
+                editedText = body,
+                originalBodyText = mode.initialText,
+                embeddedItems = mode.embeddedItems,
+            )
+        }
+        payloadText.toByteArray(Charsets.UTF_8).size
+    }
     val isDirty = isCreate || body != initialBody
     val hasUnsavedEdits = NotecardEditorLogic.hasUnsavedEdits(
         mode = mode,
@@ -750,12 +772,17 @@ fun NotecardEditorDialog(
                                 }
 
                                 is NotecardEditMode.Edit -> {
+                                    val restoredBody = NotecardParser.restoreEmbeddedMarkers(
+                                        editedText = body,
+                                        originalBodyText = mode.initialText,
+                                        embeddedItems = mode.embeddedItems,
+                                    )
                                     host.session.saveNotecardText(
                                         item = mode.item,
-                                        plainText = body,
+                                        plainText = restoredBody,
                                         embeddedItemsBlock = mode.embeddedItemsBlock,
                                     )
-                                    onSaved(body)
+                                    onSaved(restoredBody)
                                 }
                             }
                         } catch (e: CancellationException) {

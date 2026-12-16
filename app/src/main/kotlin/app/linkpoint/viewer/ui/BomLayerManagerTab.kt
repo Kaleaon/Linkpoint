@@ -81,6 +81,7 @@ fun BomLayerManagerTab(
 ) {
     val inv by host.session.inventory.collectAsState()
     val liveMap by host.session.wornWearables.collectAsState()
+    val wornAttachmentIds by host.session.wornAttachmentIds.collectAsState()
     val objectProps by host.session.objectProperties.collectAsState()
     val syncState by host.session.appearanceSyncState.collectAsState()
     val isSyncActive = syncState.isActive
@@ -110,6 +111,23 @@ fun BomLayerManagerTab(
     }
 
     val cofId = host.session.currentOutfitFolderId()
+    val cofLoaded = cofId != null && cofId in inv.loaded
+    LaunchedEffect(cofId, cofLoaded) {
+        if (cofId != null && !cofLoaded) {
+            refreshing = true
+            try {
+                val err = executeInventoryFolderFetch(context.getString(R.string.bom_layer_error_refresh_cof)) {
+                    host.session.fetchInventoryFolder(cofId)
+                }
+                if (err != null) {
+                    statusIsError = true
+                    status = err
+                }
+            } finally {
+                refreshing = false
+            }
+        }
+    }
     val cofItems = cofId?.let { inv.items[it] }.orEmpty()
     val selfId = host.session.selfId
     val meObj = remember(selfId, structuralRevision, appearanceRevision) {
@@ -179,6 +197,7 @@ fun BomLayerManagerTab(
         objectProps,
         meObj,
         wornLayerIds,
+        wornAttachmentIds,
         structuralRevision,
         materialRevision,
     ) {
@@ -197,10 +216,17 @@ fun BomLayerManagerTab(
                         ?.let { id -> host.materials.peek(id)?.textures?.get(TextureSlot.BASE_COLOR) }
             },
             hasPbrOverrides = { obj -> !host.session.scene.overridesFor(obj.localId).isNullOrEmpty() },
+            wornAttachmentIds = wornAttachmentIds,
+            resolveTrackedPointId = host.session::resolveAttachmentPointId,
         )
     }
-    val attachedTargetIds = remember(attachmentSummaries) {
-        attachmentSummaries.mapNotNullTo(HashSet()) { it.detachItemId }
+    val attachedTargetIds = remember(attachmentSummaries, wornAttachmentIds) {
+        buildSet {
+            val _ = addAll(wornAttachmentIds)
+            for (summary in attachmentSummaries) {
+                summary.detachItemId?.let { val _ = add(it) }
+            }
+        }
     }
 
     val bomLayerCount = remember(mergedLayers) { mergedLayers.count { it.wearableType.isBomLayer } }

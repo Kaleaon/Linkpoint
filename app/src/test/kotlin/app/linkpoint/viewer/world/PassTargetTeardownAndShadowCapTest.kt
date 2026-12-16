@@ -8,6 +8,8 @@ import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.world.gles.GlesEnvironmentPasses
 import app.linkpoint.viewer.world.gles.GlesPostBloomPass
+import app.linkpoint.viewer.world.gles.GlesProgram
+import app.linkpoint.viewer.world.gles.GlesShaderProgramId
 import app.linkpoint.viewer.world.gles.GlesTextureCache
 import app.linkpoint.viewer.world.gles.GlesUniformBuffers
 import app.linkpoint.viewer.world.gles.resolveGlesSunShadowMapSize
@@ -235,6 +237,142 @@ class PassTargetTeardownAndShadowCapTest {
     }
 
     @Test
+    fun glesSunShadowReusesCachedDepthOnStationaryFramesAndInvalidatesOnStateOrLifecycleChanges() {
+        withGlesEnvironmentPasses { env ->
+            val ubo = GlesUniformBuffers()
+            val depthProgram = GlesProgram(
+                id = GlesShaderProgramId.SHADOW_DEPTH,
+                handle = 5,
+                glslVersionLabel = "gles30",
+                maxBones = 0,
+            )
+            val lighting = Lighting().apply {
+                lightDir = floatArrayOf(0.25f, 0.35f, 0.90f)
+            }
+            seedAllocatedShadowTarget(env)
+            val focus = Vec3(128f, 128f, 25f)
+
+            fun runShadowPass(
+                focusPos: Vec3 = focus,
+                structuralVersion: Long = 10L,
+                renderTerrain: Boolean = true,
+                hasDynamicSceneMotion: Boolean = false,
+                sunCascadeReduction: Int = 0,
+                deviceTier: DeviceTier = DeviceTier.STANDARD,
+            ) {
+                env.renderSunShadowMap(
+                    depthProgram = depthProgram,
+                    riggedDepthProgram = null,
+                    uniformBuffers = ubo,
+                    uboReady = false,
+                    opaqueItems = emptyList(),
+                    lighting = lighting,
+                    focusPos = focusPos,
+                    viewportWidth = 1008,
+                    viewportHeight = 1008,
+                    shadowDetail = 2,
+                    shadowResolutionScale = 1.0f,
+                    batterySaverEnabled = false,
+                    renderTerrain = renderTerrain,
+                    sunCascadeReduction = sunCascadeReduction,
+                    gpuOverloaded = false,
+                    deviceTier = deviceTier,
+                    structuralVersion = structuralVersion,
+                    hasDynamicSceneMotion = hasDynamicSceneMotion,
+                )
+            }
+
+            // First active frame always redraws.
+            runShadowPass()
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // Stationary frame reuses cached shadow map without redrawing.
+            runShadowPass()
+            assertTrue(env.shadowActiveThisFrame)
+            assertFalse(env.shadowRedrawnThisFrame)
+
+            // Structural version change forces immediate redraw.
+            runShadowPass(structuralVersion = 11L)
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // Stationary again -> reused.
+            runShadowPass(structuralVersion = 11L)
+            assertTrue(env.shadowActiveThisFrame)
+            assertFalse(env.shadowRedrawnThisFrame)
+
+            // Terrain visibility toggle forces immediate redraw.
+            runShadowPass(structuralVersion = 11L, renderTerrain = false)
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // Light direction shift beyond epsilon forces immediate redraw.
+            lighting.lightDir = floatArrayOf(0.40f, 0.35f, 0.85f)
+            runShadowPass(structuralVersion = 11L, renderTerrain = false)
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // Snapped focus movement forces immediate redraw.
+            runShadowPass(focusPos = Vec3(132f, 128f, 25f), structuralVersion = 11L, renderTerrain = false)
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // Constrained + BALANCED throttles dynamic motion (cadence = 3: skip 2 frames, redraw on 3rd).
+            runShadowPass(
+                focusPos = Vec3(132f, 128f, 25f),
+                structuralVersion = 11L,
+                renderTerrain = false,
+                hasDynamicSceneMotion = true,
+                sunCascadeReduction = 1,
+                deviceTier = DeviceTier.CONSTRAINED,
+            )
+            assertTrue(env.shadowActiveThisFrame)
+            assertFalse(env.shadowRedrawnThisFrame)
+
+            runShadowPass(
+                focusPos = Vec3(132f, 128f, 25f),
+                structuralVersion = 11L,
+                renderTerrain = false,
+                hasDynamicSceneMotion = true,
+                sunCascadeReduction = 1,
+                deviceTier = DeviceTier.CONSTRAINED,
+            )
+            assertTrue(env.shadowActiveThisFrame)
+            assertFalse(env.shadowRedrawnThisFrame)
+
+            runShadowPass(
+                focusPos = Vec3(132f, 128f, 25f),
+                structuralVersion = 11L,
+                renderTerrain = false,
+                hasDynamicSceneMotion = true,
+                sunCascadeReduction = 1,
+                deviceTier = DeviceTier.CONSTRAINED,
+            )
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // releaseShadowTargets invalidates cache so next active frame redraws immediately.
+            env.releaseShadowTargets()
+            assertShadowTargetReleased(env)
+            assertFalse(getBooleanField(env, "shadowCacheValid"))
+            seedAllocatedShadowTarget(env)
+            runShadowPass(focusPos = Vec3(132f, 128f, 25f), structuralVersion = 11L, renderTerrain = false)
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+
+            // handleContextLost drops GL handles and invalidates cache.
+            env.handleContextLost()
+            assertShadowTargetReleased(env)
+            assertFalse(getBooleanField(env, "shadowCacheValid"))
+            seedAllocatedShadowTarget(env)
+            runShadowPass(focusPos = Vec3(132f, 128f, 25f), structuralVersion = 11L, renderTerrain = false)
+            assertTrue(env.shadowActiveThisFrame)
+            assertTrue(env.shadowRedrawnThisFrame)
+        }
+    }
+
+    @Test
     fun projectorShadowPingPongReleaseAndReallocateDefersTextureDestruction() {
         val pingPong = ProjectorShadowPingPong<String, String, String>()
         val destroyedTargets = mutableListOf<String>()
@@ -341,6 +479,154 @@ class PassTargetTeardownAndShadowCapTest {
         assertTrue(allocateWithFallback())
         assertTrue(pingPong.isAllocated)
         assertEquals("r8_1", pingPong.fallbackColorTexture)
+    }
+
+    @Test
+    fun aggressiveOffscreenPassTeardownUnbindsSamplersAndIblBeforeRetiringTargets() {
+        val events = mutableListOf<String>()
+        val destroyed = mutableListOf<String>()
+        val deferredQueue = DeferredTextureDestroyQueue<String>(
+            frameDelay = DeferredTextureDestroyQueue.DEFAULT_FRAME_DELAY,
+            isAlive = { true },
+            destroy = { destroyed += it },
+        )
+
+        var refractionBound = true
+        var monoRefractionAllocated = true
+        var stereoLeftAllocated = true
+        var stereoRightAllocated = true
+
+        var planarMirrorBound = true
+        var planarMirrorTargetValid = true
+        var planarMirrorWasActive = true
+        var planarMirrorLastLocalId: Long? = 42L
+        var planarMirrorLastMatrix: FloatArray? = FloatArray(16) { 1f }
+        var planarMirrorFramesSinceRedraw = 3
+        var planarMirrorAllocated = true
+
+        var activeLocalProbeTexture: String? = "probe_cached_0"
+        var localProbeTargetsAllocated = true
+
+        runAggressiveOffscreenPassTeardown(
+            unbindAndReleaseProjectorShadow = {
+                events += "unbind_projector"
+                val _ = deferredQueue.enqueue("projector_depth_0")
+                events += "release_projector"
+            },
+            unbindAndReleaseRefraction = {
+                refractionBound = false
+                events += "unbind_refraction"
+                if (monoRefractionAllocated) {
+                    monoRefractionAllocated = false
+                    val _ = deferredQueue.enqueue("refraction_mono_color")
+                    val _ = deferredQueue.enqueue("refraction_mono_depth")
+                }
+                if (stereoLeftAllocated) {
+                    stereoLeftAllocated = false
+                    val _ = deferredQueue.enqueue("refraction_left_color")
+                    val _ = deferredQueue.enqueue("refraction_left_depth")
+                }
+                if (stereoRightAllocated) {
+                    stereoRightAllocated = false
+                    val _ = deferredQueue.enqueue("refraction_right_color")
+                    val _ = deferredQueue.enqueue("refraction_right_depth")
+                }
+                events += "release_refraction"
+            },
+            unbindPlanarMirror = {
+                planarMirrorBound = false
+                planarMirrorTargetValid = false
+                planarMirrorWasActive = false
+                planarMirrorLastLocalId = null
+                planarMirrorLastMatrix = null
+                planarMirrorFramesSinceRedraw = 0
+                events += "unbind_planar_mirror"
+            },
+            releasePlanarMirrorTarget = {
+                assertFalse("Planar mirror must be unbound before releaseTarget()", planarMirrorBound)
+                planarMirrorAllocated = false
+                val _ = deferredQueue.enqueue("mirror_color")
+                val _ = deferredQueue.enqueue("mirror_depth")
+                events += "release_planar_mirror"
+            },
+            hasActiveLocalProbe = activeLocalProbeTexture != null,
+            restoreOutdoorReflections = {
+                activeLocalProbeTexture = null
+                events += "restore_outdoor_ibl"
+            },
+            hasAllocatedLocalProbeTargets = localProbeTargetsAllocated,
+            releaseLocalProbeTargets = {
+                assertNull("Active local probe must be cleared before releaseTargets()", activeLocalProbeTexture)
+                localProbeTargetsAllocated = false
+                LocalProbeTextureLifecycle.releaseTargets(
+                    staging = "probe_staging",
+                    depth = "probe_depth",
+                    cached = listOf("probe_cached_0", "probe_cached_1"),
+                    retire = { val _ = deferredQueue.enqueue(it) },
+                )
+                events += "release_local_probe"
+            },
+        )
+
+        assertFalse(refractionBound)
+        assertFalse(monoRefractionAllocated)
+        assertFalse(stereoLeftAllocated)
+        assertFalse(stereoRightAllocated)
+        assertFalse(planarMirrorBound)
+        assertFalse(planarMirrorTargetValid)
+        assertFalse(planarMirrorWasActive)
+        assertNull(planarMirrorLastLocalId)
+        assertNull(planarMirrorLastMatrix)
+        assertEquals(0, planarMirrorFramesSinceRedraw)
+        assertFalse(planarMirrorAllocated)
+        assertNull(activeLocalProbeTexture)
+        assertFalse(localProbeTargetsAllocated)
+
+        assertEquals(
+            listOf(
+                "unbind_projector",
+                "release_projector",
+                "unbind_refraction",
+                "release_refraction",
+                "unbind_planar_mirror",
+                "release_planar_mirror",
+                "restore_outdoor_ibl",
+                "release_local_probe",
+            ),
+            events,
+        )
+        assertEquals(
+            "All offscreen targets must be queued for safe retirement",
+            13,
+            deferredQueue.pendingCount,
+        )
+        assertTrue("Foreground trim must defer native destruction until in-flight frames complete", destroyed.isEmpty())
+
+        // Background stopped-handler path flushes immediately after engine.flushAndWait().
+        assertEquals(13, deferredQueue.flushAll())
+        assertEquals(0, deferredQueue.pendingCount)
+        assertEquals(13, destroyed.size)
+    }
+
+    @Test
+    fun aggressiveOffscreenPassTeardownSkipsIblRestoreAndProbeReleaseWhenUnallocated() {
+        val events = mutableListOf<String>()
+
+        runAggressiveOffscreenPassTeardown(
+            unbindAndReleaseProjectorShadow = { events += "projector" },
+            unbindAndReleaseRefraction = { events += "refraction" },
+            unbindPlanarMirror = { events += "unbind_mirror" },
+            releasePlanarMirrorTarget = { events += "release_mirror" },
+            hasActiveLocalProbe = false,
+            restoreOutdoorReflections = { events += "restore_ibl" },
+            hasAllocatedLocalProbeTargets = false,
+            releaseLocalProbeTargets = { events += "release_probe" },
+        )
+
+        assertEquals(
+            listOf("projector", "refraction", "unbind_mirror", "release_mirror"),
+            events,
+        )
     }
 
     private fun seedAllocatedPostFbos(pass: GlesPostBloomPass, quadVbo: Int) {

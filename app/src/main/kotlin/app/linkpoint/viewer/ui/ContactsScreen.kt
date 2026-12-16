@@ -120,6 +120,7 @@ import app.linkpoint.core.scene.AreaSearchEngine
 import app.linkpoint.core.scene.AreaSearchItem
 import app.linkpoint.core.scene.AreaSearchQuery
 import app.linkpoint.core.tools.Contact
+import app.linkpoint.core.tools.ContactSets
 import app.linkpoint.core.tools.Contacts
 import app.linkpoint.core.tools.Ics
 import app.linkpoint.core.tools.IcsEvent
@@ -204,6 +205,8 @@ import kotlin.math.roundToInt
 @Composable
 internal fun ContactsScreen(host: ViewerHost) {
     val contacts by host.contacts.collectAsState()
+    val contactSetState by host.contactSetState.collectAsState()
+    val mutedIds by host.session.mutedIds.collectAsState()
     var editing by remember { mutableStateOf<Contact?>(null) }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -232,20 +235,38 @@ internal fun ContactsScreen(host: ViewerHost) {
                 LazyColumn(Modifier.fillMaxSize()) {
                     items(contacts.sortedBy { it.name.lowercase() }, key = { it.id }) { c ->
                         val contactUuid = remember(c.id) { runCatching { java.util.UUID.fromString(c.id) }.getOrNull() }
+                        val blocked = contactUuid != null && contactUuid in mutedIds
+                        val resolvedSet = ContactSets.resolve(contactSetState, contactUuid, isBlocked = blocked)
+                        val displayName = resolvedSet.displayName(c.name)
                         SafeListItem(
                             headlineContent = {
-                                Text(c.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(displayName, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                             supportingContent = {
-                                Text(
-                                    text =
-                                    listOf(
-                                        c.note.takeIf { it.isNotBlank() },
-                                        c.links.joinToString(", ") { it.label }.takeIf { it.isNotBlank() },
-                                    ).filterNotNull().joinToString(" · ").ifBlank { "No note or links" },
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = listOf(
+                                            if (resolvedSet.hasAlias) c.name else null,
+                                            c.note.takeIf { it.isNotBlank() },
+                                            c.links.joinToString(", ") { it.label }.takeIf { it.isNotBlank() },
+                                        ).filterNotNull().joinToString(" · ").ifBlank { "No note or links" },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!blocked && resolvedSet.sets.isNotEmpty()) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            for (set in resolvedSet.sets.take(3)) {
+                                                ContactSetBadge(
+                                                    set = set,
+                                                    modifier = Modifier.testTag("contact_set_badge_${c.id}_${set.id}"),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             },
                             trailingContent = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {

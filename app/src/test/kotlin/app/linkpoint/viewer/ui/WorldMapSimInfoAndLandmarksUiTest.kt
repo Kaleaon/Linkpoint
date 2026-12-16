@@ -9,8 +9,13 @@ import app.linkpoint.core.net.MapItemType
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.tools.MapTiles
 import app.linkpoint.core.tools.ResolvedLandmark
+import app.linkpoint.viewer.data.PrefValueType
+import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.data.PrefsKeyRegistry
+import app.linkpoint.viewer.data.SettingsCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -292,5 +297,97 @@ class WorldMapSimInfoAndLandmarksUiTest {
             "map_refresh_blocks_button should keep its inner Refresh icon compact (16.dp)",
             hudSection.contains("Icons.Filled.Refresh") && hudSection.contains("Modifier.size(16.dp)"),
         )
+    }
+
+    @Test
+    fun simInfoFormatterRespectsActiveOverlayLayersAndShowsLandForSale() {
+        val handle = MapTiles.regionHandle(1005, 1002)
+        val region = RegionInfo(name = "Caledon", access = 21, handle = handle, waterHeight = 20f)
+        val mapItems = mapOf(
+            handle to mapOf(
+                MapItemType.INFOHUB to listOf(
+                    MapItemInfo(MapItemType.INFOHUB, 1005L * 256L + 128L, 1002L * 256L + 128L, UUID.randomUUID(), 0, 0, "Caledon Hub"),
+                ),
+                MapItemType.LAND_FOR_SALE to listOf(
+                    MapItemInfo(MapItemType.LAND_FOR_SALE, 1005L * 256L + 96L, 1002L * 256L + 160L, UUID.randomUUID(), 512, 1500, "Waterfront Parcel"),
+                ),
+                MapItemType.ADULT_LAND_FOR_SALE to listOf(
+                    MapItemInfo(MapItemType.ADULT_LAND_FOR_SALE, 1005L * 256L + 64L, 1002L * 256L + 64L, UUID.randomUUID(), 1024, 3000, "Private Estate"),
+                ),
+                MapItemType.PG_EVENT to listOf(
+                    MapItemInfo(MapItemType.PG_EVENT, 1005L * 256L + 200L, 1002L * 256L + 100L, UUID.randomUUID(), 1700000000, 0, "Tea Party"),
+                ),
+                MapItemType.MATURE_EVENT to listOf(
+                    MapItemInfo(MapItemType.MATURE_EVENT, 1005L * 256L + 180L, 1002L * 256L + 120L, UUID.randomUUID(), 1700003600, 0, "Jazz Night"),
+                ),
+                MapItemType.ADULT_EVENT to listOf(
+                    MapItemInfo(MapItemType.ADULT_EVENT, 1005L * 256L + 40L, 1002L * 256L + 40L, UUID.randomUUID(), 1700007200, 0, "Late Lounge"),
+                ),
+            ),
+        )
+
+        // Default layers: Infohub, Land for Sale, Adult Land for Sale, General Event, Moderate Event shown; Adult Event omitted
+        val defaultSnapshot = WorldMapSimInfoFormatter.buildSnapshot(
+            selectedTarget = null,
+            currentRegion = region,
+            agentLocalX = 128f,
+            agentLocalY = 128f,
+            agentLocalZ = 25f,
+            nearbyCount = 0,
+            mapBlocks = emptyMap(),
+            mapItemsByRegion = mapItems,
+            overlayLayers = WorldMapOverlayLayers.DEFAULT,
+        )
+        val defaultTypes = defaultSnapshot.mapItems.map { it.itemType }.toSet()
+        assertTrue(MapItemType.INFOHUB in defaultTypes)
+        assertTrue(MapItemType.LAND_FOR_SALE in defaultTypes)
+        assertTrue(MapItemType.ADULT_LAND_FOR_SALE in defaultTypes)
+        assertTrue(MapItemType.PG_EVENT in defaultTypes)
+        assertTrue(MapItemType.MATURE_EVENT in defaultTypes)
+        assertFalse("Adult events should be omitted by default", MapItemType.ADULT_EVENT in defaultTypes)
+
+        // Land-for-sale only filter omits hubs and events while keeping land listings
+        val landOnlyLayers = WorldMapOverlayLayers(
+            showPeople = false,
+            showInfohubs = false,
+            showLandForSale = true,
+            showGeneralEvents = false,
+            showModerateEvents = false,
+            showAdultEvents = false,
+        )
+        val landOnlySnapshot = WorldMapSimInfoFormatter.buildSnapshot(
+            selectedTarget = null,
+            currentRegion = region,
+            agentLocalX = 128f,
+            agentLocalY = 128f,
+            agentLocalZ = 25f,
+            nearbyCount = 0,
+            mapBlocks = emptyMap(),
+            mapItemsByRegion = mapItems,
+            overlayLayers = landOnlyLayers,
+        )
+        assertEquals(
+            setOf(MapItemType.LAND_FOR_SALE, MapItemType.ADULT_LAND_FOR_SALE),
+            landOnlySnapshot.mapItems.map { it.itemType }.toSet(),
+        )
+    }
+
+    @Test
+    fun allSixWorldMapOverlayLayerKeysAreRegisteredUnderGridsNavigationInPrefsKeyRegistry() {
+        val keys = listOf(
+            Prefs.KEY_WORLD_MAP_SHOW_PEOPLE,
+            Prefs.KEY_WORLD_MAP_SHOW_INFOHUBS,
+            Prefs.KEY_WORLD_MAP_SHOW_LAND_FOR_SALE,
+            Prefs.KEY_WORLD_MAP_SHOW_GENERAL_EVENTS,
+            Prefs.KEY_WORLD_MAP_SHOW_MODERATE_EVENTS,
+            Prefs.KEY_WORLD_MAP_SHOW_ADULT_EVENTS,
+        )
+        for (key in keys) {
+            assertFalse("Key '$key' must not be excluded", PrefsKeyRegistry.isExcludedKey(key))
+            val resolved = PrefsKeyRegistry.resolve(key)
+            assertNotNull("Key '$key' must be registered in PrefsKeyRegistry", resolved)
+            assertEquals(SettingsCategory.GRIDS_NAVIGATION, resolved!!.category)
+            assertEquals(PrefValueType.BOOLEAN, resolved.valueType)
+        }
     }
 }

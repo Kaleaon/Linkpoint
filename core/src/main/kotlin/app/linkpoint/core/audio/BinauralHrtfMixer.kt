@@ -114,8 +114,11 @@ class BinauralHrtfMixer(
     }
 
     /**
-     * Starts or replaces a 3D source on [channel] with mono PCM [pcmMono44k] normalized in `[-1, 1]`.
-     * If [pose] is null, falls back to stereo [fallbackLeft]/[fallbackRight] until [updateSourcePose] arrives.
+     * Starts or replaces a source on [channel] with mono PCM [pcmMono44k] normalized in `[-1, 1]`.
+     * When [nonSpatial] is true, the source bypasses 3D ear-space projection, head tracking, ITD,
+     * head-shadow filtering, and pinna filtering, mixing identically into both ears with smooth
+     * per-block gain ramping. Otherwise, if [pose] is null, falls back to stereo
+     * [fallbackLeft]/[fallbackRight] until [updateSourcePose] arrives.
      */
     fun startSource(
         channel: Int,
@@ -124,6 +127,7 @@ class BinauralHrtfMixer(
         fallbackLeft: Float,
         fallbackRight: Float,
         pose: SpatialSourcePose? = null,
+        nonSpatial: Boolean = false,
     ): Boolean {
         if (pcmMono44k.isEmpty()) return false
         synchronized(lock) {
@@ -153,8 +157,10 @@ class BinauralHrtfMixer(
                 }
                 target = quietest
             }
-            target.resetForStart(channel, pcmMono44k, loop)
-            if (pose != null) {
+            target.resetForStart(channel, pcmMono44k, loop, nonSpatial)
+            if (nonSpatial) {
+                target.applyNonSpatialGain(fallbackLeft, fallbackRight)
+            } else if (pose != null) {
                 target.applyPose(pose)
             } else {
                 target.applyStereoFallback(fallbackLeft, fallbackRight)
@@ -167,7 +173,11 @@ class BinauralHrtfMixer(
         synchronized(lock) {
             for (s in slots) {
                 if (s.active && s.channel == channel) {
-                    s.applyPose(pose)
+                    if (s.nonSpatial) {
+                        s.targetGain = pose.gain.coerceIn(0f, 1f)
+                    } else {
+                        s.applyPose(pose)
+                    }
                     return
                 }
             }
@@ -178,7 +188,9 @@ class BinauralHrtfMixer(
         synchronized(lock) {
             for (s in slots) {
                 if (s.active && s.channel == channel) {
-                    if (!s.hasExplicitPose) {
+                    if (s.nonSpatial) {
+                        s.applyNonSpatialGain(left, right)
+                    } else if (!s.hasExplicitPose) {
                         s.applyStereoFallback(left, right)
                     }
                     return
@@ -242,49 +254,53 @@ class BinauralHrtfMixer(
                 val pcm = slot.pcm ?: continue
                 mixedSources++
 
-                val azimuth: Float
-                val elevation: Float
-                val dist: Float
-                if (slot.hasExplicitPose) {
-                    val dx = slot.worldPos.x - lPos.x
-                    val dy = slot.worldPos.y - lPos.y
-                    val dz = slot.worldPos.z - lPos.z
-                    dist = sqrt(dx * dx + dy * dy + dz * dz)
-                    if (dist > 1e-4f) {
-                        var lx = dx * lRight.x + dy * lRight.y + dz * lRight.z
-                        var ly = dx * lFwd.x + dy * lFwd.y + dz * lFwd.z
-                        var lz = dx * lUp.x + dy * lUp.y + dz * lUp.z
-                        if (applyHead) {
-                            // Apply inverse head quaternion (-qx, -qy, -qz, qw) to listener-space vector.
-                            val rx = -qx
-                            val ry = -qy
-                            val rz = -qz
-                            val tx = 2f * (ry * lz - rz * ly)
-                            val ty = 2f * (rz * lx - rx * lz)
-                            val tz = 2f * (rx * ly - ry * lx)
-                            lx += qw * tx + (ry * tz - rz * ty)
-                            ly += qw * ty + (rz * tx - rx * tz)
-                            lz += qw * tz + (rx * ty - ry * tx)
-                        }
-                        var az = atan2(lx, ly)
-                        val horiz = hypot(lx, ly)
-                        val el = atan2(lz, horiz)
-                        if (dist < NEAR_FIELD_METERS) {
-                            az *= dist / NEAR_FIELD_METERS
-                        }
-                        azimuth = az
-                        elevation = el
-                    } else {
-                        azimuth = 0f
-                        elevation = 0f
-                    }
+                val finished = if (slot.nonSpatial) {
+                    renderNonSpatialSlot(slot, pcm, frameCount)
                 } else {
-                    azimuth = slot.fallbackAzimuthRad
-                    elevation = 0f
-                    dist = 1f
+                    val azimuth: Float
+                    val elevation: Float
+                    val dist: Float
+                    if (slot.hasExplicitPose) {
+                        val dx = slot.worldPos.x - lPos.x
+                        val dy = slot.worldPos.y - lPos.y
+                        val dz = slot.worldPos.z - lPos.z
+                        dist = sqrt(dx * dx + dy * dy + dz * dz)
+                        if (dist > 1e-4f) {
+                            var lx = dx * lRight.x + dy * lRight.y + dz * lRight.z
+                            var ly = dx * lFwd.x + dy * lFwd.y + dz * lFwd.z
+                            var lz = dx * lUp.x + dy * lUp.y + dz * lUp.z
+                            if (applyHead) {
+                                // Apply inverse head quaternion (-qx, -qy, -qz, qw) to listener-space vector.
+                                val rx = -qx
+                                val ry = -qy
+                                val rz = -qz
+                                val tx = 2f * (ry * lz - rz * ly)
+                                val ty = 2f * (rz * lx - rx * lz)
+                                val tz = 2f * (rx * ly - ry * lx)
+                                lx += qw * tx + (ry * tz - rz * ty)
+                                ly += qw * ty + (rz * tx - rx * tz)
+                                lz += qw * tz + (rx * ty - ry * tx)
+                            }
+                            var az = atan2(lx, ly)
+                            val horiz = hypot(lx, ly)
+                            val el = atan2(lz, horiz)
+                            if (dist < NEAR_FIELD_METERS) {
+                                az *= dist / NEAR_FIELD_METERS
+                            }
+                            azimuth = az
+                            elevation = el
+                        } else {
+                            azimuth = 0f
+                            elevation = 0f
+                        }
+                    } else {
+                        azimuth = slot.fallbackAzimuthRad
+                        elevation = 0f
+                        dist = 1f
+                    }
+                    renderSlot(slot, pcm, azimuth, elevation, dist, frameCount)
                 }
 
-                val finished = renderSlot(slot, pcm, azimuth, elevation, dist, frameCount)
                 if (finished) {
                     finishedScratch[finishedCount++] = slot.channel
                     slot.clear()
@@ -308,6 +324,53 @@ class BinauralHrtfMixer(
         }
 
         return mixedSources
+    }
+
+    /**
+     * Direct non-spatial mix path for local HUD sources: skips ear-space projection, head tracking,
+     * ITD delay, head-shadow filtering, and pinna filtering, applying only smooth per-block gain
+     * ramping identically to both stereo channels with zero heap allocations.
+     */
+    private fun renderNonSpatialSlot(
+        slot: SourceSlot,
+        pcm: FloatArray,
+        frameCount: Int,
+    ): Boolean {
+        val invFrames = 1f / frameCount.toFloat()
+        var curGain = slot.currentGain
+        val gainStep = (slot.targetGain - curGain) * invFrames
+        var pos = slot.playPos
+        val pcmLen = pcm.size
+        val loop = slot.loop
+        var finished = false
+
+        for (i in 0 until frameCount) {
+            val rawSample: Float
+            if (pos < pcmLen) {
+                rawSample = pcm[pos]
+                pos++
+                if (pos >= pcmLen) {
+                    if (loop) {
+                        pos = 0
+                    } else {
+                        finished = true
+                    }
+                }
+            } else {
+                rawSample = 0f
+                finished = true
+            }
+
+            curGain += gainStep
+            val outSample = rawSample * curGain
+            val outIdx = i * 2
+            mixFloatScratch[outIdx] += outSample
+            mixFloatScratch[outIdx + 1] += outSample
+        }
+
+        slot.playPos = pos
+        slot.currentGain = slot.targetGain
+        return finished
     }
 
     /**
@@ -527,6 +590,7 @@ class BinauralHrtfMixer(
         var playPos = 0
 
         var hasExplicitPose = false
+        var nonSpatial = false
         var worldPos = Vec3.ZERO
         var targetGain = 0f
         var currentGain = 0f
@@ -553,13 +617,14 @@ class BinauralHrtfMixer(
         var pinnaY1R = 0f
         var pinnaY2R = 0f
 
-        fun resetForStart(ch: Int, buffer: FloatArray, isLoop: Boolean) {
+        fun resetForStart(ch: Int, buffer: FloatArray, isLoop: Boolean, isNonSpatial: Boolean) {
             active = true
             channel = ch
             pcm = buffer
             loop = isLoop
             playPos = 0
             hasExplicitPose = false
+            nonSpatial = isNonSpatial
             worldPos = Vec3.ZERO
             targetGain = 0f
             currentGain = 0f
@@ -588,6 +653,12 @@ class BinauralHrtfMixer(
             targetGain = pose.gain.coerceIn(0f, 1f)
         }
 
+        fun applyNonSpatialGain(left: Float, right: Float) {
+            val l = left.coerceIn(0f, 1f)
+            val r = right.coerceIn(0f, 1f)
+            targetGain = ((l + r) * 0.5f).coerceIn(0f, 1f)
+        }
+
         fun applyStereoFallback(left: Float, right: Float) {
             val l = left.coerceIn(0f, 1f)
             val r = right.coerceIn(0f, 1f)
@@ -603,6 +674,7 @@ class BinauralHrtfMixer(
             pcm = null
             loop = false
             playPos = 0
+            nonSpatial = false
             targetGain = 0f
             currentGain = 0f
         }

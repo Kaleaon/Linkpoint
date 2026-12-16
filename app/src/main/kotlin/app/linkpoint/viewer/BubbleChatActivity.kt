@@ -128,6 +128,7 @@ class BubbleChatActivity : ComponentActivity() {
                         crtEffectsEnabled = fallbackUiEffects.crtEffectsEnabled,
                         glassEffectsEnabled = fallbackUiEffects.glassEffectsEnabled,
                         decorativeMotionAllowed = fallbackUiEffects.decorativeAnimationsEnabled,
+                        uiEffectsState = fallbackUiEffects,
                     ) {
                         Surface(
                             modifier = Modifier.fillMaxSize(),
@@ -165,12 +166,14 @@ class BubbleChatActivity : ComponentActivity() {
                 val crtEffectsEnabled by host.crtEffectsEnabled.collectAsState()
                 val glassEffectsEnabled by host.glassEffectsEnabled.collectAsState()
                 val displayTelemetry by host.displayPowerMonitor.telemetry.collectAsState()
+                val activePack = LayoutPacks.byKey(layoutKey)
                 val uiEffects = remember(
                     crtEffectsEnabled,
                     glassEffectsEnabled,
                     host.prefs.hardwareTier,
                     displayTelemetry.powerState,
                     reduceMotionEnabled,
+                    activePack.motionProfile,
                 ) {
                     UiEffectsPolicy.resolve(
                         crtPreference = crtEffectsEnabled,
@@ -178,6 +181,7 @@ class BubbleChatActivity : ComponentActivity() {
                         hardwareTier = host.prefs.hardwareTier,
                         powerState = displayTelemetry.powerState,
                         reducedMotion = reduceMotionEnabled,
+                        motionProfile = activePack.motionProfile,
                     )
                 }
                 val largeTypeEnabled by host.largeTypeEnabled.collectAsState()
@@ -189,11 +193,12 @@ class BubbleChatActivity : ComponentActivity() {
                 ) {
                     LinkpointTheme(
                         palette = Palettes.byKey(paletteKey),
-                        layout = LayoutPacks.byKey(layoutKey),
+                        layout = activePack,
                         crtEffectsEnabled = uiEffects.crtEffectsEnabled,
                         glassEffectsEnabled = uiEffects.glassEffectsEnabled,
                         decorativeMotionAllowed = uiEffects.decorativeAnimationsEnabled,
                         largeTypeEnabled = largeTypeEnabled,
+                        uiEffectsState = uiEffects,
                     ) {
                         Surface(
                             modifier = Modifier.fillMaxSize(),

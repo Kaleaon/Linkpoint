@@ -61,7 +61,7 @@ val installGitHooks =
         val ciEnv = providers.environmentVariable("CI")
         val gradlewFile = layout.projectDirectory.file("gradlew").asFile
         val gitHooksDir = layout.projectDirectory.dir(".githooks").asFile
-        onlyIf { gitMarker.exists() && !ciEnv.isPresent }
+        onlyIf { gitMarker.exists() && gitHooksDir.isDirectory && !ciEnv.isPresent }
         doFirst {
             if (gradlewFile.exists()) gradlewFile.setExecutable(true)
             gitHooksDir.listFiles()?.filter { it.isFile }?.forEach { it.setExecutable(true) }

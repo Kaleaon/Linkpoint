@@ -5,9 +5,11 @@ import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.NavChrome
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.theme.ShadowPolicy
 import app.linkpoint.viewer.theme.buildLinkpointColorScheme
 import app.linkpoint.viewer.theme.buildLinkpointExtraColors
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -159,8 +161,56 @@ class ThemedToolPanelStyleTest {
                     else -> PanelSubtitlePlacement.IN_HEADER
                 }
                 assertEquals("${palette.key}×${layout.key} subtitlePlacement", expectedSubtitlePlacement, style.subtitlePlacement)
+                assertEquals("${palette.key}×${layout.key} shadowPolicy", layout.shadowPolicy, style.shadowPolicy)
+                assertEquals(
+                    "${palette.key}×${layout.key} elevatedChrome",
+                    layout.shadowPolicy == ShadowPolicy.ELEVATED,
+                    style.elevatedChrome,
+                )
             }
         }
+    }
+
+    @Test
+    fun panelChromeStyleAndElevationFollowCanonicalShadowPolicyForAll21Packs() {
+        val palette = Palettes.ALL.first()
+        val typo = Typography()
+        val stylesByKey = LayoutPacks.ALL.associate { layout ->
+            val cs = buildLinkpointColorScheme(palette, layout)
+            val extra = buildLinkpointExtraColors(palette, layout)
+            layout.key to panelChromeStyle(
+                pack = layout,
+                accentColor = cs.primary,
+                colorScheme = cs,
+                typography = typo,
+                extra = extra,
+            )
+        }
+
+        // PSP XMB must honor its canonical ELEVATED shadowPolicy without a one-off exclusion
+        val pspStyle = stylesByKey.getValue(LayoutPacks.PSP_XMB.key)
+        assertEquals(ShadowPolicy.ELEVATED, pspStyle.shadowPolicy)
+        assertTrue("PSP XMB must have elevatedChrome = true", pspStyle.elevatedChrome)
+
+        // Win95 uses BEVEL shadowPolicy
+        val win95Style = stylesByKey.getValue(LayoutPacks.WIN95.key)
+        assertEquals(ShadowPolicy.BEVEL, win95Style.shadowPolicy)
+        assertFalse("Win95 BEVEL must have elevatedChrome = false", win95Style.elevatedChrome)
+
+        // Brutalist, LCARS, and Metro use NONE shadowPolicy
+        for (key in listOf(LayoutPacks.BRUTALIST.key, LayoutPacks.LCARS.key, LayoutPacks.METRO.key)) {
+            val style = stylesByKey.getValue(key)
+            assertEquals("$key must have ShadowPolicy.NONE", ShadowPolicy.NONE, style.shadowPolicy)
+            assertFalse("$key NONE must have elevatedChrome = false", style.elevatedChrome)
+        }
+
+        // Verify chromeElevationFor for panel, dialog, and sheet shadows
+        assertEquals(ChromeElevation(tonal = 0.dp, shadow = 0.dp), chromeElevationFor(ShadowPolicy.NONE, elevatedShadow = 8.dp, bevelShadow = 2.dp))
+        assertEquals(ChromeElevation(tonal = 0.dp, shadow = 2.dp), chromeElevationFor(ShadowPolicy.BEVEL, elevatedShadow = 8.dp, bevelShadow = 2.dp))
+        assertEquals(ChromeElevation(tonal = 6.dp, shadow = 8.dp), chromeElevationFor(ShadowPolicy.ELEVATED, elevatedShadow = 8.dp, bevelShadow = 2.dp))
+        assertEquals(ChromeElevation(tonal = 0.dp, shadow = 0.dp), chromeElevationFor(ShadowPolicy.NONE, elevatedShadow = 12.dp, bevelShadow = 3.dp))
+        assertEquals(ChromeElevation(tonal = 0.dp, shadow = 3.dp), chromeElevationFor(ShadowPolicy.BEVEL, elevatedShadow = 12.dp, bevelShadow = 3.dp))
+        assertEquals(ChromeElevation(tonal = 6.dp, shadow = 12.dp), chromeElevationFor(ShadowPolicy.ELEVATED, elevatedShadow = 12.dp, bevelShadow = 3.dp))
     }
 
     @Test

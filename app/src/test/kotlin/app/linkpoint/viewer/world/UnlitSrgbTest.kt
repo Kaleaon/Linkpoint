@@ -36,7 +36,7 @@ class UnlitSrgbTest {
         return f.readText()
     }
 
-    private fun unlitMats(): List<Pair<String, String>> = listOf("prim.mat", "prim_blend.mat").map { it to mat(it) }
+    private fun unlitMats(): List<Pair<String, String>> = listOf("prim.mat", "prim_mask.mat", "prim_blend.mat").map { it to mat(it) }
 
     @Test
     fun unlitMaterialsDecodeSrgbTextureAndFaceColor() {
@@ -100,6 +100,12 @@ class UnlitSrgbTest {
         assertTrue(
             "prim.mat must scale linear world output by getExposure() and leave HUD linearToSrgb unaffected",
             prim.contains("materialParams.uOutputLinear > 0.5 ? finalColor * getExposure() : linearToSrgb(finalColor)"),
+        )
+
+        val primMask = mat("prim_mask.mat")
+        assertTrue(
+            "prim_mask.mat must scale linear world output by getExposure() and leave HUD linearToSrgb unaffected",
+            primMask.contains("materialParams.uOutputLinear > 0.5 ? finalColor * getExposure() : linearToSrgb(finalColor)"),
         )
 
         val primBlend = mat("prim_blend.mat")

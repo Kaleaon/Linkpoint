@@ -191,8 +191,8 @@ object VideoRecordingPolicy {
 
     /**
      * Evaluate whether an in-progress recording must stop automatically due to severe thermal
-     * state, disallowed runtime power/thermal/budget policy, low cache storage, or elapsed
-     * clip duration limit.
+     * state, disallowed runtime power/thermal/budget policy, live resolution or bitrate caps
+     * dropping below active encoder settings, low cache storage, or elapsed clip duration limit.
      */
     fun evaluateActiveStopReason(
         decision: VideoRecordingDecision,
@@ -201,6 +201,8 @@ object VideoRecordingPolicy {
         availableStorageBytes: Long? = null,
         isSevereThermal: Boolean = false,
         lowStorageStopFloorBytes: Long = decision.lowStorageStopFloorBytes,
+        activeResolution: VideoRecordingResolutionCap? = null,
+        activeBitrateBps: Int = 0,
     ): VideoPolicyStopTrigger? {
         if (isSevereThermal) return VideoPolicyStopTrigger.SEVERE_THERMAL
         if (!decision.allowed) {
@@ -209,6 +211,17 @@ object VideoRecordingPolicy {
             } else {
                 VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY
             }
+        }
+        val exceedsResolution = activeResolution != null &&
+            (
+                activeResolution.width > decision.maxResolution.width ||
+                    activeResolution.height > decision.maxResolution.height
+                )
+        val exceedsBitrate = activeBitrateBps > 0 &&
+            decision.maxBitrateBps > 0 &&
+            activeBitrateBps > decision.maxBitrateBps
+        if (exceedsResolution || exceedsBitrate) {
+            return VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY
         }
         if (availableStorageBytes != null && availableStorageBytes < lowStorageStopFloorBytes) {
             return VideoPolicyStopTrigger.LOW_STORAGE

@@ -14,12 +14,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -30,10 +32,12 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
@@ -41,12 +45,22 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.model.GroupAccountingState
+import app.linkpoint.core.model.GroupAccountingSubView
+import app.linkpoint.core.model.GroupContributionResult
+import app.linkpoint.core.model.GroupParcelsState
+import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.viewer.BackgroundNotificationChannel
+import app.linkpoint.viewer.PendingInboundTextShare
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.SubViewEntry
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.audio.AudioSettings
+import app.linkpoint.viewer.data.GroupSilenceDuration
+import app.linkpoint.viewer.data.GroupSilenceRule
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.LinkpointTheme
@@ -54,7 +68,13 @@ import app.linkpoint.viewer.theme.PaletteFamily
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.ui.AdaptiveSplitCockpitPane
 import app.linkpoint.viewer.ui.AppearanceBottomSheet
+import app.linkpoint.viewer.ui.GroupChatSilencePreferenceRow
+import app.linkpoint.viewer.ui.GroupLandAndMoneyTab
+import app.linkpoint.viewer.ui.GroupMuteSnoozeHeaderChip
 import app.linkpoint.viewer.ui.HeaderActionIcons
+import app.linkpoint.viewer.ui.InboundShareDestinationSheetContent
+import app.linkpoint.viewer.ui.InventoryActionLogic
+import app.linkpoint.viewer.ui.InventorySharePickerSheetContent
 import app.linkpoint.viewer.ui.KeywordAlertsSettingsPanel
 import app.linkpoint.viewer.ui.NotificationAlertsAndTonesPanel
 import app.linkpoint.viewer.ui.NotificationBellButton
@@ -62,6 +82,7 @@ import app.linkpoint.viewer.ui.NotificationCenterDrawer
 import app.linkpoint.viewer.ui.PlacesDrawer
 import app.linkpoint.viewer.ui.QuickPrefsDrawer
 import app.linkpoint.viewer.ui.ScriptCautionModal
+import app.linkpoint.viewer.ui.ShareConversationDestination
 import app.linkpoint.viewer.ui.SoundScreen
 import app.linkpoint.viewer.ui.SplitCockpitPane
 import app.linkpoint.viewer.ui.WorldZenToggleButton
@@ -1772,5 +1793,472 @@ class ControlAudioCuesComposeTest {
         composeRule.waitForIdle()
         assertEquals(1, settingsClicks)
         assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+    }
+
+    @Test
+    fun themedHudChipRoutesTabSwitchOnlyWhenInactiveAndPreservesOtherChipCues() {
+        val captured = mutableListOf<UiInteractionSound>()
+        var activeTab by mutableStateOf("first")
+        var checkedState by mutableStateOf(false)
+        var filterSelected by mutableStateOf(false)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                CompositionLocalProvider(LocalUiAudioFeedback provides { captured += it }) {
+                    Column {
+                        ThemedHudChip(
+                            label = "First",
+                            role = Role.Tab,
+                            selected = activeTab == "first",
+                            onClick = { activeTab = "first" },
+                            modifier = Modifier.testTag("hud_tab_first"),
+                        )
+                        ThemedHudChip(
+                            label = "Second",
+                            role = Role.Tab,
+                            selected = activeTab == "second",
+                            onClick = { activeTab = "second" },
+                            modifier = Modifier.testTag("hud_tab_second"),
+                        )
+                        ThemedHudChip(
+                            label = "Toggle",
+                            checked = checkedState,
+                            onClick = { checkedState = !checkedState },
+                            modifier = Modifier.testTag("hud_toggle_chip"),
+                        )
+                        ThemedHudChip(
+                            label = "Filter",
+                            selected = filterSelected,
+                            onClick = { filterSelected = !filterSelected },
+                            modifier = Modifier.testTag("hud_filter_chip"),
+                        )
+                        ThemedHudChip(
+                            label = "Action",
+                            onClick = {},
+                            modifier = Modifier.testTag("hud_action_chip"),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Tapping already-active tab chip emits nothing.
+        val _ = composeRule.onNodeWithTag("hud_tab_first").performClick()
+        composeRule.waitForIdle()
+        assertEquals(emptyList<UiInteractionSound>(), captured)
+
+        // Switching to inactive tab chip emits TAB_SWITCH once.
+        val _ = composeRule.onNodeWithTag("hud_tab_second").performClick()
+        composeRule.waitForIdle()
+        assertEquals("second", activeTab)
+        assertEquals(listOf(UiInteractionSound.TAB_SWITCH), captured)
+
+        // Re-tapping the newly active tab chip emits nothing.
+        val _ = composeRule.onNodeWithTag("hud_tab_second").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(UiInteractionSound.TAB_SWITCH), captured)
+
+        // Checked toggle chip still emits TOGGLE_ON then TOGGLE_OFF.
+        captured.clear()
+        val _ = composeRule.onNodeWithTag("hud_toggle_chip").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(UiInteractionSound.TOGGLE_ON), captured)
+        val _ = composeRule.onNodeWithTag("hud_toggle_chip").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(UiInteractionSound.TOGGLE_ON, UiInteractionSound.TOGGLE_OFF), captured)
+
+        // Non-tab stateful chip still emits SELECTION_TICK, and plain chip emits BUTTON_TAP.
+        captured.clear()
+        val _ = composeRule.onNodeWithTag("hud_filter_chip").performClick()
+        val _ = composeRule.onNodeWithTag("hud_action_chip").performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            listOf(UiInteractionSound.SELECTION_TICK, UiInteractionSound.BUTTON_TAP),
+            captured,
+        )
+    }
+
+    @Test
+    fun themedUndoRedoHeaderActionsEmitsSingleButtonTapPerAction() {
+        val captured = mutableListOf<UiInteractionSound>()
+        var canUndo by mutableStateOf(true)
+        var canRedo by mutableStateOf(true)
+        var undoCount = 0
+        var redoCount = 0
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                CompositionLocalProvider(LocalUiAudioFeedback provides { captured += it }) {
+                    ThemedUndoRedoHeaderActions(
+                        canUndo = canUndo,
+                        canRedo = canRedo,
+                        onUndo = { undoCount++ },
+                        onRedo = { redoCount++ },
+                        undoTestTag = "studio_undo_btn",
+                        redoTestTag = "studio_redo_btn",
+                    )
+                }
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("studio_undo_btn").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, undoCount)
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+
+        captured.clear()
+        val _ = composeRule.onNodeWithTag("studio_redo_btn").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, redoCount)
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+
+        // Disabled undo/redo emit nothing.
+        captured.clear()
+        canUndo = false
+        canRedo = false
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("studio_undo_btn").assertIsNotEnabled().performClick()
+        val _ = composeRule.onNodeWithTag("studio_redo_btn").assertIsNotEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(emptyList<UiInteractionSound>(), captured)
+    }
+
+    @Test
+    fun groupMuteHeaderChipAndPreferenceMenusEmitButtonTapForEveryAction() {
+        val captured = mutableListOf<UiInteractionSound>()
+        var activeRule by mutableStateOf<GroupSilenceRule?>(GroupSilenceRule.Indefinite)
+        val silencedDurations = mutableListOf<GroupSilenceDuration>()
+        var unmuteCalls = 0
+        val fixedNow = 1_700_000_000_000L
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                CompositionLocalProvider(LocalUiAudioFeedback provides { captured += it }) {
+                    Column {
+                        GroupMuteSnoozeHeaderChip(
+                            activeRule = activeRule,
+                            nowMs = fixedNow,
+                            onSilence = { silencedDurations += it },
+                            onUnmute = { unmuteCalls++ },
+                        )
+                        GroupChatSilencePreferenceRow(
+                            groupName = "Builders Guild",
+                            activeRule = activeRule,
+                            nowMs = fixedNow,
+                            onSilence = { silencedDurations += it },
+                            onUnmute = { unmuteCalls++ },
+                        )
+                    }
+                }
+            }
+        }
+
+        val headerMenuTags = listOf(
+            "group_mute_option_unmute",
+            "group_mute_option_15m",
+            "group_mute_option_1h",
+            "group_mute_option_until_relog",
+            "group_mute_option_indefinite",
+        )
+        for (optionTag in headerMenuTags) {
+            captured.clear()
+            val _ = composeRule.onNodeWithTag("group_mute_snooze_chip").performClick()
+            composeRule.waitForIdle()
+            assertEquals(
+                "Opening group_mute_snooze_chip must emit BUTTON_TAP",
+                listOf(UiInteractionSound.BUTTON_TAP),
+                captured,
+            )
+
+            captured.clear()
+            val _ = composeRule.onNodeWithTag(optionTag).performClick()
+            composeRule.waitForIdle()
+            assertEquals(
+                "Selecting $optionTag must emit BUTTON_TAP",
+                listOf(UiInteractionSound.BUTTON_TAP),
+                captured,
+            )
+        }
+
+        val prefMenuTags = listOf(
+            "group_pref_mute_option_unmute",
+            "group_pref_mute_option_15m",
+            "group_pref_mute_option_1h",
+            "group_pref_mute_option_until_relog",
+            "group_pref_mute_option_indefinite",
+        )
+        for (optionTag in prefMenuTags) {
+            val _ = composeRule.onNodeWithTag("group_pref_mute_selector").performClick()
+            composeRule.waitForIdle()
+            captured.clear()
+            val _ = composeRule.onNodeWithTag(optionTag).performClick()
+            composeRule.waitForIdle()
+            assertEquals(
+                "Selecting $optionTag must emit BUTTON_TAP",
+                listOf(UiInteractionSound.BUTTON_TAP),
+                captured,
+            )
+        }
+
+        assertEquals(2, unmuteCalls)
+        assertEquals(8, silencedDurations.size)
+    }
+
+    @Test
+    fun groupAccountingPeriodButtonsEmitButtonTapWhenEnabled() {
+        val captured = mutableListOf<UiInteractionSound>()
+        val groupId = UUID.randomUUID()
+        var currentInterval by mutableIntStateOf(0)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                CompositionLocalProvider(LocalUiAudioFeedback provides { captured += it }) {
+                    GroupLandAndMoneyTab(
+                        groupId = groupId,
+                        personalContribution = 1024,
+                        totalContributed = 4608,
+                        parcelsState = GroupParcelsState(
+                            groupId = groupId,
+                            hasReceivedReply = true,
+                            complete = true,
+                        ),
+                        accountingState = GroupAccountingState(
+                            groupId = groupId,
+                            currentInterval = currentInterval,
+                        ),
+                        canViewAccounting = true,
+                        activeSubView = GroupAccountingSubView.PLANNING,
+                        onSelectSubView = {},
+                        onSelectInterval = { currentInterval = it },
+                        onApplyContribution = { GroupContributionResult.Submitted },
+                        onTeleportToParcel = {},
+                        onRefreshParcels = {},
+                        onRefreshAccounting = {},
+                    )
+                }
+            }
+        }
+
+        val _ = composeRule
+            .onNodeWithTag("group_land_and_money_tab")
+            .performScrollToNode(hasAnyDescendant(hasTestTag("group_accounting_prev_period")))
+        composeRule.waitForIdle()
+
+        // Next period is disabled at interval 0 and emits no audio.
+        val _ = composeRule.onNodeWithTag("group_accounting_next_period").assertIsNotEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(emptyList<UiInteractionSound>(), captured)
+
+        // Previous period emits BUTTON_TAP and increments interval.
+        val _ = composeRule.onNodeWithTag("group_accounting_prev_period").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, currentInterval)
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+
+        // Next period is now enabled, emits BUTTON_TAP, and decrements interval.
+        captured.clear()
+        val _ = composeRule.onNodeWithTag("group_accounting_next_period").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, currentInterval)
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+    }
+
+    @Test
+    fun inventorySharePickerAndInboundShareDestinationRowsEmitButtonTap() {
+        val captured = mutableListOf<UiInteractionSound>()
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val gifts = InventoryFolder(id = giftsId, parentId = rootId, name = "Gifts", typeDefault = -1, version = 1)
+        val landmark = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = giftsId,
+            name = "Harbor Landmark",
+            assetId = UUID.randomUUID(),
+            assetType = InventoryActionLogic.ASSET_LANDMARK,
+            invType = 0,
+            description = "",
+            ownerMask = InventoryItem.PERM_COPY or InventoryItem.PERM_MODIFY or InventoryItem.PERM_TRANSFER,
+        )
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(rootId to root, giftsId to gifts),
+            items = mapOf(giftsId to listOf(landmark)),
+            loaded = setOf(rootId, giftsId),
+        )
+        var showInboundSheet by mutableStateOf(false)
+        var sharedCount = 0
+        var localSelected = false
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.DEFAULT) {
+                CompositionLocalProvider(LocalUiAudioFeedback provides { captured += it }) {
+                    if (!showInboundSheet) {
+                        InventorySharePickerSheetContent(
+                            inv = state,
+                            isConnected = true,
+                            selfId = selfId,
+                            recipientId = peerId,
+                            recipientName = "Alex Resident",
+                            onFetchFolder = {},
+                            onFetchSubtree = {},
+                            onShareItem = { _, _, _ -> sharedCount++ },
+                            onShareFolder = { _, _, _ -> },
+                            onReportFeedback = { _, _ -> },
+                            onDismiss = {},
+                        )
+                    } else {
+                        InboundShareDestinationSheetContent(
+                            share = PendingInboundTextShare(
+                                text = "Meet at Caledon Oxbridge",
+                                sourceAppLabel = "Chrome",
+                            ),
+                            conversations = listOf(
+                                ShareConversationDestination.PrivateIm(
+                                    id = peerId,
+                                    displayName = "Alex Resident",
+                                    sortTimestampMs = 1_000L,
+                                ),
+                            ),
+                            onSelectLocalChat = { localSelected = true },
+                            onSelectIm = { _, _ -> },
+                            onSelectGroup = { _, _ -> },
+                            onSaveAsNotecard = {},
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        // Tapping folder row navigates into Gifts and emits BUTTON_TAP.
+        val _ = composeRule.onNodeWithText("Gifts").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+
+        // Tapping item row shares the item and emits BUTTON_TAP.
+        captured.clear()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${landmark.id}").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, sharedCount)
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+
+        // Tapping ShareDestinationRow in InboundShareDestinationSheetContent emits BUTTON_TAP.
+        showInboundSheet = true
+        composeRule.waitForIdle()
+        captured.clear()
+        val _ = composeRule.onNodeWithTag("inbound_share_dest_local")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertTrue(localSelected)
+        assertEquals(listOf(UiInteractionSound.BUTTON_TAP), captured)
+    }
+
+    @Test
+    fun noRawIconButtonOrDropdownMenuItemRemainsOutsideThemedControls() {
+        val uiDir = listOf(
+            File("src/main/kotlin/app/linkpoint/viewer/ui"),
+            File("app/src/main/kotlin/app/linkpoint/viewer/ui"),
+        ).firstOrNull { it.isDirectory }
+            ?: error("Could not locate viewer/ui directory from ${File(".").absolutePath}")
+
+        val allowedFiles = setOf("components/ThemedControls.kt")
+        val rawIconButtonCall = Regex("""(?<![A-Za-z0-9_])IconButton\s*\(""")
+        val rawDropdownCall = Regex("""(?<![A-Za-z0-9_])DropdownMenuItem\s*\(""")
+        val violations = mutableListOf<String>()
+
+        uiDir.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .sortedBy { it.path }
+            .forEach { file ->
+                val relPath = uiDir.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                if (relPath in allowedFiles) return@forEach
+                Files.readAllLines(file.toPath()).forEachIndexed { idx, line ->
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
+                    if (
+                        rawIconButtonCall.find(line) != null ||
+                        rawDropdownCall.find(line) != null
+                    ) {
+                        violations += "$relPath:${idx + 1}: $trimmed"
+                    }
+                }
+            }
+
+        assertTrue(
+            "Raw Material IconButton and DropdownMenuItem calls must route through ThemedIconButton / ThemedDropdownMenuItem:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun noNestedPerformUiAudioInsideThemedIconButtonWithoutOptOut() {
+        val uiDir = listOf(
+            File("src/main/kotlin/app/linkpoint/viewer/ui"),
+            File("app/src/main/kotlin/app/linkpoint/viewer/ui"),
+        ).firstOrNull { it.isDirectory }
+            ?: error("Could not locate viewer/ui directory from ${File(".").absolutePath}")
+
+        val callRe = Regex("""\bThemedIconButton\s*\(""")
+        val funDeclRe = Regex("""\bfun\s+$""")
+        val performUiAudioRe = Regex("""\bperformUiAudio\s*\(""")
+        val optOutRe = Regex("""\bplayInteractionSound\s*=\s*false\b""")
+        val violations = mutableListOf<String>()
+
+        uiDir.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .sortedBy { it.path }
+            .forEach { file ->
+                val relPath = uiDir.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                val source = Files.readAllLines(file.toPath()).joinToString("\n")
+                var searchFrom = 0
+                while (searchFrom < source.length) {
+                    val match = callRe.find(source, searchFrom) ?: break
+                    searchFrom = match.range.last + 1
+                    val prefixStart = (match.range.first - 12).coerceAtLeast(0)
+                    if (funDeclRe.find(source.slice(prefixStart until match.range.first)) != null) continue
+                    var depth = 0
+                    var i = match.range.last
+                    var inStr = false
+                    var escaped = false
+                    while (i < source.length) {
+                        val ch = source[i]
+                        if (inStr) {
+                            if (escaped) {
+                                escaped = false
+                            } else if (ch == '\\') {
+                                escaped = true
+                            } else if (ch == '"') {
+                                inStr = false
+                            }
+                        } else {
+                            when (ch) {
+                                '"' -> inStr = true
+
+                                '(' -> depth++
+
+                                ')' -> {
+                                    depth--
+                                    if (depth == 0) break
+                                }
+                            }
+                        }
+                        i++
+                    }
+                    val callEnd = i.coerceAtMost(source.length - 1)
+                    val callSource = source.slice(match.range.first..callEnd)
+                    if (performUiAudioRe.find(callSource) != null && optOutRe.find(callSource) == null) {
+                        val line = source.slice(0 until match.range.first).count { it == '\n' } + 1
+                        violations += "$relPath:$line nests performUiAudio inside ThemedIconButton without playInteractionSound = false"
+                    }
+                }
+            }
+
+        assertTrue(
+            "ThemedIconButton already dispatches BUTTON_TAP; avoid nested performUiAudio unless playInteractionSound = false:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
     }
 }

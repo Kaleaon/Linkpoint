@@ -43,6 +43,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.data.SafDocumentReadResult
+import app.linkpoint.viewer.data.SafDocumentReader
 import app.linkpoint.viewer.data.SafDocumentWriter
 import app.linkpoint.viewer.data.SettingsBackupCodec
 import app.linkpoint.viewer.data.SettingsBackupDocument
@@ -60,7 +62,6 @@ import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedCheckboxRow
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.showUndoSnackbar
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -140,11 +141,16 @@ internal fun BackupRestoreResetSection(
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val readOutcome = withContext(Dispatchers.IO) {
-                    readTextFromUri(ctx, uri)
+                val readResult = withContext(Dispatchers.IO) {
+                    SafDocumentReader.readDocument(
+                        context = ctx,
+                        uri = uri,
+                        maxBytes = SettingsBackupCodec.MAX_BACKUP_FILE_BYTES,
+                    )
                 }
-                readOutcome.fold(
-                    onSuccess = { raw ->
+                when (readResult) {
+                    is SafDocumentReadResult.Success -> {
+                        val raw = readResult.bytes.toString(Charsets.UTF_8)
                         when (val parsed = SettingsBackupCodec.decode(raw)) {
                             is SettingsBackupParseResult.Success -> {
                                 statusIsError = false
@@ -158,15 +164,25 @@ internal fun BackupRestoreResetSection(
                                 statusBanner = formatBackupError(ctx, parsed.error)
                             }
                         }
-                    },
-                    onFailure = { err ->
+                    }
+
+                    is SafDocumentReadResult.TooLarge -> {
+                        val maxMb = (readResult.maxBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                        statusIsError = true
+                        statusBanner = ctx.getString(
+                            R.string.settings_backup_restore_too_large,
+                            maxMb,
+                        )
+                    }
+
+                    is SafDocumentReadResult.Unreadable -> {
                         statusIsError = true
                         statusBanner = ctx.getString(
                             R.string.settings_backup_restore_read_failed,
-                            err.message ?: err::class.simpleName.orEmpty(),
+                            readResult.message,
                         )
-                    },
-                )
+                    }
+                }
             }
         }
     }
@@ -631,15 +647,4 @@ private fun formatBackupError(ctx: Context, error: SettingsBackupError): String 
     SettingsBackupError.UNKNOWN_CATEGORY -> ctx.getString(R.string.settings_backup_error_unknown_category)
     SettingsBackupError.UNKNOWN_OR_FORBIDDEN_KEY -> ctx.getString(R.string.settings_backup_error_forbidden_key)
     SettingsBackupError.TYPE_MISMATCH -> ctx.getString(R.string.settings_backup_error_type_mismatch)
-}
-
-private fun readTextFromUri(ctx: Context, uri: Uri): Result<String> = try {
-    val stream = ctx.contentResolver.openInputStream(uri)
-        ?: error("Unable to open backup file")
-    val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-    Result.success(text)
-} catch (ce: CancellationException) {
-    throw ce
-} catch (t: Throwable) {
-    Result.failure(t)
 }

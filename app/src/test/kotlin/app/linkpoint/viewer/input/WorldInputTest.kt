@@ -1852,7 +1852,90 @@ class WorldInputTest {
         assertFalse(KeyEvent.KEYCODE_DPAD_LEFT in controller.gamepadLive.value.pressedButtons)
 
         // Lingering HAT packet after digital D-pad release must be suppressed by digitalPadButtonsSeen.
-        controller.dispatchMotionDirect(hatX = -1.0f)
+        val _ = controller.dispatchMotionDirect(hatX = -1.0f)
         assertEquals(0f, controller.axes.value.lookYaw, 1e-4f)
+    }
+
+    @Test
+    fun activeGamepadIdForHapticsTracksModalityRecencyAndRestoration() {
+        var nowMs = 10_000L
+        val connectedNames = listOf("Xbox Wireless Controller")
+        val connectedIds = listOf(7)
+        val controller = WorldInputController(
+            initialConfig = InputConfig.DEFAULT,
+            clockMs = { nowMs },
+            connectedGamepadsProvider = { connectedNames },
+            connectedGamepadIdsProvider = { connectedIds },
+        )
+        controller.worldActive = true
+        controller.viewportFocused = true
+        controller.refreshConnectedGamepads()
+
+        assertEquals(InputModality.TOUCH, controller.activeInputModality.value)
+        assertNull(controller.activeGamepadIdForHaptics())
+
+        // Physical gamepad motion activates gamepad modality and haptic routing.
+        assertTrue(controller.dispatchMotionDirect(rawLeftY = -0.8f, gamepadDeviceId = 7))
+        assertEquals(InputModality.GAMEPAD, controller.activeInputModality.value)
+        assertEquals(7, controller.activeGamepadDeviceId.value)
+        assertEquals(7, controller.activeGamepadIdForHaptics())
+
+        // Hardware keyboard input immediately switches modality away from gamepad while preserving connected diagnostics.
+        nowMs += 500L
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_W, down = true))
+        assertEquals(InputModality.KEYBOARD, controller.activeInputModality.value)
+        assertNull(controller.activeGamepadIdForHaptics())
+        assertEquals(7, controller.activeGamepadDeviceId.value)
+        assertEquals(connectedNames, controller.connectedGamepads.value)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_W, down = false))
+
+        // Subsequent physical gamepad key input restores haptic routing without reconnecting.
+        nowMs += 500L
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_BUTTON_A, down = true, isGamepad = true, gamepadDeviceId = 7))
+        assertEquals(InputModality.GAMEPAD, controller.activeInputModality.value)
+        assertEquals(7, controller.activeGamepadIdForHaptics())
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_BUTTON_A, down = false, isGamepad = true, gamepadDeviceId = 7))
+
+        // Non-touchscreen motion sources must not clear gamepad modality.
+        controller.onTouchInteraction(InputDevice.SOURCE_JOYSTICK)
+        controller.onTouchInteraction(InputDevice.SOURCE_GAMEPAD)
+        controller.onTouchInteraction(InputDevice.SOURCE_MOUSE)
+        controller.onTouchInteraction(InputDevice.SOURCE_UNKNOWN)
+        assertEquals(InputModality.GAMEPAD, controller.activeInputModality.value)
+        assertEquals(7, controller.activeGamepadIdForHaptics())
+
+        // Touchscreen interaction immediately switches modality to TOUCH and clears haptic routing.
+        nowMs += 500L
+        controller.onTouchInteraction()
+        assertEquals(InputModality.TOUCH, controller.activeInputModality.value)
+        assertNull(controller.activeGamepadIdForHaptics())
+
+        // Idle stick noise inside the deadzone must not hijack modality back to gamepad.
+        nowMs += 500L
+        assertTrue(controller.dispatchMotionDirect(rawLeftY = 0f, gamepadDeviceId = 7)) // release previous -0.8f stick
+        controller.onTouchInteraction()
+        assertEquals(InputModality.TOUCH, controller.activeInputModality.value)
+        assertFalse(controller.dispatchMotionDirect(rawLeftX = 0.04f, rawLeftY = 0.04f, gamepadDeviceId = 7))
+        assertEquals(InputModality.TOUCH, controller.activeInputModality.value)
+        assertNull(controller.activeGamepadIdForHaptics())
+
+        // Active gamepad stick deflection restores haptic routing.
+        nowMs += 500L
+        assertTrue(controller.dispatchMotionDirect(rawLeftY = -0.9f, gamepadDeviceId = 7))
+        assertEquals(InputModality.GAMEPAD, controller.activeInputModality.value)
+        assertEquals(7, controller.activeGamepadIdForHaptics())
+
+        // Idle timeout expiry clears haptic routing once clockMs reaches HARDWARE_ACTIVE_TIMEOUT_MS.
+        nowMs += WorldInputController.HARDWARE_ACTIVE_TIMEOUT_MS - 1L
+        assertEquals(7, controller.activeGamepadIdForHaptics())
+        nowMs += 1L
+        assertNull(controller.activeGamepadIdForHaptics())
+        assertEquals(7, controller.activeGamepadDeviceId.value)
+        assertEquals(connectedNames, controller.connectedGamepads.value)
+
+        // Picking up the controller again after timeout immediately restores haptic routing.
+        nowMs += 2_000L
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_BUTTON_A, down = true, isGamepad = true, gamepadDeviceId = 7))
+        assertEquals(7, controller.activeGamepadIdForHaptics())
     }
 }

@@ -405,4 +405,81 @@ class NotificationTonePreviewControllerTest {
         assertFalse(coordinator.isTonePreviewFocusActive)
         assertTrue(playerBridge.activeTokens.isEmpty())
     }
+
+    @Test
+    fun externalTransientFocusLossDuringPreviewStopsPreviewAndDefersParcelMediaRestoreUntilGain() = runTest {
+        val policyBridge = FakePolicyBridge()
+        val focusBridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(focusBridge)
+        val playerBridge = FakeTonePreviewBridge()
+        val controller = NotificationTonePreviewController(
+            scope = this,
+            policyGate = SystemAudioPolicyGate(policyBridge),
+            audioFocusCoordinator = coordinator,
+            isAppInForeground = { true },
+            isVoiceOrRingingActive = { false },
+            bridge = playerBridge,
+        )
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, focusBridge.mediaRequestCount)
+
+        assertTrue(controller.preview("content://tone/transient-loss"))
+        assertTrue(controller.isPreviewing.value)
+        assertEquals(MediaFocusState.DUCKED, coordinator.mediaFocusState.value)
+
+        // External AUDIOFOCUS_LOSS_TRANSIENT stops preview and keeps parcel media PAUSED.
+        focusBridge.dispatchTonePreviewFocusLoss(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertFalse(controller.isPreviewing.value)
+        assertFalse(coordinator.isTonePreviewFocusActive)
+        assertFalse(coordinator.isMediaFocusHeld)
+        assertEquals(1, playerBridge.stopCalls)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(1, focusBridge.mediaRequestCount)
+        assertEquals(0, focusBridge.tonePreviewAbandonCount)
+
+        // Delayed AUDIOFOCUS_GAIN abandons the parked preview token and restores parcel media.
+        focusBridge.dispatchTonePreviewFocusLoss(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(1, focusBridge.tonePreviewAbandonCount)
+        assertTrue(coordinator.isMediaFocusHeld)
+        assertEquals(2, focusBridge.mediaRequestCount)
+        assertEquals(MediaFocusState.GAINED, coordinator.mediaFocusState.value)
+        assertFalse(controller.isPreviewing.value)
+    }
+
+    @Test
+    fun externalTransientFocusLossEscalatingToPermanentLossDuringPreviewKeepsParcelMediaPausedUntilRecovery() = runTest {
+        val policyBridge = FakePolicyBridge()
+        val focusBridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(focusBridge)
+        val playerBridge = FakeTonePreviewBridge()
+        val controller = NotificationTonePreviewController(
+            scope = this,
+            policyGate = SystemAudioPolicyGate(policyBridge),
+            audioFocusCoordinator = coordinator,
+            isAppInForeground = { true },
+            isVoiceOrRingingActive = { false },
+            bridge = playerBridge,
+        )
+
+        assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
+        assertTrue(controller.preview("content://tone/transient-to-perm"))
+        assertTrue(controller.isPreviewing.value)
+
+        focusBridge.dispatchTonePreviewFocusLoss(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertFalse(controller.isPreviewing.value)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(0, focusBridge.tonePreviewAbandonCount)
+
+        // Escalation to AUDIOFOCUS_LOSS abandons parked token and requires explicit recovery.
+        focusBridge.dispatchTonePreviewFocusLoss(AudioManager.AUDIOFOCUS_LOSS)
+        assertEquals(1, focusBridge.tonePreviewAbandonCount)
+        assertEquals(MediaFocusState.PAUSED, coordinator.mediaFocusState.value)
+        assertEquals(MediaFocusState.PAUSED, coordinator.setMediaPlaybackWanted(true))
+        assertEquals(1, focusBridge.mediaRequestCount)
+
+        assertEquals(MediaFocusState.GAINED, coordinator.requestMediaFocusRecovery())
+        assertEquals(2, focusBridge.mediaRequestCount)
+        assertTrue(coordinator.isMediaFocusHeld)
+    }
 }

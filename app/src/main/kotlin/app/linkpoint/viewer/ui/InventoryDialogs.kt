@@ -346,7 +346,7 @@ internal fun ResidentPickerDialog(
             ThemedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = {
+                label = {
                     Text(
                         stringResource(
                             if (selectedTab == 2) {
@@ -470,6 +470,13 @@ internal enum class InventoryPropertiesDismissAction {
     DISMISS,
 }
 
+internal enum class InventoryPropertiesReadOnlyReason {
+    LIBRARY,
+    LINK,
+    TRASH,
+    CURRENT_OUTFIT,
+}
+
 internal data class InventoryPropertiesControlState(
     val descriptionEnabled: Boolean,
     val nextCopyEnabled: Boolean,
@@ -482,6 +489,66 @@ internal data class InventoryPropertiesControlState(
 )
 
 internal object InventoryPropertiesEditorLogic {
+    fun readOnlyReason(
+        item: InventoryItem,
+        inv: InventoryState,
+    ): InventoryPropertiesReadOnlyReason? = when {
+        inv.isLibraryItem(item) -> InventoryPropertiesReadOnlyReason.LIBRARY
+        item.isLink -> InventoryPropertiesReadOnlyReason.LINK
+        inv.isItemInTrash(item) -> InventoryPropertiesReadOnlyReason.TRASH
+        inv.isItemInCurrentOutfit(item) -> InventoryPropertiesReadOnlyReason.CURRENT_OUTFIT
+        else -> null
+    }
+
+    /**
+     * Toggle a Next-Owner permission bit while enforcing Second Life's Copy-or-Transfer invariant
+     * (modeled on `ObjectPermissionsLogic.sanitizeNextOwnerMask`), preserving non-CMT bits and
+     * never expanding a zero [allowedMask] to `PERM_ALL`.
+     */
+    fun toggleNextOwnerMask(
+        currentMask: Long,
+        allowedMask: Long,
+        bit: Long,
+        enabled: Boolean,
+    ): Long {
+        val nonCmtBits = currentMask and InventoryPermissions.PERM_CMT.inv()
+        val desiredCmt = toggleMaskBit(currentMask, bit, enabled) and InventoryPermissions.PERM_CMT
+        var sanitizedCmt = desiredCmt and allowedMask
+
+        val hasCopy = (sanitizedCmt and InventoryPermissions.PERM_COPY) != 0L
+        val hasTransfer = (sanitizedCmt and InventoryPermissions.PERM_TRANSFER) != 0L
+        if (!hasCopy && !hasTransfer) {
+            val canCopy = (allowedMask and InventoryPermissions.PERM_COPY) != 0L
+            val canTransfer = (allowedMask and InventoryPermissions.PERM_TRANSFER) != 0L
+            when (bit) {
+                InventoryPermissions.PERM_COPY -> {
+                    if (canTransfer) {
+                        sanitizedCmt = sanitizedCmt or InventoryPermissions.PERM_TRANSFER
+                    } else if (canCopy) {
+                        sanitizedCmt = sanitizedCmt or InventoryPermissions.PERM_COPY
+                    }
+                }
+
+                InventoryPermissions.PERM_TRANSFER -> {
+                    if (canCopy) {
+                        sanitizedCmt = sanitizedCmt or InventoryPermissions.PERM_COPY
+                    } else if (canTransfer) {
+                        sanitizedCmt = sanitizedCmt or InventoryPermissions.PERM_TRANSFER
+                    }
+                }
+
+                else -> {
+                    if (canTransfer) {
+                        sanitizedCmt = sanitizedCmt or InventoryPermissions.PERM_TRANSFER
+                    } else if (canCopy) {
+                        sanitizedCmt = sanitizedCmt or InventoryPermissions.PERM_COPY
+                    }
+                }
+            }
+        }
+        return nonCmtBits or sanitizedCmt
+    }
+
     fun controlState(
         item: InventoryItem,
         readOnly: Boolean,
@@ -588,10 +655,16 @@ internal fun InventoryPropertiesSheet(
         }
     }
 
-    val controls = remember(item, readOnly, saving) {
+    val computedReadOnlyReason = remember(item, inv) {
+        InventoryPropertiesEditorLogic.readOnlyReason(item, inv)
+    }
+    val effectiveReadOnly = readOnly || computedReadOnlyReason != null
+    val allowedMask = remember(item) { item.effectiveAllowedMask() }
+
+    val controls = remember(item, effectiveReadOnly, saving) {
         InventoryPropertiesEditorLogic.controlState(
             item = item,
-            readOnly = readOnly,
+            readOnly = effectiveReadOnly,
             saving = saving,
         )
     }
@@ -604,7 +677,7 @@ internal fun InventoryPropertiesSheet(
     var salePriceText by remember(item.id, item.salePrice) { mutableStateOf(item.salePrice.toString()) }
     var showDiscardConfirm by remember(item.id) { mutableStateOf(false) }
 
-    val isDirty = !readOnly && InventoryPropertiesEditorLogic.isDirty(
+    val isDirty = !effectiveReadOnly && InventoryPropertiesEditorLogic.isDirty(
         item = item,
         description = description,
         nextOwnerMask = nextOwnerMask,
@@ -701,14 +774,20 @@ internal fun InventoryPropertiesSheet(
                 )
             }
 
-            if (readOnly) {
+            if (effectiveReadOnly) {
+                val readOnlyNoticeRes = when (computedReadOnlyReason) {
+                    InventoryPropertiesReadOnlyReason.LIBRARY, null -> R.string.inventory_properties_readonly_notice
+                    InventoryPropertiesReadOnlyReason.LINK -> R.string.inventory_properties_readonly_link_notice
+                    InventoryPropertiesReadOnlyReason.TRASH -> R.string.inventory_properties_readonly_trash_notice
+                    InventoryPropertiesReadOnlyReason.CURRENT_OUTFIT -> R.string.inventory_properties_readonly_current_outfit_notice
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth().testTag("inventory_properties_readonly_banner"),
                 ) {
                     Text(
-                        text = stringResource(R.string.inventory_properties_readonly_notice),
+                        text = stringResource(readOnlyNoticeRes),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(10.dp),
@@ -728,10 +807,10 @@ internal fun InventoryPropertiesSheet(
 
             ThemedTextField(
                 value = description,
-                onValueChange = { if (!readOnly) description = it.take(127) },
+                onValueChange = { if (!effectiveReadOnly) description = it.take(127) },
                 label = { Text(stringResource(R.string.inventory_properties_description)) },
                 enabled = controls.descriptionEnabled,
-                readOnly = readOnly,
+                readOnly = effectiveReadOnly,
                 singleLine = true,
                 modifier =
                 Modifier
@@ -751,7 +830,12 @@ internal fun InventoryPropertiesSheet(
                 checked = (nextOwnerMask and InventoryPermissions.PERM_COPY) != 0L,
                 enabled = controls.nextCopyEnabled,
                 onCheckedChange = { checked ->
-                    nextOwnerMask = toggleMaskBit(nextOwnerMask, InventoryPermissions.PERM_COPY, checked)
+                    nextOwnerMask = InventoryPropertiesEditorLogic.toggleNextOwnerMask(
+                        currentMask = nextOwnerMask,
+                        allowedMask = allowedMask,
+                        bit = InventoryPermissions.PERM_COPY,
+                        enabled = checked,
+                    )
                 },
                 modifier = Modifier.testTag("inventory_prop_next_copy"),
             )
@@ -760,7 +844,12 @@ internal fun InventoryPropertiesSheet(
                 checked = (nextOwnerMask and InventoryPermissions.PERM_MODIFY) != 0L,
                 enabled = controls.nextModifyEnabled,
                 onCheckedChange = { checked ->
-                    nextOwnerMask = toggleMaskBit(nextOwnerMask, InventoryPermissions.PERM_MODIFY, checked)
+                    nextOwnerMask = InventoryPropertiesEditorLogic.toggleNextOwnerMask(
+                        currentMask = nextOwnerMask,
+                        allowedMask = allowedMask,
+                        bit = InventoryPermissions.PERM_MODIFY,
+                        enabled = checked,
+                    )
                 },
                 modifier = Modifier.testTag("inventory_prop_next_modify"),
             )
@@ -769,7 +858,12 @@ internal fun InventoryPropertiesSheet(
                 checked = (nextOwnerMask and InventoryPermissions.PERM_TRANSFER) != 0L,
                 enabled = controls.nextTransferEnabled,
                 onCheckedChange = { checked ->
-                    nextOwnerMask = toggleMaskBit(nextOwnerMask, InventoryPermissions.PERM_TRANSFER, checked)
+                    nextOwnerMask = InventoryPropertiesEditorLogic.toggleNextOwnerMask(
+                        currentMask = nextOwnerMask,
+                        allowedMask = allowedMask,
+                        bit = InventoryPermissions.PERM_TRANSFER,
+                        enabled = checked,
+                    )
                 },
                 modifier = Modifier.testTag("inventory_prop_next_transfer"),
             )
@@ -819,7 +913,7 @@ internal fun InventoryPropertiesSheet(
                 saleOptions.forEach { (code, labelRes) ->
                     ThemedChip(
                         selected = saleType == code,
-                        onClick = { if (!readOnly) saleType = code },
+                        onClick = { if (!effectiveReadOnly) saleType = code },
                         enabled = code in controls.enabledSaleTypes,
                         label = { Text(stringResource(labelRes)) },
                         modifier =
@@ -832,10 +926,10 @@ internal fun InventoryPropertiesSheet(
             if (saleType != InventorySaleType.NOT_FOR_SALE) {
                 ThemedTextField(
                     value = salePriceText,
-                    onValueChange = { raw -> if (!readOnly) salePriceText = raw.filter { it.isDigit() }.take(7) },
+                    onValueChange = { raw -> if (!effectiveReadOnly) salePriceText = raw.filter { it.isDigit() }.take(7) },
                     label = { Text(stringResource(R.string.inventory_properties_sale_price)) },
                     enabled = controls.salePriceEnabled,
-                    readOnly = readOnly,
+                    readOnly = effectiveReadOnly,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier =
@@ -868,12 +962,19 @@ internal fun InventoryPropertiesSheet(
                 copyTestTag = "inventory_properties_copy_item_uuid",
                 onCopy = { copyUuidToClipboard("Item UUID", itemUuidDisplay) },
             )
+            val assetOrTargetUuidLabel = stringResource(
+                if (item.isLink) {
+                    R.string.inventory_properties_linked_target_uuid
+                } else {
+                    R.string.inventory_properties_asset_uuid
+                },
+            )
             PropertyIdentifierRow(
-                label = stringResource(R.string.inventory_properties_asset_uuid),
+                label = assetOrTargetUuidLabel,
                 value = assetUuidDisplay,
                 copyTestTag = "inventory_properties_copy_asset_uuid",
                 onCopy = if (assetUuidDisplay != "—") {
-                    { copyUuidToClipboard("Asset UUID", assetUuidDisplay) }
+                    { copyUuidToClipboard(assetOrTargetUuidLabel, assetUuidDisplay) }
                 } else {
                     null
                 },
@@ -907,11 +1008,11 @@ internal fun InventoryPropertiesSheet(
                 ) {
                     Text(
                         stringResource(
-                            if (readOnly) R.string.social_info_close else R.string.action_cancel,
+                            if (effectiveReadOnly) R.string.social_info_close else R.string.action_cancel,
                         ),
                     )
                 }
-                if (!readOnly) {
+                if (!effectiveReadOnly) {
                     ThemedButton(
                         onClick = {
                             val parsedPrice =

@@ -65,6 +65,14 @@
     <string name="chat_queued_failed">Falha ao enviar</string>
     <string name="chat_queued_sending">Enviando…</string>
     <string name="chat_queued_will_send_on_reconnect">Na fila · será enviada ao reconectar</string>
+    <string name="inventory_action_new_notecard">Nova nota</string>
+    <string name="inventory_action_upload_local_asset">Enviar recurso local</string>
+    <string name="inventory_filter_more_types_helper">Selecionar um tipo extra limpa o filtro de categoria.</string>
+    <string name="inventory_filter_section_category">Categoria (seleção única)</string>
+    <string name="inventory_filter_section_more_types">Mais tipos (seleção múltipla)</string>
+    <string name="inventory_filter_section_permissions">Permissões (seleção múltipla)</string>
+    <string name="inventory_filter_section_scope">Escopo</string>
+    <string name="inventory_filters_active_cd">Filtros, %1$d ativos</string>
     <string name="inventory_preview_animation_action">Pré-visualizar animação</string>
     <string name="inventory_preview_animation_action_desc">Visualizar no seu avatar localmente ou no mundo</string>
     <string name="inventory_preview_animation_sheet_title">Controles de reprodução de animação</string>
@@ -278,7 +286,7 @@
     <string name="social_chat_landmark_view_map">Veja no mapa</string>
     <string name="social_chat_leave">Vá embora.</string>
     <string name="social_chat_live">Viva</string>
-    <string name="social_chat_local">Local.</string>
+    <string name="social_chat_local">Local</string>
     <string name="social_chat_lure_from">De %1$s</string>
     <string name="social_chat_message_actions">Ações de mensagem</string>
     <string name="social_chat_messages">Mensagens</string>
@@ -297,7 +305,8 @@
     <string name="social_chat_reply_preview_sending">Enviando em %1$s: %2$s</string>
     <string name="social_chat_reply_translate_close_cd">Fechar prévia de tradução</string>
     <string name="social_chat_reply_translate_toggle_cd">Alternar tradução de resposta enviada</string>
-    <string name="social_chat_roster">Roster.</string>
+    <string name="social_chat_roster">Lista</string>
+    <string name="social_chat_send_im">Enviar IM</string>
     <string name="social_chat_show_original">Mostrar original</string>
     <string name="social_chat_show_translation">Mostrar tradução</string>
     <string name="social_chat_teleport_offer">Oferta de Teletransporte</string>
@@ -377,7 +386,7 @@
         <item quantity="many">Pastas carregadas apenas · pastas %1$d ainda não carregadas</item>
         <item quantity="other">Pastas carregadas apenas · pastas %1$d ainda não carregadas</item>
     </plurals>
-    <string name="social_info_inventory_sort_alpha">A-Z.</string>
+    <string name="social_info_inventory_sort_alpha">A-Z</string>
     <string name="social_info_inventory_sort_newest">Mais novo.</string>
     <string name="social_info_landmark_confirm_teleport">Confirme para começar a se teletransportar para este marco.</string>
     <string name="social_info_landmark_no_destination_asset">Este marco não tem identificação de destino.</string>
@@ -520,10 +529,21 @@
     <string name="social_profile_extras_web">Web: %1$s</string>
     <string name="social_profile_extras_web_url">URL da Web</string>
     <string name="social_profile_extras_weekly_listing_fee_l">Taxa de Listagem Semanal (L$)</string>
+    <string name="social_profile_find_on_map">Encontrar no mapa</string>
+    <string name="social_profile_friend_controls">Controles de amigo</string>
+    <string name="social_profile_friend_permissions_failed">Não foi possível atualizar as permissões de amigo.</string>
+    <string name="social_profile_friend_permissions_updated">Permissões de amigo atualizadas para %1$s.</string>
+    <string name="social_profile_friend_remove_failed">Não foi possível remover o amigo.</string>
+    <string name="social_profile_friend_removed">%1$s removido dos Amigos.</string>
     <string name="social_profile_group_charter_empty">Nenhuma carta de grupo fornecida.</string>
     <string name="social_profile_group_fee">L$%1$d</string>
     <string name="social_profile_group_free">Livre</string>
+    <string name="social_profile_group_invite_empty">Você não tem permissão para convidar membros para nenhum dos seus grupos.</string>
+    <string name="social_profile_group_invite_failed">Não foi possível enviar o convite do grupo.</string>
     <string name="social_profile_group_invite_only">Só para convidar.</string>
+    <string name="social_profile_group_invite_select_group">Selecionar grupo</string>
+    <string name="social_profile_group_invite_sent">%1$s convidado para %2$s.</string>
+    <string name="social_profile_group_invite_title">Convidar %1$s para um grupo</string>
     <string name="social_profile_group_loading">Carregando perfil de grupo…</string>
     <plurals name="social_profile_group_members">
         <item quantity="one">Membro do %1$d</item>
@@ -541,6 +561,7 @@
     <string name="social_profile_groups_empty">Nenhum grupo público listado.</string>
     <string name="social_profile_groups_header">Grupos Públicos (%1$d)</string>
     <string name="social_profile_groups_tap_to_inspect">Toque para inspecionar o grupo.</string>
+    <string name="social_profile_invite_to_group">Convidar para grupo</string>
     <string name="social_profile_portrait_advanced_uuid_hide">Esconda o Manual UUID.</string>
     <string name="social_profile_portrait_advanced_uuid_show">Avançado: Manual UUID</string>
     <string name="social_profile_portrait_change">Mudar o Retrato</string>
@@ -550,6 +571,9 @@
     <string name="social_profile_portrait_pick_from_inventory">Escolha do Inventário</string>
     <string name="social_profile_portrait_second_life">Second Life</string>
     <string name="social_profile_portraits_title">Retratos de perfil</string>
+    <string name="social_profile_request_tp">Pedir TP</string>
+    <string name="social_profile_request_tp_failed">Não foi possível enviar o pedido de teleporte.</string>
+    <string name="social_profile_request_tp_sent">Pedido de teleporte enviado para %1$s.</string>
     <string name="social_profile_resident_profile">Perfil Residente</string>
     <string name="social_profile_tab_about">Sobre</string>
     <string name="social_profile_tab_classifieds">Confidencial.</string>
@@ -560,7 +584,7 @@
     <string name="social_radar_freeze_order">Ordem de parada.</string>
     <string name="social_social_and_rlva_active_rlva_3_4_guards">Ativo RLVa 3.4+ guardas %1$s</string>
     <string name="social_social_and_rlva_deny">Negar</string>
-    <string name="social_social_and_rlva_grant">Grant.</string>
+    <string name="social_social_and_rlva_grant">Conceder</string>
     <string name="social_social_and_rlva_requests">Pedidos: %1$s</string>
     <string name="social_social_and_rlva_restrainedlove_api_rlva_is_disabled">A API de amor restrito (RLVa) está desativada por padrão. Ative-a em Configurações → Avançada e Segurança se você usar anexos habilitados para RLVa.</string>
     <string name="social_social_and_rlva_rlva_is_active_no_objects">RLVa está ativo, não há objetos que imponham restrições ao seu espectador.</string>
@@ -588,6 +612,7 @@
     <string name="social_voice_captions_copied">Transcrição copiada</string>
     <string name="social_voice_captions_copy_action">Copiar transcrição</string>
     <string name="social_voice_captions_copy_cd">Copiar transcrição de voz</string>
+    <string name="social_voice_captions_cycle_position_cd">Alternar posição das legendas ao vivo</string>
     <string name="social_voice_captions_drag_cd">Arrastar sobreposição de legendas ao vivo</string>
     <string name="social_voice_captions_error_audio_interrupted">Fluxo de áudio das legendas de voz interrompido.</string>
     <string name="social_voice_captions_error_language_unavailable">Pacote de idioma de fala no dispositivo indisponível.</string>
@@ -595,6 +620,12 @@
     <string name="social_voice_captions_error_unavailable">Legendas ao vivo temporariamente indisponíveis.</string>
     <string name="social_voice_captions_hide_cd">Ocultar legendas ao vivo</string>
     <string name="social_voice_captions_listening">Ouvindo voz recebida…</string>
+    <string name="social_voice_captions_move_down">Mover legendas para baixo</string>
+    <string name="social_voice_captions_move_up">Mover legendas para cima</string>
+    <string name="social_voice_captions_position_bottom">Posição inferior</string>
+    <string name="social_voice_captions_position_default">Posição padrão</string>
+    <string name="social_voice_captions_position_middle">Posição intermediária</string>
+    <string name="social_voice_captions_position_top">Posição superior</string>
     <string name="social_voice_captions_reset_position">Redefinir posição das legendas</string>
     <string name="social_voice_captions_save_action">Salvar transcrição</string>
     <string name="social_voice_captions_save_cd">Salvar transcrição de voz</string>
@@ -638,8 +669,8 @@
     <string name="social_voice_noise_suppression">Supressão do ruído</string>
     <string name="social_voice_ns_high">Alto.</string>
     <string name="social_voice_ns_low">Baixo.</string>
-    <string name="social_voice_ns_max">Max.</string>
-    <string name="social_voice_ns_med">Med.</string>
+    <string name="social_voice_ns_max">Máx.</string>
+    <string name="social_voice_ns_med">Méd.</string>
     <string name="social_voice_ns_off">Desligado.</string>
     <string name="social_voice_pill_error">Voz Err</string>
     <string name="social_voice_pill_idle">Voz</string>

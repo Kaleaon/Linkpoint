@@ -114,7 +114,6 @@
     <string name="hud_layout_reset_button">Réinitialiser la disposition HUD</string>
     <string name="hud_layout_section_title">Superpositions HUD et marges</string>
     <string name="offline_grid_cached_grids_active_summary">%1$s · Actif</string>
-    <string name="offline_grid_cached_grids_cleared_notice">Cache vidé pour %1$s.</string>
     <string name="offline_grid_cached_grids_title">Grilles en cache</string>
     <string name="outfits_avatar_health_card_subtitle">Arrêtez les animations bloquées, révoquez les permissions de scripts ou réinitialisez un squelette déformé</string>
     <string name="outfits_avatar_health_open_button">Ouvrir</string>
@@ -142,6 +141,8 @@
     <string name="planet_readout_grounded">Au sol</string>
     <string name="planet_readout_position">%1$.1f, %2$.1f, %3$.1f m · %4$s</string>
     <string name="planet_status_subtitle">%1$s · Graine %2$d · %3$s</string>
+    <string name="privacy_shield_redacted_chat_body">Message masqué tant que le Bouclier de confidentialité est actif</string>
+    <string name="privacy_shield_redacted_chat_sender">Discussion privée</string>
     <string name="quick_routines_cancelled_banner">%1$s arrêtée (%2$s)</string>
     <string name="quick_routines_dismiss_button">Fermer</string>
     <string name="quick_routines_failed_banner">%1$s a échoué à l\'étape %2$d (%3$s) : %4$s</string>
@@ -258,6 +259,8 @@
         <item quantity="other">Contrôles capturés</item>
     </plurals>
     <string name="world_avatar_health_close_cd">Fermer Santé de l\'avatar</string>
+    <string name="world_avatar_health_experiences_subtitle">Examiner ou révoquer les Expériences autorisées animant ou téléportant votre avatar</string>
+    <string name="world_avatar_health_experiences_title">Gérer les Expériences</string>
     <string name="world_avatar_health_force_appearance_subtitle">Recuit les couches Bakes on Mesh et les vêtements classiques</string>
     <string name="world_avatar_health_force_appearance_title">Forcer la mise à jour de l\'apparence</string>
     <string name="world_avatar_health_full_reset_button">Réinitialisation complète de l\'avatar</string>
@@ -307,6 +310,9 @@
     <string name="world_build_studio_close">Fermer</string>
     <string name="world_build_studio_copy_all_to_inventory">Copier tout dans l\'inventaire</string>
     <string name="world_build_studio_copy_and_wear">Copier et porter</string>
+    <string name="world_build_studio_copy_position_cd">Copier la position</string>
+    <string name="world_build_studio_copy_rotation_cd">Copier la rotation</string>
+    <string name="world_build_studio_copy_size_cd">Copier la taille</string>
     <string name="world_build_studio_custom_uuid">Personnalisé UUID</string>
     <string name="world_build_studio_delink">Déconnecter</string>
     <string name="world_build_studio_description">Désignation des marchandises</string>
@@ -388,6 +394,9 @@
     <string name="world_build_studio_open_full_perms">Ouvrir l\'onglet Permes complètes</string>
     <string name="world_build_studio_part_child_badge">Enfant %1$d sur %2$d</string>
     <string name="world_build_studio_part_root_badge">Racine (1 sur %1$d)</string>
+    <string name="world_build_studio_paste_position_cd">Coller la position</string>
+    <string name="world_build_studio_paste_rotation_cd">Coller la rotation</string>
+    <string name="world_build_studio_paste_size_cd">Coller la taille</string>
     <string name="world_build_studio_pbr_alpha_blend">Mélange</string>
     <string name="world_build_studio_pbr_alpha_cutoff">Arrêt alpha</string>
     <string name="world_build_studio_pbr_alpha_mask">Masque</string>
@@ -444,6 +453,8 @@
     <string name="world_build_studio_picker_title_material">Choisir le matériau PBR</string>
     <string name="world_build_studio_picker_title_texture">Choisir la texture</string>
     <string name="world_build_studio_picker_up">En haut</string>
+    <string name="world_build_studio_position_copied">Position copiée</string>
+    <string name="world_build_studio_position_pasted">Position collée</string>
     <string name="world_build_studio_position_section">Position (m)</string>
     <string name="world_build_studio_prev_part">Partie précédente</string>
     <string name="world_build_studio_price_l">Prix (L$)</string>
@@ -459,6 +470,8 @@
     <string name="world_build_studio_rot_y">Roulement Y</string>
     <string name="world_build_studio_rot_z">Tour Z</string>
     <string name="world_build_studio_rotation">Rotation</string>
+    <string name="world_build_studio_rotation_copied">Rotation copiée</string>
+    <string name="world_build_studio_rotation_pasted">Rotation collée</string>
     <string name="world_build_studio_rotation_section">Rotation (dég)</string>
     <string name="world_build_studio_script_reset">Réinitialiser le script</string>
     <string name="world_build_studio_script_reset_status">%1$s réinitialisé</string>
@@ -505,6 +518,8 @@
         <item quantity="other">Prims %1$d sélectionnés · Racine #%2$d</item>
     </plurals>
     <string name="world_build_studio_set_sale">Ensemble de ventes</string>
+    <string name="world_build_studio_size_copied">Taille copiée</string>
+    <string name="world_build_studio_size_pasted">Taille collée</string>
     <string name="world_build_studio_size_section">Taille (m)</string>
     <string name="world_build_studio_size_x">Taille X</string>
     <string name="world_build_studio_size_y">Taille Y</string>
@@ -675,6 +690,15 @@
     <string name="world_map_landmarks_resolving">Résolution des coordonnées…</string>
     <string name="world_map_landmarks_teleport">Téléporter</string>
     <string name="world_map_landmarks_unresolved">Coordonnées en attente — appuyez sur Téléporter pour utiliser le repère</string>
+    <string name="world_map_legend_button_cd">Légende de la carte et calques</string>
+    <string name="world_map_legend_layer_adult_events">Événements adultes</string>
+    <string name="world_map_legend_layer_general_events">Événements généraux</string>
+    <string name="world_map_legend_layer_infohubs">Infohubs et téléhubs</string>
+    <string name="world_map_legend_layer_land_for_sale">Terrains à vendre</string>
+    <string name="world_map_legend_layer_moderate_events">Événements modérés</string>
+    <string name="world_map_legend_layer_people">Personnes</string>
+    <string name="world_map_legend_reset">Réinitialiser</string>
+    <string name="world_map_legend_title">Légende et calques</string>
     <string name="world_map_mini_bookmark">Signet</string>
     <string name="world_map_mini_coords">&lt;%1$d, %2$d, %3$d&gt;</string>
     <string name="world_map_mini_home">Téléportation</string>
@@ -711,11 +735,25 @@
     <string name="world_map_teleport_home">Téléportation</string>
     <string name="world_map_teleport_to">Téléporter vers %1$s</string>
     <string name="world_map_teleport_to_region_or_slurl">Téléport vers la région ou SLurl</string>
+    <string name="world_minimap_about_land">À propos du terrain</string>
     <string name="world_minimap_altitude_above">Au-dessus (+%1$dm)</string>
     <string name="world_minimap_altitude_below">En dessous (-%1$dm)</string>
     <string name="world_minimap_altitude_level">Même niveau</string>
+    <string name="world_minimap_auto_center">Centrage automatique</string>
     <string name="world_minimap_callout_dismiss_cd">Fermer la fiche du résident</string>
     <string name="world_minimap_callout_walk">Marcher</string>
+    <string name="world_minimap_chat_rings">Anneaux de portée du chat</string>
+    <string name="world_minimap_menu_cd">Options de la minicarte</string>
+    <string name="world_minimap_recenter">Recentrer</string>
+    <string name="world_minimap_ring_chat">Anneau de chat</string>
+    <string name="world_minimap_ring_shout">Anneau de cri</string>
+    <string name="world_minimap_ring_whisper">Anneau de chuchotement</string>
+    <string name="world_minimap_show_objects">Afficher les objets</string>
+    <string name="world_minimap_show_parcels_for_sale">Afficher les parcelles à vendre</string>
+    <string name="world_minimap_show_property_lines">Afficher les limites de propriété</string>
+    <string name="world_minimap_stop_tracking">Arrêter le suivi</string>
+    <string name="world_minimap_track">Suivre</string>
+    <string name="world_minimap_world_map">Carte du monde</string>
     <string name="world_movement_hide_cd">Cacher le tampon de mouvement</string>
     <string name="world_movement_reveal_cd">Afficher le tampon de mouvement</string>
     <string name="world_outfit_lookbook_add">Ajouter</string>
@@ -771,8 +809,13 @@
     <string name="world_phototools_shadows">Ombres</string>
     <string name="world_phototools_sky_aurora">Ciel Aurora</string>
     <string name="world_phototools_sky_env_locked_rlva">Éditions Sky &amp; Environment verrouillées par RLVa (@setenv=n)</string>
+    <string name="world_phototools_studio_portrait_backdrop">Portrait et fond de studio</string>
     <string name="world_phototools_sun_azimuth">Soleil Azimuth</string>
     <string name="world_phototools_sun_elevation">Élévation du soleil</string>
+    <string name="world_phototools_tab_camera">Caméra</string>
+    <string name="world_phototools_tab_capture">Prise</string>
+    <string name="world_phototools_tab_environment">Ciel</string>
+    <string name="world_phototools_tab_look">Style</string>
     <string name="world_phototools_temperature">Température</string>
     <string name="world_phototools_three_way_color_grading">Étalonnage couleur 3 voies</string>
     <string name="world_phototools_tint">Teinte</string>
@@ -847,6 +890,10 @@
     <string name="world_quick_prefs_hover_text">Texte flottant</string>
     <string name="world_quick_prefs_joystick_horizontal_section">Joystick horizontal</string>
     <string name="world_quick_prefs_labels_section">Étiquettes et plaques de nom</string>
+    <string name="world_quick_prefs_privacy_section">Confidentialité</string>
+    <string name="world_quick_prefs_privacy_shield_recording_summary">Actif automatiquement pendant l\'enregistrement d\'écran</string>
+    <string name="world_quick_prefs_privacy_shield_summary">Masque le solde L$, le nom de région, les étiquettes, le texte flottant et les aperçus d\'alertes</string>
+    <string name="world_quick_prefs_privacy_shield_title">Bouclier de confidentialité</string>
     <string name="world_quick_prefs_reset_0_00m">Réinitialiser 0,00m</string>
     <string name="world_quick_prefs_subtitle">Routines · Présence · Éclairage · Graphismes</string>
     <string name="world_quick_prefs_thumbstick_section">Placement de la tige d\'appui</string>

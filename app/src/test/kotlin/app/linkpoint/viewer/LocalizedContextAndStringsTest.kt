@@ -164,6 +164,7 @@ class LocalizedContextAndStringsTest {
                 error("simulated failure")
             },
             refreshVoiceCallNotifications = { invoked += "voice" },
+            refreshUpdateNotifications = { invoked += "update_notifications" },
             refreshViewerService = { invoked += "viewer" },
             refreshParcelAudioMedia = { invoked += "parcel_audio_media" },
             refreshVoiceLiveCaptions = { invoked += "voice_live_captions" },
@@ -178,6 +179,7 @@ class LocalizedContextAndStringsTest {
             listOf(
                 "background",
                 "voice",
+                "update_notifications",
                 "viewer",
                 "parcel_audio_media",
                 "voice_live_captions",
@@ -448,6 +450,7 @@ class LocalizedContextAndStringsTest {
             "LocalGridService.kt",
             "McpBridgeService.kt",
             "BackgroundNotificationManager.kt",
+            "update/UpdateNotifications.kt",
         ).joinToString("\n") { File(mainSrc, it).readText() }
 
         listOf(
@@ -458,6 +461,7 @@ class LocalizedContextAndStringsTest {
             "\"group_chat\"",
             "\"local_chat\"",
             "\"world_alerts\"",
+            "\"app_updates\"",
         ).forEach { expectedId ->
             assertTrue("Missing preserved channel ID $expectedId", allSources.contains(expectedId))
         }
@@ -487,6 +491,7 @@ class LocalizedContextAndStringsTest {
             "SessionServiceSupport.kt",
             "BackgroundNotificationManager.kt",
             "voice/VoiceCallNotifications.kt",
+            "update/UpdateNotifications.kt",
             "widgets/PresenceGlanceWidget.kt",
             "tiles/LinkpointQuickSettingsTiles.kt",
             "notifications/ChatDirectReplyReceiver.kt",
@@ -540,6 +545,7 @@ class LocalizedContextAndStringsTest {
             "SessionServiceSupport.kt",
             "BackgroundNotificationManager.kt",
             "voice/VoiceCallNotifications.kt",
+            "update/UpdateNotifications.kt",
             "widgets/PresenceGlanceWidget.kt",
             "tiles/LinkpointQuickSettingsTiles.kt",
             "notifications/ChatDirectReplyReceiver.kt",

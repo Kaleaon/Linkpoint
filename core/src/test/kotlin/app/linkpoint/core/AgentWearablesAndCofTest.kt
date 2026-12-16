@@ -961,7 +961,8 @@ class AgentWearablesAndCofTest {
                     assertEquals("Baked upper texture must be preserved", bakedUpper, parsedTe!!.face(AvatarTextureSlots.UPPER_BAKED).textureId)
                 }
 
-                // NULL_UUID from AgentCachedTextureResponse must not clear known baked slots.
+                // Unsolicited AgentCachedTextureResponse (unmatched serialNum) must neither emit
+                // AgentSetAppearance nor clear known baked slots.
                 val beforeCount = sim.appearancePackets.size
                 sim.inject(
                     Messages.agentCachedTextureResponse(
@@ -971,14 +972,21 @@ class AgentWearablesAndCofTest {
                         wearables = listOf(Incoming.CachedTextureEntry(textureIndex = 1, textureId = Messages.NULL_UUID, hostName = "")),
                     ),
                 )
-                sim.activitySignal.awaitCondition(what = "AgentSetAppearance after NULL_UUID cached response") {
+                delay(150L)
+                assertEquals(
+                    "Unsolicited AgentCachedTextureResponse must not send AgentSetAppearance",
+                    beforeCount,
+                    sim.appearancePackets.size,
+                )
+                session.syncAppearanceToGrid()
+                sim.activitySignal.awaitCondition(what = "AgentSetAppearance after unsolicited cached response") {
                     sim.appearancePackets.size > beforeCount
                 }
-                val afterNullTe = TextureEntry.parse(sim.appearancePackets.last().textureEntry)
+                val afterUnsolicitedTe = TextureEntry.parse(sim.appearancePackets.last().textureEntry)
                 assertEquals(
-                    "NULL_UUID cached response must preserve existing baked slot",
+                    "Unsolicited cached response must preserve existing baked slot",
                     bakedUpper,
-                    afterNullTe!!.face(AvatarTextureSlots.UPPER_BAKED).textureId,
+                    afterUnsolicitedTe!!.face(AvatarTextureSlots.UPPER_BAKED).textureId,
                 )
             } finally {
                 session.logout()

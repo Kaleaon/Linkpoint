@@ -36,11 +36,11 @@ class QuickRoutineRunnerTest {
     }
 
     @Test
-    fun `built-in catalog contains all five curated routines and never uses WORLD_BUILD tools`() {
-        assertEquals(5, BuiltInRoutines.ALL.size)
+    fun `built-in catalog contains all six curated routines and never uses WORLD_BUILD tools`() {
+        assertEquals(6, BuiltInRoutines.ALL.size)
         val names = BuiltInRoutines.ALL.map { it.name }.toSet()
         assertEquals(
-            setOf("Photo Studio", "Club Arrival", "Battery Saver", "Stealth Away", "Safety Check"),
+            setOf("Photo Studio", "Club Arrival", "Battery Saver", "Stealth Away", "Safety Check", "Privacy Shield"),
             names,
         )
 

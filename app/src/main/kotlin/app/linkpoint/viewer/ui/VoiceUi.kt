@@ -70,6 +70,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -144,6 +150,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal fun shouldUseDirectHoldToTalkPill(
@@ -2153,6 +2160,61 @@ fun VoiceLiveCaptionOverlay(
     )
 }
 
+internal enum class VoiceCaptionPositionDetent(val offsetDp: Float) {
+    DEFAULT(0f),
+    MIDDLE(-130f),
+    TOP(-260f),
+    BOTTOM(24f),
+}
+
+internal const val VOICE_CAPTION_MIN_OFFSET_DP = -260f
+internal const val VOICE_CAPTION_MAX_OFFSET_DP = 24f
+internal const val VOICE_CAPTION_KEY_STEP_DP = 48f
+
+internal fun nextVoiceCaptionDetentOffsetPx(
+    currentOffsetPx: Float,
+    detentsPx: FloatArray,
+    minOffsetPx: Float,
+    maxOffsetPx: Float,
+): Float {
+    if (detentsPx.isEmpty()) return currentOffsetPx.coerceIn(minOffsetPx, maxOffsetPx)
+    var nearestIndex = 0
+    var nearestDistance = Float.MAX_VALUE
+    for (i in detentsPx.indices) {
+        val distance = abs(detentsPx[i] - currentOffsetPx)
+        if (distance < nearestDistance) {
+            nearestDistance = distance
+            nearestIndex = i
+        }
+    }
+    val nextIndex = (nearestIndex + 1) % detentsPx.size
+    return detentsPx[nextIndex].coerceIn(minOffsetPx, maxOffsetPx)
+}
+
+internal fun stepVoiceCaptionOffsetPx(
+    currentOffsetPx: Float,
+    deltaPx: Float,
+    minOffsetPx: Float,
+    maxOffsetPx: Float,
+): Float = (currentOffsetPx + deltaPx).coerceIn(minOffsetPx, maxOffsetPx)
+
+internal fun nearestVoiceCaptionDetent(
+    currentOffsetPx: Float,
+    detentsPx: FloatArray,
+): VoiceCaptionPositionDetent {
+    val entries = VoiceCaptionPositionDetent.entries
+    var nearestIndex = 0
+    var nearestDistance = Float.MAX_VALUE
+    for (i in entries.indices) {
+        val distance = abs(detentsPx[i] - currentOffsetPx)
+        if (distance < nearestDistance) {
+            nearestDistance = distance
+            nearestIndex = i
+        }
+    }
+    return entries[nearestIndex]
+}
+
 @Composable
 internal fun VoiceLiveCaptionOverlayContent(
     state: VoiceCaptionState,
@@ -2164,15 +2226,72 @@ internal fun VoiceLiveCaptionOverlayContent(
 ) {
     val cs = MaterialTheme.colorScheme
     val density = LocalDensity.current
-    val maxDragUpPx = with(density) { 260.dp.toPx() }
-    val maxDragDownPx = with(density) { 24.dp.toPx() }
+    val minOffsetPx = with(density) { VOICE_CAPTION_MIN_OFFSET_DP.dp.toPx() }
+    val maxOffsetPx = with(density) { VOICE_CAPTION_MAX_OFFSET_DP.dp.toPx() }
+    val stepPx = with(density) { VOICE_CAPTION_KEY_STEP_DP.dp.toPx() }
+    val detentsPx = remember(density) {
+        FloatArray(VoiceCaptionPositionDetent.entries.size) { index ->
+            with(density) { VoiceCaptionPositionDetent.entries[index].offsetDp.dp.toPx() }
+        }
+    }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val dragState = rememberDraggableState { delta ->
-        dragOffsetY = (dragOffsetY + delta).coerceIn(-maxDragUpPx, maxDragDownPx)
+        dragOffsetY = stepVoiceCaptionOffsetPx(dragOffsetY, delta, minOffsetPx, maxOffsetPx)
+    }
+
+    val cyclePosition: () -> Unit = {
+        dragOffsetY = nextVoiceCaptionDetentOffsetPx(
+            currentOffsetPx = dragOffsetY,
+            detentsPx = detentsPx,
+            minOffsetPx = minOffsetPx,
+            maxOffsetPx = maxOffsetPx,
+        )
+    }
+    val moveUp: () -> Unit = {
+        dragOffsetY = stepVoiceCaptionOffsetPx(dragOffsetY, -stepPx, minOffsetPx, maxOffsetPx)
+    }
+    val moveDown: () -> Unit = {
+        dragOffsetY = stepVoiceCaptionOffsetPx(dragOffsetY, stepPx, minOffsetPx, maxOffsetPx)
+    }
+    val resetPosition: () -> Unit = {
+        dragOffsetY = 0f.coerceIn(minOffsetPx, maxOffsetPx)
+    }
+    val handlePositionKeyEvent: (KeyEvent) -> Boolean = { keyEvent ->
+        if (keyEvent.type != KeyEventType.KeyDown) {
+            false
+        } else {
+            when (keyEvent.key) {
+                Key.DirectionUp -> {
+                    moveUp()
+                    true
+                }
+
+                Key.DirectionDown -> {
+                    moveDown()
+                    true
+                }
+
+                Key.MoveHome -> {
+                    resetPosition()
+                    true
+                }
+
+                else -> false
+            }
+        }
     }
 
     val dragCd = stringResource(R.string.social_voice_captions_drag_cd)
+    val cyclePosCd = stringResource(R.string.social_voice_captions_cycle_position_cd)
+    val moveUpLabel = stringResource(R.string.social_voice_captions_move_up)
+    val moveDownLabel = stringResource(R.string.social_voice_captions_move_down)
     val resetPosLabel = stringResource(R.string.social_voice_captions_reset_position)
+    val positionStateLabel = when (nearestVoiceCaptionDetent(dragOffsetY, detentsPx)) {
+        VoiceCaptionPositionDetent.DEFAULT -> stringResource(R.string.social_voice_captions_position_default)
+        VoiceCaptionPositionDetent.MIDDLE -> stringResource(R.string.social_voice_captions_position_middle)
+        VoiceCaptionPositionDetent.TOP -> stringResource(R.string.social_voice_captions_position_top)
+        VoiceCaptionPositionDetent.BOTTOM -> stringResource(R.string.social_voice_captions_position_bottom)
+    }
     val copyCd = stringResource(R.string.social_voice_captions_copy_cd)
     val saveCd = stringResource(R.string.social_voice_captions_save_cd)
     val hideCd = stringResource(R.string.social_voice_captions_hide_cd)
@@ -2190,11 +2309,21 @@ internal fun VoiceLiveCaptionOverlayContent(
                 orientation = Orientation.Vertical,
                 state = dragState,
             )
+            .onPreviewKeyEvent(handlePositionKeyEvent)
             .semantics {
                 contentDescription = dragCd
+                stateDescription = positionStateLabel
                 customActions = listOf(
+                    CustomAccessibilityAction(moveUpLabel) {
+                        moveUp()
+                        true
+                    },
+                    CustomAccessibilityAction(moveDownLabel) {
+                        moveDown()
+                        true
+                    },
                     CustomAccessibilityAction(resetPosLabel) {
-                        dragOffsetY = 0f
+                        resetPosition()
                         true
                     },
                 )
@@ -2212,12 +2341,23 @@ internal fun VoiceLiveCaptionOverlayContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.DragHandle,
-                    contentDescription = null,
-                    tint = cs.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
-                )
+                ThemedIconButton(
+                    onClick = cyclePosition,
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .onPreviewKeyEvent(handlePositionKeyEvent)
+                        .semantics {
+                            stateDescription = positionStateLabel
+                        }
+                        .testTag("voice_captions_position_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DragHandle,
+                        contentDescription = cyclePosCd,
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
                 Icon(
                     imageVector = Icons.Filled.ClosedCaption,
                     contentDescription = null,

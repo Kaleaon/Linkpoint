@@ -675,6 +675,7 @@ internal fun SettingsScreen(
     val reduceMotionEnabled by host.reduceMotionEnabled.collectAsState()
     val largeTypeEnabled by host.largeTypeEnabled.collectAsState()
     val autoSendDictatedChat by host.autoSendDictatedChat.collectAsState()
+    val chatBarCommandLineEnabled by host.chatBarCommandLineEnabled.collectAsState()
     val autoCapture by host.bugReporter.autoCaptureEnabled.collectAsState()
     val autoSaveDownloads by host.bugReporter.autoSaveToDownloadsEnabled.collectAsState()
     val developerMode by host.developerModeEnabled.collectAsState()
@@ -1305,6 +1306,20 @@ internal fun SettingsScreen(
                                         checked = autoSendDictatedChat,
                                         onCheckedChange = { enabled -> host.setAutoSendDictatedChat(enabled) },
                                         modifier = Modifier.testTag("settings_auto_send_dictated_chat_toggle"),
+                                    )
+                                    ThemedSwitchRow(
+                                        title = stringResource(R.string.settings_chat_bar_command_line_title),
+                                        summary =
+                                        stringResource(
+                                            if (chatBarCommandLineEnabled) {
+                                                R.string.settings_chat_bar_command_line_summary_on
+                                            } else {
+                                                R.string.settings_chat_bar_command_line_summary_off
+                                            },
+                                        ),
+                                        checked = chatBarCommandLineEnabled,
+                                        onCheckedChange = { enabled -> host.setChatBarCommandLineEnabled(enabled) },
+                                        modifier = Modifier.testTag("settings_chat_bar_command_line_toggle"),
                                     )
                                     ThemedCard(
                                         modifier = Modifier.fillMaxWidth(),

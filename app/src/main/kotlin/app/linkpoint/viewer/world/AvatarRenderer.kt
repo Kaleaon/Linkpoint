@@ -68,6 +68,7 @@ internal class AvatarRenderer(
         frustumCuller: FrustumCuller? = null,
         batterySaverEnabled: Boolean = false,
         governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        maxSkinDistanceMeters: Float = 96f,
     ) = coordinator.updatePoses(
         scene = scene,
         dt = dt,
@@ -84,6 +85,7 @@ internal class AvatarRenderer(
         frustumCuller = frustumCuller,
         batterySaverEnabled = batterySaverEnabled,
         governorTier = governorTier,
+        maxSkinDistanceMeters = maxSkinDistanceMeters,
     )
 
     fun updatePoses(
@@ -103,6 +105,7 @@ internal class AvatarRenderer(
         frustumCuller: FrustumCuller? = null,
         batterySaverEnabled: Boolean = false,
         governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        maxSkinDistanceMeters: Float = 96f,
     ) = coordinator.updatePoses(
         all = all,
         scene = scene,
@@ -120,6 +123,7 @@ internal class AvatarRenderer(
         frustumCuller = frustumCuller,
         batterySaverEnabled = batterySaverEnabled,
         governorTier = governorTier,
+        maxSkinDistanceMeters = maxSkinDistanceMeters,
     )
 
     fun stateFor(avatarLocalId: Long): SharedAvatarPoseCoordinator.AvatarState? = coordinator.stateFor(avatarLocalId)
@@ -280,7 +284,7 @@ internal class AvatarRenderer(
         drawn: WorldRenderer.Drawn,
         rm: RenderableManager,
     ) {
-        val skin = drawn.riggedDecoded?.skin ?: return
+        val skin = drawn.riggedSkin ?: return
         val pose = resolveRiggedPose(if (isAnimesh) objectLocalId else ownerAvatarLocalId, isAnimesh, fallbackScaleZ)
         uploadBonePalette(skin, pose, drawn, rm)
     }
@@ -331,6 +335,7 @@ internal class AvatarRenderer(
         rm: RenderableManager,
     ) {
         val st = coordinator.stateFor(avatarLocalId) ?: return
+        if (st.jellyDolled && drawn.appliedPoseRevision >= 0L) return
         if (drawn.appliedPoseRevision == st.poseRevision) return
         if (drawn.isGpuSkinned) {
             uploadBonePalette(AvatarBodyMesh.SKIN, st.pose, drawn, rm)
@@ -350,11 +355,11 @@ internal class AvatarRenderer(
     fun reskinRiggedIfNeeded(
         ownerLocalId: Long,
         isAnimesh: Boolean,
-        decoded: LlMesh.Decoded,
+        skin: LlMesh.MeshSkin,
+        cpuFaces: List<MeshFace>?,
         drawn: WorldRenderer.Drawn,
         rm: RenderableManager,
     ) {
-        val skin = decoded.skin ?: return
         val pose: AvatarPose
         val poseRevision: Long
         if (isAnimesh) {
@@ -373,9 +378,9 @@ internal class AvatarRenderer(
             drawn.appliedPoseRevision = poseRevision
             return
         }
-        if (decoded.faces.size != drawn.faces.size) return
+        if (cpuFaces == null || cpuFaces.size != drawn.faces.size) return
         val pal = MeshSkinner.palette(skin, pose)
-        val skinned = decoded.faces.map { MeshSkinner.skinFace(it, skin, pose, pal) }
+        val skinned = cpuFaces.map { MeshSkinner.skinFace(it, skin, pose, pal) }
         updateFacesAndBounds(drawn, skinned, rm)
         drawn.appliedPoseRevision = poseRevision
     }

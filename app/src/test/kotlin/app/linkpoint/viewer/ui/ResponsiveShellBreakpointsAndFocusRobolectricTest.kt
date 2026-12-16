@@ -167,10 +167,10 @@ class ResponsiveShellBreakpointsAndFocusRobolectricTest {
             }
         }
 
-        // Compact (360dp): bottom app bar present, vertical wide rail absent
+        // Compact (360dp): bottom app bar present, vertical wide rail absent, 5 canonical compactPivotSections
         val _ = composeRule.onNodeWithTag("shell_metro_appbar").assertExists()
         composeRule.onNodeWithTag("shell_metro_rail").assertDoesNotExist()
-        for (dest in NavDestination.ALL_ITEMS) {
+        for (dest in NavDestination.COMPACT_PIVOT_ITEMS) {
             val _ = composeRule.onAllNodesWithTag("nav_tab_${dest.testTagKey}").assertCountEquals(1)
         }
 
@@ -300,6 +300,12 @@ class ResponsiveShellBreakpointsAndFocusRobolectricTest {
                     for (dest in NavDestination.ALL_ITEMS) {
                         val _ = composeRule.onAllNodesWithTag("nav_tab_${dest.testTagKey}").assertCountEquals(1)
                     }
+                } else if (chrome == NavChrome.TOP_PIVOT) {
+                    // Metro compact pivot exposes the 5 canonical compactPivotSections + app bar overflow menu
+                    for (dest in NavDestination.COMPACT_PIVOT_ITEMS) {
+                        val _ = composeRule.onAllNodesWithTag("nav_tab_${dest.testTagKey}").assertCountEquals(1)
+                    }
+                    val _ = composeRule.onNodeWithTag("metro_appbar_more_button").assertExists()
                 } else {
                     // Compact layout exposes at least the 5 core primary destinations
                     for (dest in NavDestination.COMPACT_ITEMS.filter { it != NavDestination.MORE }) {
@@ -313,15 +319,63 @@ class ResponsiveShellBreakpointsAndFocusRobolectricTest {
                 composeRule.waitForIdle()
                 val _ = chatTab.assertIsFocused()
 
-                val mapTab = composeRule.onNodeWithTag("nav_tab_${NavDestination.MAP.testTagKey}")
-                val _ = mapTab.performSemanticsAction(SemanticsActions.OnClick)
+                val targetDest = if (!wide && chrome == NavChrome.TOP_PIVOT) NavDestination.RADAR else NavDestination.MAP
+                val targetTab = composeRule.onNodeWithTag("nav_tab_${targetDest.testTagKey}")
+                val _ = targetTab.performSemanticsAction(SemanticsActions.OnClick)
                 composeRule.waitForIdle()
                 assertEquals(
-                    "$chrome (isWide=$wide) activating map tab should select MAP",
-                    NavDestination.MAP,
+                    "$chrome (isWide=$wide) activating ${targetDest.name} tab should select $targetDest",
+                    targetDest,
                     selected,
                 )
             }
         }
+    }
+
+    @Test
+    fun metroPivotShell_compactRendersFiveCanonicalPivotSectionsAndReachesSecondaryDestinations() {
+        var selected by mutableStateOf(NavDestination.WORLD)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.byKey("metro")) {
+                Box(Modifier.size(width = 360.dp, height = 800.dp)) {
+                    LinkpointNavChromeShell(
+                        navChrome = NavChrome.TOP_PIVOT,
+                        state = makeState(
+                            isWide = false,
+                            selected = selected,
+                            onSelect = { selected = it },
+                        ),
+                    ) {
+                        Text("Metro body")
+                    }
+                }
+            }
+        }
+
+        // Exactly the 5 canonical compactPivotSections are rendered in the top pivot strip
+        for (dest in NavDestination.COMPACT_PIVOT_ITEMS) {
+            val _ = composeRule.onAllNodesWithTag("nav_tab_${dest.testTagKey}").assertCountEquals(1)
+        }
+        val secondaryDestinations = NavDestination.ALL_ITEMS.filterNot { it in NavDestination.COMPACT_PIVOT_ITEMS }
+        for (dest in secondaryDestinations) {
+            composeRule.onNodeWithTag("nav_tab_${dest.testTagKey}").assertDoesNotExist()
+        }
+
+        // App bar overflow button meets >= 48.dp touch target and opens remaining destinations
+        val overflowBtn = composeRule.onNodeWithTag("metro_appbar_more_button")
+        val overflowBounds = overflowBtn.getUnclippedBoundsInRoot()
+        assertTrue("metro_appbar_more_button width ${overflowBounds.width} >= 48.dp", overflowBounds.width >= 47.5.dp)
+        assertTrue("metro_appbar_more_button height ${overflowBounds.height} >= 48.dp", overflowBounds.height >= 47.5.dp)
+
+        val _ = overflowBtn.performClick()
+        composeRule.waitForIdle()
+        for (dest in secondaryDestinations) {
+            val _ = composeRule.onNodeWithTag("metro_appbar_dest_${dest.testTagKey}").assertExists()
+        }
+
+        val _ = composeRule.onNodeWithTag("metro_appbar_dest_${NavDestination.MAP.testTagKey}").performClick()
+        composeRule.waitForIdle()
+        assertEquals(NavDestination.MAP, selected)
     }
 }

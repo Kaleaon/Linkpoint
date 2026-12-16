@@ -231,12 +231,27 @@ object BuiltInRoutines {
         ),
     )
 
+    val PRIVACY_SHIELD = QuickRoutine(
+        id = "privacy_shield",
+        name = "Privacy Shield",
+        summary = "Mask L$ balance, region title, nameplates, hover text, and alert previews",
+        icon = QuickRoutineIcon.SHIELD,
+        steps = listOf(
+            QuickRoutineStep(
+                label = "Enable Privacy Shield",
+                toolName = "configure_viewer_settings",
+                arguments = buildJsonObject { put("privacyShieldEnabled", true) },
+            ),
+        ),
+    )
+
     val ALL: List<QuickRoutine> = listOf(
         PHOTO_STUDIO,
         CLUB_ARRIVAL,
         BATTERY_SAVER,
         STEALTH_AWAY,
         SAFETY_CHECK,
+        PRIVACY_SHIELD,
     )
 
     fun byId(id: String): QuickRoutine? = ALL.firstOrNull { it.id == id }

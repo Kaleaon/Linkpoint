@@ -5,6 +5,7 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.mock.ObjectPackets
 import app.linkpoint.core.mock.ObjectSpec
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.Circuit
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.HttpResponse
@@ -563,7 +564,7 @@ class ViewerParityTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
                 val http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
-                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                val session = createTestViewerSession(http, scope)
                 val login = LoginResult(
                     agentId = sim.agent.toString(),
                     sessionId = UUID.randomUUID().toString(),
@@ -714,7 +715,7 @@ class ViewerParityTest {
                 }
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 try {
-                    val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                    val session = createTestViewerSession(http, scope)
                     val login = LoginResult(
                         agentId = west.agent.toString(),
                         sessionId = UUID.randomUUID().toString(),
@@ -965,7 +966,7 @@ class ViewerParityTest {
             }
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
-                val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                val session = createTestViewerSession(http, scope)
                 val login = LoginResult(
                     agentId = sim.agent.toString(),
                     sessionId = UUID.randomUUID().toString(),
@@ -1084,7 +1085,7 @@ class ViewerParityTest {
                 val createdCircuits = CopyOnWriteArrayList<Circuit>()
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 try {
-                    val session = ViewerSession(
+                    val session = createTestViewerSession(
                         http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) },
                         scope = scope,
                         circuitFactory = { s, h, p ->
@@ -1094,7 +1095,6 @@ class ViewerParityTest {
                                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                             ).also { createdCircuits += it }
                         },
-                        endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                     )
                     val login = LoginResult(
                         agentId = rootSim.agent.toString(),
@@ -1165,7 +1165,7 @@ class ViewerParityTest {
                 val circuitSignal = TestSignal()
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 try {
-                    val session = ViewerSession(
+                    val session = createTestViewerSession(
                         http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) },
                         scope = scope,
                         circuitFactory = { s, h, p ->
@@ -1178,7 +1178,6 @@ class ViewerParityTest {
                                 circuitSignal.signal()
                             }
                         },
-                        endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                     )
                     val login = LoginResult(
                         agentId = originSim.agent.toString(),
@@ -1225,6 +1224,7 @@ class ViewerParityTest {
                     assertTrue("Previous socket must be closed when enterSimulator is cancelled", previousCircuit.isSocketClosed)
 
                     session.logout()
+                    assertEquals(ConnectionState.DISCONNECTED, session.state.value)
                 } finally {
                     scope.cancel()
                 }

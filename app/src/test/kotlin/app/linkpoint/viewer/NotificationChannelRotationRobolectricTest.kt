@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.core.app.RemoteInput
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.voice.IncomingVoiceCall
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.data.SettingsBackupCodec
 import app.linkpoint.viewer.data.SettingsBackupParseResult
@@ -22,6 +23,7 @@ import app.linkpoint.viewer.notifications.ChatDirectReply
 import app.linkpoint.viewer.notifications.ChatDirectReplyReceiver
 import app.linkpoint.viewer.notifications.DirectReplyRequest
 import app.linkpoint.viewer.notifications.DirectReplyTarget
+import app.linkpoint.viewer.update.UpdateNotifications
 import app.linkpoint.viewer.voice.VoiceCallNotifications
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -475,6 +477,195 @@ class NotificationChannelRotationRobolectricTest {
         val v6 = nm.getNotificationChannel("voice_incoming_call_v6")
         assertNotNull(v6)
         assertNull(v6!!.sound)
+    }
+
+    @Test
+    fun appUpdatesChannelRotatesVersionedChannelsPreservesOsCustomizationsAndSyncsBackup() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val nm = app.getSystemService(NotificationManager::class.java)!!
+
+        // Seed legacy unversioned app_updates channel to confirm cleanup on ensureChannel.
+        nm.createNotificationChannel(
+            NotificationChannel(
+                UpdateNotifications.CHANNEL_ID,
+                "App Updates",
+                NotificationManager.IMPORTANCE_HIGH,
+            ),
+        )
+        assertNotNull(nm.getNotificationChannel("app_updates"))
+
+        assertEquals(UpdateNotifications.DEFAULT_CHANNEL_REVISION, host.appUpdatesChannelRevision.value)
+        UpdateNotifications.ensureChannel(
+            context = app,
+            revision = host.appUpdatesChannelRevision.value,
+            toneUri = host.appUpdatesToneUri.value,
+        )
+        assertNull("Legacy app_updates channel should be retired", nm.getNotificationChannel("app_updates"))
+        val v1 = nm.getNotificationChannel("app_updates_v1")
+        assertNotNull(v1)
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, v1!!.importance)
+        assertEquals(AudioAttributes.USAGE_NOTIFICATION, v1.audioAttributes?.usage)
+        assertEquals(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), v1.sound)
+
+        // Customize OS channel attributes before rotation.
+        val customPattern = longArrayOf(0L, 140L, 90L, 280L)
+        v1.importance = NotificationManager.IMPORTANCE_LOW
+        v1.enableVibration(true)
+        v1.vibrationPattern = customPattern
+        v1.setBypassDnd(true)
+        v1.setShowBadge(false)
+        nm.createNotificationChannel(v1)
+
+        val customTone = "content://media/internal/audio/media/412"
+        host.setAppUpdatesTone(customTone)
+        assertEquals(2, host.appUpdatesChannelRevision.value)
+        assertEquals(customTone, host.appUpdatesToneUri.value)
+        assertNull(nm.getNotificationChannel("app_updates_v1"))
+        val v2 = nm.getNotificationChannel("app_updates_v2")
+        assertNotNull(v2)
+        assertEquals(NotificationManager.IMPORTANCE_LOW, v2!!.importance)
+        assertTrue(v2.shouldVibrate())
+        assertArrayEquals(customPattern, v2.vibrationPattern)
+        assertTrue(v2.canBypassDnd())
+        assertFalse(v2.canShowBadge())
+        assertEquals(AudioAttributes.USAGE_NOTIFICATION, v2.audioAttributes?.usage)
+
+        val settingsIntent = UpdateNotifications.buildChannelSettingsIntent(
+            packageName = app.packageName,
+            revision = host.appUpdatesChannelRevision.value,
+        )
+        assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, settingsIntent.action)
+        assertEquals("app_updates_v2", settingsIntent.getStringExtra(Settings.EXTRA_CHANNEL_ID))
+
+        // Silent tone rotates v2 -> v3 with null sound.
+        host.setAppUpdatesTone(Prefs.NOTIFICATION_TONE_SILENT)
+        assertEquals(3, host.appUpdatesChannelRevision.value)
+        assertEquals(Prefs.NOTIFICATION_TONE_SILENT, host.appUpdatesToneUri.value)
+        assertNull(nm.getNotificationChannel("app_updates_v2"))
+        val v3 = nm.getNotificationChannel("app_updates_v3")
+        assertNotNull(v3)
+        assertNull(v3!!.sound)
+
+        // Toggle + tone export under SOCIAL_AO; reset and undo rotate cleanly.
+        host.setNotifyAppUpdates(false)
+        val exportedJson = host.exportSettingsBackupJson(setOf(SettingsCategory.SOCIAL_AO))
+        assertTrue(exportedJson.contains("notify_app_updates"))
+        assertTrue(exportedJson.contains("notify_tone_app_updates"))
+        assertFalse(exportedJson.contains("notify_channel_rev_"))
+
+        val rollback = host.resetSettingsCategories(setOf(SettingsCategory.SOCIAL_AO))
+        assertTrue(host.notifyAppUpdates.value)
+        assertNull(host.appUpdatesToneUri.value)
+        assertEquals(4, host.appUpdatesChannelRevision.value)
+        assertEquals(
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+            nm.getNotificationChannel("app_updates_v4")?.sound,
+        )
+
+        host.restoreSettingsRollback(rollback)
+        assertFalse(host.notifyAppUpdates.value)
+        assertEquals(Prefs.NOTIFICATION_TONE_SILENT, host.appUpdatesToneUri.value)
+        assertEquals(5, host.appUpdatesChannelRevision.value)
+        assertNull(nm.getNotificationChannel("app_updates_v5")?.sound)
+    }
+
+    @Test
+    fun missedVoiceCallChannelRotatesVersionedChannelsPreservesOsCustomizationsAndPostsToActiveRevision() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val nm = app.getSystemService(NotificationManager::class.java)!!
+        val shadowNm = Shadows.shadowOf(nm)
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        // Seed legacy unversioned voice_missed_call channel to confirm cleanup.
+        nm.createNotificationChannel(
+            NotificationChannel(
+                VoiceCallNotifications.CHANNEL_MISSED_CALL,
+                "Missed Voice Calls",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ),
+        )
+        assertNotNull(nm.getNotificationChannel("voice_missed_call"))
+
+        assertEquals(VoiceCallNotifications.DEFAULT_MISSED_CALL_CHANNEL_REVISION, host.missedVoiceCallChannelRevision.value)
+        VoiceCallNotifications.ensureChannels(
+            context = app,
+            nm = nm,
+            missedRevision = host.missedVoiceCallChannelRevision.value,
+            missedToneUri = host.missedVoiceCallToneUri.value,
+        )
+        assertNull("Legacy voice_missed_call channel should be retired", nm.getNotificationChannel("voice_missed_call"))
+        val v1 = nm.getNotificationChannel("voice_missed_call_v1")
+        assertNotNull(v1)
+        assertEquals(NotificationManager.IMPORTANCE_DEFAULT, v1!!.importance)
+        assertEquals(AudioAttributes.USAGE_NOTIFICATION, v1.audioAttributes?.usage)
+        assertEquals(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), v1.sound)
+
+        // Customize OS attributes before rotation.
+        v1.importance = NotificationManager.IMPORTANCE_LOW
+        v1.enableLights(true)
+        v1.lightColor = Color.CYAN
+        v1.setBypassDnd(true)
+        nm.createNotificationChannel(v1)
+
+        val customTone = "content://media/internal/audio/media/519"
+        host.setMissedVoiceCallTone(customTone)
+        assertEquals(2, host.missedVoiceCallChannelRevision.value)
+        assertEquals(customTone, host.missedVoiceCallToneUri.value)
+        assertNull(nm.getNotificationChannel("voice_missed_call_v1"))
+        val v2 = nm.getNotificationChannel("voice_missed_call_v2")
+        assertNotNull(v2)
+        assertEquals(NotificationManager.IMPORTANCE_LOW, v2!!.importance)
+        assertTrue(v2.shouldShowLights())
+        assertEquals(Color.CYAN, v2.lightColor)
+        assertTrue(v2.canBypassDnd())
+        assertEquals(AudioAttributes.USAGE_NOTIFICATION, v2.audioAttributes?.usage)
+
+        val settingsIntent = VoiceCallNotifications.buildMissedChannelSettingsIntent(
+            packageName = app.packageName,
+            revision = host.missedVoiceCallChannelRevision.value,
+        )
+        assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, settingsIntent.action)
+        assertEquals("voice_missed_call_v2", settingsIntent.getStringExtra(Settings.EXTRA_CHANNEL_ID))
+
+        // showMissedCall(app, call) with default args posts to the active rotated channel revision.
+        val call = IncomingVoiceCall(
+            callId = "missed-1",
+            sessionId = UUID.randomUUID(),
+            callerId = UUID.randomUUID(),
+            callerName = "Bob",
+        )
+        assertTrue(VoiceCallNotifications.showMissedCall(app, call))
+        val posted = shadowNm.getNotification(VoiceCallNotifications.missedCallNotificationId(call.sessionId.toString()))
+        assertNotNull(posted)
+        assertEquals("voice_missed_call_v2", posted.channelId)
+
+        // Silent tone + backup/reset/undo sync.
+        host.setMissedVoiceCallTone(Prefs.NOTIFICATION_TONE_SILENT)
+        assertEquals(3, host.missedVoiceCallChannelRevision.value)
+        assertNull(nm.getNotificationChannel("voice_missed_call_v3")?.sound)
+
+        host.setNotifyMissedVoiceCalls(false)
+        val exportedJson = host.exportSettingsBackupJson(setOf(SettingsCategory.SOCIAL_AO))
+        assertTrue(exportedJson.contains("notify_missed_voice_calls"))
+        assertTrue(exportedJson.contains("notify_tone_voice_missed_call"))
+        assertFalse(exportedJson.contains("notify_channel_rev_"))
+
+        val rollback = host.resetSettingsCategories(setOf(SettingsCategory.SOCIAL_AO))
+        assertTrue(host.notifyMissedVoiceCalls.value)
+        assertNull(host.missedVoiceCallToneUri.value)
+        assertEquals(4, host.missedVoiceCallChannelRevision.value)
+        assertEquals(
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+            nm.getNotificationChannel("voice_missed_call_v4")?.sound,
+        )
+
+        host.restoreSettingsRollback(rollback)
+        assertFalse(host.notifyMissedVoiceCalls.value)
+        assertEquals(Prefs.NOTIFICATION_TONE_SILENT, host.missedVoiceCallToneUri.value)
+        assertEquals(5, host.missedVoiceCallChannelRevision.value)
+        assertNull(nm.getNotificationChannel("voice_missed_call_v5")?.sound)
     }
 }
 

@@ -168,7 +168,14 @@
     <string name="transactions_daily_budget_title">Дневной бюджет L$</string>
     <string name="transactions_export_csv">Экспорт CSV</string>
     <string name="transactions_export_csv_failed">Ошибка экспорта CSV: %1$s</string>
-    <string name="transactions_export_csv_success">Экспортировано транзакций в CSV: %1$d.</string>
+    <string name="transactions_export_csv_open_error">Не удалось открыть место сохранения CSV</string>
+    <plurals name="transactions_export_csv_success">
+        <item quantity="one">Экспортирована %1$d транзакция в CSV.</item>
+        <item quantity="few">Экспортированы %1$d транзакции в CSV.</item>
+        <item quantity="many">Экспортировано %1$d транзакций в CSV.</item>
+        <item quantity="other">Экспортировано %1$d транзакции в CSV.</item>
+    </plurals>
+    <string name="transactions_export_csv_unknown_error">Неизвестная ошибка</string>
     <string name="transactions_guardrails_button">Лимиты расходов</string>
     <string name="transactions_guardrails_daily_cap_label">Дневной лимит (L$, 0 = выкл)</string>
     <string name="transactions_guardrails_duplicate_window_label">Окно проверки дублей (секунды, 0 = выкл)</string>

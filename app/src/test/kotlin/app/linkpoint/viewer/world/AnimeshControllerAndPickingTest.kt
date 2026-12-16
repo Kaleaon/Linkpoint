@@ -8,6 +8,7 @@ import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.BundledAnims
 import app.linkpoint.core.scene.LlMesh
 import app.linkpoint.core.scene.MeshFace
+import app.linkpoint.core.scene.MeshSkinner
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.SceneStore
@@ -316,12 +317,6 @@ class AnimeshControllerAndPickingTest {
         assertEquals(Vec3(1f, 1f, 1f), animeshChildTr.third)
 
         // GlesWorldRenderer's pure-Kotlin transform updater matches identically.
-        val decodedRigged = LlMesh.Decoded(
-            lod = "high_lod",
-            faces = listOf(sampleRiggedFace()),
-            hasSkin = true,
-            skin = sampleSkin(),
-        )
         val glesDrawn = GlesDrawnObject(
             localId = petChild.localId,
             signature = 1,
@@ -331,7 +326,7 @@ class AnimeshControllerAndPickingTest {
             isAnimesh = true,
             animeshRootLocalId = petRoot.localId,
             ownerAvatarLocalId = avatar.localId,
-            riggedDecoded = decodedRigged,
+            riggedSkin = sampleSkin(),
             isBodyAttachment = true,
         )
         updateGlesObjectTransform(
@@ -518,5 +513,157 @@ class AnimeshControllerAndPickingTest {
             Quat.IDENTITY,
             uncachedAvatar.jointRotation("mShoulderLeft"),
         )
+    }
+
+    @Test
+    fun uncachedAnimeshPickingFallsBackToAnimeshBindPoseWithoutHumanoidScalingOrStand() {
+        val scene = SceneStore()
+        val pool = SharedRenderResourcePool()
+        val riggedMeshId = UUID.randomUUID()
+        val face = sampleRiggedFace()
+        val skin = sampleSkin(jointName = "mShoulderLeft")
+        val decodedRigged = LlMesh.Decoded(
+            lod = "high_lod",
+            faces = listOf(face),
+            hasSkin = true,
+            skin = skin,
+        )
+
+        val avPos = Vec3(100f, 120f, 25f)
+        val avRot = Quat.IDENTITY
+        val avatar = SimObject(
+            localId = 1L,
+            pcode = PCode.AVATAR,
+            position = avPos,
+            rotation = avRot,
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val rezzedAnimesh = SimObject(
+            localId = 90L,
+            pcode = PCode.PRIM,
+            isAnimesh = true,
+            position = Vec3(110f, 120f, 25f),
+            scale = Vec3(0.5f, 0.5f, 2.5f),
+            sculpt = SculptInfo(assetId = riggedMeshId, type = 5),
+        )
+        val attachedAnimeshRoot = SimObject(
+            localId = 91L,
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = 4, // Right Shoulder
+            isAnimesh = true,
+            position = Vec3(0.1f, 0.0f, 0.2f),
+            scale = Vec3(0.5f, 0.5f, 2.5f),
+            sculpt = SculptInfo(assetId = riggedMeshId, type = 5),
+        )
+        val attachedAnimeshChild = SimObject(
+            localId = 92L,
+            parentId = 91L,
+            pcode = PCode.PRIM,
+            isAnimesh = false,
+            position = Vec3(0.3f, 0.2f, 0.1f),
+            sculpt = SculptInfo(assetId = riggedMeshId, type = 5),
+        )
+        val nonAnimeshBodyAttach = SimObject(
+            localId = 93L,
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = 1, // Chest
+            isAnimesh = false,
+            sculpt = SculptInfo(assetId = riggedMeshId, type = 5),
+        )
+        scene.putForTest(avatar)
+        scene.putForTest(rezzedAnimesh)
+        scene.putForTest(attachedAnimeshRoot)
+        scene.putForTest(attachedAnimeshChild)
+        scene.putForTest(nonAnimeshBodyAttach)
+
+        val queriedAnimeshIds = ArrayList<Long>()
+        val support = SharedWorldPickingSupport(
+            scene = scene,
+            sharedPool = pool,
+            lodFactorProvider = { 1.0f },
+            peekMesh = { id, _ -> if (id == riggedMeshId) decodedRigged else null },
+            requestMesh = {},
+            requestSculpt = { false },
+            peekSculpt = { null },
+            animeshPoseProvider = { rootId ->
+                queriedAnimeshIds += rootId
+                null
+            },
+            avatarPoseProvider = { null },
+        )
+
+        try {
+            val expectedAnimeshPose = AvatarRig.computeAnimeshPose()
+            val expectedAnimeshFace = MeshSkinner.skinFace(
+                face,
+                skin,
+                expectedAnimeshPose,
+                MeshSkinner.palette(skin, expectedAnimeshPose),
+            )
+            val humanoidAnimeshPose = AvatarRig.computePose(rezzedAnimesh.scale.z.coerceIn(0.5f, 3f))
+            val humanoidAnimeshFace = MeshSkinner.skinFace(
+                face,
+                skin,
+                humanoidAnimeshPose,
+                MeshSkinner.palette(skin, humanoidAnimeshPose),
+            )
+            assertFalse(
+                "Test fixture must distinguish Animesh bind pose from humanoid computePose",
+                expectedAnimeshFace.positions.contentEquals(humanoidAnimeshFace.positions),
+            )
+
+            // 1. Rezzed uncached Animesh skins with AvatarRig.computeAnimeshPose().
+            val rezzedFaces = support.cpuFacesForPick(rezzedAnimesh, distance = 5f)!!
+            assertEquals(1, rezzedFaces.size)
+            assertTrue(
+                "Rezzed uncached Animesh positions must match computeAnimeshPose()",
+                expectedAnimeshFace.positions.contentEquals(rezzedFaces[0].positions),
+            )
+            assertTrue(
+                "Rezzed uncached Animesh normals must match computeAnimeshPose()",
+                expectedAnimeshFace.normals.contentEquals(rezzedFaces[0].normals),
+            )
+            assertFalse(
+                "Rezzed uncached Animesh must not use humanoid computePose(scale.z)",
+                humanoidAnimeshFace.positions.contentEquals(rezzedFaces[0].positions),
+            )
+
+            // 2. Attached uncached Animesh (root & child) still anchors to wearer's attachment bone
+            //    while skinning its own mesh with AvatarRig.computeAnimeshPose().
+            val (bonePos, boneRot) = AvatarRig.computePose(avatar.scale.z)
+                .attachmentTransform(attachedAnimeshRoot.attachmentPoint)
+            val expectedAttachPos = avPos + avRot.rotate(bonePos + boneRot.rotate(attachedAnimeshRoot.position))
+            val attachPickTr = support.pickTransformForObject(attachedAnimeshRoot)!!
+            assertEquals(expectedAttachPos.x, attachPickTr.first.x, 1e-4f)
+            assertEquals(expectedAttachPos.y, attachPickTr.first.y, 1e-4f)
+            assertEquals(expectedAttachPos.z, attachPickTr.first.z, 1e-4f)
+
+            val attachedRootFaces = support.cpuFacesForPick(attachedAnimeshRoot, distance = 5f)!!
+            val attachedChildFaces = support.cpuFacesForPick(attachedAnimeshChild, distance = 5f)!!
+            assertTrue(expectedAnimeshFace.positions.contentEquals(attachedRootFaces[0].positions))
+            assertTrue(expectedAnimeshFace.normals.contentEquals(attachedRootFaces[0].normals))
+            assertTrue(expectedAnimeshFace.positions.contentEquals(attachedChildFaces[0].positions))
+            assertTrue(expectedAnimeshFace.normals.contentEquals(attachedChildFaces[0].normals))
+            assertEquals(
+                listOf(rezzedAnimesh.localId, attachedAnimeshRoot.localId, attachedAnimeshRoot.localId),
+                queriedAnimeshIds,
+            )
+
+            // 3. Non-Animesh rigged body attachment still falls back to humanoid AvatarRig.computePose(ownerAv.scale.z).
+            val expectedAvatarPose = AvatarRig.computePose(avatar.scale.z)
+            val expectedAvatarFace = MeshSkinner.skinFace(
+                face,
+                skin,
+                expectedAvatarPose,
+                MeshSkinner.palette(skin, expectedAvatarPose),
+            )
+            val bodyAttachFaces = support.cpuFacesForPick(nonAnimeshBodyAttach, distance = 5f)!!
+            assertTrue(expectedAvatarFace.positions.contentEquals(bodyAttachFaces[0].positions))
+            assertTrue(expectedAvatarFace.normals.contentEquals(bodyAttachFaces[0].normals))
+        } finally {
+            pool.shutdown()
+        }
     }
 }

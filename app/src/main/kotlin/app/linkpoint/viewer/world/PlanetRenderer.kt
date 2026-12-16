@@ -9,11 +9,13 @@ import android.view.SurfaceHolder
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.scene.FaceAppearance
+import app.linkpoint.core.scene.FilamentEngineWorkload
 import app.linkpoint.core.worlds.MoveInput
 import app.linkpoint.core.worlds.PlanetMesh
 import app.linkpoint.core.worlds.Quatd
 import app.linkpoint.core.worlds.Vec3d
 import app.linkpoint.core.worlds.WorldSession
+import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.MemoryTrimTier
 import app.linkpoint.viewer.world.shared.SharedSurfaceFrameRateApplier
 import com.google.android.filament.Box
@@ -367,14 +369,19 @@ class PlanetRenderer(
         requestedBackend = settings.renderEngineBackend,
         filamentApiPreference = settings.filamentGraphicsApi,
     ),
-    private val deviceTier: DeviceTier = DeviceTier.STANDARD,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
+    private val memoryBudgetProfile: MemoryBudgetProfile = MemoryBudgetProfile.forAndroidContext(context),
     /** Current control intent, read each frame; pads write, renderer consumes. */
     val input: () -> MoveInput,
 ) : PlanetRenderSurface,
     Choreographer.FrameCallback {
 
+    @Volatile
+    private var deviceTier: DeviceTier = deviceTier
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingTrim = PendingTrimSignal()
+    private val pendingDeviceTier = PendingDeviceTierSignal()
 
     @Volatile
     private var started = false
@@ -396,10 +403,12 @@ class PlanetRenderer(
     private val engineInitResult: FilamentEngineInitResult<Engine> = createFilamentEngineWithFallback(
         requestedApi = requestedFilamentApi,
         createEngine = { api ->
-            when (api) {
-                FilamentBackendApi.VULKAN -> Engine.create(Engine.Backend.VULKAN)
-                FilamentBackendApi.OPENGL_ES -> Engine.create(Engine.Backend.OPENGL)
-            }
+            FilamentEngineConfigFactory.createEngine(
+                api = api,
+                deviceTier = deviceTier,
+                memoryBudgetProfile = memoryBudgetProfile,
+                workload = FilamentEngineWorkload.PLANET,
+            )
         },
         onVulkanInitFailed = { t ->
             Log.w(TAG, "Filament Vulkan init failed in PlanetRenderer; falling back to OpenGL ES", t)
@@ -420,7 +429,22 @@ class PlanetRenderer(
     private val vsyncController = AdaptiveVSyncController()
     private val surfaceFrameRateApplier = SharedSurfaceFrameRateApplier()
     private var indirectLight: IndirectLight? = null
-    private var swapChain: SwapChain? = null
+    private val pendingSwapChainDrainRunnable: Runnable = Runnable {
+        if (!destroyed) {
+            swapChainCoordinator.drainPending()
+        }
+    }
+    private val swapChainCoordinator: SwapChainLifecycleCoordinator<SwapChain> = SwapChainLifecycleCoordinator(
+        flushAndWait = { timeoutNanos -> engine.flushAndWait(timeoutNanos) },
+        destroySwapChain = { sc -> engine.destroySwapChain(sc) },
+        scheduleDeferredDrain = { delayMs ->
+            mainHandler.removeCallbacks(pendingSwapChainDrainRunnable)
+            mainHandler.postDelayed(pendingSwapChainDrainRunnable, delayMs)
+        },
+        cancelDeferredDrain = {
+            mainHandler.removeCallbacks(pendingSwapChainDrainRunnable)
+        },
+    )
     private var attachedHolder: SurfaceHolder? = null
     private var width = 1
     private var height = 1
@@ -547,6 +571,20 @@ class PlanetRenderer(
         trimDispatcher.requestTrim(tier)
     }
 
+    override fun applyDeviceTier(tier: DeviceTier) {
+        if (destroyed) return
+        pendingDeviceTier.request(tier)
+    }
+
+    private fun drainPendingDeviceTier() {
+        val nextTier = pendingDeviceTier.consume() ?: return
+        if (nextTier == deviceTier) return
+        deviceTier = nextTier
+        viewQualityDirty = true
+        vsyncController.resetLoadState()
+        vsyncDirty = true
+    }
+
     override fun updatePictureInPictureMode(inPip: Boolean) {
         if (destroyed || pictureInPictureMode == inPip) return
         pictureInPictureMode = inPip
@@ -560,7 +598,7 @@ class PlanetRenderer(
         val tier = pendingTrim.consumeTier() ?: return
         materials?.trimCaches(tier.isAggressive)
         if (fromStoppedHandler || !started) {
-            engine.flushAndWait()
+            val _ = engine.flushAndWait(SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS)
         }
     }
 
@@ -804,7 +842,9 @@ class PlanetRenderer(
         attachedHolder = holder
         started = true
         displayPowerMonitor.start()
-        if (swapChain == null) swapChain = engine.createSwapChain(holder.surface)
+        swapChainCoordinator.onSurfaceCreated {
+            engine.createSwapChain(holder.surface)
+        }
         surfaceFrameRateApplier.reset()
         vsyncDirty = true
         syncVSyncAndDisplayInfo()
@@ -827,12 +867,7 @@ class PlanetRenderer(
         displayPowerMonitor.stop()
         Choreographer.getInstance().removeFrameCallback(this)
         surfaceFrameRateApplier.reset()
-        swapChain?.let {
-            engine.flushAndWait()
-            engine.destroySwapChain(it)
-            val _ = engine.flushAndWait(SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS)
-        }
-        swapChain = null
+        swapChainCoordinator.onSurfaceDestroyed()
         trimDispatcher.onStopped()
     }
 
@@ -842,9 +877,13 @@ class PlanetRenderer(
         val view = this.view ?: return
         val camera = this.camera ?: return
         Choreographer.getInstance().postFrameCallback(this)
+        if (swapChainCoordinator.hasPendingDestroy) {
+            swapChainCoordinator.drainPending()
+        }
         if (pendingTrim.isPending) {
             drainPendingTrim(fromStoppedHandler = false)
         }
+        drainPendingDeviceTier()
         syncVSyncAndDisplayInfo()
         if (!AdaptiveVSyncController.shouldRenderFrame(
                 frameTimeNanos = frameTimeNs,
@@ -876,7 +915,7 @@ class PlanetRenderer(
         val look = st.position + st.up * 1.6
         camera.lookAt(camPos.x, camPos.y, camPos.z, look.x, look.y, look.z, st.up.x, st.up.y, st.up.z)
 
-        val sc = swapChain ?: return
+        val sc = swapChainCoordinator.windowSwapChain ?: return
         if (attachedHolder?.surface?.isValid != true || width <= 0 || height <= 0) return
         if (renderer.beginFrame(sc, frameTimeNs)) {
             lastRenderedFrameNanos = frameTimeNs
@@ -898,7 +937,7 @@ class PlanetRenderer(
         Choreographer.getInstance().removeFrameCallback(this)
         attachedHolder?.removeCallback(this)
         attachedHolder = null
-        engine.flushAndWait()
+        val _ = engine.flushAndWait(SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS)
         val sc = scene
         entities.forEach { e ->
             sc?.remove(e)
@@ -932,8 +971,7 @@ class PlanetRenderer(
             materials.destroy()
             this.materials = null
         }
-        swapChain?.let { engine.destroySwapChain(it) }
-        swapChain = null
+        swapChainCoordinator.destroyAll()
         view?.let { engine.destroyView(it) }
         view = null
         scene?.let { engine.destroyScene(it) }

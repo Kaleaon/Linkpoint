@@ -2,7 +2,6 @@ package app.linkpoint.viewer
 
 import android.content.Context
 import android.content.pm.PackageInfo
-import androidx.core.content.pm.PackageInfoCompat
 
 /** Resolved installed application version metadata. */
 data class AppVersionInfo(
@@ -37,7 +36,7 @@ object AppVersion {
     ): AppVersionInfo {
         if (info == null) return AppVersionInfo(fallbackName, fallbackCode)
         val name = info.versionName?.takeIf { it.isNotBlank() } ?: fallbackName
-        val code = PackageInfoCompat.getLongVersionCode(info).toInt().takeIf { it > 0 } ?: fallbackCode
+        val code = info.longVersionCode.toInt().takeIf { it > 0 } ?: fallbackCode
         return AppVersionInfo(name, code)
     }
 

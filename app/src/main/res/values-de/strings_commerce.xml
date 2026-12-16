@@ -10,7 +10,7 @@
     <string name="commerce_buy_land_covenant_accept">Ich akzeptiere den Estate Covenant</string>
     <string name="commerce_buy_land_covenant_empty">Die Notecard des Estate Covenant ist leer.</string>
     <string name="commerce_buy_land_covenant_error">Konnte keinen Estate Covenant laden: %1$s</string>
-    <string name="commerce_buy_land_covenant_loading">Loading Estate Covenant…</string>
+    <string name="commerce_buy_land_covenant_loading">Estate-Vereinbarung wird geladen…</string>
     <string name="commerce_buy_land_covenant_none">Es gibt keinen Besitzbund für diese Region.</string>
     <string name="commerce_buy_land_covenant_request_failed">Unfähig, einen Bund zu schließen.</string>
     <string name="commerce_buy_land_covenant_retry">Erneut versuchen</string>
@@ -82,7 +82,7 @@
     <string name="commerce_inventory_properties_discard_title">Ungespeicherte Änderungen verwerfen?</string>
     <string name="commerce_inventory_shopping_too_bytes_utf_8">%1$s Bytes UTF-8</string>
     <string name="commerce_inventory_shopping_too_close">Schließen</string>
-    <string name="commerce_inventory_shopping_too_notecard_body_utf_8">Notecard Body (UTF-8)</string>
+    <string name="commerce_inventory_shopping_too_notecard_body_utf_8">Notizkarten-Inhalt (UTF-8)</string>
     <string name="commerce_inventory_shopping_too_notecard_title">Titel der Notizkarte</string>
     <string name="commerce_inventory_shopping_too_retry">Erneut versuchen</string>
     <string name="commerce_inventory_shopping_too_saving">Rettung…</string>
@@ -122,7 +122,7 @@
     <string name="commerce_notecard_discard_body">Deine Bearbeitungen an \"%1$s\" wurden noch nicht gespeichert. Durch das Schließen werden sie verworfen.</string>
     <string name="commerce_notecard_discard_title">Ungespeicherte Änderungen verwerfen?</string>
     <string name="commerce_object_buy_cancel">Abbrechen</string>
-    <string name="commerce_object_buy_close_preview">Close Purchase Preview</string>
+    <string name="commerce_object_buy_close_preview">Kaufvorschau schließen</string>
     <string name="commerce_object_buy_confirm">Bestätigen Sie %1$s kaufen</string>
     <plurals name="commerce_object_buy_contents_count">
         <item quantity="one">Inhalt (%1$d-Artikel)</item>
@@ -166,7 +166,12 @@
     <string name="transactions_daily_budget_title">Tagesbudget L$</string>
     <string name="transactions_export_csv">CSV exportieren</string>
     <string name="transactions_export_csv_failed">CSV-Export fehlgeschlagen: %1$s</string>
-    <string name="transactions_export_csv_success">%1$d Transaktionen als CSV exportiert.</string>
+    <string name="transactions_export_csv_open_error">CSV-Ziel konnte nicht geöffnet werden</string>
+    <plurals name="transactions_export_csv_success">
+        <item quantity="one">%1$d Transaktion als CSV exportiert.</item>
+        <item quantity="other">%1$d Transaktionen als CSV exportiert.</item>
+    </plurals>
+    <string name="transactions_export_csv_unknown_error">Unbekannter Fehler</string>
     <string name="transactions_guardrails_button">Ausgabenlimits</string>
     <string name="transactions_guardrails_daily_cap_label">Tageslimit (L$, 0 = aus)</string>
     <string name="transactions_guardrails_duplicate_window_label">Fenster für Duplikatwarnung (Sekunden, 0 = aus)</string>

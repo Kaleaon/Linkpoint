@@ -1,7 +1,9 @@
 package app.linkpoint.viewer.ui.components
 
 import android.os.Build
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.MeanCollisionEvent
 import app.linkpoint.core.model.MeanCollisionType
@@ -11,6 +13,7 @@ import app.linkpoint.core.model.PaymentStatus
 import app.linkpoint.core.model.TeleportPhase
 import app.linkpoint.core.model.TeleportSessionState
 import app.linkpoint.viewer.handleActivityPaused
+import app.linkpoint.viewer.handleActivityTouchEvent
 import app.linkpoint.viewer.handleInputDeviceRemoved
 import app.linkpoint.viewer.handleWindowFocusChanged
 import app.linkpoint.viewer.input.WorldInputController
@@ -575,5 +578,87 @@ class WorldHapticEngineTest {
             bridge.stop()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun worldHapticsFallsBackToPhoneWhenGamepadIsIdleOrUserSwitchesToTouchOrKeyboard() {
+        var nowMs = 5_000L
+        val connectedNames = listOf("DualSense Wireless Controller")
+        val connectedIds = listOf(11)
+        val input = WorldInputController(
+            clockMs = { nowMs },
+            connectedGamepadsProvider = { connectedNames },
+            connectedGamepadIdsProvider = { connectedIds },
+        )
+        input.worldActive = true
+        input.viewportFocused = true
+        input.refreshConnectedGamepads()
+
+        val backend = FakeWorldHapticBackend(
+            sdkInt = Build.VERSION_CODES.S,
+            gamepadVibrators = mutableMapOf(11 to intArrayOf(0, 1)),
+        )
+        val engine = WorldHapticEngine(
+            backend = backend,
+            settingsProvider = { WorldHapticSettings(gamepadRumbleEnabled = true) },
+            activeGamepadIdProvider = { input.activeGamepadIdForHaptics() },
+            clockMs = { nowMs },
+            maxBurstEvents = 20,
+        )
+
+        // Active gamepad input routes haptics to the controller.
+        assertTrue(input.dispatchMotionDirect(rawLeftY = -0.8f, gamepadDeviceId = 11))
+        assertEquals(WorldHapticDispatchResult.PLAYED_GAMEPAD, engine.dispatch(WorldHapticEvent.FlightLanding))
+        assertEquals(1, backend.playedGamepadRumbles.size)
+        assertEquals(0, backend.playedCompositions.size)
+
+        // Non-ACTION_DOWN or non-touchscreen events must not disrupt gamepad haptic routing.
+        nowMs += 400L
+        handleActivityTouchEvent(MotionEvent.ACTION_MOVE, InputDevice.SOURCE_TOUCHSCREEN, input)
+        handleActivityTouchEvent(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_JOYSTICK, input)
+        handleActivityTouchEvent(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_MOUSE, input)
+        assertEquals(WorldHapticDispatchResult.PLAYED_GAMEPAD, engine.dispatch(WorldHapticEvent.TeleportFinish))
+        assertEquals(2, backend.playedGamepadRumbles.size)
+        assertEquals(0, backend.playedCompositions.size)
+
+        // Touchscreen ACTION_DOWN switches to phone playback without cancelling in-flight gamepad rumble.
+        nowMs += 400L
+        handleActivityTouchEvent(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, input)
+        assertTrue(backend.cancelledGamepads.isEmpty())
+        assertEquals(
+            WorldHapticDispatchResult.PLAYED_PHONE_COMPOSITION,
+            engine.dispatch(WorldHapticEvent.SitTransition(seated = true)),
+        )
+        assertEquals(1, backend.playedCompositions.size)
+        assertEquals(11, input.activeGamepadDeviceId.value)
+
+        // Picking up the gamepad again resumes gamepad rumble immediately.
+        nowMs += 400L
+        assertTrue(input.dispatchKeyDirect(KeyEvent.KEYCODE_BUTTON_A, down = true, isGamepad = true, gamepadDeviceId = 11))
+        assertEquals(WorldHapticDispatchResult.PLAYED_GAMEPAD, engine.dispatch(WorldHapticEvent.PaymentConfirmed(100)))
+        assertEquals(3, backend.playedGamepadRumbles.size)
+
+        // Switching to a hardware keyboard immediately falls back to phone playback.
+        nowMs += 400L
+        assertTrue(input.dispatchKeyDirect(KeyEvent.KEYCODE_W, down = true))
+        assertEquals(
+            WorldHapticDispatchResult.PLAYED_PHONE_COMPOSITION,
+            engine.dispatch(WorldHapticEvent.CollisionImpact(4f, MeanCollisionType.BUMP)),
+        )
+        assertEquals(2, backend.playedCompositions.size)
+
+        // Resuming gamepad input then letting the controller sit idle past the recency timeout falls back to phone.
+        nowMs += 400L
+        assertTrue(input.dispatchMotionDirect(rawLeftY = -0.6f, gamepadDeviceId = 11))
+        assertEquals(WorldHapticDispatchResult.PLAYED_GAMEPAD, engine.dispatch(WorldHapticEvent.TeleportStart))
+        assertEquals(4, backend.playedGamepadRumbles.size)
+
+        nowMs += WorldInputController.HARDWARE_ACTIVE_TIMEOUT_MS
+        assertEquals(
+            WorldHapticDispatchResult.PLAYED_PHONE_COMPOSITION,
+            engine.dispatch(WorldHapticEvent.FlightLanding),
+        )
+        assertEquals(3, backend.playedCompositions.size)
+        assertEquals(connectedNames, input.connectedGamepads.value)
     }
 }

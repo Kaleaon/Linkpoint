@@ -323,4 +323,94 @@ class InventorySharePickerSheetRobolectricTest {
         assertTrue(feedback.first().first.contains("Gift Box"))
         assertEquals(false, feedback.first().second)
     }
+
+    @Test
+    fun searchHidesLibraryFolderAndUpReturnsToMyInventory() {
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val detachedId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libTexturesId = UUID.randomUUID()
+
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val gifts = InventoryFolder(id = giftsId, parentId = rootId, name = "Personal Textures", typeDefault = -1, version = 1)
+        val detached = InventoryFolder(id = detachedId, parentId = null, name = "Detached Textures", typeDefault = -1, version = 1)
+        val libRoot = InventoryFolder(id = libRootId, parentId = null, name = "Library", typeDefault = 8, version = 1)
+        val libTextures = InventoryFolder(id = libTexturesId, parentId = libRootId, name = "Library Textures", typeDefault = -1, version = 1)
+        val giftItem = makeItem("Sunset Texture", giftsId)
+        val detachedItem = makeItem("Orphan Texture", detachedId)
+        val libItem = makeItem("Starter Texture", libTexturesId)
+
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libRootId,
+            folders = mapOf(
+                rootId to root,
+                giftsId to gifts,
+                detachedId to detached,
+                libRootId to libRoot,
+                libTexturesId to libTextures,
+            ),
+            items = mapOf(
+                giftsId to listOf(giftItem),
+                detachedId to listOf(detachedItem),
+                libTexturesId to listOf(libItem),
+            ),
+            loaded = setOf(rootId, giftsId, detachedId, libRootId, libTexturesId),
+        )
+
+        composeRule.setContent {
+            MaterialTheme {
+                InventorySharePickerSheetContent(
+                    inv = state,
+                    isConnected = true,
+                    selfId = selfId,
+                    recipientId = peerId,
+                    recipientName = "Casey Resident",
+                    onFetchFolder = {},
+                    onFetchSubtree = {},
+                    onShareItem = { _, _, _ -> },
+                    onShareFolder = { _, _, _ -> },
+                    onReportFeedback = { _, _ -> },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        // At My Inventory root, Up button is hidden and personal child folder is shown.
+        composeRule.onNodeWithTag("inventory_share_picker_up").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
+
+        // Searching for "Textures" hides the Library folder and its item while showing personal matches.
+        composeRule.onNodeWithTag("inventory_share_picker_search").performTextInput("Textures")
+        composeRule.onNodeWithTag("inventory_share_picker_folder_$libTexturesId").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_share_picker_item_${libItem.id}").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
+
+        // Tapping into the personal subfolder enters it and pressing Up returns to My Inventory.
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId")
+            .assertIsDisplayed()
+        val _ = composeRule.onNode(hasText("Personal Textures")).performClick()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${giftItem.id}").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_up")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+
+        composeRule.onNodeWithTag("inventory_share_picker_up").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
+
+        // Entering a detached folder (parentId == null) still shows Up and returns to My Inventory.
+        composeRule.onNodeWithTag("inventory_share_picker_search").performTextInput("Detached")
+        val _ = composeRule.onNode(hasText("Detached Textures")).performClick()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${detachedItem.id}").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_up")
+            .assertIsDisplayed()
+            .performClick()
+
+        composeRule.onNodeWithTag("inventory_share_picker_up").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
+    }
 }

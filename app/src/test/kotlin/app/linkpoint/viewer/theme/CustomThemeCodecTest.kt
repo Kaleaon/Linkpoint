@@ -7,8 +7,10 @@ import app.linkpoint.viewer.data.PrefsKeyRegistry
 import app.linkpoint.viewer.data.SettingsCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -21,7 +23,7 @@ class CustomThemeCodecTest {
             setOf("onerr", "onok", "onwarn", "muted"),
             CustomThemeCodec.OPTIONAL_THEME_TOKENS,
         )
-        assertEquals(18, CustomThemeCodec.CUSTOM_THEME_CONTRAST_PAIRS.size)
+        assertEquals(25, CustomThemeCodec.CUSTOM_THEME_CONTRAST_PAIRS.size)
         assertEquals(11, CustomThemeCodec.EDITABLE_THEME_TOKENS.count { !it.optional })
         assertEquals(4, CustomThemeCodec.EDITABLE_THEME_TOKENS.count { it.optional })
         assertTrue(CustomThemeCodec.EDITABLE_THEME_TOKENS.all { it.labelRes != 0 })
@@ -209,19 +211,287 @@ class CustomThemeCodecTest {
         )
 
         val merged = CustomThemeCodec.mergeWithPalette(base, custom)
-        assertNull(merged.surfaceContainer)
-        assertNull(merged.surfaceContainerHigh)
+        assertNotNull(merged.surfaceDim)
+        assertNotNull(merged.surfaceContainerLowest)
+        assertNotNull(merged.surfaceContainerLow)
+        assertNotNull(merged.surfaceContainer)
+        assertNotNull(merged.surfaceContainerHigh)
+        assertNotNull(merged.surfaceContainerHighest)
+        assertNotNull(merged.surfaceBright)
 
         val scheme = buildLinkpointColorScheme(merged, LayoutPacks.DEFAULT)
         val extra = buildLinkpointExtraColors(merged, LayoutPacks.DEFAULT)
 
         assertEquals(Color(0xFF0A0A0A), scheme.background)
         assertEquals(Color(0xFF141414), scheme.surface)
-        assertEquals(Color(0xFF202020), scheme.surfaceContainerHigh)
+        assertEquals(Color(requireNotNull(merged.surfaceContainerHigh)), scheme.surfaceContainerHigh)
         assertEquals(Color(0xFF1A0000), scheme.onError)
         assertEquals(Color(0xFF002411), extra.onOk)
         assertEquals(Color(0xFF261800), extra.onWarn)
         assertEquals(Color(0xFFB0C4DE), extra.mutedOnSurface)
+    }
+
+    @Test
+    fun deriveCustomSurfaceTokensHandlesLightDarkEqualSurfaceAndMissingInputs() {
+        assertTrue(CustomThemeCodec.deriveCustomSurfaceTokens(emptyMap()).isEmpty())
+        assertTrue(CustomThemeCodec.deriveCustomSurfaceTokens(mapOf("pri" to "#1D4ED8")).isEmpty())
+
+        val lightDerived = CustomThemeCodec.deriveCustomSurfaceTokens(LIGHT_CUSTOM_COLORS)
+        val lightLowest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceContainerLowest"))),
+        )
+        val lightLow = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceContainerLow"))),
+        )
+        val lightDefault = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceContainer"))),
+        )
+        val lightHigh = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceContainerHigh"))),
+        )
+        val lightHighest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceContainerHighest"))),
+        )
+        val lightBright = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceBright"))),
+        )
+        val lightDim = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("surfaceDim"))),
+        )
+        assertTrue(lightLowest >= lightLow)
+        assertTrue(lightLow >= lightDefault)
+        assertTrue(lightDefault >= lightHigh)
+        assertTrue(lightHigh >= lightHighest)
+        assertTrue(lightBright >= lightDim)
+        assertTrue(
+            ColorContrast.contrastRatio(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("onpriC"))),
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightDerived.getValue("priC"))),
+            ) >= ColorContrast.WCAG_AA_TEXT,
+        )
+        assertNotNull(lightDerived["outv"])
+
+        val darkDerived = CustomThemeCodec.deriveCustomSurfaceTokens(DARK_CUSTOM_COLORS)
+        val darkLowest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceContainerLowest"))),
+        )
+        val darkLow = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceContainerLow"))),
+        )
+        val darkDefault = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceContainer"))),
+        )
+        val darkHigh = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceContainerHigh"))),
+        )
+        val darkHighest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceContainerHighest"))),
+        )
+        val darkBright = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceBright"))),
+        )
+        val darkDim = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("surfaceDim"))),
+        )
+        assertTrue(darkLowest <= darkLow)
+        assertTrue(darkLow <= darkDefault)
+        assertTrue(darkDefault <= darkHigh)
+        assertTrue(darkHigh <= darkHighest)
+        assertTrue(darkDim <= darkBright)
+        assertTrue(
+            ColorContrast.contrastRatio(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("onpriC"))),
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkDerived.getValue("priC"))),
+            ) >= ColorContrast.WCAG_AA_TEXT,
+        )
+
+        val lightSame = CustomThemeCodec.deriveCustomSurfaceTokens(
+            mapOf(
+                "bg" to "#FFFFFF",
+                "surf" to "#FFFFFF",
+                "surf2" to "#FFFFFF",
+                "pri" to "#1D4ED8",
+                "ink" to "#0F172A",
+                "ink2" to "#334155",
+            ),
+        )
+        assertTrue(
+            ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightSame.getValue("surfaceContainerLowest"))),
+            ) > ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightSame.getValue("surfaceContainerLow"))),
+            ),
+        )
+        assertTrue(
+            ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightSame.getValue("surfaceContainerLow"))),
+            ) > ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightSame.getValue("surfaceContainer"))),
+            ),
+        )
+        assertTrue(
+            ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightSame.getValue("surfaceContainer"))),
+            ) > ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(lightSame.getValue("surfaceContainerHigh"))),
+            ),
+        )
+
+        val darkSame = CustomThemeCodec.deriveCustomSurfaceTokens(
+            mapOf(
+                "bg" to "#0A0F14",
+                "surf" to "#111827",
+                "surf2" to "#111827",
+                "pri" to "#38BDF8",
+                "ink" to "#F8FAFC",
+                "ink2" to "#CBD5E1",
+            ),
+        )
+        assertTrue(
+            ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkSame.getValue("surfaceContainerLowest"))),
+            ) < ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkSame.getValue("surfaceContainerLow"))),
+            ),
+        )
+        assertTrue(
+            ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkSame.getValue("surfaceContainerLow"))),
+            ) < ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkSame.getValue("surfaceContainer"))),
+            ),
+        )
+        assertTrue(
+            ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkSame.getValue("surfaceContainer"))),
+            ) < ColorContrast.relativeLuminance(
+                requireNotNull(CustomThemeCodec.parseHexToColor(darkSame.getValue("surfaceContainerHigh"))),
+            ),
+        )
+    }
+
+    @Test
+    fun mergeWithPaletteDerivesSurfacesRecomputesContainersAndPreservesInactiveAndForceVoid() {
+        val darkBase = Palettes.byKey("ink")
+        assertSame(darkBase, CustomThemeCodec.mergeWithPalette(darkBase, null))
+        val inactive = CustomTheme(
+            version = 1,
+            active = false,
+            name = "Inactive",
+            colors = LIGHT_CUSTOM_COLORS,
+        )
+        assertSame(darkBase, CustomThemeCodec.mergeWithPalette(darkBase, inactive))
+
+        val lightOnDark = CustomThemeCodec.mergeWithPalette(
+            darkBase,
+            CustomTheme(
+                version = 1,
+                active = true,
+                name = "Light Slate",
+                colors = LIGHT_CUSTOM_COLORS,
+            ),
+        )
+        assertTrue(lightOnDark.light)
+        assertNotEquals(darkBase.c["priC"], lightOnDark.c["priC"])
+        assertNotEquals(darkBase.c["outv"], lightOnDark.c["outv"])
+        assertTrue(
+            ColorContrast.relativeLuminance(Color(requireNotNull(lightOnDark.surfaceContainer))) >= 0.5,
+        )
+        val lightScheme = buildLinkpointColorScheme(lightOnDark, LayoutPacks.DEFAULT)
+        assertEquals(Color(lightOnDark.c.getValue("priC")), lightScheme.primaryContainer)
+        assertTrue(
+            ColorContrast.contrastRatio(lightScheme.onPrimaryContainer, lightScheme.primaryContainer) >=
+                ColorContrast.WCAG_AA_TEXT,
+        )
+
+        val lightBase = Palettes.ALL.first { it.light }
+        val darkOnLight = CustomThemeCodec.mergeWithPalette(
+            lightBase,
+            CustomTheme(
+                version = 1,
+                active = true,
+                name = "Dark Slate",
+                colors = DARK_CUSTOM_COLORS,
+            ),
+        )
+        assertFalse(darkOnLight.light)
+        assertNotEquals(lightBase.c["priC"], darkOnLight.c["priC"])
+        assertNotEquals(lightBase.c["outv"], darkOnLight.c["outv"])
+        assertTrue(
+            ColorContrast.relativeLuminance(Color(requireNotNull(darkOnLight.surfaceContainer))) < 0.5,
+        )
+
+        val voidLayout = LayoutPacks.ALL.first { it.useVoidBackground }
+        val voidScheme = buildLinkpointColorScheme(lightOnDark, voidLayout)
+        assertEquals(Color(0xFF000000), voidScheme.background)
+        assertEquals(Color(0xFF0E0E14), voidScheme.surface)
+    }
+
+    @Test
+    fun auditCustomThemeContrastFlagsDerivedContainerAndPrimaryContainerFailures() {
+        val darkBase = Palettes.byKey("ink")
+        val darkFallback = CustomThemeCodec.fallbackColorsForPalette(darkBase)
+        assertTrue(
+            CustomThemeCodec.auditCustomThemeContrast(LIGHT_CUSTOM_COLORS, darkFallback).isEmpty(),
+        )
+
+        val lightBase = Palettes.ALL.first { it.light }
+        val lightFallback = CustomThemeCodec.fallbackColorsForPalette(lightBase)
+        assertTrue(
+            CustomThemeCodec.auditCustomThemeContrast(DARK_CUSTOM_COLORS, lightFallback).isEmpty(),
+        )
+
+        val failingColors = LIGHT_CUSTOM_COLORS.toMutableMap().apply {
+            put("ink", "#94A3B8")
+            put("ink2", "#CBD5E1")
+        }
+        val warnings = CustomThemeCodec.auditCustomThemeContrast(failingColors, darkFallback)
+        val labels = warnings.map { it.labelRes }.toSet()
+        assertTrue(R.string.theme_studio_contrast_ink_surface_container_low in labels)
+        assertTrue(R.string.theme_studio_contrast_ink_surface_container in labels)
+        assertTrue(R.string.theme_studio_contrast_ink_surface_container_high in labels)
+        assertTrue(R.string.theme_studio_contrast_ink_pric in labels)
+        assertTrue(R.string.theme_studio_contrast_ink2_surface_container_low in labels)
+        assertTrue(R.string.theme_studio_contrast_ink2_surface_container in labels)
+        assertTrue(R.string.theme_studio_contrast_ink2_surface_container_high in labels)
+    }
+
+    private companion object {
+        val LIGHT_CUSTOM_COLORS = mapOf(
+            "bg" to "#F8FAFC",
+            "surf" to "#FFFFFF",
+            "surf2" to "#E2E8F0",
+            "ink" to "#0F172A",
+            "ink2" to "#334155",
+            "muted" to "#475569",
+            "pri" to "#1D4ED8",
+            "sec" to "#0F766E",
+            "sec2" to "#7C3AED",
+            "ok" to "#166534",
+            "onok" to "#FFFFFF",
+            "warn" to "#92400E",
+            "onwarn" to "#FFFFFF",
+            "err" to "#991B1B",
+            "onerr" to "#FFFFFF",
+        )
+
+        val DARK_CUSTOM_COLORS = mapOf(
+            "bg" to "#0B1120",
+            "surf" to "#111827",
+            "surf2" to "#1F2937",
+            "ink" to "#F8FAFC",
+            "ink2" to "#CBD5E1",
+            "muted" to "#94A3B8",
+            "pri" to "#38BDF8",
+            "sec" to "#34D399",
+            "sec2" to "#FBBF24",
+            "ok" to "#166534",
+            "onok" to "#FFFFFF",
+            "warn" to "#92400E",
+            "onwarn" to "#FFFFFF",
+            "err" to "#991B1B",
+            "onerr" to "#FFFFFF",
+        )
     }
 
     @Test

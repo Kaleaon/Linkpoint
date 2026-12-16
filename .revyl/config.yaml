@@ -30,6 +30,10 @@ pr_review:
         harness:
             kind: revyl
         system_prompt: >-
-            Linkpoint opens signed out at the Second Life grid sign-in screen; there is no test
-            account or auth bypass, so prove what is reachable signed out. If an "Update
+            Linkpoint opens signed out at the Second Life grid sign-in screen. If an "Update
             available" dialog appears, tap "Later" to dismiss it and never tap "Update now".
+            Then sign in: type {{global.REVYL_SIGN_IN_EMAIL_48E14E87A570}} into the avatar
+            name field, type {{global.REVYL_SIGN_IN_PASSWORD_48E14E87A570}} into the password
+            field, scroll down, check the "I agree to the Terms of Service" checkbox, and tap
+            Log in. The username value is a Second Life avatar name, not an email address,
+            despite the variable name.

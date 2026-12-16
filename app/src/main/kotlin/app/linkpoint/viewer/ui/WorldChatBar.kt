@@ -124,11 +124,16 @@ import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import app.linkpoint.viewer.voice.AndroidSpeechRecognizerClient
 import app.linkpoint.viewer.voice.ChatVoiceDictationController
 import app.linkpoint.viewer.voice.DictationState
+import app.linkpoint.viewer.world.WorldRenderOptimization
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToLong
 
 /** Idle timeout after the last keystroke before sending `STOP_TYPING` / `ImDialog.TYPING_STOP`. */
 internal const val TYPING_IDLE_TIMEOUT_MS = 5_000L
@@ -175,12 +180,23 @@ fun parseLocalChatCommand(
     )
 }
 
+/** Client-side AO command modes accepted by `cao <on|off|toggle>`. */
+enum class AoCommandMode {
+    ON,
+    OFF,
+    TOGGLE,
+}
+
 /**
- * Structured Lumiya/Second Life local chat slash-command action parsed from either the 3D
+ * Structured Lumiya/Firestorm/Second Life local chat command action parsed from either the 3D
  * `WorldChatBar` or the full `ChatScreen` local chat composer.
  */
 sealed class SlashCommandAction {
     data class TeleportLocalCoords(val x: Float, val y: Float, val z: Float?) : SlashCommandAction()
+    data class TeleportToAltitude(val z: Float) : SlashCommandAction()
+    data object TeleportToFloor : SlashCommandAction()
+    data object TeleportToCamera : SlashCommandAction()
+    data class TeleportToResident(val query: String) : SlashCommandAction()
     data class TeleportDestination(
         val regionName: String,
         val x: Float = 128f,
@@ -193,34 +209,353 @@ sealed class SlashCommandAction {
     data class FollowResident(val query: String) : SlashCommandAction()
     data object StopAutoPilot : SlashCommandAction()
     data class LookAtResident(val query: String) : SlashCommandAction()
+    data class SetDrawDistance(val meters: Float) : SlashCommandAction()
+    data class SetClientAo(val mode: AoCommandMode) : SlashCommandAction()
+    data object ClearChat : SlashCommandAction()
+    data class EvaluateMath(
+        val expression: String,
+        val result: Double,
+        val formattedResult: String,
+    ) : SlashCommandAction()
     data class SendChat(val message: String, val chatType: Int, val channel: Int) : SlashCommandAction()
+}
+
+private val FIRESTORM_COMMAND_TOKENS = setOf(
+    "gth",
+    "gtp",
+    "flr",
+    "tp2cam",
+    "tp2",
+    "tph",
+    "mapto",
+    "dd",
+    "cao",
+    "clrchat",
+    "calc",
+)
+
+/**
+ * Returns `true` when [raw] starts with a viewer slash command (`/…`) or—while
+ * [commandLineEnabled] is `true`—a recognized bare Firestorm chat bar command token.
+ * Used to suppress outgoing translation previews, outbound chat queuing, and typing indicators.
+ */
+internal fun isViewerChatBarCommandInput(
+    raw: String,
+    commandLineEnabled: Boolean = true,
+): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.startsWith("/")) return true
+    if (!commandLineEnabled) return false
+    val spaceIdx = trimmed.indexOfFirst { it.isWhitespace() }
+    val token = (if (spaceIdx < 0) trimmed else trimmed.substring(0, spaceIdx)).lowercase(Locale.ROOT)
+    return token in FIRESTORM_COMMAND_TOKENS
+}
+
+internal sealed class MathEvalResult {
+    data class Success(val value: Double, val formatted: String) : MathEvalResult()
+    data class Error(val message: String) : MathEvalResult()
+}
+
+/**
+ * Strict recursive-descent arithmetic evaluator for `calc <expression>`.
+ * Supports numbers, parentheses, unary `+`/`-`, and binary `+`, `-`, `*`, `/`, `%`, `^`
+ * without any dynamic code execution.
+ */
+internal object SafeMathExpressionEvaluator {
+    private const val MAX_DEPTH = 64
+
+    fun evaluate(expression: String): MathEvalResult {
+        val parser = Parser(expression)
+        val value = try {
+            val result = parser.parseExpression(depth = 0)
+            parser.skipWhitespace()
+            if (!parser.isAtEnd()) {
+                return MathEvalResult.Error("Unexpected character '${parser.peek()}'")
+            }
+            result
+        } catch (e: EvalException) {
+            return MathEvalResult.Error(e.message ?: "Invalid expression")
+        }
+        if (!value.isFinite()) {
+            return MathEvalResult.Error("Result is not finite")
+        }
+        val normalized = if (value == 0.0) 0.0 else value
+        return MathEvalResult.Success(normalized, formatNumber(normalized))
+    }
+
+    internal fun formatNumber(value: Double): String {
+        val normalized = if (value == 0.0) 0.0 else value
+        if (abs(normalized) <= 9_000_000_000_000_000.0 && normalized == normalized.roundToLong().toDouble()) {
+            return normalized.roundToLong().toString()
+        }
+        if (abs(normalized) >= 1e15 || (normalized != 0.0 && abs(normalized) < 1e-9)) {
+            return String.format(Locale.ROOT, "%.8g", normalized)
+        }
+        return String.format(Locale.ROOT, "%.10f", normalized)
+            .trimEnd('0')
+            .trimEnd('.')
+    }
+
+    private class EvalException(message: String) : RuntimeException(message)
+
+    private class Parser(private val input: String) {
+        private var pos = 0
+
+        fun isAtEnd(): Boolean = pos >= input.length
+
+        fun peek(): Char = input[pos]
+
+        fun skipWhitespace() {
+            while (pos < input.length && input[pos].isWhitespace()) {
+                pos++
+            }
+        }
+
+        fun parseExpression(depth: Int): Double {
+            if (depth > MAX_DEPTH) throw EvalException("Expression is too deeply nested")
+            var left = parseTerm(depth)
+            while (true) {
+                skipWhitespace()
+                if (isAtEnd()) break
+                when (peek()) {
+                    '+' -> {
+                        pos++
+                        left += parseTerm(depth)
+                    }
+
+                    '-' -> {
+                        pos++
+                        left -= parseTerm(depth)
+                    }
+
+                    else -> break
+                }
+            }
+            return left
+        }
+
+        private fun parseTerm(depth: Int): Double {
+            var left = parseUnary(depth)
+            while (true) {
+                skipWhitespace()
+                if (isAtEnd()) break
+                when (peek()) {
+                    '*' -> {
+                        pos++
+                        left *= parseUnary(depth)
+                    }
+
+                    '/' -> {
+                        pos++
+                        val right = parseUnary(depth)
+                        if (right == 0.0) throw EvalException("Division by zero")
+                        left /= right
+                    }
+
+                    '%' -> {
+                        pos++
+                        val right = parseUnary(depth)
+                        if (right == 0.0) throw EvalException("Division by zero")
+                        left %= right
+                    }
+
+                    else -> break
+                }
+            }
+            return left
+        }
+
+        private fun parseUnary(depth: Int): Double {
+            if (depth > MAX_DEPTH) throw EvalException("Expression is too deeply nested")
+            skipWhitespace()
+            if (isAtEnd()) throw EvalException("Unexpected end of expression")
+            return when (peek()) {
+                '+' -> {
+                    pos++
+                    parseUnary(depth + 1)
+                }
+
+                '-' -> {
+                    pos++
+                    -parseUnary(depth + 1)
+                }
+
+                else -> parsePower(depth)
+            }
+        }
+
+        private fun parsePower(depth: Int): Double {
+            val base = parsePrimary(depth)
+            skipWhitespace()
+            if (!isAtEnd() && peek() == '^') {
+                pos++
+                val exponent = parseUnary(depth + 1)
+                val result = base.pow(exponent)
+                if (!result.isFinite()) throw EvalException("Result is not finite")
+                return result
+            }
+            return base
+        }
+
+        private fun parsePrimary(depth: Int): Double {
+            skipWhitespace()
+            if (isAtEnd()) throw EvalException("Unexpected end of expression")
+            if (peek() == '(') {
+                pos++
+                val inner = parseExpression(depth + 1)
+                skipWhitespace()
+                if (isAtEnd() || peek() != ')') {
+                    throw EvalException("Missing closing parenthesis")
+                }
+                pos++
+                return inner
+            }
+            return parseNumber()
+        }
+
+        private fun parseNumber(): Double {
+            val start = pos
+            var hasDigit = false
+            var hasDot = false
+            while (pos < input.length) {
+                val ch = input[pos]
+                when {
+                    ch in '0'..'9' -> {
+                        hasDigit = true
+                        pos++
+                    }
+
+                    ch == '.' && !hasDot -> {
+                        hasDot = true
+                        pos++
+                    }
+
+                    else -> break
+                }
+            }
+            if (!hasDigit) {
+                throw EvalException("Expected a number")
+            }
+            return input.substring(start, pos).toDoubleOrNull()
+                ?: throw EvalException("Invalid number")
+        }
+    }
+}
+
+private fun parseFirestormCommand(
+    cmdToken: String,
+    argText: String,
+    hasSlash: Boolean,
+): SlashCommandAction? = when (cmdToken) {
+    "gth" -> {
+        if (argText.isEmpty()) {
+            // Preserve Lumiya backward compatibility: bare `/gth` with no args teleports home.
+            if (hasSlash) SlashCommandAction.TeleportHome else null
+        } else {
+            val altitude = argText.toFloatOrNull()?.takeIf { it.isFinite() && it >= 0f }
+            altitude?.let { SlashCommandAction.TeleportToAltitude(it) }
+        }
+    }
+
+    "gtp" -> {
+        if (argText.isEmpty()) {
+            null
+        } else {
+            val tokens = argText.split(Regex("[\\s,/]+")).filter { it.isNotEmpty() }
+            val values = tokens.mapNotNull { it.toFloatOrNull()?.takeIf(Float::isFinite) }
+            if (tokens.size in 2..3 && values.size == tokens.size) {
+                SlashCommandAction.TeleportLocalCoords(
+                    x = values[0],
+                    y = values[1],
+                    z = values.getOrNull(2),
+                )
+            } else {
+                null
+            }
+        }
+    }
+
+    "flr" -> if (argText.isEmpty()) SlashCommandAction.TeleportToFloor else null
+
+    "tp2cam" -> if (argText.isEmpty()) SlashCommandAction.TeleportToCamera else null
+
+    "tp2" -> if (argText.isEmpty()) null else SlashCommandAction.TeleportToResident(argText)
+
+    "tph" -> if (argText.isEmpty()) SlashCommandAction.TeleportHome else null
+
+    "mapto" -> if (argText.isEmpty()) null else parseMapToCommandArg(argText)
+
+    "dd" -> {
+        val meters = argText.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+        meters?.let { SlashCommandAction.SetDrawDistance(it) }
+    }
+
+    "cao" -> when (argText.lowercase(Locale.ROOT)) {
+        "on" -> SlashCommandAction.SetClientAo(AoCommandMode.ON)
+        "off" -> SlashCommandAction.SetClientAo(AoCommandMode.OFF)
+        "toggle" -> SlashCommandAction.SetClientAo(AoCommandMode.TOGGLE)
+        else -> null
+    }
+
+    "clrchat" -> if (argText.isEmpty()) SlashCommandAction.ClearChat else null
+
+    "calc" -> {
+        if (argText.isEmpty()) {
+            null
+        } else {
+            when (val evaluated = SafeMathExpressionEvaluator.evaluate(argText)) {
+                is MathEvalResult.Success -> SlashCommandAction.EvaluateMath(
+                    expression = argText,
+                    result = evaluated.value,
+                    formattedResult = evaluated.formatted,
+                )
+
+                is MathEvalResult.Error -> null
+            }
+        }
+    }
+
+    else -> null
 }
 
 /**
  * Parses Lumiya & Second Life viewer slash commands (`/tp`, `/home`, `/gth`, `/sethome`,
  * `/landmark`, `/follow`, `/stop`, `/lookat`, `/shout`, `/whisper`, `/say`, `/me`, and `/<channel>`)
- * into a [SlashCommandAction].
+ * as well as standard Firestorm chat bar commands (`gth`, `gtp`, `flr`, `tp2cam`, `tp2`, `tph`,
+ * `mapto`, `dd`, `cao`, `clrchat`, `calc`, with or without a leading `/` when [commandLineEnabled]
+ * is `true`) into a [SlashCommandAction].
  */
 fun parseViewerSlashCommand(
     raw: String,
     range: LocalChatRange = LocalChatRange.SAY,
+    commandLineEnabled: Boolean = true,
 ): SlashCommandAction? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
-    if (!trimmed.startsWith("/")) {
-        return SlashCommandAction.SendChat(
-            message = trimmed,
-            chatType = range.chatType,
-            channel = 0,
-        )
+    val hasSlash = trimmed.startsWith("/")
+    val body = if (hasSlash) trimmed.substring(1) else trimmed
+    val spaceIdx = body.indexOfFirst { it.isWhitespace() }
+    val cmdToken = (if (spaceIdx < 0) body else body.substring(0, spaceIdx)).lowercase(Locale.ROOT)
+    val argText = if (spaceIdx < 0) "" else body.substring(spaceIdx + 1).trim()
+
+    if (!hasSlash) {
+        if (!commandLineEnabled || cmdToken !in FIRESTORM_COMMAND_TOKENS) {
+            return SlashCommandAction.SendChat(
+                message = trimmed,
+                chatType = range.chatType,
+                channel = 0,
+            )
+        }
+        return parseFirestormCommand(cmdToken, argText, hasSlash = false)
     }
 
-    val spaceIdx = trimmed.indexOf(' ')
-    val cmdToken = (if (spaceIdx < 0) trimmed.substring(1) else trimmed.substring(1, spaceIdx)).lowercase()
-    val argText = if (spaceIdx < 0) "" else trimmed.substring(spaceIdx + 1).trim()
+    if (cmdToken in FIRESTORM_COMMAND_TOKENS) {
+        return parseFirestormCommand(cmdToken, argText, hasSlash = true)
+    }
 
     when (cmdToken) {
-        "home", "gth" -> if (argText.isEmpty()) return SlashCommandAction.TeleportHome
+        "home" -> if (argText.isEmpty()) return SlashCommandAction.TeleportHome
 
         "sethome" -> if (argText.isEmpty()) return SlashCommandAction.SetHomeHere
 
@@ -338,20 +673,67 @@ internal fun resolveWorldChatInputDescription(
 }
 
 /**
- * Returns a human-readable validation error when [raw] is a malformed slash command rejected by
- * [parseViewerSlashCommand], or `null` when [raw] is blank or valid (WCAG 2.2 SC 3.3.1).
+ * Returns a human-readable validation error when [raw] is a malformed slash or chat bar command
+ * rejected by [parseViewerSlashCommand], or `null` when [raw] is blank or valid (WCAG 2.2 SC 3.3.1).
  */
 internal fun validateSlashCommandError(
     raw: String,
     range: LocalChatRange = LocalChatRange.SAY,
+    commandLineEnabled: Boolean = true,
 ): String? {
     val trimmed = raw.trim()
-    if (trimmed.isEmpty() || !trimmed.startsWith("/")) return null
-    if (parseViewerSlashCommand(trimmed, range) != null) return null
+    if (trimmed.isEmpty()) return null
+    val hasSlash = trimmed.startsWith("/")
+    if (!hasSlash && !commandLineEnabled) return null
+    if (parseViewerSlashCommand(trimmed, range, commandLineEnabled) != null) return null
 
-    val spaceIdx = trimmed.indexOf(' ')
-    val cmdToken = (if (spaceIdx < 0) trimmed.substring(1) else trimmed.substring(1, spaceIdx)).lowercase()
+    val body = if (hasSlash) trimmed.substring(1) else trimmed
+    val spaceIdx = body.indexOfFirst { it.isWhitespace() }
+    val cmdToken = (if (spaceIdx < 0) body else body.substring(0, spaceIdx)).lowercase(Locale.ROOT)
+    val argText = if (spaceIdx < 0) "" else body.substring(spaceIdx + 1).trim()
+    if (!hasSlash && cmdToken !in FIRESTORM_COMMAND_TOKENS) return null
+
+    val prefix = if (hasSlash) "/" else ""
     return when {
+        cmdToken == "gth" ->
+            "Usage: ${prefix}gth <altitude>"
+
+        cmdToken == "gtp" ->
+            "Usage: ${prefix}gtp <x> <y> [z]"
+
+        cmdToken == "flr" ->
+            "Usage: ${prefix}flr"
+
+        cmdToken == "tp2cam" ->
+            "Usage: ${prefix}tp2cam"
+
+        cmdToken == "tp2" ->
+            "Usage: ${prefix}tp2 <resident name>"
+
+        cmdToken == "tph" ->
+            "Usage: ${prefix}tph"
+
+        cmdToken == "mapto" ->
+            "Usage: ${prefix}mapto <region> [x y z]"
+
+        cmdToken == "dd" ->
+            "Usage: ${prefix}dd <meters>"
+
+        cmdToken == "cao" ->
+            "Usage: ${prefix}cao <on|off|toggle>"
+
+        cmdToken == "clrchat" ->
+            "Usage: ${prefix}clrchat"
+
+        cmdToken == "calc" -> {
+            if (argText.isEmpty()) {
+                "Usage: ${prefix}calc <expression>"
+            } else {
+                val err = (SafeMathExpressionEvaluator.evaluate(argText) as? MathEvalResult.Error)?.message
+                if (err != null) "Invalid expression: $err" else "Usage: ${prefix}calc <expression>"
+            }
+        }
+
         cmdToken == "tp" || cmdToken == "teleport" ->
             "Usage: /tp x y [z] or /tp Region/x/y/z"
 
@@ -370,6 +752,11 @@ internal fun validateSlashCommandError(
         else ->
             "Invalid slash command: $trimmed"
     }
+}
+
+private fun parseMapToCommandArg(argText: String): SlashCommandAction.TeleportDestination? {
+    val parsed = parseTeleportCommandArg(argText) ?: return null
+    return parsed as? SlashCommandAction.TeleportDestination
 }
 
 private fun parseTeleportCommandArg(argText: String): SlashCommandAction? {
@@ -487,11 +874,37 @@ fun dispatchChatOrSlashCommand(
     raw = raw,
     range = range,
     scope = scope,
+    commandLineEnabled = host.chatBarCommandLineEnabled.value,
     onSendChat = { text, chatType, channel ->
         host.session.sendChat(text = text, chatType = chatType, channel = channel)
     },
     onFocusCameraTarget = { host.focusCameraTarget.value = CameraFocusTarget(fallbackPosition = it) },
     onStopAutoPilot = { reason -> host.stopWalkToWaypoint(reason) },
+    cameraEyeProvider = { host.currentCameraEyePosition() },
+    onSetDrawDistance = { requested ->
+        val clamped = WorldRenderOptimization.clampDrawDistance(requested)
+        host.setDrawDistanceMeters(clamped)
+        clamped
+    },
+    onSetAoEnabled = { mode ->
+        val next = when (mode) {
+            AoCommandMode.ON -> true
+            AoCommandMode.OFF -> false
+            AoCommandMode.TOGGLE -> !host.aoProfile.value.enabled
+        }
+        host.setAoEnabled(next)
+        next
+    },
+    onClearChat = {
+        if (scope != null) {
+            scope.launch {
+                runCatching { host.clearChatLogs() }
+                    .onFailure { err -> if (err is CancellationException) throw err }
+            }
+        } else {
+            host.session.clearHistoricalChat()
+        }
+    },
 )
 
 internal fun dispatchChatOrSlashCommand(
@@ -499,19 +912,29 @@ internal fun dispatchChatOrSlashCommand(
     raw: String,
     range: LocalChatRange = LocalChatRange.SAY,
     scope: CoroutineScope? = null,
+    commandLineEnabled: Boolean = true,
     onSendChat: (text: String, chatType: Int, channel: Int) -> Unit = { text, chatType, channel ->
         session.sendChat(text = text, chatType = chatType, channel = channel)
     },
     onFocusCameraTarget: (Vec3) -> Unit = {},
     onStopAutoPilot: (reason: String) -> Unit = { reason -> session.stopAutoPilot(reason) },
+    cameraEyeProvider: () -> Vec3? = { null },
+    onSetDrawDistance: (Float) -> Float = { WorldRenderOptimization.clampDrawDistance(it) },
+    onSetAoEnabled: (AoCommandMode) -> Boolean = { it == AoCommandMode.ON },
+    onClearChat: () -> Unit = { session.clearHistoricalChat() },
 ): Boolean = dispatchChatOrSlashCommandResult(
     session = session,
     raw = raw,
     range = range,
     scope = scope,
+    commandLineEnabled = commandLineEnabled,
     onSendChat = onSendChat,
     onFocusCameraTarget = onFocusCameraTarget,
     onStopAutoPilot = onStopAutoPilot,
+    cameraEyeProvider = cameraEyeProvider,
+    onSetDrawDistance = onSetDrawDistance,
+    onSetAoEnabled = onSetAoEnabled,
+    onClearChat = onClearChat,
 ).clearInput
 
 internal fun dispatchChatOrSlashCommandResult(
@@ -519,13 +942,19 @@ internal fun dispatchChatOrSlashCommandResult(
     raw: String,
     range: LocalChatRange = LocalChatRange.SAY,
     scope: CoroutineScope? = null,
+    commandLineEnabled: Boolean = true,
     onSendChat: (text: String, chatType: Int, channel: Int) -> Unit = { text, chatType, channel ->
         session.sendChat(text = text, chatType = chatType, channel = channel)
     },
     onFocusCameraTarget: (Vec3) -> Unit = {},
     onStopAutoPilot: (reason: String) -> Unit = { reason -> session.stopAutoPilot(reason) },
+    cameraEyeProvider: () -> Vec3? = { null },
+    onSetDrawDistance: (Float) -> Float = { WorldRenderOptimization.clampDrawDistance(it) },
+    onSetAoEnabled: (AoCommandMode) -> Boolean = { it == AoCommandMode.ON },
+    onClearChat: () -> Unit = { session.clearHistoricalChat() },
 ): SlashCommandDispatchResult {
-    val action = parseViewerSlashCommand(raw, range) ?: return SlashCommandDispatchResult.Ignored
+    val action = parseViewerSlashCommand(raw, range, commandLineEnabled = commandLineEnabled)
+        ?: return SlashCommandDispatchResult.Ignored
     if (session.state.value != ConnectionState.CONNECTED) return SlashCommandDispatchResult.Ignored
     return runCatching {
         when (action) {
@@ -539,22 +968,132 @@ internal fun dispatchChatOrSlashCommandResult(
             }
 
             is SlashCommandAction.TeleportLocalCoords -> {
-                val targetZ = action.z ?: session.agentPosition.value?.z ?: 30f
-                session.teleportLocal(action.x, action.y, targetZ)
-                SlashCommandDispatchResult.Status(
-                    "Teleporting to ${action.x.toInt()}, ${action.y.toInt()}, ${targetZ.toInt()}",
-                )
+                val clampedX = action.x.coerceIn(0f, 256f)
+                val clampedY = action.y.coerceIn(0f, 256f)
+                val targetZ = (action.z ?: session.agentPosition.value?.z ?: 30f).coerceIn(0f, 4096f)
+                val ok = session.teleportLocal(clampedX, clampedY, targetZ)
+                if (ok) {
+                    SlashCommandDispatchResult.Status(
+                        "Teleporting to ${clampedX.toInt()}, ${clampedY.toInt()}, ${targetZ.toInt()}",
+                    )
+                } else {
+                    val msg = if (!session.rlva.canTeleportLocation()) {
+                        "Teleporting by location is restricted by RLVa"
+                    } else {
+                        "Local teleport could not be started"
+                    }
+                    SlashCommandDispatchResult.Error(msg, clearInput = true)
+                }
+            }
+
+            is SlashCommandAction.TeleportToAltitude -> {
+                val cur = session.agentPosition.value
+                val x = (cur?.x ?: 128f).coerceIn(0f, 256f)
+                val y = (cur?.y ?: 128f).coerceIn(0f, 256f)
+                val clampedZ = action.z.coerceIn(0f, 4096f)
+                val ok = session.teleportLocal(x, y, clampedZ)
+                if (ok) {
+                    SlashCommandDispatchResult.Status("Teleporting to altitude ${clampedZ.toInt()} m")
+                } else {
+                    val msg = if (!session.rlva.canTeleportLocation()) {
+                        "Teleporting by location is restricted by RLVa"
+                    } else {
+                        "Altitude teleport could not be started"
+                    }
+                    SlashCommandDispatchResult.Error(msg, clearInput = true)
+                }
+            }
+
+            SlashCommandAction.TeleportToFloor -> {
+                val cur = session.agentPosition.value
+                val x = (cur?.x ?: 128f).coerceIn(0f, 256f)
+                val y = (cur?.y ?: 128f).coerceIn(0f, 256f)
+                val groundZ = session.heightmap.at(x, y)
+                if (groundZ == null) {
+                    SlashCommandDispatchResult.Error(
+                        message = "Terrain height is not loaded yet",
+                        clearInput = false,
+                    )
+                } else {
+                    val clampedZ = groundZ.coerceIn(0f, 4096f)
+                    val ok = session.teleportLocal(x, y, clampedZ)
+                    if (ok) {
+                        SlashCommandDispatchResult.Status("Teleporting to ground (${clampedZ.toInt()} m)")
+                    } else {
+                        val msg = if (!session.rlva.canTeleportLocation()) {
+                            "Teleporting by location is restricted by RLVa"
+                        } else {
+                            "Ground teleport could not be started"
+                        }
+                        SlashCommandDispatchResult.Error(msg, clearInput = true)
+                    }
+                }
+            }
+
+            SlashCommandAction.TeleportToCamera -> {
+                val eye = cameraEyeProvider()
+                if (eye == null || !eye.x.isFinite() || !eye.y.isFinite() || !eye.z.isFinite()) {
+                    SlashCommandDispatchResult.Error(
+                        message = "3D camera position is unavailable",
+                        clearInput = false,
+                    )
+                } else {
+                    val clampedX = eye.x.coerceIn(0f, 256f)
+                    val clampedY = eye.y.coerceIn(0f, 256f)
+                    val clampedZ = eye.z.coerceIn(0f, 4096f)
+                    val ok = session.teleportLocal(clampedX, clampedY, clampedZ)
+                    if (ok) {
+                        SlashCommandDispatchResult.Status(
+                            "Teleporting to camera (${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()})",
+                        )
+                    } else {
+                        val msg = if (!session.rlva.canTeleportLocation()) {
+                            "Teleporting by location is restricted by RLVa"
+                        } else {
+                            "Camera teleport could not be started"
+                        }
+                        SlashCommandDispatchResult.Error(msg, clearInput = true)
+                    }
+                }
+            }
+
+            is SlashCommandAction.TeleportToResident -> {
+                val match = session.nearby.value.firstOrNull {
+                    it.id != session.selfId &&
+                        it.name?.contains(action.query, ignoreCase = true) == true
+                }
+                if (match != null) {
+                    val ok = session.teleportToAvatar(match.id)
+                    if (ok) {
+                        SlashCommandDispatchResult.Status("Teleporting to ${match.name ?: action.query}")
+                    } else {
+                        val msg = if (!session.rlva.canTeleportLocation()) {
+                            "Teleporting by location is restricted by RLVa"
+                        } else {
+                            "Could not teleport to ${match.name ?: action.query}"
+                        }
+                        SlashCommandDispatchResult.Error(msg, clearInput = false)
+                    }
+                } else {
+                    SlashCommandDispatchResult.Error(
+                        message = "No nearby resident matching \"${action.query}\"",
+                        clearInput = false,
+                    )
+                }
             }
 
             is SlashCommandAction.TeleportDestination -> {
+                val clampedX = action.x.coerceIn(0f, 256f)
+                val clampedY = action.y.coerceIn(0f, 256f)
+                val clampedZ = action.z.coerceIn(0f, 4096f)
                 if (scope != null) {
                     scope.launch {
                         runCatching {
                             session.teleport(
                                 regionName = action.regionName,
-                                x = action.x,
-                                y = action.y,
-                                z = action.z,
+                                x = clampedX,
+                                y = clampedY,
+                                z = clampedZ,
                             )
                         }.onFailure { err ->
                             if (err is CancellationException) throw err
@@ -566,7 +1105,7 @@ internal fun dispatchChatOrSlashCommandResult(
                 } else {
                     val curRegion = session.region.value?.name
                     if (curRegion != null && curRegion.equals(action.regionName, ignoreCase = true)) {
-                        session.teleportLocal(action.x, action.y, action.z)
+                        val _ = session.teleportLocal(clampedX, clampedY, clampedZ)
                         SlashCommandDispatchResult.Status("Teleporting to ${action.regionName}")
                     } else {
                         val msg = "Teleport to \"${action.regionName}\" could not be started"
@@ -634,8 +1173,34 @@ internal fun dispatchChatOrSlashCommandResult(
                     )
                 }
             }
+
+            is SlashCommandAction.SetDrawDistance -> {
+                val clamped = onSetDrawDistance(WorldRenderOptimization.clampDrawDistance(action.meters))
+                val msg = "Draw distance set to ${clamped.toInt()} m"
+                session.appendSystemMessage(msg)
+                SlashCommandDispatchResult.Status(msg)
+            }
+
+            is SlashCommandAction.SetClientAo -> {
+                val enabled = onSetAoEnabled(action.mode)
+                val msg = if (enabled) "Client AO enabled" else "Client AO disabled"
+                session.appendSystemMessage(msg)
+                SlashCommandDispatchResult.Status(msg)
+            }
+
+            SlashCommandAction.ClearChat -> {
+                onClearChat()
+                SlashCommandDispatchResult.Status("Chat history cleared")
+            }
+
+            is SlashCommandAction.EvaluateMath -> {
+                val msg = "${action.expression} = ${action.formattedResult}"
+                session.appendSystemMessage(msg)
+                SlashCommandDispatchResult.Status(msg)
+            }
         }
     }.getOrElse { err ->
+        if (err is CancellationException) throw err
         SlashCommandDispatchResult.Error(
             message = err.message?.takeIf { it.isNotBlank() } ?: "Command failed",
             clearInput = false,
@@ -797,6 +1362,7 @@ fun WorldChatBar(
     val chatScreenVisible by host.chatScreenVisible.collectAsState()
     val chatUnread by host.session.chatUnreadState.collectAsState()
     val autoSendDictatedChat by host.autoSendDictatedChat.collectAsState()
+    val chatBarCommandLineEnabled by host.chatBarCommandLineEnabled.collectAsState()
     val localAutoTranslate by host.chatTranslationLocalAuto.collectAsState()
     val targetLanguage by host.chatTranslationTargetLanguage.collectAsState()
     val translationStates by host.chatTranslationController.messageStates.collectAsState()
@@ -874,11 +1440,12 @@ fun WorldChatBar(
     var dictationBaseText by rememberSaveable { mutableStateOf("") }
     var lastHandledDictationSeq by remember(dictationController) { mutableLongStateOf(0L) }
 
-    LaunchedEffect(text, inputFocused, connState) {
+    LaunchedEffect(text, inputFocused, connState, chatBarCommandLineEnabled) {
         val shouldType = connState == ConnectionState.CONNECTED &&
             inputFocused &&
             text.isNotBlank() &&
-            !text.trimStart().startsWith("/")
+            !text.trimStart().startsWith("/") &&
+            !isViewerChatBarCommandInput(text, chatBarCommandLineEnabled)
         if (shouldType) {
             host.session.setLocalChatTyping(true)
             delay(TYPING_IDLE_TIMEOUT_MS)
@@ -902,6 +1469,7 @@ fun WorldChatBar(
 
     val toastQueue = remember(host.session) { NearbyChatToastQueue() }
     var activeToasts by remember(host.session) { mutableStateOf<List<NearbyChatToastItem>>(emptyList()) }
+    val privacyShield by host.privacyShieldState.collectAsState()
 
     fun openMiniFeed() {
         setShowFeed(true)
@@ -991,6 +1559,7 @@ fun WorldChatBar(
         val payloadText = if (
             replyTranslateEnabled &&
             overrideText == text &&
+            !isViewerChatBarCommandInput(overrideText, chatBarCommandLineEnabled) &&
             !outgoingPreview.isExcluded &&
             !outgoingPreview.translatedText.isNullOrBlank()
         ) {
@@ -1000,7 +1569,11 @@ fun WorldChatBar(
         }
         when (val result = dispatchChatOrSlashCommand(host, payloadText, range, scope)) {
             SlashCommandDispatchResult.Ignored -> {
-                commandError = validateSlashCommandError(payloadText, range)
+                commandError = validateSlashCommandError(
+                    raw = payloadText,
+                    range = range,
+                    commandLineEnabled = chatBarCommandLineEnabled,
+                )
             }
 
             SlashCommandDispatchResult.ChatSent -> {
@@ -1153,6 +1726,7 @@ fun WorldChatBar(
             NearbyChatOverlayStrip(
                 toasts = activeToasts,
                 translationStates = translationStates,
+                privacyShieldActive = privacyShield.isActive,
                 shape = feedShape,
                 onTapToast = {
                     performHaptic(HapticEffect.CHIP_TAP)
@@ -1605,10 +2179,25 @@ fun WorldChatBar(
     }
 }
 
+internal fun formatNearbyChatToastPreview(
+    entry: ChatEntry,
+    translatedBody: String?,
+    privacyShieldActive: Boolean,
+    redactedSender: String,
+    redactedBody: String,
+): Pair<String, String> = if (privacyShieldActive) {
+    redactedSender to redactedBody
+} else {
+    val sender = AccessibleControlsDefaults.formatChatSenderHeader(entry)
+    val body = translatedBody ?: AccessibleControlsDefaults.formatChatBodyText(entry)
+    sender to body
+}
+
 @Composable
 private fun NearbyChatOverlayStrip(
     toasts: List<NearbyChatToastItem>,
     translationStates: Map<Long, MessageTranslationState>,
+    privacyShieldActive: Boolean,
     shape: Shape,
     onTapToast: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1617,6 +2206,8 @@ private fun NearbyChatOverlayStrip(
     val pack = LocalLinkpointLayout.current
     val look = LocalLinkpointLook.current
     val openHistoryActionLabel = stringResource(R.string.world_chat_toast_open_history_action)
+    val redactedSender = stringResource(R.string.privacy_shield_redacted_chat_sender)
+    val redactedBody = stringResource(R.string.privacy_shield_redacted_chat_body)
 
     Column(
         modifier = modifier
@@ -1638,16 +2229,22 @@ private fun NearbyChatOverlayStrip(
                 1 -> 0.45f
                 else -> 0.35f
             }
-            val sender = AccessibleControlsDefaults.formatChatSenderHeader(toast.entry)
             val translationState = translationStates[toast.entry.id]
-            val body = if (
+            val translatedBody = if (
                 translationState is MessageTranslationState.Translated &&
                 !translationState.showingOriginal
             ) {
                 translationState.translatedText
             } else {
-                AccessibleControlsDefaults.formatChatBodyText(toast.entry)
+                null
             }
+            val (sender, body) = formatNearbyChatToastPreview(
+                entry = toast.entry,
+                translatedBody = translatedBody,
+                privacyShieldActive = privacyShieldActive,
+                redactedSender = redactedSender,
+                redactedBody = redactedBody,
+            )
             val pillBorder: BorderStroke = if (
                 pack.navChrome == NavChrome.WINAMP_CLASSIC || pack.navChrome == NavChrome.WIN95_CLASSIC
             ) {

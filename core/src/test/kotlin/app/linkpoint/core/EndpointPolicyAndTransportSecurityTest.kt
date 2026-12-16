@@ -441,4 +441,35 @@ class EndpointPolicyAndTransportSecurityTest {
             assertFalse(EndpointPolicy.isExplicitLocalUrl(url))
         }
     }
+
+    @Test
+    fun trustedGridHostMayResolveToPrivateProxyAddress() {
+        // Cloud device farms / split-DNS networks resolve public hostnames to
+        // RFC 1918 proxy addresses (observed: login.agni.lindenlab.com ->
+        // 10.20.13.21 on a Revyl cloud device, which blocked SL login outright).
+        val proxy = InetAddress.getByAddress(byteArrayOf(10, 20, 13, 21))
+        val policy = EndpointPolicy.withResolver(allowsLocal = false) { listOf(proxy) }
+
+        assertTrue(policy.resolveAndValidate("login.agni.lindenlab.com").isNotEmpty())
+        assertTrue(policy.resolveAndValidate("sim1234.agni.lindenlab.com").isNotEmpty())
+        assertTrue(policy.validateUrl("https://login.agni.lindenlab.com/cgi-bin/login.cgi").host != null)
+
+        // Every other host, and suffix-spoofed lookalikes, stay blocked.
+        for (host in listOf("evil.example", "login.agni.lindenlab.com.evil.example", "notlindenlab.com")) {
+            assertThrows(
+                "Expected resolveAndValidate to block $host",
+                EndpointBlockedException::class.java,
+            ) {
+                policy.resolveAndValidate(host)
+            }
+        }
+
+        // Loopback is never excused, even for a trusted grid hostname.
+        val loopbackPolicy = EndpointPolicy.withResolver(allowsLocal = false) {
+            listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        }
+        assertThrows(EndpointBlockedException::class.java) {
+            loopbackPolicy.resolveAndValidate("login.agni.lindenlab.com")
+        }
+    }
 }

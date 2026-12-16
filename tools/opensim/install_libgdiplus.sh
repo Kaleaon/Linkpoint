@@ -4,11 +4,17 @@
 #
 # Short-circuits with zero network calls when `ldconfig -p` already reports gdiplus,
 # matching the runtime check in tools/opensim/live.py.
+#
+# Restricts `apt-get update` to official Ubuntu archive sources when available
+# (DEB822 ubuntu.sources or legacy sources.list) so third-party APT repository
+# outages in /etc/apt/sources.list.d/ cannot block libgdiplus installation.
 
 set -euo pipefail
 
 MAX_ATTEMPTS=3
 RETRY_DELAYS=(5 15)
+APT_UBUNTU_SOURCES_FILE="${APT_UBUNTU_SOURCES_FILE-/etc/apt/sources.list.d/ubuntu.sources}"
+APT_LEGACY_SOURCES_FILE="${APT_LEGACY_SOURCES_FILE-/etc/apt/sources.list}"
 
 has_libgdiplus() {
     local ldconfig_out
@@ -30,12 +36,32 @@ else
     exit 1
 fi
 
+APT_UPDATE_ARGS=(-o Acquire::Retries=3)
+if [[ -n "${APT_UBUNTU_SOURCES_FILE}" && -f "${APT_UBUNTU_SOURCES_FILE}" && -s "${APT_UBUNTU_SOURCES_FILE}" ]]; then
+    APT_UPDATE_ARGS+=(
+        -o "Dir::Etc::sourcelist=${APT_UBUNTU_SOURCES_FILE}"
+        -o "Dir::Etc::sourceparts=-"
+        -o "APT::Get::List-Cleanup=0"
+    )
+    echo "[install_libgdiplus] Isolating apt-get update to ${APT_UBUNTU_SOURCES_FILE}."
+elif [[ -n "${APT_LEGACY_SOURCES_FILE}" && -f "${APT_LEGACY_SOURCES_FILE}" && -s "${APT_LEGACY_SOURCES_FILE}" ]] \
+    && grep -Eq '^[[:space:]]*deb([[:space:]]|\[)' "${APT_LEGACY_SOURCES_FILE}" 2>/dev/null; then
+    APT_UPDATE_ARGS+=(
+        -o "Dir::Etc::sourcelist=${APT_LEGACY_SOURCES_FILE}"
+        -o "Dir::Etc::sourceparts=-"
+        -o "APT::Get::List-Cleanup=0"
+    )
+    echo "[install_libgdiplus] Isolating apt-get update to ${APT_LEGACY_SOURCES_FILE}."
+else
+    echo "[install_libgdiplus] No official Ubuntu APT source file found; falling back to default apt-get sources."
+fi
+
 last_rc=0
 for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
     echo "[install_libgdiplus] Attempt ${attempt}/${MAX_ATTEMPTS}: running apt-get update and installing libgdiplus..."
 
     rc=0
-    "${APT_PREFIX[@]}" apt-get -o Acquire::Retries=3 update || rc=$?
+    "${APT_PREFIX[@]}" apt-get "${APT_UPDATE_ARGS[@]}" update || rc=$?
     if [[ "${rc}" -eq 0 ]]; then
         "${APT_PREFIX[@]}" apt-get -o Acquire::Retries=3 install -y --no-install-recommends --fix-missing libgdiplus || rc=$?
     fi

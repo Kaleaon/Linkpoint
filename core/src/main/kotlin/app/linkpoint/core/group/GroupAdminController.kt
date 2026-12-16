@@ -1,5 +1,8 @@
 package app.linkpoint.core.group
 
+import app.linkpoint.core.DeviceTierDefaults
+import app.linkpoint.core.MemoryTrimTier
+import app.linkpoint.core.SynchronizedLruMap
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.LlsdDate
 import app.linkpoint.core.llsd.asLlsdMap
@@ -60,7 +63,12 @@ class GroupAdminController(
     private val createGroupTimeoutMs: Long = CREATE_GROUP_TIMEOUT_MS,
     private val scope: CoroutineScope? = null,
     private val roleMembersFlushWindowMs: Long = DEFAULT_ROLE_MEMBERS_FLUSH_WINDOW_MS,
+    maxCachedGroups: Int = DeviceTierDefaults.DEFAULT_GROUP_ROSTER_CACHE_GROUPS_CAP,
+    maxMembersPerGroup: Int = DeviceTierDefaults.DEFAULT_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
 ) {
+    private val effectiveMaxCachedGroups: Int = maxCachedGroups.coerceAtLeast(1)
+    private val effectiveMaxMembersPerGroup: Int = maxMembersPerGroup.coerceAtLeast(1)
+
     private class RoleMemberBuffer(
         val groupId: UUID,
         val requestId: UUID,
@@ -76,6 +84,7 @@ class GroupAdminController(
     /** Per-group ban list state fetched from the `GroupBanList` capability. */
     val groupBanLists: StateFlow<Map<UUID, GroupBanListState>> = _groupBanLists
 
+    private val groupRoleMembersBacking = SynchronizedLruMap<UUID, Map<UUID, Set<UUID>>>(effectiveMaxCachedGroups)
     private val _groupRoleMembers = MutableStateFlow<Map<UUID, Map<UUID, Set<UUID>>>>(emptyMap())
 
     /** Per-group role assignments keyed as `groupId -> (memberId -> setOf(roleId))`. */
@@ -302,10 +311,20 @@ class GroupAdminController(
         }
         val isComplete = synchronized(buf) {
             for (pair in reply.pairs) {
-                val set = buf.mutableRoles.computeIfAbsent(pair.memberId) { LinkedHashSet() }
-                if (set.add(pair.roleId)) {
+                val existingSet = buf.mutableRoles[pair.memberId]
+                if (existingSet != null) {
+                    if (existingSet.add(pair.roleId)) {
+                        buf.pairCount++
+                        val _ = buf.dirtyMembers.add(pair.memberId)
+                    }
+                } else if (buf.mutableRoles.size < effectiveMaxMembersPerGroup) {
+                    val newSet = LinkedHashSet<UUID>()
+                    val _ = newSet.add(pair.roleId)
+                    buf.mutableRoles[pair.memberId] = newSet
                     buf.pairCount++
                     val _ = buf.dirtyMembers.add(pair.memberId)
+                } else {
+                    buf.pairCount++
                 }
             }
             reply.pairs.isEmpty() || buf.pairCount >= reply.totalPairs
@@ -317,7 +336,8 @@ class GroupAdminController(
                 val _ = dirtyRoleMemberGroups.remove(reply.groupId, reply.requestId)
                 val _ = roleMemberBuffers.remove(reply.requestId)
                 val snapshot = synchronized(buf) { buildRoleMembersSnapshotLocked(buf) }
-                _groupRoleMembers.update { it + (reply.groupId to snapshot) }
+                groupRoleMembersBacking[reply.groupId] = snapshot
+                _groupRoleMembers.value = groupRoleMembersBacking.toMap()
             }
             cancelRoleMembersFlushIfIdle()
         } else {
@@ -379,7 +399,8 @@ class GroupAdminController(
                 if (expected != null && expected != reqId) return@synchronized
                 val buf = roleMemberBuffers[reqId] ?: return@synchronized
                 val snapshot = synchronized(buf) { buildRoleMembersSnapshotLocked(buf) }
-                _groupRoleMembers.update { it + (groupId to snapshot) }
+                groupRoleMembersBacking[groupId] = snapshot
+                _groupRoleMembers.value = groupRoleMembersBacking.toMap()
             }
         }
     }
@@ -426,11 +447,10 @@ class GroupAdminController(
             sendPacket(Messages.groupRoleChanges(agentId(), sessionId(), groupId, chunk))
         }
         synchronized(roleMemberPublishLock) {
-            _groupRoleMembers.update { outer ->
-                val currentGroupMap = outer[groupId].orEmpty()
-                val updatedMemberRoles = (currentGroupMap[memberId].orEmpty() + filteredAdd) - filteredRemove.toSet()
-                outer + (groupId to (currentGroupMap + (memberId to updatedMemberRoles)))
-            }
+            val currentGroupMap = groupRoleMembersBacking[groupId].orEmpty()
+            val updatedMemberRoles = (currentGroupMap[memberId].orEmpty() + filteredAdd) - filteredRemove.toSet()
+            groupRoleMembersBacking[groupId] = currentGroupMap + (memberId to updatedMemberRoles)
+            _groupRoleMembers.value = groupRoleMembersBacking.toMap()
             requestGroupRoleMembers(groupId)
         }
         requestGroupRoles(groupId)
@@ -605,6 +625,54 @@ class GroupAdminController(
         val _ = wait?.complete(result)
     }
 
+    /**
+     * Evict cached role-member maps and stale in-flight buffers in response to memory trim signals.
+     * - [MemoryTrimTier.MODERATE]: trims to half capacity while preserving [protectedGroupIds] and in-flight requests.
+     * - [MemoryTrimTier.NORMAL]: evicts groups not in [protectedGroupIds] and not currently in-flight.
+     * - [MemoryTrimTier.AGGRESSIVE]: clears all idle role-member maps while keeping actively in-flight requests.
+     */
+    fun trimCaches(tier: MemoryTrimTier, protectedGroupIds: Set<UUID> = emptySet()) {
+        synchronized(roleMemberPublishLock) {
+            val bufferIterator = roleMemberBuffers.entries.iterator()
+            while (bufferIterator.hasNext()) {
+                val (reqId, buf) = bufferIterator.next()
+                val expected = activeRoleMemberRequests[buf.groupId]
+                if (expected != null && expected != reqId) {
+                    bufferIterator.remove()
+                    val _ = dirtyRoleMemberGroups.remove(buf.groupId, reqId)
+                }
+            }
+            val inFlightGroups = roleMemberBuffers.values.mapTo(HashSet()) { it.groupId }
+            val changed = when (tier) {
+                MemoryTrimTier.MODERATE -> {
+                    val half = (groupRoleMembersBacking.capacity / 2).coerceAtLeast(1)
+                    groupRoleMembersBacking.trimToSize(half) { groupId, _ ->
+                        groupId in protectedGroupIds || groupId in inFlightGroups
+                    }
+                }
+
+                MemoryTrimTier.NORMAL -> groupRoleMembersBacking.removeWhere { groupId, _ ->
+                    groupId !in protectedGroupIds && groupId !in inFlightGroups
+                }
+
+                MemoryTrimTier.AGGRESSIVE -> groupRoleMembersBacking.removeWhere { groupId, _ ->
+                    groupId !in inFlightGroups
+                }
+            }
+            if (changed) {
+                _groupRoleMembers.value = groupRoleMembersBacking.toMap()
+            }
+            val activeIterator = activeRoleMemberRequests.entries.iterator()
+            while (activeIterator.hasNext()) {
+                val (groupId, reqId) = activeIterator.next()
+                if (!roleMemberBuffers.containsKey(reqId) && !groupRoleMembersBacking.containsKey(groupId)) {
+                    activeIterator.remove()
+                }
+            }
+        }
+        cancelRoleMembersFlushIfIdle()
+    }
+
     /** Cancel pending role-member flushes and clear cached state for a single [groupId] (e.g. on leave). */
     fun clearGroup(groupId: UUID) {
         synchronized(roleMemberPublishLock) {
@@ -612,7 +680,8 @@ class GroupAdminController(
             activeRoleMemberRequests.remove(groupId)?.let { oldReq ->
                 val _ = roleMemberBuffers.remove(oldReq)
             }
-            _groupRoleMembers.update { it - groupId }
+            val _ = groupRoleMembersBacking.remove(groupId)
+            _groupRoleMembers.value = groupRoleMembersBacking.toMap()
             _groupBanLists.update { it - groupId }
         }
         cancelRoleMembersFlushIfIdle()
@@ -633,6 +702,7 @@ class GroupAdminController(
             dirtyRoleMemberGroups.clear()
             activeRoleMemberRequests.clear()
             roleMemberBuffers.clear()
+            groupRoleMembersBacking.clear()
             _groupBanLists.value = emptyMap()
             _groupRoleMembers.value = emptyMap()
         }

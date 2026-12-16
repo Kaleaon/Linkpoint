@@ -70,7 +70,8 @@ class MouselookBehaviorTest {
         )
         assertTrue(step.shouldDispatch)
         assertEquals(rig.yaw, step.avatarYaw, 1e-4f)
-        assertEquals(1, step.effectiveTurn)
+        assertEquals(0, step.effectiveTurn)
+        assertTrue(step.headingChangedFromCamera)
     }
 
     @Test

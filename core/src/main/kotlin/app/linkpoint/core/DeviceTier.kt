@@ -86,6 +86,9 @@ data class DeviceTierDefaults(
     val mapBlocksCacheCap: Int = DEFAULT_MAP_BLOCKS_CACHE_CAP,
     val mapItemsCacheCap: Int = DEFAULT_MAP_ITEMS_CACHE_CAP,
     val taskInventoryCacheCap: Int = DEFAULT_TASK_INVENTORY_CACHE_CAP,
+    val groupRosterCacheGroupsCap: Int = DEFAULT_GROUP_ROSTER_CACHE_GROUPS_CAP,
+    val groupRosterMaxMembersPerGroup: Int = DEFAULT_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
+    val groupRosterInitialNameLookupCap: Int = DEFAULT_GROUP_ROSTER_INITIAL_NAME_LOOKUP_CAP,
     val areaSearchPrefetchMaxRequests: Int = DEFAULT_AREA_SEARCH_PREFETCH_MAX_REQUESTS,
     val worldMapTileBitmapCacheEntries: Int = DEFAULT_WORLD_MAP_TILE_BITMAP_CACHE_ENTRIES,
     val worldMapRenderHalfSpan: Int = DEFAULT_WORLD_MAP_RENDER_HALF_SPAN,
@@ -131,6 +134,13 @@ data class DeviceTierDefaults(
         const val DEFAULT_MAP_BLOCKS_CACHE_CAP = 512
         const val DEFAULT_MAP_ITEMS_CACHE_CAP = 128
         const val DEFAULT_TASK_INVENTORY_CACHE_CAP = 64
+        const val CONSTRAINED_GROUP_ROSTER_CACHE_GROUPS_CAP = 2
+        const val DEFAULT_GROUP_ROSTER_CACHE_GROUPS_CAP = 4
+        const val HIGH_END_GROUP_ROSTER_CACHE_GROUPS_CAP = 8
+        const val CONSTRAINED_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP = 1_000
+        const val DEFAULT_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP = 2_500
+        const val HIGH_END_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP = 5_000
+        const val DEFAULT_GROUP_ROSTER_INITIAL_NAME_LOOKUP_CAP = 50
         const val DEFAULT_AREA_SEARCH_PREFETCH_MAX_REQUESTS = 160
         const val DEFAULT_WORLD_MAP_TILE_BITMAP_CACHE_ENTRIES = 64
         const val DEFAULT_WORLD_MAP_RENDER_HALF_SPAN = 12
@@ -222,6 +232,9 @@ data class DeviceTierDefaults(
             mapBlocksCacheCap = 128,
             mapItemsCacheCap = 32,
             taskInventoryCacheCap = 16,
+            groupRosterCacheGroupsCap = CONSTRAINED_GROUP_ROSTER_CACHE_GROUPS_CAP,
+            groupRosterMaxMembersPerGroup = CONSTRAINED_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
+            groupRosterInitialNameLookupCap = DEFAULT_GROUP_ROSTER_INITIAL_NAME_LOOKUP_CAP,
             areaSearchPrefetchMaxRequests = 48,
             worldMapTileBitmapCacheEntries = 24,
             worldMapRenderHalfSpan = 6,
@@ -276,6 +289,9 @@ data class DeviceTierDefaults(
             mapBlocksCacheCap = DEFAULT_MAP_BLOCKS_CACHE_CAP,
             mapItemsCacheCap = DEFAULT_MAP_ITEMS_CACHE_CAP,
             taskInventoryCacheCap = DEFAULT_TASK_INVENTORY_CACHE_CAP,
+            groupRosterCacheGroupsCap = DEFAULT_GROUP_ROSTER_CACHE_GROUPS_CAP,
+            groupRosterMaxMembersPerGroup = DEFAULT_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
+            groupRosterInitialNameLookupCap = DEFAULT_GROUP_ROSTER_INITIAL_NAME_LOOKUP_CAP,
             areaSearchPrefetchMaxRequests = DEFAULT_AREA_SEARCH_PREFETCH_MAX_REQUESTS,
             worldMapTileBitmapCacheEntries = DEFAULT_WORLD_MAP_TILE_BITMAP_CACHE_ENTRIES,
             worldMapRenderHalfSpan = DEFAULT_WORLD_MAP_RENDER_HALF_SPAN,
@@ -330,6 +346,9 @@ data class DeviceTierDefaults(
             mapBlocksCacheCap = 1024,
             mapItemsCacheCap = 256,
             taskInventoryCacheCap = 128,
+            groupRosterCacheGroupsCap = HIGH_END_GROUP_ROSTER_CACHE_GROUPS_CAP,
+            groupRosterMaxMembersPerGroup = HIGH_END_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
+            groupRosterInitialNameLookupCap = DEFAULT_GROUP_ROSTER_INITIAL_NAME_LOOKUP_CAP,
             areaSearchPrefetchMaxRequests = 320,
             worldMapTileBitmapCacheEntries = DEFAULT_WORLD_MAP_TILE_BITMAP_CACHE_ENTRIES,
             worldMapRenderHalfSpan = DEFAULT_WORLD_MAP_RENDER_HALF_SPAN,

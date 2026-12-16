@@ -18,6 +18,44 @@ import java.nio.ByteOrder
 import kotlin.math.sqrt
 
 /**
+ * Rotates CPU vertex writes across a fixed ring of persistent native-order direct [ByteBuffer]
+ * slots so Filament's asynchronous `setBufferAt` uploads never race with subsequent frames while
+ * keeping steady-state updates allocation-free.
+ */
+internal class DirectVertexBufferRing(
+    val byteCapacity: Int,
+    val slotCount: Int = DEFAULT_SLOT_COUNT,
+) {
+    private var slots: Array<ByteBuffer>?
+    private var nextIndex: Int = 0
+
+    init {
+        require(byteCapacity > 0) { "byteCapacity must be positive (was $byteCapacity)" }
+        require(slotCount >= 2) { "slotCount must be at least 2 (was $slotCount)" }
+        slots = Array(slotCount) {
+            ByteBuffer.allocateDirect(byteCapacity).order(ByteOrder.nativeOrder())
+        }
+    }
+
+    fun acquire(): ByteBuffer {
+        val ring = checkNotNull(slots) { "DirectVertexBufferRing has been released" }
+        val buf = ring[nextIndex]
+        nextIndex = (nextIndex + 1) % ring.size
+        buf.clear()
+        return buf
+    }
+
+    fun release() {
+        slots = null
+        nextIndex = 0
+    }
+
+    companion object {
+        const val DEFAULT_SLOT_COUNT: Int = 3
+    }
+}
+
+/**
  * Draws up to [capacity] camera-facing particle quads in one renderable. Vertices are rebuilt on
  * the CPU each frame in world space, so the entity keeps an identity transform.
  */
@@ -36,7 +74,7 @@ class ParticleBatch(
         .build(engine)
     private val ib: IndexBuffer = IndexBuffer.Builder().indexCount(capacity * 6).bufferType(IndexBuffer.Builder.IndexType.USHORT).build(engine)
     private val entity = EntityManager.get().create()
-    private val data = ByteBuffer.allocateDirect(capacity * 4 * stride).order(ByteOrder.nativeOrder())
+    private val dataRing = DirectVertexBufferRing(capacity * 4 * stride)
     private val rm get() = engine.renderableManager
 
     init {
@@ -78,7 +116,11 @@ class ParticleBatch(
         camY: Float,
         camZ: Float,
     ): Int {
-        data.clear()
+        if (sprites.isEmpty()) {
+            rm.setGeometryAt(rm.getInstance(entity), 0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, 0)
+            return 0
+        }
+        val data = dataRing.acquire()
         var written = 0
         for (i in sprites.indices) {
             if (written >= capacity) break
@@ -114,12 +156,13 @@ class ParticleBatch(
             written++
         }
         data.flip()
-        if (written > 0) vb.setBufferAt(engine, 0, data)
+        if (written > 0) vb.setBufferAt(engine, 0, data.duplicate().order(ByteOrder.nativeOrder()))
         rm.setGeometryAt(rm.getInstance(entity), 0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, written * 6)
         return written
     }
 
     fun destroy() {
+        dataRing.release()
         scene.remove(entity)
         engine.destroyEntity(entity)
         EntityManager.get().destroy(entity)

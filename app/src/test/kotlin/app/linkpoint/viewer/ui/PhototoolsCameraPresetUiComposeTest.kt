@@ -52,6 +52,9 @@ class PhototoolsCameraPresetUiComposeTest {
             }
         }
 
+        composeRule.onNodeWithTag("phototools_tab_camera").performClick()
+        composeRule.waitForIdle()
+
         val input = composeRule.onNodeWithTag("phototools_camera_preset_name_input")
         input.performScrollTo().assertIsDisplayed()
         input.performClick()
@@ -109,6 +112,9 @@ class PhototoolsCameraPresetUiComposeTest {
                 )
             }
         }
+
+        composeRule.onNodeWithTag("phototools_tab_camera").performClick()
+        composeRule.waitForIdle()
 
         // Save two auto-named shots with blank input
         composeRule.onNodeWithTag("phototools_save_bookmark").performScrollTo().performClick()

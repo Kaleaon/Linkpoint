@@ -165,6 +165,29 @@ object LocaleFormatters {
         .atZone(zoneId)
         .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.MEDIUM).withLocale(locale))
 
+    /** Format an epoch-millisecond timestamp using the locale's [FormatStyle.SHORT] time style. */
+    fun formatLocalizedShortTime(
+        timestampMs: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String = Instant.ofEpochMilli(timestampMs)
+        .atZone(zoneId)
+        .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
+
+    /**
+     * Format an epoch-millisecond timestamp using locale-appropriate date and time styles
+     * (defaulting to [FormatStyle.SHORT] for both date and time).
+     */
+    fun formatLocalizedDateTime(
+        timestampMs: Long,
+        dateStyle: FormatStyle = FormatStyle.SHORT,
+        timeStyle: FormatStyle = FormatStyle.SHORT,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String = Instant.ofEpochMilli(timestampMs)
+        .atZone(zoneId)
+        .format(DateTimeFormatter.ofLocalizedDateTime(dateStyle, timeStyle).withLocale(locale))
+
     /** Format millimeters with 1 decimal place (default `"%s mm"`). */
     fun formatMillimeters(
         millimeters: Float,

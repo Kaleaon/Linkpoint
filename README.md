@@ -92,9 +92,14 @@ core/       pure JVM library: protocol, decoders, geometry, session state, local
 app/        Android app: Compose UI, Filament renderer, foreground services, local-grid controls
 mockgrid/   JVM fake grid used only by protocol tests; not bundled in the app
 materials/  Filament material sources (.mat)
+scripts/    reproducible slim import-build (< 1,000 files) and separated test-suite export scripts
 tools/      OpenJPEG fixture generator, environment-test reference script
-docs/       provenance, the new-version design, the imported README
+docs/       provenance, the new-version design, slim import-build guide, the imported README
 ```
+
+For external workspace importers with a 1,000-file limit, see
+`docs/IMPORT-BUILD.md` for the automated `import-build` (< 1,000 files) and
+`tests-only` companion branches.
 
 The README that shipped with the imported tree is preserved verbatim at
 `docs/android-kotlin-README.md` — it is the detailed build/test/status

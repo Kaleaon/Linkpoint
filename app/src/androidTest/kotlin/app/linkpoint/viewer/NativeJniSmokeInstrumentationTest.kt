@@ -14,6 +14,7 @@ import app.linkpoint.viewer.world.NativeTextureCompressor
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -133,6 +134,62 @@ class NativeJniSmokeInstrumentationTest {
                 mipH = (mipH / 2).coerceAtLeast(1)
             }
         }
+    }
+
+    @Test
+    fun nativeTextureCompressorRejectsOverflowingDimensionsAndUndersizedBuffers() {
+        assertTrue(
+            "Expected liblinkpoint_texcomp.so to load and report available on Android runtime",
+            NativeTextureCompressor.isAvailable,
+        )
+
+        val smallBuffer = ByteArray(64)
+        val overflowingDimensions = listOf(
+            65536 to 65536,
+            46341 to 46341,
+            32768 to 32768,
+            Int.MAX_VALUE to Int.MAX_VALUE,
+            Int.MAX_VALUE to 1,
+            1 to Int.MAX_VALUE,
+            0 to 16,
+            16 to 0,
+            -4 to 4,
+            Int.MIN_VALUE to 4,
+        )
+        for ((width, height) in overflowingDimensions) {
+            assertNull(
+                "Expected null for invalid/overflowing dimensions ${width}x$height",
+                NativeTextureCompressor.compressMipChain(
+                    rgbaTopDown = smallBuffer,
+                    width = width,
+                    height = height,
+                    format = TexturePixelFormat.ASTC_4X4,
+                    usage = TextureUsage.LINEAR_DATA,
+                ),
+            )
+        }
+
+        // Undersized ByteArray for valid 16x16 dimensions (requires 1024 bytes).
+        assertNull(
+            "Expected null for 1-byte-short RGBA buffer",
+            NativeTextureCompressor.compressMipChain(
+                rgbaTopDown = ByteArray(16 * 16 * 4 - 1),
+                width = 16,
+                height = 16,
+                format = TexturePixelFormat.ASTC_4X4,
+                usage = TextureUsage.LINEAR_DATA,
+            ),
+        )
+        assertNull(
+            "Expected null for empty RGBA buffer",
+            NativeTextureCompressor.compressMipChain(
+                rgbaTopDown = ByteArray(0),
+                width = 16,
+                height = 16,
+                format = TexturePixelFormat.ETC2_EAC_RGBA8,
+                usage = TextureUsage.LINEAR_DATA,
+            ),
+        )
     }
 
     @Test

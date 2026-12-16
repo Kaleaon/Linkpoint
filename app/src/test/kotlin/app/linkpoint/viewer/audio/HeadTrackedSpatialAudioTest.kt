@@ -179,6 +179,42 @@ class HeadTrackedSpatialAudioTest {
     }
 
     @Test
+    fun `AndroidSoundBackend routes non-spatial HUD channels to legacy SoundPool instead of active SpatialAudioEngine and does not interrupt them on Spatializer toggle`() {
+        val harness = SpatialTestHarness(initialSpatialActive = false, maxSpatialVoices = 4)
+        try {
+            val hudId = UUID.randomUUID()
+            val worldId = UUID.randomUUID()
+            val ogg = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L)
+            harness.seedSound(hudId, ogg)
+            harness.seedSound(worldId, ogg)
+
+            // Start a looping non-spatial HUD channel while Spatializer is inactive.
+            harness.backend.play(1, hudId, loop = true, left = 0.9f, right = 0.9f, nonSpatial = true)
+            harness.drainAll()
+            assertEquals(0, harness.spatialEngine.startedVoices.size)
+            assertEquals(1, harness.pool.loadedCount.get())
+
+            // Activate Spatializer: the looping non-spatial HUD channel must NOT be dropped/rerouted.
+            harness.spatialMonitor.setActiveForTest(true)
+            harness.drainAll()
+            assertFalse("Looping non-spatial HUD channel must not be interrupted when Spatializer activates", 1 in harness.finishedChannels)
+
+            // A new non-spatial HUD channel started while Spatializer is active also stays off SpatialAudioEngine.
+            harness.backend.play(2, worldId, loop = false, left = 0.8f, right = 0.8f, nonSpatial = true)
+            harness.drainAll()
+            assertEquals(0, harness.spatialEngine.startedVoices.size)
+            assertEquals(2, harness.pool.loadedCount.get())
+
+            // Meanwhile, a normal spatial channel still uses SpatialAudioEngine.
+            harness.backend.play(3, worldId, loop = true, left = 0.5f, right = 0.5f, nonSpatial = false)
+            harness.drainAll()
+            assertEquals(listOf(3 to worldId), harness.spatialEngine.startedVoices.toList())
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
     fun `SoundScreen exposes Head-Tracked Spatial Audio toggle with live earbud status`() {
         val screenFile =
             listOf(
@@ -211,6 +247,20 @@ class HeadTrackedSpatialAudioTest {
         override val status: StateFlow<SpatializerStatus> = _status.asStateFlow()
 
         @Volatile private var onActiveChanged: (Boolean) -> Unit = {}
+
+        fun setActiveForTest(active: Boolean) {
+            val prev = _status.value
+            val next = prev.copy(
+                isAvailable = active,
+                isEnabled = active,
+                isHeadTrackerAvailable = active,
+                canSpatializeMultichannel = active,
+            )
+            _status.value = next
+            if (prev.isActive != next.isActive) {
+                onActiveChanged(next.isActive)
+            }
+        }
 
         override fun setUserPreferenceEnabled(enabled: Boolean) {
             val prev = _status.value

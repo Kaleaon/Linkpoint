@@ -5,7 +5,9 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Looper
 import android.util.AttributeSet
+import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewTreeObserver
@@ -59,6 +61,9 @@ class WorldSurfaceView @JvmOverloads constructor(
     /** Invoked by [performClick] with the recorded touch coordinates (or viewport center on assistive click). */
     var onSurfaceTap: ((x: Float, y: Float) -> Boolean)? = null
 
+    /** Invoked when a double-tap gesture completes on the 3D viewport, bypassing single-tap [performClick]. */
+    var onSurfaceDoubleTap: ((x: Float, y: Float) -> Boolean)? = null
+
     /** Invoked whenever this [WorldSurfaceView] gains or loses View focus. */
     var onViewportFocusChanged: ((hasFocus: Boolean) -> Unit)? = null
 
@@ -74,7 +79,33 @@ class WorldSurfaceView @JvmOverloads constructor(
     /** Handles `ACTION_CLICK` on a virtual node (worn HUD prim touch or 3D object/avatar action sheet). */
     var virtualNodeClickHandler: ((node: VirtualWorldNode, width: Int, height: Int) -> Boolean)? = null
 
+    /** Invoked with throttled physical-mouse hover coordinates when TalkBack Touch Exploration is off. */
+    var onMouseHover: ((x: Float, y: Float, width: Int, height: Int) -> Unit)? = null
+
+    /** Invoked when physical-mouse hover exits the viewport or when pointer capture begins. */
+    var onMouseHoverExit: (() -> Unit)? = null
+
+    /** Supplies whether an active drag/pinch gesture should suppress mouse hover raycasts. */
+    var isPointerGestureActiveProvider: (() -> Boolean)? = null
+
+    /** Invoked with relative `(dx, dy)` mouse deltas while hardware pointer capture is active. */
+    var onCapturedPointerDelta: ((dx: Float, dy: Float) -> Unit)? = null
+
+    /** Invoked on primary button press/release while hardware pointer capture is active. */
+    var onCapturedPointerPrimaryAction: ((pressed: Boolean) -> Unit)? = null
+
+    /** Invoked on vertical scroll wheel movement while hardware pointer capture is active. */
+    var onCapturedPointerScroll: ((vscroll: Float) -> Unit)? = null
+
+    /** Invoked whenever hardware pointer capture is acquired or released on this surface view. */
+    var onPointerCaptureStateChanged: ((hasCapture: Boolean) -> Unit)? = null
+
     private val exploreByTouchHelper = ExploreByTouchHelper(this)
+    private val mouseHoverThrottle = MouseHoverThrottle()
+    private var appliedPointerIconType: Int = PointerIcon.TYPE_ARROW
+
+    @Volatile
+    private var isPointerCaptured: Boolean = false
 
     private val globalFocusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
         onWindowFocusStateChanged?.invoke(newFocus)
@@ -88,6 +119,19 @@ class WorldSurfaceView @JvmOverloads constructor(
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         ViewCompat.setAccessibilityDelegate(this, exploreByTouchHelper)
+        setOnCapturedPointerListener { _, event ->
+            handleCapturedPointerEvent(
+                actionMasked = event.actionMasked,
+                x = event.x,
+                y = event.y,
+                buttonState = event.buttonState,
+                vscroll = if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+                    event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                } else {
+                    0f
+                },
+            )
+        }
     }
 
     /** True when TalkBack / Touch Exploration is active on the device. */
@@ -98,6 +142,9 @@ class WorldSurfaceView @JvmOverloads constructor(
         pendingTapX = x
         pendingTapY = y
     }
+
+    /** Dispatch a completed double-tap at viewport coordinates ([x], [y]). */
+    fun dispatchSurfaceDoubleTap(x: Float, y: Float): Boolean = onSurfaceDoubleTap?.invoke(x, y) ?: false
 
     /** Notify accessibility services that virtual HUD / 3D world nodes may have updated. */
     fun invalidateVirtualNodes() {
@@ -121,7 +168,134 @@ class WorldSurfaceView @JvmOverloads constructor(
         return superHandled || tapHandled || true
     }
 
-    override fun dispatchHoverEvent(event: MotionEvent): Boolean = exploreByTouchHelper.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+    /** Synchronize Android hardware pointer capture on this viewport view. */
+    fun syncPointerCapture(shouldCapture: Boolean) {
+        if (shouldCapture) {
+            clearMouseHoverState()
+            if (isAttachedToWindow && hasWindowFocus() && !hasPointerCapture()) {
+                if (!hasFocus()) {
+                    val _ = requestFocus()
+                }
+                requestPointerCapture()
+            }
+        } else {
+            if (hasPointerCapture()) {
+                releasePointerCapture()
+            }
+            if (isPointerCaptured) {
+                isPointerCaptured = false
+                onPointerCaptureStateChanged?.invoke(false)
+            }
+        }
+    }
+
+    /** Update the system desktop cursor icon to hand (interactive hit) or arrow (default). */
+    fun applyHoverPointerIcon(interactive: Boolean) {
+        val desiredType = if (interactive) PointerIcon.TYPE_HAND else PointerIcon.TYPE_ARROW
+        if (appliedPointerIconType == desiredType) return
+        appliedPointerIconType = desiredType
+        val icon = runCatching { PointerIcon.getSystemIcon(context, desiredType) }.getOrNull()
+        if (icon != null) {
+            pointerIcon = icon
+        }
+    }
+
+    /** Clear any active mouse hover throttle, tooltip, and reset cursor icon to default arrow. */
+    fun clearMouseHoverState() {
+        mouseHoverThrottle.reset()
+        applyHoverPointerIcon(interactive = false)
+        onMouseHoverExit?.invoke()
+    }
+
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        isPointerCaptured = hasCapture
+        if (hasCapture) {
+            clearMouseHoverState()
+        }
+        onPointerCaptureStateChanged?.invoke(hasCapture)
+    }
+
+    /** Pure JVM-testable handler for captured pointer events delivered while in mouselook. */
+    internal fun handleCapturedPointerEvent(
+        actionMasked: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int,
+        vscroll: Float = 0f,
+    ): Boolean = when (actionMasked) {
+        MotionEvent.ACTION_MOVE -> {
+            if (x != 0f || y != 0f) {
+                onCapturedPointerDelta?.invoke(x, y)
+            }
+            true
+        }
+
+        MotionEvent.ACTION_SCROLL -> {
+            if (vscroll != 0f) {
+                onCapturedPointerScroll?.invoke(vscroll)
+            }
+            true
+        }
+
+        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_BUTTON_PRESS -> {
+            if ((buttonState and MotionEvent.BUTTON_PRIMARY) != 0 || buttonState == 0) {
+                onCapturedPointerPrimaryAction?.invoke(true)
+            }
+            true
+        }
+
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_CANCEL -> {
+            onCapturedPointerPrimaryAction?.invoke(false)
+            true
+        }
+
+        else -> false
+    }
+
+    /** Pure JVM-testable handler for non-TalkBack `SOURCE_MOUSE` hover events. */
+    internal fun handleMouseHoverEvent(
+        actionMasked: Int,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+        viewWidth: Int,
+        viewHeight: Int,
+        captured: Boolean = isPointerCaptured,
+        pointerGestureActive: Boolean = isPointerGestureActiveProvider?.invoke() == true,
+    ): Boolean = when (actionMasked) {
+        MotionEvent.ACTION_HOVER_EXIT -> {
+            clearMouseHoverState()
+            true
+        }
+
+        MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+            if (captured || pointerGestureActive) {
+                mouseHoverThrottle.reset()
+                false
+            } else if (viewWidth <= 0 || viewHeight <= 0) {
+                false
+            } else {
+                if (mouseHoverThrottle.shouldDispatch(x, y, eventTimeMs)) {
+                    onMouseHover?.invoke(x, y, viewWidth, viewHeight)
+                }
+                true
+            }
+        }
+
+        else -> false
+    }
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        if (isTouchExplorationEnabled()) {
+            return exploreByTouchHelper.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+        }
+        val isMouse = (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+        if (isMouse && handleMouseHoverEvent(event.actionMasked, event.x, event.y, event.eventTime, width, height)) {
+            return true
+        }
+        return super.dispatchHoverEvent(event)
+    }
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
@@ -135,6 +309,8 @@ class WorldSurfaceView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        syncPointerCapture(false)
+        clearMouseHoverState()
         viewTreeObserver.removeOnGlobalFocusChangeListener(globalFocusListener)
         super.onDetachedFromWindow()
     }

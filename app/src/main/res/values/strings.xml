@@ -439,6 +439,7 @@
     <string name="inventory_multi_select_done">Exit selection mode</string>
     <string name="inventory_multi_select_select_all">Select All</string>
     <string name="inventory_multi_select_toggle">Select items</string>
+    <string name="inventory_picker_root_my_inventory">My Inventory</string>
     <string name="inventory_properties_acquired">Acquired</string>
     <string name="inventory_properties_asset_uuid">Asset UUID</string>
     <string name="inventory_properties_copied_uuid">Copied %1$s to clipboard.</string>
@@ -452,13 +453,17 @@
     <string name="inventory_properties_group_everyone">Group &amp; Everyone</string>
     <string name="inventory_properties_identifiers">Identifiers</string>
     <string name="inventory_properties_item_uuid">Item UUID</string>
+    <string name="inventory_properties_linked_target_uuid">Linked Target UUID</string>
     <string name="inventory_properties_next_owner">Next Owner Permissions</string>
     <string name="inventory_properties_owner">Owner</string>
     <string name="inventory_properties_owner_perms">Your Permissions</string>
     <string name="inventory_properties_perm_copy">Copy</string>
     <string name="inventory_properties_perm_modify">Modify</string>
     <string name="inventory_properties_perm_transfer">Transfer</string>
+    <string name="inventory_properties_readonly_current_outfit_notice">Read-only: Items in Current Outfit cannot be edited directly.</string>
+    <string name="inventory_properties_readonly_link_notice">Read-only: Inventory links cannot be edited. Edit the linked item instead.</string>
     <string name="inventory_properties_readonly_notice">Read-only: Library items cannot be edited.</string>
+    <string name="inventory_properties_readonly_trash_notice">Read-only: Move this item out of Trash before editing its properties.</string>
     <string name="inventory_properties_sale_contents">Contents</string>
     <string name="inventory_properties_sale_copy">Copy</string>
     <string name="inventory_properties_sale_none">Not for sale</string>
@@ -693,6 +698,13 @@
     <string name="phototools_status_saved_2d">Saved %1$s to Pictures/Linkpoint</string>
     <string name="phototools_status_snapshot_failed">Snapshot failed</string>
     <string name="phototools_status_upload_failed">Upload failed: %1$s</string>
+    <string name="phototools_video_block_battery_saver">Video recording is disabled while Battery Saver is active</string>
+    <string name="phototools_video_block_conserve_budget">Video recording is disabled while the renderer is in Conserve mode</string>
+    <string name="phototools_video_block_constrained_device">Video recording is disabled on constrained devices</string>
+    <string name="phototools_video_block_gpu_overloaded">Video recording is disabled while the GPU is overloaded</string>
+    <string name="phototools_video_block_insufficient_storage">Not enough free cache storage to start video recording</string>
+    <string name="phototools_video_block_low_graphics_preset">Video recording is disabled on the Low graphics preset</string>
+    <string name="phototools_video_block_thermal_throttling">Video recording is disabled while the device is thermally throttling</string>
     <string name="phototools_video_fps_note">HUD-free H.264 MP4 · 30 fps max</string>
     <string name="phototools_video_record">Record Clip</string>
     <string name="phototools_video_share_chooser">Share Video Clip</string>
@@ -737,6 +749,10 @@
     <string name="qs_tile_away_label">Linkpoint Away</string>
     <string name="qs_tile_busy_label">Linkpoint Busy</string>
     <string name="qs_tile_content_description">%1$s, %2$s</string>
+    <string name="qs_tile_privacy_shield_label">Privacy Shield</string>
+    <string name="qs_tile_privacy_shield_off">Off</string>
+    <string name="qs_tile_privacy_shield_on">Protected</string>
+    <string name="qs_tile_privacy_shield_recording">Auto (Recording)</string>
     <string name="qs_tile_voice_mic_live">Mic live</string>
     <string name="qs_tile_voice_mute_label">Linkpoint Voice</string>
     <string name="qs_tile_voice_off">Voice off</string>
@@ -831,6 +847,7 @@
         <item quantity="one">Restored %1$d setting</item>
         <item quantity="other">Restored %1$d settings</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">Backup file is too large (maximum %1$d MB).</string>
     <string name="settings_backup_security_note">Saved passwords, MFA device hashes, MCP tokens, device IDs, and ToS flags are never exported, overwritten, or reset.</string>
     <string name="settings_backup_select_all">Select All</string>
     <string name="settings_backup_select_none">Select None</string>

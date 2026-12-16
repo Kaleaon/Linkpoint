@@ -74,6 +74,8 @@ class UpdateController(
     private val signerVerifier: (File) -> Boolean = { UpdateSigner.apkMatchesInstalledSigner(app, it) },
     private val canRequestInstall: () -> Boolean = { UpdateInstaller.canRequestInstall(app) },
     private val launchInstaller: (File) -> Unit = { UpdateInstaller.launchInstall(app, it) },
+    private val doNotDisturb: StateFlow<Boolean> = MutableStateFlow(false),
+    private val notifyAppUpdates: StateFlow<Boolean> = MutableStateFlow(true),
 ) {
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state
@@ -253,7 +255,9 @@ class UpdateController(
         }
         if (!appInForeground.value) {
             _state.value = UpdateUiState.ReadyToInstall(release, apk)
-            notificationPoster.postReadyToInstall(release)
+            if (!doNotDisturb.value && notifyAppUpdates.value) {
+                notificationPoster.postReadyToInstall(release)
+            }
             return
         }
         clearNotificationState()

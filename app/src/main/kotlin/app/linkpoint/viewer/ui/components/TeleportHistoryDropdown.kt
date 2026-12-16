@@ -3,14 +3,8 @@ package app.linkpoint.viewer.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +56,7 @@ import app.linkpoint.core.model.TeleportHistoryEntry
 import app.linkpoint.core.model.TeleportHistoryFilter
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.LocalLinkpointMotion
 
 internal fun formatRecentTeleportAge(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
     if (timestampMs <= 0L) return ""
@@ -98,6 +93,12 @@ fun SearchableTeleportHistoryDropdown(
     val cs = MaterialTheme.colorScheme
     val look = LocalLinkpointLook.current
     val reducedMotion = rememberReducedMotionEnabled()
+    val themeMotion = LocalLinkpointMotion.current
+    val effectiveMotion = if (reducedMotion && !themeMotion.isMotionCollapsed) {
+        themeMotion.collapsed()
+    } else {
+        themeMotion
+    }
     var internalExpanded by rememberSaveable { mutableStateOf(false) }
     val isExpanded = expanded ?: internalExpanded
     val setExpanded: (Boolean) -> Unit = { next ->
@@ -117,7 +118,7 @@ fun SearchableTeleportHistoryDropdown(
         if (showTrigger) {
             val chevronRotation by animateFloatAsState(
                 targetValue = if (isExpanded) 180f else 0f,
-                animationSpec = if (reducedMotion) snap() else tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                animationSpec = if (effectiveMotion.isMotionCollapsed) snap() else effectiveMotion.toggleSlideSpec(),
                 label = "teleportHistoryChevron",
             )
             ThemedClickableSurface(
@@ -188,16 +189,8 @@ fun SearchableTeleportHistoryDropdown(
 
         AnimatedVisibility(
             visible = isExpanded,
-            enter = if (reducedMotion) {
-                EnterTransition.None
-            } else {
-                fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing))
-            },
-            exit = if (reducedMotion) {
-                ExitTransition.None
-            } else {
-                fadeOut(tween(150)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing))
-            },
+            enter = if (effectiveMotion.isMotionCollapsed) EnterTransition.None else effectiveMotion.expandEnterTransition(),
+            exit = if (effectiveMotion.isMotionCollapsed) ExitTransition.None else effectiveMotion.shrinkExitTransition(),
             label = "teleport_history_dropdown_body",
         ) {
             Surface(

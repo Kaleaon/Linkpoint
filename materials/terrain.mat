@@ -17,6 +17,9 @@ material {
     shadingModel : lit,
     blending : opaque,
     postLightingBlending : transparent,
+    specularAntiAliasing : true,
+    specularAmbientOcclusion : bentNormals,
+    multiBounceAmbientOcclusion : true,
     variantFilter : [ skinning, vsm, stereo ],
     parameters : [
         { type : sampler2d, name : uComposition, precision : high },
@@ -45,17 +48,20 @@ material {
         { type : float4, name : uBaseXform1 },
         { type : float4, name : uBaseXform2 },
         { type : float4, name : uBaseXform3 },
-        { type : float4, name : uBaseRot },
+        { type : float4, name : uBaseOffset01 },
+        { type : float4, name : uBaseOffset23 },
         { type : float4, name : uNormalXform0 },
         { type : float4, name : uNormalXform1 },
         { type : float4, name : uNormalXform2 },
         { type : float4, name : uNormalXform3 },
-        { type : float4, name : uNormalRot },
+        { type : float4, name : uNormalOffset01 },
+        { type : float4, name : uNormalOffset23 },
         { type : float4, name : uMrXform0 },
         { type : float4, name : uMrXform1 },
         { type : float4, name : uMrXform2 },
         { type : float4, name : uMrXform3 },
-        { type : float4, name : uMrRot },
+        { type : float4, name : uMrOffset01 },
+        { type : float4, name : uMrOffset23 },
         { type : float,  name : uTileScale },
         // Spot-light projector (matching prim_lit.mat).
         { type : float,  name : uUseProjector },
@@ -100,20 +106,15 @@ fragment {
         return mix(high, low, lessThanEqual(c, vec3(0.04045)));
     }
 
-    // glTF KHR_texture_transform (scale, then rotate, then offset), matching pbr_lit_helpers.glsl.
-    vec2 khrUv(vec2 uv, vec4 xform, float rotation) {
-        vec2 kuv = uv * xform.zw;
-        float kcs = cos(rotation);
-        float ksn = sin(rotation);
-        return vec2(kuv.x * kcs + kuv.y * ksn, -kuv.x * ksn + kuv.y * kcs) + xform.xy;
+    // Composed 2D affine UV transform (regionTransform followed by slot KHR_texture_transform):
+    // xform = (m00, m01, m10, m11), offset = (offsetU, offsetV).
+    vec2 khrUv(vec2 uv, vec4 xform, vec2 offset) {
+        return vec2(xform.x * uv.x + xform.y * uv.y, xform.z * uv.x + xform.w * uv.y) + offset;
     }
 
-    // Linear Jacobian transform of screen-space UV derivatives under KHR_texture_transform.
-    vec2 khrGrad(vec2 g, vec4 xform, float rotation) {
-        vec2 kg = g * xform.zw;
-        float kcs = cos(rotation);
-        float ksn = sin(rotation);
-        return vec2(kg.x * kcs + kg.y * ksn, -kg.x * ksn + kg.y * kcs);
+    // Linear Jacobian transform of screen-space UV derivatives under the composed 2D affine matrix.
+    vec2 khrGrad(vec2 g, vec4 xform) {
+        return vec2(xform.x * g.x + xform.y * g.y, xform.z * g.x + xform.w * g.y);
     }
 
     vec3 sampleLayerNormal(
@@ -124,14 +125,14 @@ fragment {
         float useNormal,
         float normalScale,
         vec4 xform,
-        float rot
+        vec2 offset
     ) {
         if (useNormal <= 0.5) {
             return vec3(0.0, 0.0, 1.0);
         }
-        vec2 nuv = khrUv(tiled, xform, rot);
-        vec2 nddx = khrGrad(ddx, xform, rot);
-        vec2 nddy = khrGrad(ddy, xform, rot);
+        vec2 nuv = khrUv(tiled, xform, offset);
+        vec2 nddx = khrGrad(ddx, xform);
+        vec2 nddy = khrGrad(ddy, xform);
         vec3 n = textureGrad(materialParams_uNormalArray, vec3(nuv, layer), nddx, nddy).rgb * 2.0 - 1.0;
         n.xy *= normalScale;
         return normalize(n);
@@ -148,14 +149,14 @@ fragment {
         float metalFactor,
         float occStrength,
         vec4 xform,
-        float rot
+        vec2 offset
     ) {
         if (useMr <= 0.5) {
             return vec3(roughFactor, metalFactor, 1.0);
         }
-        vec2 mruv = khrUv(tiled, xform, rot);
-        vec2 mrddx = khrGrad(ddx, xform, rot);
-        vec2 mrddy = khrGrad(ddy, xform, rot);
+        vec2 mruv = khrUv(tiled, xform, offset);
+        vec2 mrddx = khrGrad(ddx, xform);
+        vec2 mrddy = khrGrad(ddy, xform);
         vec4 mr = textureGrad(materialParams_uMrArray, vec3(mruv, layer), mrddx, mrddy);
         return vec3(mr.g * roughFactor, mr.b * metalFactor, mix(1.0, mr.r, occStrength));
     }
@@ -177,20 +178,20 @@ fragment {
         if (base < 0.5) {
             anyNormal = materialParams.uNormalUse.x > 0.5 || materialParams.uNormalUse.y > 0.5;
             if (anyNormal) {
-                lowerNormal = sampleLayerNormal(0.0, tiled, ddx, ddy, materialParams.uNormalUse.x, materialParams.uNormalScales.x, materialParams.uNormalXform0, materialParams.uNormalRot.x);
-                upperNormal = sampleLayerNormal(1.0, tiled, ddx, ddy, materialParams.uNormalUse.y, materialParams.uNormalScales.y, materialParams.uNormalXform1, materialParams.uNormalRot.y);
+                lowerNormal = sampleLayerNormal(0.0, tiled, ddx, ddy, materialParams.uNormalUse.x, materialParams.uNormalScales.x, materialParams.uNormalXform0, materialParams.uNormalOffset01.xy);
+                upperNormal = sampleLayerNormal(1.0, tiled, ddx, ddy, materialParams.uNormalUse.y, materialParams.uNormalScales.y, materialParams.uNormalXform1, materialParams.uNormalOffset01.zw);
             }
         } else if (base < 1.5) {
             anyNormal = materialParams.uNormalUse.y > 0.5 || materialParams.uNormalUse.z > 0.5;
             if (anyNormal) {
-                lowerNormal = sampleLayerNormal(1.0, tiled, ddx, ddy, materialParams.uNormalUse.y, materialParams.uNormalScales.y, materialParams.uNormalXform1, materialParams.uNormalRot.y);
-                upperNormal = sampleLayerNormal(2.0, tiled, ddx, ddy, materialParams.uNormalUse.z, materialParams.uNormalScales.z, materialParams.uNormalXform2, materialParams.uNormalRot.z);
+                lowerNormal = sampleLayerNormal(1.0, tiled, ddx, ddy, materialParams.uNormalUse.y, materialParams.uNormalScales.y, materialParams.uNormalXform1, materialParams.uNormalOffset01.zw);
+                upperNormal = sampleLayerNormal(2.0, tiled, ddx, ddy, materialParams.uNormalUse.z, materialParams.uNormalScales.z, materialParams.uNormalXform2, materialParams.uNormalOffset23.xy);
             }
         } else {
             anyNormal = materialParams.uNormalUse.z > 0.5 || materialParams.uNormalUse.w > 0.5;
             if (anyNormal) {
-                lowerNormal = sampleLayerNormal(2.0, tiled, ddx, ddy, materialParams.uNormalUse.z, materialParams.uNormalScales.z, materialParams.uNormalXform2, materialParams.uNormalRot.z);
-                upperNormal = sampleLayerNormal(3.0, tiled, ddx, ddy, materialParams.uNormalUse.w, materialParams.uNormalScales.w, materialParams.uNormalXform3, materialParams.uNormalRot.w);
+                lowerNormal = sampleLayerNormal(2.0, tiled, ddx, ddy, materialParams.uNormalUse.z, materialParams.uNormalScales.z, materialParams.uNormalXform2, materialParams.uNormalOffset23.xy);
+                upperNormal = sampleLayerNormal(3.0, tiled, ddx, ddy, materialParams.uNormalUse.w, materialParams.uNormalScales.w, materialParams.uNormalXform3, materialParams.uNormalOffset23.zw);
             }
         }
         if (anyNormal) {
@@ -207,59 +208,59 @@ fragment {
             lower = materialParams.uDetailUse.x > 0.5
                 ? textureGrad(
                     materialParams_uDetail0,
-                    khrUv(tiled, materialParams.uBaseXform0, materialParams.uBaseRot.x),
-                    khrGrad(ddx, materialParams.uBaseXform0, materialParams.uBaseRot.x),
-                    khrGrad(ddy, materialParams.uBaseXform0, materialParams.uBaseRot.x)
+                    khrUv(tiled, materialParams.uBaseXform0, materialParams.uBaseOffset01.xy),
+                    khrGrad(ddx, materialParams.uBaseXform0),
+                    khrGrad(ddy, materialParams.uBaseXform0)
                 ).rgb * materialParams.uBaseColorFactor0
                 : materialParams.uFallback0;
             upper = materialParams.uDetailUse.y > 0.5
                 ? textureGrad(
                     materialParams_uDetail1,
-                    khrUv(tiled, materialParams.uBaseXform1, materialParams.uBaseRot.y),
-                    khrGrad(ddx, materialParams.uBaseXform1, materialParams.uBaseRot.y),
-                    khrGrad(ddy, materialParams.uBaseXform1, materialParams.uBaseRot.y)
+                    khrUv(tiled, materialParams.uBaseXform1, materialParams.uBaseOffset01.zw),
+                    khrGrad(ddx, materialParams.uBaseXform1),
+                    khrGrad(ddy, materialParams.uBaseXform1)
                 ).rgb * materialParams.uBaseColorFactor1
                 : materialParams.uFallback1;
-            lowerMrAo = sampleLayerMr(0.0, tiled, ddx, ddy, materialParams.uMrUse.x, materialParams.uRoughnessFactors.x, materialParams.uMetallicFactors.x, materialParams.uOcclusionStrengths.x, materialParams.uMrXform0, materialParams.uMrRot.x);
-            upperMrAo = sampleLayerMr(1.0, tiled, ddx, ddy, materialParams.uMrUse.y, materialParams.uRoughnessFactors.y, materialParams.uMetallicFactors.y, materialParams.uOcclusionStrengths.y, materialParams.uMrXform1, materialParams.uMrRot.y);
+            lowerMrAo = sampleLayerMr(0.0, tiled, ddx, ddy, materialParams.uMrUse.x, materialParams.uRoughnessFactors.x, materialParams.uMetallicFactors.x, materialParams.uOcclusionStrengths.x, materialParams.uMrXform0, materialParams.uMrOffset01.xy);
+            upperMrAo = sampleLayerMr(1.0, tiled, ddx, ddy, materialParams.uMrUse.y, materialParams.uRoughnessFactors.y, materialParams.uMetallicFactors.y, materialParams.uOcclusionStrengths.y, materialParams.uMrXform1, materialParams.uMrOffset01.zw);
         } else if (base < 1.5) {
             lower = materialParams.uDetailUse.y > 0.5
                 ? textureGrad(
                     materialParams_uDetail1,
-                    khrUv(tiled, materialParams.uBaseXform1, materialParams.uBaseRot.y),
-                    khrGrad(ddx, materialParams.uBaseXform1, materialParams.uBaseRot.y),
-                    khrGrad(ddy, materialParams.uBaseXform1, materialParams.uBaseRot.y)
+                    khrUv(tiled, materialParams.uBaseXform1, materialParams.uBaseOffset01.zw),
+                    khrGrad(ddx, materialParams.uBaseXform1),
+                    khrGrad(ddy, materialParams.uBaseXform1)
                 ).rgb * materialParams.uBaseColorFactor1
                 : materialParams.uFallback1;
             upper = materialParams.uDetailUse.z > 0.5
                 ? textureGrad(
                     materialParams_uDetail2,
-                    khrUv(tiled, materialParams.uBaseXform2, materialParams.uBaseRot.z),
-                    khrGrad(ddx, materialParams.uBaseXform2, materialParams.uBaseRot.z),
-                    khrGrad(ddy, materialParams.uBaseXform2, materialParams.uBaseRot.z)
+                    khrUv(tiled, materialParams.uBaseXform2, materialParams.uBaseOffset23.xy),
+                    khrGrad(ddx, materialParams.uBaseXform2),
+                    khrGrad(ddy, materialParams.uBaseXform2)
                 ).rgb * materialParams.uBaseColorFactor2
                 : materialParams.uFallback2;
-            lowerMrAo = sampleLayerMr(1.0, tiled, ddx, ddy, materialParams.uMrUse.y, materialParams.uRoughnessFactors.y, materialParams.uMetallicFactors.y, materialParams.uOcclusionStrengths.y, materialParams.uMrXform1, materialParams.uMrRot.y);
-            upperMrAo = sampleLayerMr(2.0, tiled, ddx, ddy, materialParams.uMrUse.z, materialParams.uRoughnessFactors.z, materialParams.uMetallicFactors.z, materialParams.uOcclusionStrengths.z, materialParams.uMrXform2, materialParams.uMrRot.z);
+            lowerMrAo = sampleLayerMr(1.0, tiled, ddx, ddy, materialParams.uMrUse.y, materialParams.uRoughnessFactors.y, materialParams.uMetallicFactors.y, materialParams.uOcclusionStrengths.y, materialParams.uMrXform1, materialParams.uMrOffset01.zw);
+            upperMrAo = sampleLayerMr(2.0, tiled, ddx, ddy, materialParams.uMrUse.z, materialParams.uRoughnessFactors.z, materialParams.uMetallicFactors.z, materialParams.uOcclusionStrengths.z, materialParams.uMrXform2, materialParams.uMrOffset23.xy);
         } else {
             lower = materialParams.uDetailUse.z > 0.5
                 ? textureGrad(
                     materialParams_uDetail2,
-                    khrUv(tiled, materialParams.uBaseXform2, materialParams.uBaseRot.z),
-                    khrGrad(ddx, materialParams.uBaseXform2, materialParams.uBaseRot.z),
-                    khrGrad(ddy, materialParams.uBaseXform2, materialParams.uBaseRot.z)
+                    khrUv(tiled, materialParams.uBaseXform2, materialParams.uBaseOffset23.xy),
+                    khrGrad(ddx, materialParams.uBaseXform2),
+                    khrGrad(ddy, materialParams.uBaseXform2)
                 ).rgb * materialParams.uBaseColorFactor2
                 : materialParams.uFallback2;
             upper = materialParams.uDetailUse.w > 0.5
                 ? textureGrad(
                     materialParams_uDetail3,
-                    khrUv(tiled, materialParams.uBaseXform3, materialParams.uBaseRot.w),
-                    khrGrad(ddx, materialParams.uBaseXform3, materialParams.uBaseRot.w),
-                    khrGrad(ddy, materialParams.uBaseXform3, materialParams.uBaseRot.w)
+                    khrUv(tiled, materialParams.uBaseXform3, materialParams.uBaseOffset23.zw),
+                    khrGrad(ddx, materialParams.uBaseXform3),
+                    khrGrad(ddy, materialParams.uBaseXform3)
                 ).rgb * materialParams.uBaseColorFactor3
                 : materialParams.uFallback3;
-            lowerMrAo = sampleLayerMr(2.0, tiled, ddx, ddy, materialParams.uMrUse.z, materialParams.uRoughnessFactors.z, materialParams.uMetallicFactors.z, materialParams.uOcclusionStrengths.z, materialParams.uMrXform2, materialParams.uMrRot.z);
-            upperMrAo = sampleLayerMr(3.0, tiled, ddx, ddy, materialParams.uMrUse.w, materialParams.uRoughnessFactors.w, materialParams.uMetallicFactors.w, materialParams.uOcclusionStrengths.w, materialParams.uMrXform3, materialParams.uMrRot.w);
+            lowerMrAo = sampleLayerMr(2.0, tiled, ddx, ddy, materialParams.uMrUse.z, materialParams.uRoughnessFactors.z, materialParams.uMetallicFactors.z, materialParams.uOcclusionStrengths.z, materialParams.uMrXform2, materialParams.uMrOffset23.xy);
+            upperMrAo = sampleLayerMr(3.0, tiled, ddx, ddy, materialParams.uMrUse.w, materialParams.uRoughnessFactors.w, materialParams.uMetallicFactors.w, materialParams.uOcclusionStrengths.w, materialParams.uMrXform3, materialParams.uMrOffset23.zw);
         }
         vec3 albedo = mix(lower, upper, f);
         vec3 mrAo = mix(lowerMrAo, upperMrAo, f);

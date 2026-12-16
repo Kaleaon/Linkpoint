@@ -56,14 +56,19 @@ class SessionTeardownAndWorldLifecycleTest {
 
         assertTrue(
             "clearSessionTransientState must guard userInitiatedLogout and lastDisconnectNotice behind if (userInitiated)",
-            helperBody.contains("if (userInitiated)") &&
-                helperBody.contains("userInitiatedLogout = true") &&
-                helperBody.contains("lastDisconnectNotice.value = null"),
+            listOf(
+                "if (userInitiated)",
+                "userInitiatedLogout = true",
+                "lastDisconnectNotice.value = null",
+            ).all { helperBody.contains(it) },
         )
         for (requiredStatement in listOf(
             "activeBeacon.value = null",
+            "focusCameraTarget.value = null",
             "paymentTarget.value = null",
             "profileTarget.value = null",
+            "imTarget.value = null",
+            "pendingInventoryReveal.value = null",
             "abuseReportTarget.value = null",
             "groupTarget.value = null",
             "groupNoticeTarget.value = null",
@@ -71,6 +76,9 @@ class SessionTeardownAndWorldLifecycleTest {
             "pendingTeleportPrompt.value = null",
             "pendingMapDestination.value = null",
             "pendingChatCommandPrompt.value = null",
+            "pendingEepEditorSettingsItem.value = null",
+            "pendingOpenEepEditor.value = false",
+            "lastCapturedSnapshot.value = null",
             "groupInspectorJob?.cancel()",
             "groupInspectorState.value = null",
             "parcelInspectorJob?.cancel()",
@@ -82,6 +90,8 @@ class SessionTeardownAndWorldLifecycleTest {
             "notificationPresentation.reset()",
             "backgroundNotifications.cancelAllBackgroundNotifications()",
             "chatTranslationController.resetSessionState()",
+            "mcpPolicy.resetSessionState(",
+            "mcpApprovalNotifications.cancelForSessionReset()",
             "VoiceCallNotifications.dismissIncomingCall(app)",
             "subViews.reset()",
         )) {
@@ -122,10 +132,16 @@ class SessionTeardownAndWorldLifecycleTest {
         val disconnectedEnd = hostSrc.indexOf("wasConnected = false", disconnectedStart)
         val disconnectedBody = hostSrc.substring(disconnectedStart, disconnectedEnd)
 
-        assertTrue(
-            "ConnectionState.DISCONNECTED handler must invoke VoiceCallNotifications.dismissIncomingCall(app)",
-            disconnectedBody.contains("VoiceCallNotifications.dismissIncomingCall(app)"),
-        )
+        for (requiredStatement in listOf(
+            "VoiceCallNotifications.dismissIncomingCall(app)",
+            "mcpPolicy.resetSessionState(",
+            "mcpApprovalNotifications.cancelForSessionReset()",
+        )) {
+            assertTrue(
+                "ConnectionState.DISCONNECTED handler must invoke `$requiredStatement`",
+                disconnectedBody.contains(requiredStatement),
+            )
+        }
         assertFalse(
             "ConnectionState.DISCONNECTED handler must not clear lastDisconnectNotice directly",
             disconnectedBody.contains("lastDisconnectNotice.value = null"),
@@ -214,9 +230,11 @@ class SessionTeardownAndWorldLifecycleTest {
 
         assertTrue(
             "CAPTURE_STATUS banner must include an IconButton that clears captureStatus when capture is not in progress",
-            bannerBody.contains("if (!captureInProgress)") &&
-                bannerBody.contains("IconButton(") &&
-                bannerBody.contains("onClick = { captureStatus = null }"),
+            listOf(
+                "if (!captureInProgress)",
+                "IconButton(",
+                "onClick = { captureStatus = null }",
+            ).all { bannerBody.contains(it) },
         )
         assertTrue(
             "CAPTURE_STATUS dismiss IconButton must have at least a 48dp by 48dp touch target",
@@ -314,6 +332,8 @@ class SessionTeardownAndWorldLifecycleTest {
         for (requiredSync in listOf(
             "backgroundCache.resetPendingWrites()",
             "chatTranslationController.resetSessionState()",
+            "mcpPolicy.resetSessionState(reason = \"grid_switch\", clearAuditLog = true)",
+            "mcpApprovalNotifications.cancelForSessionReset()",
             "clearInMemoryAssetCaches(clearStagedSoundFiles = false)",
             "caches.switchGrid(targetKey)",
             "soundController.switchCacheDirectory(",
@@ -326,6 +346,37 @@ class SessionTeardownAndWorldLifecycleTest {
             assertTrue(
                 "switchActiveGridCacheLocked must execute `$requiredSync`",
                 switchBody.contains(requiredSync),
+            )
+        }
+    }
+
+    private fun sliceBetween(source: String, startMarker: String, endMarker: String): String {
+        val start = source.indexOf(startMarker)
+        assertTrue("Expected `$startMarker` in source", start >= 0)
+        val end = source.indexOf(endMarker, start)
+        assertTrue("Expected `$endMarker` after `$startMarker` in source", end > start)
+        return source.substring(start, end)
+    }
+
+    @Test
+    fun assetCacheClearsInvokeLandmarkAssetCacheClear() {
+        val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
+        val blocks = listOf(
+            "clearInMemoryAssetCaches" to sliceBetween(
+                hostSrc,
+                "private fun clearInMemoryAssetCaches(",
+                "fun setCacheLocationExternal(",
+            ),
+            "clearCacheBucket(CacheBucket.MESHES_ASSETS)" to sliceBetween(
+                hostSrc,
+                "CacheBucket.MESHES_ASSETS ->",
+                "CacheBucket.GLTF_ASSETS ->",
+            ),
+        )
+        for ((label, body) in blocks) {
+            assertTrue(
+                "$label must invoke session.clearLandmarkAssetCache()",
+                body.contains("session.clearLandmarkAssetCache()"),
             )
         }
     }

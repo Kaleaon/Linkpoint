@@ -189,7 +189,7 @@ fun LslScriptEditorDialog(
     host: ViewerHost,
     inventoryItem: InventoryItem,
     onDismiss: () -> Unit,
-    readOnly: Boolean = false,
+    readOnly: Boolean = !inventoryItem.canOwnerModify || inventoryItem.isLink,
     isNewScript: Boolean = false,
 ) {
     LslScriptEditorDialogContent(

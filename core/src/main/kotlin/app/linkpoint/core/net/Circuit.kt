@@ -42,7 +42,9 @@ class Circuit @JvmOverloads constructor(
     maxMissedPings: Int = maxUnansweredPings,
     endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
 ) {
-    private val effectivePingSilenceMs: Long = if (pingSilenceMs >= 0L) pingSilenceMs else pingIntervalMs * 2L
+    private val defaultPingSilenceMs: Long = if (pingSilenceMs >= 0L) pingSilenceMs else pingIntervalMs * 2L
+
+    @Volatile private var effectivePingSilenceMs: Long = defaultPingSilenceMs
     private val effectiveMaxMissedPings: Int = maxMissedPings
 
     init {
@@ -251,6 +253,9 @@ class Circuit @JvmOverloads constructor(
             }
             val now = monotonicClock()
             lastReceivedAt = now
+            synchronized(pingLock) {
+                pingSilenceAnchorAt = now
+            }
             // Only a datagram that arrived on the socket still current now proves the
             // post-rebind path works; one queued on the old socket must not stamp this.
             synchronized(socketLock) {
@@ -330,6 +335,27 @@ class Circuit @JvmOverloads constructor(
         unansweredPings = 0
         isTimedOut = false
         shouldWake
+    }
+
+    internal val currentPingSilenceMs: Long get() = synchronized(pingLock) { effectivePingSilenceMs }
+
+    /**
+     * Dynamically adjusts the inactivity silence window before sending keepalive `StartPingCheck`
+     * probes (pass `null` to restore [defaultPingSilenceMs]). When the silence window shortens
+     * while idle (`unansweredPings == 0`), wakes the maintenance loop immediately so foreground
+     * resume never waits for a long background deadline.
+     */
+    fun setPingSilenceMs(silenceMs: Long?) {
+        val target = (silenceMs ?: defaultPingSilenceMs).coerceAtLeast(0L)
+        val shouldWake = synchronized(pingLock) {
+            val previous = effectivePingSilenceMs
+            if (previous == target) return@synchronized false
+            effectivePingSilenceMs = target
+            pingIntervalMs > 0L && !isTimedOut && unansweredPings == 0 && target < previous
+        }
+        if (shouldWake) {
+            wakeMaintenance()
+        }
     }
 
     internal fun wakeMaintenance() {

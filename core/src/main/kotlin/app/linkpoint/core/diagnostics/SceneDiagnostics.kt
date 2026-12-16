@@ -9,7 +9,6 @@ import app.linkpoint.core.scene.Ray3
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldPicker
 import java.time.Instant
-import java.util.EnumSet
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -54,25 +53,21 @@ data class RenderDebugFilter(
     val beaconWidthMeters: Float = DEFAULT_BEACON_WIDTH_METERS,
     val beaconRangeMeters: Float = DEFAULT_BEACON_RANGE_METERS,
 ) {
+    /** Compact bitmask of enabled [BeaconCategory] flags (zero allocation on access). */
+    val enabledBeaconCategoryMask: Int =
+        (if (showScriptedBeacons) BeaconCategory.SCRIPTED.bit else 0) or
+            (if (showTouchScriptedBeacons) BeaconCategory.TOUCH_SCRIPTED.bit else 0) or
+            (if (showPhysicalBeacons) BeaconCategory.PHYSICAL.bit else 0) or
+            (if (showSoundBeacons) BeaconCategory.SOUND.bit else 0) or
+            (if (showParticleBeacons) BeaconCategory.PARTICLE.bit else 0) or
+            (if (showMediaBeacons) BeaconCategory.MEDIA.bit else 0)
+
+    /** Cached unmodifiable set of enabled [BeaconCategory] values (zero allocation on access). */
     val enabledBeaconCategories: Set<BeaconCategory>
-        get() {
-            val out = EnumSet.noneOf(BeaconCategory::class.java)
-            if (showScriptedBeacons) out.add(BeaconCategory.SCRIPTED)
-            if (showTouchScriptedBeacons) out.add(BeaconCategory.TOUCH_SCRIPTED)
-            if (showPhysicalBeacons) out.add(BeaconCategory.PHYSICAL)
-            if (showSoundBeacons) out.add(BeaconCategory.SOUND)
-            if (showParticleBeacons) out.add(BeaconCategory.PARTICLE)
-            if (showMediaBeacons) out.add(BeaconCategory.MEDIA)
-            return out
-        }
+        get() = BeaconCategory.categorySetForMask(enabledBeaconCategoryMask)
 
     val hasActiveCategoryBeacons: Boolean
-        get() = showScriptedBeacons ||
-            showTouchScriptedBeacons ||
-            showPhysicalBeacons ||
-            showSoundBeacons ||
-            showParticleBeacons ||
-            showMediaBeacons
+        get() = enabledBeaconCategoryMask != 0
 
     val hasActiveDiagnosticOverlays: Boolean
         get() = hasActiveCategoryBeacons || highlightTransparent

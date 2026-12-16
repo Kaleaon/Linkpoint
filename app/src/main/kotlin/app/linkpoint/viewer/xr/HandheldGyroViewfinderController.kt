@@ -2,11 +2,10 @@ package app.linkpoint.viewer.xr
 
 import android.content.Context
 import android.hardware.SensorManager
-import android.hardware.display.DisplayManager
-import android.view.Display
 import android.view.Surface
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.resolveActiveDisplayRotation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,11 +56,11 @@ class HandheldGyroViewfinderController internal constructor(
     private val onStopSensor: (() -> Unit)? = null,
     smoothingAlpha: Float = DEFAULT_SMOOTHING_ALPHA,
 ) {
-    /** Production Android constructor backed by [RotationVectorSensorStream] and [DisplayManager]. */
+    /** Production Android constructor backed by [RotationVectorSensorStream] and active display rotation lookup. */
     constructor(
         context: Context,
         sensorStream: RotationVectorSensorStream = RotationVectorSensorStream(context),
-        displayRotationProvider: () -> Int = { resolveDisplayRotation(context) },
+        displayRotationProvider: () -> Int = { resolveActiveDisplayRotation(context) },
         smoothingAlpha: Float = DEFAULT_SMOOTHING_ALPHA,
     ) : this(
         hasSensor = sensorStream.hasRotationSensor,
@@ -308,11 +307,6 @@ class HandheldGyroViewfinderController internal constructor(
                 deltaPitchRad = pitchRad,
                 deltaRollDeg = rollDeg,
             )
-        }
-
-        private fun resolveDisplayRotation(context: Context): Int {
-            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            return dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         }
     }
 }

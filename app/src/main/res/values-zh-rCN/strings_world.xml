@@ -114,7 +114,6 @@
     <string name="hud_layout_reset_button">重置 HUD 布局</string>
     <string name="hud_layout_section_title">HUD 叠加层与边距</string>
     <string name="offline_grid_cached_grids_active_summary">%1$s · 当前</string>
-    <string name="offline_grid_cached_grids_cleared_notice">已清除 %1$s 的缓存。</string>
     <string name="offline_grid_cached_grids_title">已缓存的网格</string>
     <string name="outfits_avatar_health_card_subtitle">停止卡住的动画、撤销脚本权限或重置变形骨骼</string>
     <string name="outfits_avatar_health_open_button">打开</string>
@@ -142,6 +141,8 @@
     <string name="planet_readout_grounded">地面</string>
     <string name="planet_readout_position">%1$.1f, %2$.1f, %3$.1f m · %4$s</string>
     <string name="planet_status_subtitle">%1$s · 种子 %2$d · %3$s</string>
+    <string name="privacy_shield_redacted_chat_body">隐私护盾开启时消息已隐藏</string>
+    <string name="privacy_shield_redacted_chat_sender">私密聊天</string>
     <string name="quick_routines_cancelled_banner">%1$s 已停止 (%2$s)</string>
     <string name="quick_routines_dismiss_button">关闭</string>
     <string name="quick_routines_failed_banner">%1$s 在第 %2$d 步 (%3$s) 失败：%4$s</string>
@@ -221,7 +222,7 @@
     <string name="world_area_search_action_stand">站起</string>
     <string name="world_area_search_action_teleport">传送</string>
     <string name="world_area_search_action_touch">触摸</string>
-    <string name="world_area_search_avatars">神通神通</string>
+    <string name="world_area_search_avatars">虚拟化身</string>
     <string name="world_area_search_freeze_order">冻结命令</string>
     <string name="world_area_search_hover_text">隐藏文本</string>
     <string name="world_area_search_lights">灯光</string>
@@ -248,6 +249,8 @@
         <item quantity="other">已接管控制</item>
     </plurals>
     <string name="world_avatar_health_close_cd">关闭化身状态</string>
+    <string name="world_avatar_health_experiences_subtitle">查看或撤销正在驱动或传送您化身的已允许体验</string>
+    <string name="world_avatar_health_experiences_title">管理体验</string>
     <string name="world_avatar_health_force_appearance_subtitle">重新烘焙 Bakes on Mesh 图层和经典穿戴物</string>
     <string name="world_avatar_health_force_appearance_title">强制更新外观</string>
     <string name="world_avatar_health_full_reset_button">完全重置化身</string>
@@ -297,6 +300,9 @@
     <string name="world_build_studio_close">关闭</string>
     <string name="world_build_studio_copy_all_to_inventory">全部复制到库存</string>
     <string name="world_build_studio_copy_and_wear">复制并穿戴</string>
+    <string name="world_build_studio_copy_position_cd">复制位置</string>
+    <string name="world_build_studio_copy_rotation_cd">复制旋转</string>
+    <string name="world_build_studio_copy_size_cd">复制尺寸</string>
     <string name="world_build_studio_custom_uuid">自定义 UUID</string>
     <string name="world_build_studio_delink">脱钩</string>
     <string name="world_build_studio_description">说明</string>
@@ -378,6 +384,9 @@
     <string name="world_build_studio_open_full_perms">打开完整圆形标签</string>
     <string name="world_build_studio_part_child_badge">子部件 %1$d / %2$d</string>
     <string name="world_build_studio_part_root_badge">根部件 (1 / %1$d)</string>
+    <string name="world_build_studio_paste_position_cd">粘贴位置</string>
+    <string name="world_build_studio_paste_rotation_cd">粘贴旋转</string>
+    <string name="world_build_studio_paste_size_cd">粘贴尺寸</string>
     <string name="world_build_studio_pbr_alpha_blend">组合</string>
     <string name="world_build_studio_pbr_alpha_cutoff">阿尔法截断</string>
     <string name="world_build_studio_pbr_alpha_mask">遮罩</string>
@@ -434,6 +443,8 @@
     <string name="world_build_studio_picker_title_material">选择 PBR 材料</string>
     <string name="world_build_studio_picker_title_texture">选择纹理</string>
     <string name="world_build_studio_picker_up">上边</string>
+    <string name="world_build_studio_position_copied">已复制位置</string>
+    <string name="world_build_studio_position_pasted">已粘贴位置</string>
     <string name="world_build_studio_position_section">职位(m)</string>
     <string name="world_build_studio_prev_part">上一个部件</string>
     <string name="world_build_studio_price_l">价格(L$)</string>
@@ -449,6 +460,8 @@
     <string name="world_build_studio_rot_y">烂 Y</string>
     <string name="world_build_studio_rot_z">烂Z</string>
     <string name="world_build_studio_rotation">旋转</string>
+    <string name="world_build_studio_rotation_copied">已复制旋转</string>
+    <string name="world_build_studio_rotation_pasted">已粘贴旋转</string>
     <string name="world_build_studio_rotation_section">旋转( deg)</string>
     <string name="world_build_studio_script_reset">重置脚本</string>
     <string name="world_build_studio_script_reset_status">已重置 %1$s</string>
@@ -483,6 +496,8 @@
         <item quantity="other">已选 %1$d 个图元 · 根对象 #%2$d</item>
     </plurals>
     <string name="world_build_studio_set_sale">套装销售</string>
+    <string name="world_build_studio_size_copied">已复制尺寸</string>
+    <string name="world_build_studio_size_pasted">已粘贴尺寸</string>
     <string name="world_build_studio_size_section">大小(米)</string>
     <string name="world_build_studio_size_x">大小 X</string>
     <string name="world_build_studio_size_y">大小 Y</string>
@@ -649,6 +664,15 @@
     <string name="world_map_landmarks_resolving">正在解析坐标…</string>
     <string name="world_map_landmarks_teleport">传送</string>
     <string name="world_map_landmarks_unresolved">坐标待解析 — 点按“传送”以使用该地标</string>
+    <string name="world_map_legend_button_cd">地图图例与图层</string>
+    <string name="world_map_legend_layer_adult_events">成人活动</string>
+    <string name="world_map_legend_layer_general_events">常规活动</string>
+    <string name="world_map_legend_layer_infohubs">信息中心与传送枢纽</string>
+    <string name="world_map_legend_layer_land_for_sale">待售土地</string>
+    <string name="world_map_legend_layer_moderate_events">中等活动</string>
+    <string name="world_map_legend_layer_people">人物</string>
+    <string name="world_map_legend_reset">重置</string>
+    <string name="world_map_legend_title">地图图例与图层</string>
     <string name="world_map_mini_bookmark">书签</string>
     <string name="world_map_mini_coords">&lt;%1$d, %2$d, %3$d&gt;</string>
     <string name="world_map_mini_home">远程端口主机</string>
@@ -683,11 +707,25 @@
     <string name="world_map_teleport_home">远程端口主机</string>
     <string name="world_map_teleport_to">传送到 %1$s</string>
     <string name="world_map_teleport_to_region_or_slurl">传送到区域或SLurl</string>
+    <string name="world_minimap_about_land">关于土地</string>
     <string name="world_minimap_altitude_above">上方 (+%1$dm)</string>
     <string name="world_minimap_altitude_below">下方 (-%1$dm)</string>
     <string name="world_minimap_altitude_level">同高度</string>
+    <string name="world_minimap_auto_center">自动居中</string>
     <string name="world_minimap_callout_dismiss_cd">关闭居民卡片</string>
     <string name="world_minimap_callout_walk">行走</string>
+    <string name="world_minimap_chat_rings">聊天距离圈</string>
+    <string name="world_minimap_menu_cd">小地图选项</string>
+    <string name="world_minimap_recenter">重新居中</string>
+    <string name="world_minimap_ring_chat">聊天圈</string>
+    <string name="world_minimap_ring_shout">喊话圈</string>
+    <string name="world_minimap_ring_whisper">低语圈</string>
+    <string name="world_minimap_show_objects">显示物体</string>
+    <string name="world_minimap_show_parcels_for_sale">显示待售地块</string>
+    <string name="world_minimap_show_property_lines">显示地块边界线</string>
+    <string name="world_minimap_stop_tracking">停止追踪</string>
+    <string name="world_minimap_track">追踪</string>
+    <string name="world_minimap_world_map">世界地图</string>
     <string name="world_movement_hide_cd">隐藏移动垫</string>
     <string name="world_movement_reveal_cd">显示移动垫</string>
     <string name="world_outfit_lookbook_add">添加</string>
@@ -741,8 +779,13 @@
     <string name="world_phototools_shadows">阴影</string>
     <string name="world_phototools_sky_aurora">天空奥罗拉</string>
     <string name="world_phototools_sky_env_locked_rlva">Sky &amp; 环境编辑由 RLVa 锁定 (@ setenv=n)</string>
+    <string name="world_phototools_studio_portrait_backdrop">影棚人像与背景</string>
     <string name="world_phototools_sun_azimuth">孙亚志</string>
     <string name="world_phototools_sun_elevation">太阳升华</string>
+    <string name="world_phototools_tab_camera">相机</string>
+    <string name="world_phototools_tab_capture">拍摄</string>
+    <string name="world_phototools_tab_environment">天空</string>
+    <string name="world_phototools_tab_look">风格</string>
     <string name="world_phototools_temperature">色温</string>
     <string name="world_phototools_three_way_color_grading">三向调色</string>
     <string name="world_phototools_tint">色调</string>
@@ -817,6 +860,10 @@
     <string name="world_quick_prefs_hover_text">悬浮文本</string>
     <string name="world_quick_prefs_joystick_horizontal_section">横向游戏棒</string>
     <string name="world_quick_prefs_labels_section">标签与名牌</string>
+    <string name="world_quick_prefs_privacy_section">隐私</string>
+    <string name="world_quick_prefs_privacy_shield_recording_summary">屏幕录制期间自动开启</string>
+    <string name="world_quick_prefs_privacy_shield_summary">隐藏 L$ 余额、区域名称、名牌、悬浮文本和通知预览</string>
+    <string name="world_quick_prefs_privacy_shield_title">隐私护盾</string>
     <string name="world_quick_prefs_reset_0_00m">重置 0. 0m 重置 :</string>
     <string name="world_quick_prefs_subtitle">例程 · 状态 · 光照 · 图形</string>
     <string name="world_quick_prefs_thumbstick_section">缩略图插座</string>

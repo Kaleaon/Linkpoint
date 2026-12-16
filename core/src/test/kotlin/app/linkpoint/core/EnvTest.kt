@@ -315,5 +315,7 @@ class EnvTest {
         assertEquals(0.0, early.skyBlend, 0.0)
         assertEquals(0.0, early.waterBlend, 0.0)
         assertTrue(RegionEnvironment.FALLBACK.estimated)
+        assertSame(early, late)
+        assertSame(early.shIrradiance, late.shIrradiance)
     }
 }

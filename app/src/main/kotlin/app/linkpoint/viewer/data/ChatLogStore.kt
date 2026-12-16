@@ -47,10 +47,33 @@ class ChatLogStore(
     maxLogBytes: Long = DEFAULT_MAX_LOG_BYTES,
     maxSegmentBytes: Long = DEFAULT_SEGMENT_BYTES,
 ) {
-    private val effectiveMaxLogBytes: Long = maxLogBytes.coerceAtLeast(0L)
+    @Volatile
+    private var effectiveMaxLogBytes: Long = maxLogBytes.coerceAtLeast(0L)
     private val effectiveMaxSegmentBytes: Long = maxSegmentBytes.coerceAtLeast(1L)
     private val lock = Any()
     private val activeSegments = HashMap<String, File>()
+
+    internal val maxLogBytes: Long get() = effectiveMaxLogBytes
+
+    /**
+     * Update the per-account rolling transcript byte ceiling in place and prune any tracked
+     * account directories whose segments exceed the lowered cap.
+     */
+    fun updateMaxLogBytes(newMaxLogBytes: Long) {
+        val clamped = newMaxLogBytes.coerceAtLeast(0L)
+        synchronized(lock) {
+            val previous = effectiveMaxLogBytes
+            effectiveMaxLogBytes = clamped
+            if (clamped < previous) {
+                for ((_, activeSegment) in activeSegments) {
+                    val accountDir = activeSegment.parentFile ?: continue
+                    if (accountDir.isDirectory) {
+                        pruneOldSegments(accountDir, activeSegment)
+                    }
+                }
+            }
+        }
+    }
 
     fun append(
         accountKey: String,

@@ -150,11 +150,10 @@ class FilamentLifecycleAndFovTest {
 
     @Test
     fun `refractionPass detaches view renderTarget before destroying target and attachment textures`() {
-        val src = readWorldFile("RefractionPass.kt")
-        val destroyTargetStart = src.indexOf("private fun destroyTarget()")
-        val destroyStart = src.indexOf("fun destroy()")
-        assertTrue("destroyTarget() located before destroy()", destroyTargetStart in 0 until destroyStart)
-        val body = src.substring(destroyTargetStart, destroyStart)
+        val targetSrc = readWorldFile("OffscreenRenderTarget2D.kt")
+        val destroyTargetStart = targetSrc.indexOf("fun destroyTarget()")
+        assertTrue("OffscreenRenderTarget2D defines destroyTarget()", destroyTargetStart >= 0)
+        val body = targetSrc.substring(destroyTargetStart)
 
         val detachAt = body.indexOf("view.renderTarget = null")
         val destroyRtAt = body.indexOf("engine.destroyRenderTarget(")
@@ -162,10 +161,25 @@ class FilamentLifecycleAndFovTest {
         assertTrue("destroyTarget sets view.renderTarget = null before destroyRenderTarget", detachAt in 0 until destroyRtAt)
         assertTrue("destroyTarget destroys RenderTarget before destroying textures", destroyRtAt in 0 until destroyTexAt)
 
-        val resizeStart = src.indexOf("fun resize(")
-        val renderStart = src.indexOf("fun render(")
-        assertTrue("resize() calls destroyTarget()", src.substring(resizeStart, renderStart).contains("destroyTarget()"))
-        assertTrue("destroy() calls destroyTarget()", src.substring(destroyStart).contains("destroyTarget()"))
+        val setSizeStart = targetSrc.indexOf("fun setRequestedSize(")
+        val ensureStart = targetSrc.indexOf("fun ensureTarget()")
+        assertTrue(
+            "setRequestedSize() calls destroyTarget()",
+            setSizeStart in 0 until ensureStart && "destroyTarget()" in targetSrc.slice(setSizeStart until ensureStart),
+        )
+
+        val passSrc = readWorldFile("RefractionPass.kt")
+        val resizeStart = passSrc.indexOf("fun resize(")
+        val renderStart = passSrc.indexOf("fun render(")
+        val releaseStart = passSrc.indexOf("fun releaseTarget()")
+        val destroyStart = passSrc.indexOf("fun destroy()")
+        assertTrue(
+            "RefractionPass defines resize(), render(), releaseTarget(), and destroy()",
+            resizeStart in 0 until renderStart && renderStart < releaseStart && releaseStart < destroyStart,
+        )
+        assertTrue("resize() delegates to target.setRequestedSize()", "target.setRequestedSize(" in passSrc.slice(resizeStart until renderStart))
+        assertTrue("releaseTarget() delegates to target.destroyTarget()", "target.destroyTarget()" in passSrc.slice(releaseStart until destroyStart))
+        assertTrue("destroy() delegates to target.destroyTarget()", "target.destroyTarget()" in passSrc.slice(destroyStart until passSrc.length))
     }
 
     @Test

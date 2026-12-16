@@ -75,6 +75,7 @@ internal object WorldMapSimInfoFormatter {
         nearbyCount: Int,
         mapBlocks: Map<Pair<Int, Int>, MapBlockInfo>,
         mapItemsByRegion: Map<Long, Map<Int, List<MapItemInfo>>>,
+        overlayLayers: WorldMapOverlayLayers = WorldMapOverlayLayers.DEFAULT,
     ): WorldMapSimInfoSnapshot {
         val gridX = selectedTarget?.gridX ?: currentRegion.gridX
         val gridY = selectedTarget?.gridY ?: currentRegion.gridY
@@ -113,15 +114,18 @@ internal object WorldMapSimInfoFormatter {
         for (type in listOf(
             MapItemType.TELEHUB,
             MapItemType.INFOHUB,
+            MapItemType.LAND_FOR_SALE,
+            MapItemType.LAND_FOR_SALE_OLD,
+            MapItemType.ADULT_LAND_FOR_SALE,
             MapItemType.PG_EVENT,
             MapItemType.MATURE_EVENT,
             MapItemType.ADULT_EVENT,
             MapItemType.POPULAR,
             MapItemType.CLASSIFIED,
-            MapItemType.LAND_FOR_SALE,
-            MapItemType.ADULT_LAND_FOR_SALE,
         )) {
-            notableItems += itemsByType[type].orEmpty()
+            if (overlayLayers.isItemTypeVisible(type)) {
+                notableItems += itemsByType[type].orEmpty()
+            }
         }
 
         val localX = selectedTarget?.localX ?: agentLocalX

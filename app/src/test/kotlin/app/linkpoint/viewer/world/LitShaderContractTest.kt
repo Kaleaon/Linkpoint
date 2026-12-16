@@ -264,4 +264,98 @@ class LitShaderContractTest {
             )
         }
     }
+
+    @Test
+    fun allLitShadersDecodeCompactedRgb565BaseAndEmissiveTexturesWhenFlagExceedsOnePointFive() {
+        for (spec in litShaders) {
+            val src = mat(spec.fileName)
+            assertTrue(
+                "${spec.fileName}: must sRGB-decode base texture when uUseTexture > 1.5",
+                src.contains("if (materialParams.uUseTexture > 1.5)") &&
+                    src.contains("tex.rgb = srgbToLinear(tex.rgb);"),
+            )
+            assertTrue(
+                "${spec.fileName}: must sRGB-decode emissive texture when uUseEmissiveMap > 1.5",
+                src.contains("if (materialParams.uUseEmissiveMap > 1.5)") &&
+                    src.contains("emissiveTex = srgbToLinear(emissiveTex);"),
+            )
+        }
+    }
+
+    @Test
+    fun litColorUseFlagAndPreviewPromotionRebindUpdateSrgbDecodeFlagsWithoutTouchingNormalOrUnlit() {
+        // Initial bind flag encoding: 0f = none, 1f = hardware sRGB / linear, 2f = compacted RGB565 sRGB decode.
+        assertEquals(0f, TextureRebindLogic.resolveLitColorUseFlag(hasTexture = false, requiresShaderSrgbDecode = false), 0f)
+        assertEquals(0f, TextureRebindLogic.resolveLitColorUseFlag(hasTexture = false, requiresShaderSrgbDecode = true), 0f)
+        assertEquals(1f, TextureRebindLogic.resolveLitColorUseFlag(hasTexture = true, requiresShaderSrgbDecode = false), 0f)
+        assertEquals(2f, TextureRebindLogic.resolveLitColorUseFlag(hasTexture = true, requiresShaderSrgbDecode = true), 0f)
+
+        // Preview promotion (SRGB8_A8 -> RGB565) updates lit uUseTexture / uUseEmissiveMap to 2f.
+        assertEquals(
+            2f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = true,
+                useFlagParam = "uUseTexture",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+        assertEquals(
+            2f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = true,
+                useFlagParam = "uUseEmissiveMap",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+        // Replacement with hardware-decoded SRGB8_A8 sets flag back to 1f.
+        assertEquals(
+            1f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = true,
+                useFlagParam = "uUseTexture",
+                replacementRequiresShaderSrgbDecode = false,
+            ),
+        )
+        // Eviction (no replacement) zeroes out the use flag on all slots.
+        assertEquals(
+            0f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = false,
+                isLitMaterial = true,
+                useFlagParam = "uUseTexture",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+        // Normal maps, metallic-roughness maps, and unlit materials are untouched during replacement.
+        assertEquals(
+            null,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = true,
+                useFlagParam = "uUseNormalMap",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+        assertEquals(
+            null,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = true,
+                useFlagParam = "uUseMetallicRoughnessMap",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+        assertEquals(
+            null,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = false,
+                useFlagParam = "uUseTexture",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+    }
 }

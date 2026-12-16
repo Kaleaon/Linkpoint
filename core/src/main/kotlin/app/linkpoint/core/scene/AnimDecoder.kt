@@ -63,18 +63,63 @@ data class KeyframeAnim(
         val easeOutStop: Float,
     )
 
+    /** Pre-resolved synthesized Bento hand pose for [handPose], or `null` if neutral/unknown. */
+    internal val resolvedHandPose: SynthesizedPose? = AvatarExpressionPoses.handPoseFor(handPose)
+
+    /** Pre-resolved synthesized Bento facial expression for [emoteName], or `null` if blank/unknown. */
+    internal val resolvedEmotePose: SynthesizedPose? = AvatarExpressionPoses.emotePoseFor(emoteName)
+
+    /** Finite, non-negative duration clamped to [MAX_SAFE_DURATION_SEC]. */
+    fun safeDuration(): Float = if (duration.isFinite() && duration > 0f) duration.coerceAtMost(MAX_SAFE_DURATION_SEC) else 0f
+
+    /** True when this looping clip has a non-empty `[loopOutPoint, duration]` outro tail. */
+    fun hasLoopOutro(): Boolean {
+        if (!loop) return false
+        val safeDur = safeDuration()
+        if (safeDur <= 1e-5f) return false
+        val inPt = if (loopInPoint.isFinite()) loopInPoint.coerceIn(0f, safeDur) else 0f
+        val outPt = if (loopOutPoint.isFinite()) loopOutPoint.coerceIn(inPt, safeDur) else safeDur
+        return (safeDur - outPt) > 1e-5f
+    }
+
+    /**
+     * Remaining playback duration (seconds) from [stopSampleTimeSec] to the end of the outro tail
+     * for a stopped looping animation, capped to [MAX_SAFE_OUTRO_SEC]. Returns `0f` when the clip
+     * is non-looping or has no outro tail (`loopOutPoint >= duration`).
+     */
+    fun loopOutroRemainingSec(stopSampleTimeSec: Float): Float {
+        if (!hasLoopOutro()) return 0f
+        val safeDur = safeDuration()
+        val clampedStop = if (stopSampleTimeSec.isFinite()) stopSampleTimeSec.coerceIn(0f, safeDur) else safeDur
+        return (safeDur - clampedStop).coerceIn(0f, MAX_SAFE_OUTRO_SEC)
+    }
+
     /**
      * Map an elapsed playback time [elapsedSec] (since track start) into the animation's
      * timeline `[0, duration]`, respecting [loop], [loopInPoint], and [loopOutPoint].
      */
-    fun sampleTime(elapsedSec: Float): Float {
-        if (duration <= 1e-5f) return 0f
-        if (!loop) return elapsedSec.coerceIn(0f, duration)
-        val inPt = loopInPoint.coerceIn(0f, duration)
-        val outPt = loopOutPoint.coerceIn(inPt, duration)
+    fun sampleTime(elapsedSec: Float): Float = sampleTime(elapsedSec, stopSampleTimeSec = null, sinceStopSec = 0f)
+
+    /**
+     * Map an elapsed playback time [elapsedSec] into the animation's timeline `[0, duration]`.
+     * When [stopSampleTimeSec] is non-null on a looping clip with `loopOutPoint < duration`,
+     * advances linearly from [stopSampleTimeSec] through `[loopOutPoint, duration]` without
+     * modulo wrapping so the authored outro tail plays out cleanly.
+     */
+    fun sampleTime(elapsedSec: Float, stopSampleTimeSec: Float?, sinceStopSec: Float): Float {
+        val safeDur = safeDuration()
+        if (safeDur <= 1e-5f) return 0f
+        if (!loop) return elapsedSec.coerceIn(0f, safeDur)
+        val inPt = if (loopInPoint.isFinite()) loopInPoint.coerceIn(0f, safeDur) else 0f
+        val outPt = if (loopOutPoint.isFinite()) loopOutPoint.coerceIn(inPt, safeDur) else safeDur
+        if (stopSampleTimeSec != null && (safeDur - outPt) > 1e-5f) {
+            val clampedStop = if (stopSampleTimeSec.isFinite()) stopSampleTimeSec.coerceIn(0f, safeDur) else outPt
+            val clampedSince = if (sinceStopSec.isFinite()) sinceStopSec.coerceAtLeast(0f) else 0f
+            return (clampedStop + clampedSince).coerceIn(0f, safeDur)
+        }
         val loopSpan = outPt - inPt
         if (elapsedSec <= inPt || loopSpan <= 1e-5f) {
-            return elapsedSec.coerceIn(0f, duration)
+            return elapsedSec.coerceIn(0f, safeDur)
         }
         val over = (elapsedSec - inPt) % loopSpan
         return inPt + if (over < 0f) over + loopSpan else over
@@ -225,6 +270,8 @@ data class KeyframeAnim(
 
     companion object {
         const val MAX_ANIM_POS_EXTENT = 5.0f
+        const val MAX_SAFE_DURATION_SEC = 600.0f
+        const val MAX_SAFE_OUTRO_SEC = 60.0f
 
         /**
          * Spherical linear interpolation between unit quaternions [a] and [b] — the
@@ -615,6 +662,12 @@ class AnimFetcher(
     }
 
     fun failure(id: UUID): Throwable? = if (BundledAnims.contains(id)) null else cache.failure(id)
+
+    /** Current in-memory animation cache ceiling in bytes. */
+    val maxCachedBytes: Long get() = cache.maxCachedBytes
+
+    /** Update the in-memory animation cache ceiling and immediately evict oldest completed entries. */
+    fun updateCacheLimits(maxCachedBytes: Long) = cache.updateMaxCachedBytes(maxCachedBytes)
 
     fun trimMemory() {
         cache.trimMemory()

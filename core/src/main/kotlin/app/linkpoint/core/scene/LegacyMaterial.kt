@@ -471,7 +471,7 @@ class LegacyMaterialFetcher(
     private val http: Http,
     private val scope: CoroutineScope,
     private val capability: () -> String?,
-    private val maxEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
+    maxEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
     maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     private val batchDelayMs: Long = 16L,
     maxBatchSize: Int = DEFAULT_MAX_BATCH_SIZE,
@@ -479,6 +479,10 @@ class LegacyMaterialFetcher(
     maxResponseBytes: Int = Caps.MAX_CAPABILITY_RESPONSE_BYTES,
 ) {
     private data class CacheSlot(val material: LegacyMaterial?)
+
+    @Volatile
+    var maxEntries: Int = maxEntries.coerceAtLeast(0)
+        private set
 
     val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
     val maxBatchSize: Int = maxBatchSize.coerceAtLeast(1)
@@ -638,11 +642,28 @@ class LegacyMaterialFetcher(
     }
 
     private fun putBoundedLocked(id: UUID, slot: CacheSlot) {
-        if (maxEntries <= 0) return
+        val cap = maxEntries
+        if (cap <= 0) return
         lru[id] = slot
-        while (lru.size > maxEntries) {
+        while (lru.size > cap) {
             val oldestKey = lru.keys.firstOrNull() ?: break
-            lru.remove(oldestKey)
+            val _ = lru.remove(oldestKey)
+        }
+    }
+
+    /** Update the bounded LRU entry cap in place and immediately evict oldest entries over the new limit. */
+    fun updateCacheLimits(maxEntries: Int) {
+        val clamped = maxEntries.coerceAtLeast(0)
+        synchronized(lock) {
+            this.maxEntries = clamped
+            if (clamped == 0) {
+                lru.clear()
+            } else {
+                while (lru.size > clamped) {
+                    val oldestKey = lru.keys.firstOrNull() ?: break
+                    val _ = lru.remove(oldestKey)
+                }
+            }
         }
     }
 

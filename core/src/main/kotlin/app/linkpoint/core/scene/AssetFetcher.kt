@@ -588,6 +588,9 @@ class SculptFetcher(
         )
     }
 
+    /** Monotonic counter incremented each time a sculpt map finishes decoding. */
+    val completionVersion: Long get() = cache.completionVersion
+
     fun peek(id: UUID): J2kImage? = cache.peek(id)
 
     fun failure(id: UUID): Throwable? = cache.failure(id)

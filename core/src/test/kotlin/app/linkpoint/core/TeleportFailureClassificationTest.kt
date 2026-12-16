@@ -6,7 +6,6 @@ import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.TeleportMessages
 import app.linkpoint.core.model.TeleportPhase
 import app.linkpoint.core.model.ViewerNotice
-import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Incoming
 import app.linkpoint.core.net.Messages
@@ -149,11 +148,10 @@ class TeleportFailureClassificationTest {
                     else -> HttpResponse(404, ByteArray(0))
                 }
             }
-            val session = ViewerSession(
+            val session = createTestViewerSession(
                 http = http,
                 scope = sc,
                 teleportTimeoutMs = 5_000L,
-                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
             )
             val notices = session.notices.recordIn(sc)
             try {
@@ -238,11 +236,10 @@ class TeleportFailureClassificationTest {
                     else -> HttpResponse(404, ByteArray(0))
                 }
             }
-            val session = ViewerSession(
+            val session = createTestViewerSession(
                 http = http,
                 scope = sc,
                 teleportTimeoutMs = 5_000L,
-                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
             )
             val notices = session.notices.recordIn(sc)
             try {
@@ -320,11 +317,10 @@ class TeleportFailureClassificationTest {
                         else -> HttpResponse(404, ByteArray(0))
                     }
                 }
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     http = http,
                     scope = sc,
                     teleportTimeoutMs = 5_000L,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
                 val notices = session.notices.recordIn(sc)
                 try {
@@ -485,11 +481,10 @@ class TeleportFailureClassificationTest {
                     else -> HttpResponse(404, ByteArray(0))
                 }
             }
-            val session = ViewerSession(
+            val session = createTestViewerSession(
                 http = http,
                 scope = sc,
                 teleportTimeoutMs = 5_000L,
-                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
             )
             val notices = session.notices.recordIn(sc)
             try {

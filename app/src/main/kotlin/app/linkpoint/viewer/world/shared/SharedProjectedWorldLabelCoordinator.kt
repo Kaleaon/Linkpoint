@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.scene.AvatarPose
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.SceneStore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,6 +83,8 @@ class SharedProjectedWorldLabelCoordinator {
         lastStereoEyes: Pair<CameraPose, CameraPose>?,
         derenderedIds: Set<UUID> = emptySet(),
         hudHoverLabelsProvider: (() -> List<ProjectedWorldLabel>)? = null,
+        avatarPoseProvider: (Long) -> AvatarPose? = { null },
+        hideSelfAttachments: Boolean = false,
     ) {
         update(
             scene = session.scene,
@@ -101,6 +104,8 @@ class SharedProjectedWorldLabelCoordinator {
             lastStereoEyes = lastStereoEyes,
             derenderedIds = derenderedIds,
             hudHoverLabelsProvider = hudHoverLabelsProvider,
+            avatarPoseProvider = avatarPoseProvider,
+            hideSelfAttachments = hideSelfAttachments,
         )
     }
 
@@ -126,6 +131,8 @@ class SharedProjectedWorldLabelCoordinator {
         lastStereoEyes: Pair<CameraPose, CameraPose>?,
         derenderedIds: Set<UUID> = emptySet(),
         hudHoverLabelsProvider: (() -> List<ProjectedWorldLabel>)? = null,
+        avatarPoseProvider: (Long) -> AvatarPose? = { null },
+        hideSelfAttachments: Boolean = false,
     ) {
         val allowHover = showHoverTextLabels
         val showAvatars = showAvatarNameplateLabels
@@ -164,6 +171,8 @@ class SharedProjectedWorldLabelCoordinator {
             derenderedIds = derenderedIds,
             viewportOffsetX = 0,
             viewportWidth = vpWidth,
+            avatarPoseProvider = avatarPoseProvider,
+            hideSelfAttachments = hideSelfAttachments,
         )
         val hudLabels = if (allowHover && !stereoPreviewEnabled && hudHoverLabelsProvider != null) {
             hudHoverLabelsProvider()

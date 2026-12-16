@@ -11,7 +11,6 @@ import android.os.IBinder
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
 import app.linkpoint.core.mcp.McpAccessScope
 import app.linkpoint.core.mcp.McpLocalServer
 import app.linkpoint.core.mcp.McpPolicyController
@@ -643,8 +642,7 @@ open class McpBridgeService : Service() {
 
     internal open fun startForegroundNow(text: String) {
         ensureNotificationChannel(this)
-        ServiceCompat.startForeground(
-            this,
+        startForeground(
             NOTIFICATION_ID,
             notification(text),
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,

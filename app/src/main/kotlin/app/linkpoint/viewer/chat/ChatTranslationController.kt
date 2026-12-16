@@ -78,13 +78,15 @@ class ChatTranslationController(
     private val _pendingDownloadPrompt = MutableStateFlow<PendingModelDownloadPrompt?>(null)
     val pendingDownloadPrompt: StateFlow<PendingModelDownloadPrompt?> = _pendingDownloadPrompt.asStateFlow()
 
+    private val _sessionEpoch = MutableStateFlow(0L)
+    val sessionEpoch: StateFlow<Long> = _sessionEpoch.asStateFlow()
+
     private val inFlightJobs = HashMap<Long, Job>()
     private val autoTranslatedIds = HashSet<Long>()
     private val stateLock = Any()
-    private var sessionEpoch = 0L
 
     private fun isSessionEpochCurrent(expectedEpoch: Long): Boolean = synchronized(stateLock) {
-        sessionEpoch == expectedEpoch
+        _sessionEpoch.value == expectedEpoch
     }
 
     /**
@@ -94,7 +96,7 @@ class ChatTranslationController(
      */
     fun resetSessionState() {
         val jobsToCancel = synchronized(stateLock) {
-            sessionEpoch++
+            _sessionEpoch.value += 1L
             val snapshot = inFlightJobs.values.toList()
             inFlightJobs.clear()
             autoTranslatedIds.clear()
@@ -134,7 +136,7 @@ class ChatTranslationController(
         }
         val targetLang = SupportedTranslationLanguages.normalizeCode(targetLanguageProvider()) ?: "en"
         synchronized(stateLock) {
-            val capturedEpoch = sessionEpoch
+            val capturedEpoch = _sessionEpoch.value
             inFlightJobs[messageId]?.cancel()
             _messageStates.update { it + (messageId to MessageTranslationState.Loading) }
             val job = scope.launch {
@@ -154,7 +156,7 @@ class ChatTranslationController(
                         is TranslationResult.ModelDownloadRequired -> {
                             if (!canAutoDownload) {
                                 synchronized(stateLock) {
-                                    if (sessionEpoch != capturedEpoch) return@launch
+                                    if (_sessionEpoch.value != capturedEpoch) return@launch
                                     _pendingDownloadPrompt.value = PendingModelDownloadPrompt(
                                         sourceLanguage = firstAttempt.sourceLanguage,
                                         targetLanguage = firstAttempt.targetLanguage,
@@ -190,7 +192,7 @@ class ChatTranslationController(
                     throw e
                 } catch (e: Exception) {
                     synchronized(stateLock) {
-                        if (sessionEpoch == capturedEpoch) {
+                        if (_sessionEpoch.value == capturedEpoch) {
                             _messageStates.update {
                                 it + (messageId to MessageTranslationState.Error(e.message ?: "Translation failed"))
                             }
@@ -198,7 +200,7 @@ class ChatTranslationController(
                     }
                 } finally {
                     synchronized(stateLock) {
-                        if (sessionEpoch == capturedEpoch && inFlightJobs[messageId] === currentJob) {
+                        if (_sessionEpoch.value == capturedEpoch && inFlightJobs[messageId] === currentJob) {
                             val _ = inFlightJobs.remove(messageId)
                         }
                     }
@@ -231,7 +233,7 @@ class ChatTranslationController(
                 return
             }
             val _ = autoTranslatedIds.add(messageId)
-            val capturedEpoch = sessionEpoch
+            val capturedEpoch = _sessionEpoch.value
             val job = scope.launch {
                 val currentJob = coroutineContext[Job]
                 try {
@@ -269,7 +271,7 @@ class ChatTranslationController(
                     }
                     var shouldRefreshModels = false
                     synchronized(stateLock) {
-                        if (sessionEpoch != capturedEpoch) return@launch
+                        if (_sessionEpoch.value != capturedEpoch) return@launch
                         when (result) {
                             is TranslationResult.Translated -> {
                                 governance?.recordUsage(result.sourceLanguage, result.targetLanguage)
@@ -318,7 +320,7 @@ class ChatTranslationController(
                 } catch (_: Exception) {
                 } finally {
                     synchronized(stateLock) {
-                        if (sessionEpoch == capturedEpoch && inFlightJobs[messageId] === currentJob) {
+                        if (_sessionEpoch.value == capturedEpoch && inFlightJobs[messageId] === currentJob) {
                             val _ = inFlightJobs.remove(messageId)
                         }
                     }
@@ -367,7 +369,7 @@ class ChatTranslationController(
         ) {
             return TranslationResult.Skipped(app.linkpoint.core.chat.TranslationSkipReason.EXCLUDED_CONTENT)
         }
-        val capturedEpoch = synchronized(stateLock) { sessionEpoch }
+        val capturedEpoch = synchronized(stateLock) { _sessionEpoch.value }
         val wifiOnly = wifiOnlyProvider()
         val metered = isMeteredNetworkProvider()
         val lowStorage = governance?.hasSufficientFreeDisk() == false
@@ -405,7 +407,7 @@ class ChatTranslationController(
             else -> firstAttempt
         }
         synchronized(stateLock) {
-            if (sessionEpoch != capturedEpoch) {
+            if (_sessionEpoch.value != capturedEpoch) {
                 return TranslationResult.Skipped(app.linkpoint.core.chat.TranslationSkipReason.BLANK)
             }
             if (result is TranslationResult.Translated) {
@@ -609,7 +611,7 @@ class ChatTranslationController(
 
     fun close() {
         val jobsToCancel = synchronized(stateLock) {
-            sessionEpoch++
+            _sessionEpoch.value += 1L
             val snapshot = inFlightJobs.values.toList()
             inFlightJobs.clear()
             autoTranslatedIds.clear()
@@ -629,7 +631,7 @@ class ChatTranslationController(
     ) {
         var shouldRefreshModels = false
         synchronized(stateLock) {
-            if (sessionEpoch != expectedEpoch) return
+            if (_sessionEpoch.value != expectedEpoch) return
             when (result) {
                 is TranslationResult.Translated -> {
                     governance?.recordUsage(result.sourceLanguage, result.targetLanguage)

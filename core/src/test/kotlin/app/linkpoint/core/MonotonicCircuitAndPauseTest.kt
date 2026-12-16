@@ -823,4 +823,198 @@ class MonotonicCircuitAndPauseTest {
             sc.cancel()
         }
     }
+
+    @Test
+    fun circuitSetPingSilenceAdaptsDeadlineWakesOnResumeAndRepliesToSimPingWhilePaused(): Unit = runBlocking {
+        val peer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val fakeMono = AtomicLong(1_000L)
+        val sc = scope()
+        val circuit = Circuit(
+            scope = sc,
+            remote = InetSocketAddress("127.0.0.1", peer.localPort),
+            resendIntervalMs = 60_000L,
+            ackIntervalMs = 20L,
+            monotonicClock = fakeMono::get,
+            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+        )
+        circuit.start()
+        try {
+            assertEquals(1_000L + 10_000L, circuit.nextMaintenanceDeadlineAt())
+
+            // Entering background pause extends nextMaintenanceDeadlineAt() to the 25s background silence window.
+            circuit.setPingSilenceMs(BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS)
+            assertEquals(
+                1_000L + BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS,
+                circuit.nextMaintenanceDeadlineAt(),
+            )
+
+            // At +15s (> foreground 10s, < background 25s), Circuit stays silent.
+            fakeMono.set(1_000L + 15_000L)
+            circuit.wakeMaintenance()
+            assertNoPacket(peer, 120)
+
+            // Simulator-initiated StartPingCheck while paused still receives an immediate CompletePingCheck reply.
+            val simPing = PacketCodec.encode(1, 0, Msg.StartPingCheck, byteArrayOf(42, 0, 0, 0, 0))
+            peer.send(DatagramPacket(simPing, simPing.size, InetAddress.getByName("127.0.0.1"), circuit.localPort))
+            val pong = receiveMatching(peer, Msg.CompletePingCheck)
+            assertEquals(42, pong.body[0].toInt() and 0xFF)
+            assertEquals(1_000L + 15_000L, circuit.lastReceivedAt)
+            assertEquals(
+                circuit.lastReceivedAt + BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS,
+                circuit.nextMaintenanceDeadlineAt(),
+            )
+
+            // Advance 12s past last reply (> foreground 10s, < background 25s), then restore foreground silence:
+            // maintenanceLoop must wake immediately and emit StartPingCheck without waiting for the 25s deadline.
+            fakeMono.set(circuit.lastReceivedAt + 12_000L)
+            val wakesBeforeResume = circuit.maintenanceWakeCount
+            circuit.setPingSilenceMs(null)
+            assertEquals(BackgroundPowerProfile.FOREGROUND_CIRCUIT_PING_SILENCE_MS, circuit.currentPingSilenceMs)
+            receiveMatching(peer, Msg.StartPingCheck)
+            assertTrue(
+                "Shrinking ping silence on foreground resume must wake maintenanceLoop immediately",
+                circuit.maintenanceWakeCount > wakesBeforeResume,
+            )
+        } finally {
+            circuit.close()
+            peer.close()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun foregroundResumeImmediatelyWakesAgentUpdateLoopAndWatchdogFromBackgroundPause(): Unit = runBlocking {
+        FakeSim("ImmediateWakeSim").use { sim ->
+            val fakeMono = AtomicLong(1_000L)
+            val sc = scope()
+            val session = ViewerSession(
+                http = noHttp,
+                scope = sc,
+                monotonicClock = fakeMono::get,
+                backgroundPauseDelayMs = 10_000L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
+            )
+            try {
+                session.connect(login(sim.socket.localPort, sim.agent))
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+                // Enter background pause with default 25s background intervals.
+                session.setForeground(false)
+                fakeMono.addAndGet(10_000L)
+                val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
+                assertEquals(BackgroundPowerProfile.BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
+                assertEquals(BackgroundPowerProfile.BACKGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
+
+                // Capture loop wake counters while paused, then return to foreground.
+                val agentWakesBefore = session.agentUpdateLoopWakeCount.value
+                val watchdogWakesBefore = session.watchdogWakeCount.value
+
+                session.setForeground(true)
+
+                // Both loops must wake immediately (well under the 25s background timer) and restore foreground cadence.
+                val _ = session.agentUpdateLoopWakeCount.awaitState(what = "agentUpdateLoop foreground wake", timeoutMs = 2_000L) {
+                    it > agentWakesBefore
+                }
+                val _ = session.watchdogWakeCount.awaitState(what = "watchdog foreground wake", timeoutMs = 2_000L) {
+                    it > watchdogWakesBefore
+                }
+                val _ = sim.awaitPacket(Msg.AgentResume)
+                assertEquals(BackgroundPowerProfile.FOREGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
+                assertEquals(BackgroundPowerProfile.FOREGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun backgroundPausedUnresponsiveSimulatorTriggersCircuitTimeoutWithinSilenceTimeout(): Unit = runBlocking {
+        val sim = FakeSim("PausedTimeoutSim")
+        val fakeMono = AtomicLong(1_000L)
+        val sc = scope()
+        lateinit var activeCircuit: Circuit
+        val session = ViewerSession(
+            http = noHttp,
+            scope = sc,
+            circuitFactory = { s, h, p ->
+                Circuit(
+                    scope = s,
+                    remote = InetSocketAddress(InetAddress.getByName(h), p),
+                    resendIntervalMs = 60_000L,
+                    ackIntervalMs = 20L,
+                    monotonicClock = fakeMono::get,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                ).also { activeCircuit = it }
+            },
+            monotonicClock = fakeMono::get,
+            silenceTimeoutMs = 60_000L,
+            backgroundPauseDelayMs = 10_000L,
+            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
+        )
+        val notices = session.notices.recordIn(sc)
+        try {
+            session.connect(login(sim.socket.localPort, sim.agent))
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+            val _ = session.chat.awaitState(what = "welcome chat") { it.any { c -> c.text == "welcome" } }
+
+            // Enter background pause -> Circuit ping silence adapts to 25s and watchdog adapts to 25s.
+            session.setForeground(false)
+            fakeMono.addAndGet(10_000L)
+            val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
+            assertEquals(BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS, activeCircuit.currentPingSilenceMs)
+            assertEquals(BackgroundPowerProfile.BACKGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
+
+            // Silence FakeSim and drain loopback receive buffer with a sentinel packet.
+            sim.silent = true
+            val sentinelBody = WireWriter()
+                .uuid(sim.agent)
+                .uuid(UUID(0, 0))
+                .bool(true)
+                .s32(888)
+                .s32(0)
+                .s32(0)
+                .str1("drain")
+                .toByteArray()
+            sim.inject(Outgoing(Msg.MoneyBalanceReply, sentinelBody, reliable = false))
+            val _ = session.balance.awaitState(what = "drained loopback sentinel") { it == 888 }
+
+            val bgSilence = BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS
+            val baselinePings = sim.pingChecksSeen.size
+
+            // Before 25s of silence (even past foreground 10s), no StartPingCheck is sent.
+            fakeMono.set(activeCircuit.lastReceivedAt + bgSilence - 1L)
+            activeCircuit.wakeMaintenance()
+            delay(80)
+            assertEquals(baselinePings, sim.pingChecksSeen.size)
+
+            // Drive 3 unanswered StartPingCheck probes (25s, 30s, 35s) + timeout at 40s (< 60s silenceTimeoutMs).
+            for (expectedPings in 1..3) {
+                val nextAt = activeCircuit.lastReceivedAt + bgSilence + (expectedPings - 1) * 5_000L
+                if (fakeMono.get() < nextAt) fakeMono.set(nextAt)
+                activeCircuit.wakeMaintenance()
+                val _ = sim.awaitState(what = "paused StartPingCheck probe #$expectedPings") { f ->
+                    (f.pingChecksSeen.size - baselinePings).takeIf { it >= expectedPings }
+                }
+            }
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+            fakeMono.set(activeCircuit.lastReceivedAt + bgSilence + 15_000L)
+            activeCircuit.wakeMaintenance()
+            assertTrue(
+                "Background ping timeout must fire strictly before 60s silenceTimeoutMs",
+                fakeMono.get() - activeCircuit.lastReceivedAt < 60_000L,
+            )
+            val disconnected = notices.awaitStateValue(what = "Disconnected notice while paused") {
+                it.filterIsInstance<ViewerNotice.Disconnected>().firstOrNull()
+            }
+            assertTrue(disconnected.reason.contains("stopped responding"))
+            val _ = session.state.awaitState(what = "DISCONNECTED state") { it == ConnectionState.DISCONNECTED }
+        } finally {
+            sim.close()
+            sc.cancel()
+        }
+    }
 }

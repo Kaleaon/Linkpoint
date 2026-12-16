@@ -8,10 +8,13 @@ import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.ChatKind
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.HttpResponseTooLargeException
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.net.WireWriter
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,8 +31,17 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 
 class LovenseEngineTest {
     private data class RecordedPost(
@@ -37,6 +49,7 @@ class LovenseEngineTest {
         val body: String,
         val contentType: String,
         val timeoutMs: Int,
+        val maxResponseBytes: Int,
     )
 
     private class FakeLovenseHttp(
@@ -63,7 +76,7 @@ class LovenseEngineTest {
             maxResponseBytes: Int,
         ): HttpResponse {
             val text = body.toString(Charsets.UTF_8)
-            posts += RecordedPost(url, text, contentType, timeoutMs)
+            posts += RecordedPost(url, text, contentType, timeoutMs, maxResponseBytes)
             postSignal.signal()
             return responseProvider(text)
         }
@@ -535,5 +548,314 @@ class LovenseEngineTest {
                 sc.cancel()
             }
         }
+    }
+
+    private data class TestTlsMaterial(
+        val serverContext: SSLContext,
+        val clientContext: SSLContext,
+    )
+
+    private fun generateTestTlsMaterial(
+        commonName: String,
+        sanDnsName: String? = null,
+    ): TestTlsMaterial {
+        val password = "changeit".toCharArray()
+        val keystoreFile = Files.createTempFile("lovense-tls-test-", ".p12").toFile()
+        val _ = keystoreFile.delete()
+        try {
+            val keytoolBin = File(System.getProperty("java.home"), "bin/keytool").absolutePath
+            val cmd = mutableListOf(
+                keytoolBin,
+                "-genkeypair",
+                "-alias",
+                "server",
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "1",
+                "-dname",
+                "CN=$commonName",
+                "-keystore",
+                keystoreFile.absolutePath,
+                "-storetype",
+                "PKCS12",
+                "-storepass",
+                String(password),
+                "-keypass",
+                String(password),
+            )
+            if (sanDnsName != null) {
+                cmd += listOf("-ext", "SAN=dns:$sanDnsName")
+            }
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
+            assertEquals("keytool failed: $output", 0, exitCode)
+
+            val ks = KeyStore.getInstance("PKCS12")
+            keystoreFile.inputStream().use { ks.load(it, password) }
+
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            kmf.init(ks, password)
+            val serverCtx = SSLContext.getInstance("TLS")
+            serverCtx.init(kmf.keyManagers, null, null)
+
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(ks)
+            val clientCtx = SSLContext.getInstance("TLS")
+            clientCtx.init(null, tmf.trustManagers, null)
+
+            return TestTlsMaterial(serverContext = serverCtx, clientContext = clientCtx)
+        } finally {
+            val _ = keystoreFile.delete()
+        }
+    }
+
+    private fun startLoopbackHttpsServer(
+        serverContext: SSLContext,
+        responseBody: ByteArray,
+        chunked: Boolean = false,
+        requestCounter: AtomicInteger = AtomicInteger(0),
+    ): HttpsServer {
+        val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.httpsConfigurator = HttpsConfigurator(serverContext)
+        server.createContext("/command") { exchange ->
+            requestCounter.incrementAndGet()
+            exchange.requestBody.use { val _ = it.readBytes() }
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            val responseLength = if (chunked) 0L else responseBody.size.toLong()
+            exchange.sendResponseHeaders(200, responseLength)
+            exchange.responseBody.use { out ->
+                val _ = runCatching { out.write(responseBody) }
+            }
+        }
+        server.start()
+        return server
+    }
+
+    @Test
+    fun localTlsPolicyParsesAndVerifiesPinnedLovenseClubIpv4() {
+        assertEquals(
+            "127.0.0.1",
+            LovenseLocalTlsPolicy.parseLocalLovenseClubAddress("127-0-0-1.lovense.club")?.hostAddress,
+        )
+        assertEquals(
+            "192.168.1.42",
+            LovenseLocalTlsPolicy.parseLocalLovenseClubAddress("192-168-1-42.lovense.club")?.hostAddress,
+        )
+        assertNull(LovenseLocalTlsPolicy.parseLocalLovenseClubAddress("8-8-8-8.lovense.club"))
+        assertNull(LovenseLocalTlsPolicy.parseLocalLovenseClubAddress("evil.com"))
+
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val verified = LovenseLocalTlsPolicy.resolveAndVerifyLocalLovenseClubHost("127-0-0-1.lovense.club") {
+            listOf(loopback)
+        }
+        assertEquals("127.0.0.1", verified.hostAddress)
+
+        // Mismatched IPv4
+        val mismatch = runCatching {
+            LovenseLocalTlsPolicy.resolveAndVerifyLocalLovenseClubHost("127-0-0-1.lovense.club") {
+                listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 2)))
+            }
+        }
+        assertTrue("DNS mismatch must be rejected", mismatch.isFailure)
+
+        // Mixed valid + rogue record
+        val mixed = runCatching {
+            LovenseLocalTlsPolicy.resolveAndVerifyLocalLovenseClubHost("127-0-0-1.lovense.club") {
+                listOf(loopback, InetAddress.getByAddress(byteArrayOf(10, 0, 0, 1)))
+            }
+        }
+        assertTrue("Mixed DNS results containing a non-matching IP must be rejected", mixed.isFailure)
+
+        // IPv6 record for IPv4-encoded hostname
+        val ipv6 = runCatching {
+            LovenseLocalTlsPolicy.resolveAndVerifyLocalLovenseClubHost("127-0-0-1.lovense.club") {
+                listOf(InetAddress.getByName("::1"))
+            }
+        }
+        assertTrue("IPv6 DNS result must be rejected for IPv4-encoded host", ipv6.isFailure)
+
+        // Empty DNS response
+        val empty = runCatching {
+            LovenseLocalTlsPolicy.resolveAndVerifyLocalLovenseClubHost("127-0-0-1.lovense.club") {
+                emptyList()
+            }
+        }
+        assertTrue("Empty DNS result must be rejected", empty.isFailure)
+    }
+
+    @Test
+    fun localHttpsRejectsUntrustedSelfSignedCertificateAndOversizedPayload(): Unit = runBlocking {
+        val tls = generateTestTlsMaterial(commonName = "untrusted.invalid")
+        val twoMibBody = ("""{"code":200,"pad":"""" + "a".repeat(2 * 1024 * 1024) + """"}""").toByteArray()
+        val server = startLoopbackHttpsServer(tls.serverContext, twoMibBody)
+        try {
+            val port = server.address.port
+            val client = LovenseStandardApiClient(
+                http = FakeLovenseHttp(),
+                hostResolver = { listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) },
+            )
+            val config = LovenseConfig(
+                enabled = true,
+                host = "127.0.0.1",
+                httpPort = 20010,
+                httpsPort = port,
+                useHttps = true,
+            )
+            val result = client.sendCommand(config, LovenseCommand.GetToys())
+            assertFalse("Untrusted self-signed cert must be rejected by default TLS validation", result.ok)
+            assertEquals(0, result.statusCode)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun localHttpsRejectsMismatchedHostnameEvenWhenCertificateIsTrusted(): Unit = runBlocking {
+        val tls = generateTestTlsMaterial(
+            commonName = "127-0-0-2.lovense.club",
+            sanDnsName = "127-0-0-2.lovense.club",
+        )
+        val okBody = """{"code":200,"type":"ok"}""".toByteArray()
+        val server = startLoopbackHttpsServer(tls.serverContext, okBody)
+        try {
+            val port = server.address.port
+            val client = LovenseStandardApiClient(
+                http = FakeLovenseHttp(),
+                hostResolver = { listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) },
+                sslSocketFactoryProvider = { tls.clientContext.socketFactory },
+            )
+            val config = LovenseConfig(
+                enabled = true,
+                host = "127.0.0.1",
+                httpsPort = port,
+                useHttps = true,
+            )
+            val result = client.sendCommand(config, LovenseCommand.GetToys())
+            assertFalse("Certificate with mismatched hostname must be rejected", result.ok)
+            assertEquals(0, result.statusCode)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun localHttpsAcceptsTrustedMatchingCertificateAndPinsToVerifiedIp(): Unit = runBlocking {
+        val tls = generateTestTlsMaterial(
+            commonName = "127-0-0-1.lovense.club",
+            sanDnsName = "127-0-0-1.lovense.club",
+        )
+        val toysBody =
+            """{"code":200,"type":"ok","data":{"toys":{"t1":{"id":"t1","name":"Lush 3","status":1,"battery":90}}}}"""
+                .toByteArray()
+        val hits = AtomicInteger(0)
+        val server = startLoopbackHttpsServer(tls.serverContext, toysBody, requestCounter = hits)
+        try {
+            val port = server.address.port
+            val client = LovenseStandardApiClient(
+                http = FakeLovenseHttp(),
+                hostResolver = { listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) },
+                sslSocketFactoryProvider = { tls.clientContext.socketFactory },
+            )
+            val config = LovenseConfig(
+                enabled = true,
+                host = "127.0.0.1",
+                httpsPort = port,
+                useHttps = true,
+            )
+            val result = client.sendCommand(config, LovenseCommand.GetToys())
+            assertTrue("Trusted cert matching 127-0-0-1.lovense.club should succeed: ${result.message}", result.ok)
+            assertEquals(200, result.statusCode)
+            assertEquals(1, hits.get())
+            assertEquals(1, result.toys.size)
+            assertEquals("t1", result.toys.first().id)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun localHttpsRejectsDnsToIpMismatchBeforeConnecting(): Unit = runBlocking {
+        val tls = generateTestTlsMaterial(
+            commonName = "127-0-0-1.lovense.club",
+            sanDnsName = "127-0-0-1.lovense.club",
+        )
+        val okBody = """{"code":200,"type":"ok"}""".toByteArray()
+        val hits = AtomicInteger(0)
+        val server = startLoopbackHttpsServer(tls.serverContext, okBody, requestCounter = hits)
+        try {
+            val port = server.address.port
+            val client = LovenseStandardApiClient(
+                http = FakeLovenseHttp(),
+                hostResolver = { listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 99))) },
+                sslSocketFactoryProvider = { tls.clientContext.socketFactory },
+            )
+            val config = LovenseConfig(
+                enabled = true,
+                host = "127.0.0.1",
+                httpsPort = port,
+                useHttps = true,
+            )
+            val result = client.sendCommand(config, LovenseCommand.GetToys())
+            assertFalse("DNS-to-IP mismatch must be rejected", result.ok)
+            assertEquals(0, hits.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun localHttpsRejectsResponsesOver64KiBWithDeclaredLengthAndChunkedEncoding(): Unit = runBlocking {
+        val tls = generateTestTlsMaterial(
+            commonName = "127-0-0-1.lovense.club",
+            sanDnsName = "127-0-0-1.lovense.club",
+        )
+        val oversizedBody = ("""{"code":200,"pad":"""" + "x".repeat(70 * 1024) + """"}""").toByteArray()
+        assertTrue(oversizedBody.size > LovenseStandardApiClient.MAX_RESPONSE_BYTES)
+
+        for (chunked in listOf(false, true)) {
+            val server = startLoopbackHttpsServer(tls.serverContext, oversizedBody, chunked = chunked)
+            try {
+                val port = server.address.port
+                val client = LovenseStandardApiClient(
+                    http = FakeLovenseHttp(),
+                    hostResolver = { listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) },
+                    sslSocketFactoryProvider = { tls.clientContext.socketFactory },
+                )
+                val config = LovenseConfig(
+                    enabled = true,
+                    host = "127.0.0.1",
+                    httpsPort = port,
+                    useHttps = true,
+                )
+                val result = client.sendCommand(config, LovenseCommand.GetToys())
+                assertFalse("HTTPS response > 64 KiB (chunked=$chunked) must be rejected", result.ok)
+                assertEquals(0, result.statusCode)
+            } finally {
+                server.stop(0)
+            }
+        }
+    }
+
+    @Test
+    fun localHttpPasses64KiBResponseCapAndHandlesOversizedResponse(): Unit = runBlocking {
+        val http = FakeLovenseHttp()
+        val client = LovenseStandardApiClient(http)
+        val config = LovenseConfig(enabled = true, host = "127.0.0.1", httpPort = 20010, useHttps = false)
+        val okResult = client.sendCommand(config, LovenseCommand.GetToys())
+        assertTrue(okResult.ok)
+        assertEquals(1, http.posts.size)
+        assertEquals(LovenseStandardApiClient.MAX_RESPONSE_BYTES, http.posts.first().maxResponseBytes)
+
+        val oversizedHttp = FakeLovenseHttp {
+            throw HttpResponseTooLargeException(maxBytes = LovenseStandardApiClient.MAX_RESPONSE_BYTES)
+        }
+        val oversizedClient = LovenseStandardApiClient(oversizedHttp)
+        val failedResult = oversizedClient.sendCommand(config, LovenseCommand.GetToys())
+        assertFalse("HTTP response > 64 KiB must return ok=false", failedResult.ok)
+        assertEquals(0, failedResult.statusCode)
     }
 }

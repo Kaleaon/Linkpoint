@@ -204,6 +204,7 @@ data class VideoRecordingSnapshot(
     val encodedFrames: Int = 0,
     val lastSavedClip: SavedVideoClip? = null,
     val lastStopReason: VideoStopReason? = null,
+    val lastBlockReason: VideoPolicyBlockReason? = null,
     val errorMessage: String? = null,
 ) {
     val isRecording: Boolean
@@ -923,7 +924,11 @@ class ViewportVideoRecorder internal constructor(
 
     @Volatile private var activeResources: RecordingResources? = null
 
-    @Volatile private var activeResolution: VideoResolution = VideoResolution.defaultForTier(deviceTier)
+    @Volatile var activeResolution: VideoResolution = VideoResolution.defaultForTier(deviceTier)
+        private set
+
+    @Volatile var activeBitrateBps: Int = activeResolution.bitrateBps
+        private set
 
     @Volatile private var activeMetadata: SnapshotMetadata? = null
 
@@ -990,6 +995,7 @@ class ViewportVideoRecorder internal constructor(
         val effectiveMinFreeBytes = maxOf(minFreeDiskBytes, minFreeStorageBytes)
         framePacer.reset()
         activeResolution = effectiveResolution
+        activeBitrateBps = effectiveBitrateBps
         activeMetadata = metadata
         activeMaxDurationMs = effectiveMaxDurationMs.coerceAtLeast(0L)
         activeLowStorageStopFloorBytes = lowStorageStopFloorBytes.coerceAtLeast(0L)
@@ -1007,6 +1013,7 @@ class ViewportVideoRecorder internal constructor(
             elapsedMs = 0L,
             encodedFrames = 0,
             lastStopReason = null,
+            lastBlockReason = null,
             errorMessage = null,
         )
 

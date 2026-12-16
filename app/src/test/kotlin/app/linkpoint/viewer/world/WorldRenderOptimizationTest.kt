@@ -18,6 +18,7 @@ import app.linkpoint.core.scene.ResolvedAlphaKind
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
+import app.linkpoint.viewer.world.shared.SharedEffectsBudgetResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -849,6 +850,7 @@ class WorldRenderOptimizationTest {
                                     val expectedNeedsMask = filamentShader == WorldRenderOptimization.FilamentFaceShader.HIDDEN ||
                                         filamentShader == WorldRenderOptimization.FilamentFaceShader.MASKED_LIT
                                     val expectedNeedsUnlit = filamentShader == WorldRenderOptimization.FilamentFaceShader.UNLIT_OPAQUE ||
+                                        filamentShader == WorldRenderOptimization.FilamentFaceShader.UNLIT_MASK ||
                                         filamentShader == WorldRenderOptimization.FilamentFaceShader.UNLIT_BLEND
                                     val expectedNeedsBlendOrUnlit = filamentShader == WorldRenderOptimization.FilamentFaceShader.BLEND_LIT
 
@@ -1064,7 +1066,7 @@ class WorldRenderOptimizationTest {
             "uKhrEmissiveRotation",
         )
         val litCorePrimNames = setOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat")
-        val corePrimNames = listOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat", "prim.mat", "prim_blend.mat")
+        val corePrimNames = listOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat", "prim.mat", "prim_mask.mat", "prim_blend.mat")
         for (name in corePrimNames) {
             val expanded = readExpanded(name)
             val parsed = app.linkpoint.core.scene.MatFileParser.parse(expanded)
@@ -1095,6 +1097,11 @@ class WorldRenderOptimizationTest {
         assertEquals("lit", blendLitMat.shadingModel)
         assertEquals("transparent", blendLitMat.blending)
         assertEquals(false, blendLitMat.depthWrite)
+
+        val unlitMaskMat = app.linkpoint.core.scene.MatFileParser.parse(readExpanded("prim_mask.mat"))
+        assertEquals("unlit", unlitMaskMat.shadingModel)
+        assertEquals("masked", unlitMaskMat.blending)
+        assertTrue(unlitMaskMat.parameters.any { it.name == "uFullbright" })
 
         val unlitBlendMat = app.linkpoint.core.scene.MatFileParser.parse(readExpanded("prim_blend.mat"))
         assertEquals("unlit", unlitBlendMat.shadingModel)
@@ -2907,5 +2914,116 @@ class WorldRenderOptimizationTest {
         )
         assertEquals("Steady-state profiles must compare equal to avoid redundant JNI writes", highProfileA, highProfileB)
         assertTrue("HIGH -> HIGH_ULTRA SSCT transition must break equality so dirty tracking re-syncs", highProfileA != highUltraProfile)
+    }
+
+    @Test
+    fun `live maxTextureDimension preserves LOW for customized 256px snapshots and matches HIGH through ULTRA at 1024px`() {
+        val lowExact = GraphicsPreset.LOW.toSnapshot()
+        assertEquals(GraphicsPreset.LOW, WorldRenderOptimization.matchingPreset(lowExact))
+        assertEquals(GraphicsPreset.LOW.level, WorldRenderOptimization.nearestPresetLevel(lowExact))
+        assertNull(
+            "Omitting 256px maxTextureDimension (falling back to 512px) breaks exact LOW match",
+            WorldRenderOptimization.matchingPreset(
+                lowExact.copy(maxTextureDimension = WorldRenderOptimization.DEFAULT_MAX_TEXTURE_DIMENSION),
+            ),
+        )
+
+        val customizedLow256 = lowExact.copy(
+            drawDistanceMeters = 80f,
+            maxDrawnObjects = 550,
+            dynamicSkyIbl = true,
+        )
+        assertNull(WorldRenderOptimization.matchingPreset(customizedLow256))
+        assertEquals(
+            GraphicsPreset.LOW.level,
+            WorldRenderOptimization.nearestPresetLevel(customizedLow256),
+        )
+        assertEquals(
+            "Defaulting to 512px biases the same customized LOW snapshot toward LOW_MID",
+            GraphicsPreset.LOW_MID.level,
+            WorldRenderOptimization.nearestPresetLevel(
+                customizedLow256.copy(maxTextureDimension = WorldRenderOptimization.DEFAULT_MAX_TEXTURE_DIMENSION),
+            ),
+        )
+
+        for (preset in listOf(GraphicsPreset.HIGH, GraphicsPreset.HIGH_ULTRA, GraphicsPreset.ULTRA)) {
+            val snapshot1024 = preset.toSnapshot()
+            assertEquals(1024, snapshot1024.maxTextureDimension)
+            assertEquals(preset, WorldRenderOptimization.matchingPreset(snapshot1024))
+            assertEquals(preset.level, WorldRenderOptimization.nearestPresetLevel(snapshot1024))
+            assertNull(
+                "${preset.name} must not exact-match when maxTextureDimension falls back to 512px",
+                WorldRenderOptimization.matchingPreset(
+                    snapshot1024.copy(maxTextureDimension = WorldRenderOptimization.DEFAULT_MAX_TEXTURE_DIMENSION),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `unified live-cap snapshot keeps SharedEffectsBudgetResolver, resolveAnisotropyLevel, and FilamentRenderPolicy aligned`() {
+        val fullGovernorBudget = AdaptiveFrameGovernor().currentSnapshot
+
+        val customizedLow256 = GraphicsPreset.LOW.toSnapshot().copy(
+            drawDistanceMeters = 80f,
+            maxDrawnObjects = 550,
+            dynamicSkyIbl = true,
+        )
+        val resolvedLowPreset = GraphicsPreset.byLevel(WorldRenderOptimization.nearestPresetLevel(customizedLow256))
+        assertEquals(GraphicsPreset.LOW, resolvedLowPreset)
+
+        val lowEffects = SharedEffectsBudgetResolver.resolve(
+            preset = resolvedLowPreset,
+            deviceTier = DeviceTier.STANDARD,
+            drawDistanceMeters = customizedLow256.drawDistanceMeters,
+            governorBudget = fullGovernorBudget,
+        )
+        assertEquals(GraphicsPreset.LOW.maxFilamentLocalLights, lowEffects.maxFilamentLocalLights)
+        assertEquals(GraphicsPreset.LOW.maxGlesLocalLights, lowEffects.maxGlesLocalLights)
+        assertEquals(GraphicsPreset.LOW.maxParticles, lowEffects.maxParticles)
+        assertEquals(GraphicsPreset.LOW.maxWeatherDrops, lowEffects.maxWeatherDrops)
+
+        val lowAnisotropy = WorldRenderOptimization.resolveAnisotropyLevel(resolvedLowPreset)
+        assertEquals(0f, lowAnisotropy, 0.001f)
+
+        val lowViewQuality = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = resolvedLowPreset.level,
+            dynamicSkyIbl = customizedLow256.dynamicSkyIbl,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        assertFalse(lowViewQuality.ssaoEnabled)
+        assertEquals(0f, lowViewQuality.ssaoIntensity, 0.001f)
+
+        for (preset in listOf(GraphicsPreset.HIGH, GraphicsPreset.HIGH_ULTRA, GraphicsPreset.ULTRA)) {
+            val snap = preset.toSnapshot()
+            val resolvedPreset = GraphicsPreset.byLevel(WorldRenderOptimization.nearestPresetLevel(snap))
+            assertEquals(preset, resolvedPreset)
+
+            val effects = SharedEffectsBudgetResolver.resolve(
+                preset = resolvedPreset,
+                deviceTier = DeviceTier.HIGH_END,
+                drawDistanceMeters = snap.drawDistanceMeters,
+                governorBudget = fullGovernorBudget,
+            )
+            assertEquals(preset.maxFilamentLocalLights, effects.maxFilamentLocalLights)
+            assertEquals(preset.maxGlesLocalLights, effects.maxGlesLocalLights)
+            assertEquals(preset.maxParticles, effects.maxParticles)
+            assertEquals(preset.maxWeatherDrops, effects.maxWeatherDrops)
+
+            assertEquals(8f, WorldRenderOptimization.resolveAnisotropyLevel(resolvedPreset), 0.001f)
+
+            val viewQuality = FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = resolvedPreset.level,
+                dynamicSkyIbl = snap.dynamicSkyIbl,
+                deviceTier = DeviceTier.HIGH_END,
+            )
+            assertTrue("${preset.name} should enable SSR", viewQuality.ssrEnabled)
+            assertTrue("${preset.name} should enable SSAO bent normals", viewQuality.ssaoBentNormals)
+            assertEquals(
+                "${preset.name} SSCT flag should match preset tier",
+                preset.level >= GraphicsPreset.HIGH_ULTRA.level,
+                viewQuality.ssaoSsctEnabled,
+            )
+        }
     }
 }

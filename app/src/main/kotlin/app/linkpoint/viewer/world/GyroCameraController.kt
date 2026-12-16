@@ -5,11 +5,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.hardware.display.DisplayManager
-import android.os.Build
 import android.view.Display
 import android.view.Surface
 import app.linkpoint.core.scene.Quat
+import app.linkpoint.viewer.resolveActiveDisplayRotation
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.asin
@@ -36,14 +35,17 @@ class GyroCameraController internal constructor(
     private val remapCoordinateSystem: (FloatArray, Int, Int, FloatArray) -> Boolean,
 ) : SensorEventListener {
 
-    constructor(context: Context) : this(
+    constructor(
+        context: Context,
+        displayRotationProvider: () -> Int = { resolveActiveDisplayRotation(context) },
+    ) : this(
         sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager,
-        context = context,
+        displayRotationProvider = displayRotationProvider,
     )
 
     private constructor(
         sensorManager: SensorManager?,
-        context: Context,
+        displayRotationProvider: () -> Int,
     ) : this(
         hasSensor = resolveRotationSensor(sensorManager) != null,
         registerSensor = { listener ->
@@ -57,7 +59,7 @@ class GyroCameraController internal constructor(
         unregisterSensor = { listener ->
             sensorManager?.unregisterListener(listener)
         },
-        displayRotationProvider = { resolveDisplayRotation(context) },
+        displayRotationProvider = displayRotationProvider,
         remapCoordinateSystem = { inR, axisX, axisY, outR ->
             SensorManager.remapCoordinateSystem(inR, axisX, axisY, outR)
         },
@@ -250,15 +252,6 @@ class GyroCameraController internal constructor(
 
         internal fun resolveRotationSensor(sensorManager: SensorManager?): Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-
-        private fun resolveDisplayRotation(context: Context): Int {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val ctxRotation = runCatching { context.display.rotation }.getOrNull()
-                if (ctxRotation != null) return ctxRotation
-            }
-            val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            return displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
-        }
 
         /**
          * Map Android [Surface] display rotation constants to the `(X, Y)` axis pair required by

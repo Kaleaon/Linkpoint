@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.AttachMoney
 import androidx.compose.material.icons.filled.Block
@@ -24,7 +25,10 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FlightTakeoff
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.ManageAccounts
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -131,6 +135,8 @@ fun ProfileExtrasDialog(
     var activeTexturePickerSlot by remember(id) { mutableStateOf<ProfilePortraitSlot?>(null) }
     var showEditDisplayName by remember(id) { mutableStateOf(false) }
     var inspectedGroup by remember(id) { mutableStateOf<AvatarGroupEntry?>(null) }
+    var showGroupInviteDialog by remember(id) { mutableStateOf(false) }
+    var showFriendControlsDialog by remember(id) { mutableStateOf(false) }
 
     var picks by remember(id) { mutableStateOf<List<AvatarPickSummary>>(emptyList()) }
     var picksState by remember(id) { mutableStateOf<AsyncLoadState<List<AvatarPickSummary>>>(AsyncLoadState.Idle) }
@@ -181,10 +187,16 @@ fun ProfileExtrasDialog(
     val isConnected = sessionState == ConnectionState.CONNECTED
     val shareFeedbackEvent by host.inventoryShareFeedback.collectAsState()
     var lastShareFeedbackSeq by remember(id) { mutableLongStateOf(shareFeedbackEvent?.seq ?: 0L) }
-    val isFriend = remember(friends, id) { friends.any { it.id == id } }
+    val friendRecord = remember(friends, id) { friends.firstOrNull { it.id == id } }
     val isBlocked = remember(mutedIds, id) { id in mutedIds }
     val avatarNameEntry = avatarNames[id]
     val publicGroups = avatarGroupsMap[id].orEmpty()
+
+    LaunchedEffect(friendRecord) {
+        if (friendRecord == null) {
+            showFriendControlsDialog = false
+        }
+    }
 
     fun setStatus(message: String, isError: Boolean = false) {
         statusIsError = isError
@@ -402,7 +414,9 @@ fun ProfileExtrasDialog(
                 text = msg,
                 style = MaterialTheme.typography.labelMedium,
                 color = if (statusIsError) cs.error else cs.primary,
-                modifier = Modifier.linkpointPoliteStatus(),
+                modifier = Modifier
+                    .linkpointPoliteStatus()
+                    .testTag("profile_status_text"),
             )
         }
 
@@ -857,7 +871,36 @@ fun ProfileExtrasDialog(
                 }
 
                 ProfileTab.GROUPS -> {
-                    ThemedSectionTitle(stringResource(R.string.social_profile_groups_header, publicGroups.size))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ThemedSectionTitle(
+                            title = stringResource(R.string.social_profile_groups_header, publicGroups.size),
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!isOwnProfile && id != Messages.NULL_UUID) {
+                            ThemedButton(
+                                enabled = isConnected,
+                                onClick = { showGroupInviteDialog = true },
+                                variant = ThemedButtonVariant.TONAL,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("profile_groups_invite_btn"),
+                            ) {
+                                Icon(Icons.Filled.GroupAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(R.string.social_profile_invite_to_group),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                     when {
                         profileState is AsyncLoadState.Loading && publicGroups.isEmpty() -> LinkpointLoadingState(
                             modifier = Modifier.fillMaxWidth(),
@@ -1644,6 +1687,7 @@ fun ProfileExtrasDialog(
                     }
                 }
                 ThemedButton(
+                    enabled = isConnected,
                     onClick = {
                         val res = runCatching { host.session.offerTeleport(id) }
                         if (res.isSuccess) {
@@ -1659,8 +1703,41 @@ fun ProfileExtrasDialog(
                     Spacer(Modifier.width(4.dp))
                     Text(stringResource(R.string.social_profile_extras_offer_tp))
                 }
-                if (!isFriend) {
+                ThemedButton(
+                    enabled = isConnected,
+                    onClick = {
+                        val res = runCatching { host.session.requestTeleport(id) }
+                        if (res.isSuccess) {
+                            setStatus(context.getString(R.string.social_profile_request_tp_sent, resolvedTitle))
+                        } else {
+                            setStatus(
+                                res.exceptionOrNull()?.message ?: context.getString(R.string.social_profile_request_tp_failed),
+                                isError = true,
+                            )
+                        }
+                    },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("profile_request_tp_btn"),
+                    variant = ThemedButtonVariant.OUTLINED,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.social_profile_request_tp))
+                }
+                if (id != Messages.NULL_UUID) {
                     ThemedButton(
+                        enabled = isConnected,
+                        onClick = { showGroupInviteDialog = true },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("profile_invite_group_btn"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(Icons.Filled.GroupAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.social_profile_invite_to_group))
+                    }
+                }
+                if (friendRecord == null) {
+                    ThemedButton(
+                        enabled = isConnected,
                         onClick = {
                             val res = runCatching { host.session.sendFriendRequest(id) }
                             if (res.isSuccess) {
@@ -1676,8 +1753,32 @@ fun ProfileExtrasDialog(
                         Spacer(Modifier.width(4.dp))
                         Text(stringResource(R.string.social_profile_extras_add_friend))
                     }
+                } else {
+                    ThemedButton(
+                        enabled = isConnected && canLocateFriendOnMap(friendRecord, host.session.selfId),
+                        onClick = {
+                            onDismiss()
+                            host.locateFriendOnMap(friendRecord.id)
+                        },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("profile_find_on_map_btn"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(Icons.Filled.MyLocation, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.social_profile_find_on_map))
+                    }
+                    ThemedButton(
+                        onClick = { showFriendControlsDialog = true },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("profile_friend_controls_btn"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(Icons.Filled.ManageAccounts, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.social_profile_friend_controls))
+                    }
                 }
                 ThemedButton(
+                    enabled = isConnected,
                     onClick = {
                         val res = runCatching {
                             if (isBlocked) {
@@ -1760,6 +1861,38 @@ fun ProfileExtrasDialog(
             host = host,
             group = group,
             onDismiss = { inspectedGroup = null },
+        )
+    }
+
+    if (showGroupInviteDialog && !isOwnProfile) {
+        InviteResidentToGroupDialog(
+            host = host,
+            inviteeId = id,
+            inviteeName = resolvedTitle,
+            onInvited = { message ->
+                showGroupInviteDialog = false
+                setStatus(message)
+            },
+            onError = { message ->
+                showGroupInviteDialog = false
+                setStatus(message, isError = true)
+            },
+            onDismiss = { showGroupInviteDialog = false },
+        )
+    }
+
+    if (showFriendControlsDialog && !isOwnProfile && friendRecord != null) {
+        ProfileFriendControlsDialog(
+            host = host,
+            friend = friendRecord,
+            residentName = resolvedTitle,
+            isConnected = isConnected,
+            onStatus = { message, isError -> setStatus(message, isError = isError) },
+            onFriendRemoved = { message ->
+                showFriendControlsDialog = false
+                setStatus(message)
+            },
+            onDismiss = { showFriendControlsDialog = false },
         )
     }
 }

@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.ui
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -27,6 +28,7 @@ class BackupRestoreResetUiContractTest {
         val requiredTokens = listOf(
             "ActivityResultContracts.CreateDocument(",
             "ActivityResultContracts.OpenDocument()",
+            "SafDocumentReader.readDocument(",
             "ThemedToolPanel(",
             "ThemedButton(",
             "ThemedCheckboxRow(",
@@ -47,6 +49,11 @@ class BackupRestoreResetUiContractTest {
                 sectionSrc.contains(token),
             )
         }
+        val unboundedReadToken = "read" + "Text()"
+        assertFalse(
+            "BackupRestoreResetSection.kt must not call unbounded stream $unboundedReadToken",
+            unboundedReadToken in sectionSrc,
+        )
     }
 
     @Test

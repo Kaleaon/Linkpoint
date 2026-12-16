@@ -4,20 +4,22 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
+import app.linkpoint.viewer.ui.components.ThemedTextFieldSourceScanner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
 /**
- * Regression guard for WCAG 2.2 SC 4.1.2 Compose accessibility semantics across
+ * Regression guard for WCAG 2.2 SC 3.3.2 & SC 4.1.2 Compose accessibility semantics across
  * `app/src/main/kotlin/app/linkpoint/viewer/ui/`.
  *
- * Ensures `compose-controls-missing-semantics` remains at 0 across all 4 categories:
+ * Ensures `compose-controls-missing-semantics` remains at 0 across all 5 categories:
  * 1. Switches without toggleable row delegation or explicit semantics
  * 2. Sliders without explicit semantics
  * 3. Interactive `pointerInput` gesture handlers without non-pointer semantics / customActions
  * 4. `.clickable` layout containers missing an explicit `role =`
+ * 5. `ThemedTextField` inputs missing `label`, `accessibilityLabel`, and `contentDescription`
  */
 class ComposeSemanticsAuditTest {
     private fun resolveUiRoot(): File {
@@ -148,6 +150,12 @@ class ComposeSemanticsAuditTest {
                         violations += "[ClickableRole] $relPath:$lineNum: ${line.trim()}"
                     }
                 }
+            }
+
+            val (_, textFieldLabelViolations) =
+                ThemedTextFieldSourceScanner.scanLabelViolations(relPath, lines.joinToString("\n"))
+            textFieldLabelViolations.forEach { detail ->
+                violations += "[TextFieldLabel] $detail"
             }
         }
 

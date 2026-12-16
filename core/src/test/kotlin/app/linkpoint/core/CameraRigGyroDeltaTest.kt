@@ -222,7 +222,7 @@ class CameraRigGyroDeltaTest {
                 1e-4f,
             )
 
-            // Explicit touch orbit in coupled mode must still steer the avatar
+            // Passive touch orbit in coupled mode updates avatarYaw without synthesizing explicit turn flags
             rig.orbit(deltaYaw = 0.25f, deltaPitch = 0f)
             val touchStep = CameraRig.resolveMovementStep(
                 mode = rig.mode,
@@ -237,8 +237,15 @@ class CameraRigGyroDeltaTest {
                 autoPilotIdle = true,
                 cameraTurnPulseActive = false,
             )
-            assertEquals("Explicit touch orbit in $mode must steer the avatar", 1, touchStep.effectiveTurn)
-            assertTrue("Explicit touch orbit in $mode must dispatch turn updates", touchStep.shouldDispatch)
+            assertEquals("Passive touch orbit in $mode must emit effectiveTurn == 0", 0, touchStep.effectiveTurn)
+            assertTrue("Passive touch orbit in $mode must flag headingChangedFromCamera", touchStep.headingChangedFromCamera)
+            assertTrue("Passive touch orbit in $mode must dispatch heading updates", touchStep.shouldDispatch)
+            assertEquals(
+                "Passive touch orbit in $mode must update avatarYaw",
+                CameraRig.wrapAngle(initialAvatarYaw + 0.25f),
+                touchStep.avatarYaw,
+                1e-4f,
+            )
         }
     }
 

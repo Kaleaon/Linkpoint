@@ -109,6 +109,7 @@ FILAMENT_MATC_RE = re.compile(
 APP_BUILD_RE = re.compile(
     r"^("
     r"app/src/main/"
+    r"|app/src/debug/"
     r"|app/build\.gradle"
     r"|core/src/main/"
     r"|core/build\.gradle"
@@ -121,17 +122,20 @@ APP_BUILD_RE = re.compile(
 APP_INSTRUMENTATION_RE = re.compile(
     r"^("
     r"app/src/androidTest/"
+    r"|app/src/debug/"
     r"|app/src/main/AndroidManifest\.xml$"
     r"|app/src/main/res/xml/"
     r"|app/src/main/cpp/"
     r"|app/build\.gradle"
     r"|core/src/main/"
+    r"|core/build\.gradle"
     r"|\.github/actions/setup-android-(sdk|gmd)/"
     r"|app/src/main/kotlin/app/linkpoint/viewer/(LinkpointApp|MainActivity|ViewerService|LocalGridService|McpBridgeService|ViewerHost|BackgroundNotificationManager)\.kt$"
     r"|app/src/main/kotlin/app/linkpoint/viewer/(notifications|tiles|widgets|voice)/"
     r"|app/src/main/kotlin/app/linkpoint/viewer/chat/MlKitChatTranslationEngine\.kt$"
     r"|app/src/main/kotlin/app/linkpoint/viewer/data/Prefs\.kt$"
     r"|app/src/main/kotlin/app/linkpoint/viewer/diagnostics/AutoBugReporter\.kt$"
+    r"|app/src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen\.kt$"
     r"|app/src/main/kotlin/app/linkpoint/viewer/world/(NativeTextureCompressor|NativeJ2kDecoder|BoundedRenderCaches|Geometry)\.kt$"
     r"|app/src/main/kotlin/app/linkpoint/viewer/world/gles/(GlesContextManager|GlesGeometryCache)\.kt$"
     r"|app/src/main/kotlin/app/linkpoint/viewer/world/shared/SharedRenderResourcePool\.kt$"
@@ -368,6 +372,51 @@ def get_merge_group_changed_files(base_sha: str, repo_root: str = ".") -> list[s
 get_base_sha_changed_files = get_merge_group_changed_files
 
 
+def resolve_pr_changed_files(
+    repo_root: str = ".",
+    *,
+    use_github_api: bool = False,
+    repo: str = "",
+    pr_number: str = "",
+    token: str | None = None,
+    api_url: str = "https://api.github.com",
+    files_fetcher: Callable[[str, str, str | None], list[str] | None] | None = None,
+) -> tuple[list[str] | None, str]:
+    """Resolve changed files for a pull_request event via GitHub API (when enabled) or local git diff."""
+    changed_files: list[str] | None = None
+    source = "pull request"
+    if use_github_api:
+        if files_fetcher is not None:
+            changed_files = files_fetcher(repo, pr_number, token)
+        else:
+            changed_files = fetch_pr_changed_files_from_api(
+                repo=repo,
+                pr_number=pr_number,
+                token=token,
+                api_url=api_url,
+            )
+        if changed_files is not None:
+            source = "pull request via GitHub API"
+    if changed_files is None:
+        changed_files = get_pr_changed_files(repo_root)
+    return changed_files, source
+
+
+def _classify_pr_flags(
+    changed_files: list[str] | None,
+    source: str = "pull request",
+) -> tuple[dict[str, bool], str]:
+    """Classify CI flags and build a reason message from resolved pull request files."""
+    if changed_files is None:
+        return dict(ALL_TRUE_FLAGS), "Could not determine PR merge-commit diff; running full verification."
+
+    flags = classify_changed_files(changed_files)
+    if not flags["code"]:
+        return flags, "Docs-only pull request detected."
+
+    return flags, f"Detected {len(changed_files)} changed file(s) in {source}."
+
+
 def detect_flags(
     event_name: str,
     repo_root: str = ".",
@@ -383,30 +432,16 @@ def detect_flags(
 ) -> tuple[dict[str, bool], str]:
     """Compute CI flags and a human-readable reason for the current event."""
     if event_name == "pull_request":
-        changed_files: list[str] | None = None
-        source = "pull request"
-        if use_github_api:
-            if files_fetcher is not None:
-                changed_files = files_fetcher(repo, pr_number, token)
-            else:
-                changed_files = fetch_pr_changed_files_from_api(
-                    repo=repo,
-                    pr_number=pr_number,
-                    token=token,
-                    api_url=api_url,
-                )
-            if changed_files is not None:
-                source = "pull request via GitHub API"
-        if changed_files is None:
-            changed_files = get_pr_changed_files(repo_root)
-        if changed_files is None:
-            return dict(ALL_TRUE_FLAGS), "Could not determine PR merge-commit diff; running full verification."
-
-        flags = classify_changed_files(changed_files)
-        if not flags["code"]:
-            return flags, "Docs-only pull request detected."
-
-        return flags, f"Detected {len(changed_files)} changed file(s) in {source}."
+        changed_files, source = resolve_pr_changed_files(
+            repo_root=repo_root,
+            use_github_api=use_github_api,
+            repo=repo,
+            pr_number=pr_number,
+            token=token,
+            api_url=api_url,
+            files_fetcher=files_fetcher,
+        )
+        return _classify_pr_flags(changed_files, source)
 
     if event_name == "merge_group":
         effective_base_sha = merge_group_base_sha or (base_sha or "")
@@ -760,21 +795,39 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if passed else 1
 
     policy_arg = args.policy or None
-    flags, reason = detect_flags(
-        args.event,
-        repo_root=args.repo_root,
-        merge_group_base_sha=args.merge_group_base_sha,
-        use_github_api=args.use_pr_files_api,
-        repo=args.repo,
-        pr_number=args.pr_number,
-        token=os.environ.get("GITHUB_TOKEN") or None,
-        api_url=args.api_url,
-    )
-    sensitive_info, sensitive_reason = detect_sensitive_classification(
-        args.event,
-        repo_root=args.repo_root,
-        policy_path=policy_arg,
-    )
+    token = os.environ.get("GITHUB_TOKEN") or None
+    if args.event == "pull_request":
+        pr_files, pr_source = resolve_pr_changed_files(
+            repo_root=args.repo_root,
+            use_github_api=args.use_pr_files_api,
+            repo=args.repo,
+            pr_number=args.pr_number,
+            token=token,
+            api_url=args.api_url,
+        )
+        flags, reason = _classify_pr_flags(pr_files, pr_source)
+        sensitive_info, sensitive_reason = detect_sensitive_classification(
+            args.event,
+            repo_root=args.repo_root,
+            policy_path=policy_arg,
+            changed_files=pr_files,
+        )
+    else:
+        flags, reason = detect_flags(
+            args.event,
+            repo_root=args.repo_root,
+            merge_group_base_sha=args.merge_group_base_sha,
+            use_github_api=args.use_pr_files_api,
+            repo=args.repo,
+            pr_number=args.pr_number,
+            token=token,
+            api_url=args.api_url,
+        )
+        sensitive_info, sensitive_reason = detect_sensitive_classification(
+            args.event,
+            repo_root=args.repo_root,
+            policy_path=policy_arg,
+        )
     sensitive_outputs = _format_sensitive_outputs(sensitive_info)
     print(format_job_summary(args.job, flags, reason))
     print(sensitive_reason)

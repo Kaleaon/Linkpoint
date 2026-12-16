@@ -44,12 +44,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.linkpoint.viewer.theme.CheckboxControlStyle
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.LocalLinkpoint
-import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.LocalLinkpointLook
-import app.linkpoint.viewer.theme.NavChrome
+import app.linkpoint.viewer.theme.RadioControlStyle
+import app.linkpoint.viewer.theme.SliderThumbStyle
 import app.linkpoint.viewer.theme.SliderTrackStyle
+import app.linkpoint.viewer.theme.SwitchControlStyle
 
 /**
  * Skin-native visual indicator for [ThemedSwitchRow].
@@ -63,13 +65,14 @@ fun SkinSwitchIndicator(
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val navChrome = LocalLinkpointLayout.current.navChrome
+    val resolved = LocalLinkpointLook.current
+    val profile = resolved.controlProfile
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val disabledAlpha = if (enabled) 1f else 0.45f
 
-    when (navChrome) {
-        NavChrome.PIP_BOY, NavChrome.BOTTOM_TERMINAL -> {
+    when (profile.switchStyle) {
+        SwitchControlStyle.TERMINAL_BRACKET -> {
             val fill = if (checked) cs.primary else cs.background
             val fg = if (checked) {
                 ColorContrast.bestOnColor(fill, cs.onPrimary, cs.background, ColorContrast.WCAG_AA_TEXT)
@@ -96,7 +99,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.TOP_PIVOT -> {
+        SwitchControlStyle.METRO_BLOCK -> {
             // Authentic Windows Phone 7 / Metro 0dp rectangular toggle switch
             Row(
                 modifier = modifier
@@ -133,7 +136,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.LCARS_SPLIT_FRAME -> {
+        SwitchControlStyle.LCARS_PILL -> {
             // LCARS pill ON/OFF toggle matching approved Stitch design
             val pillShape = RoundedCornerShape(999.dp)
             val trackBg = if (checked) cs.primary else cs.surfaceContainerHigh
@@ -181,7 +184,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.STARGATE_COMMAND -> {
+        SwitchControlStyle.STARGATE_CHAMFER -> {
             val shape = ChamferedCornerShape(4.dp)
             Box(
                 modifier = modifier
@@ -203,7 +206,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.WINAMP_CLASSIC -> {
+        SwitchControlStyle.WINAMP_LED -> {
             Row(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -229,7 +232,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.WIN95_CLASSIC -> {
+        SwitchControlStyle.WIN95_BEVEL -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -248,7 +251,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.FRUTIGER_AERO, NavChrome.MAC_AQUA, NavChrome.LIQUID_GLASS -> {
+        SwitchControlStyle.AQUA_GEL -> {
             val pillShape = RoundedCornerShape(999.dp)
             Box(
                 modifier = modifier
@@ -285,7 +288,7 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.PSP_XMB -> {
+        SwitchControlStyle.XMB_LINE -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -310,9 +313,8 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.SWISS_GRID -> {
+        SwitchControlStyle.SWISS_HAIRLINE -> {
             // International Typographic Style: 0dp hairline-bordered switch with rectangular thumb
-            val resolved = LocalLinkpointLook.current
             val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
             val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
             Box(
@@ -335,9 +337,8 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.BRUTALIST -> {
+        SwitchControlStyle.BRUTALIST_BLOCK -> {
             // Raw Brutalist 0dp hard-bordered rectangular switch matching approved Stitch design
-            val resolved = LocalLinkpointLook.current
             val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
             val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
             Box(
@@ -361,9 +362,8 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.SKEUOMORPH -> {
+        SwitchControlStyle.SKEUOMORPH_GROOVE -> {
             // Tactile rounded switch with recessed groove and raised circular thumb
-            val resolved = LocalLinkpointLook.current
             val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
             Box(
                 modifier = modifier
@@ -400,9 +400,8 @@ fun SkinSwitchIndicator(
             }
         }
 
-        NavChrome.CYBERPUNK -> {
+        SwitchControlStyle.CYBERPUNK_HUD -> {
             // Cyberpunk HUD chamfered wireframe switch
-            val resolved = LocalLinkpointLook.current
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -423,10 +422,130 @@ fun SkinSwitchIndicator(
             }
         }
 
-        else -> {
-            // Semantic look-driven switch for remaining packs (Art Deco, Press, Polished, Orbital, Compact, M3 Expressive)
-            val resolved = LocalLinkpointLook.current
-            val isArtDeco = navChrome == NavChrome.LEFT_RAIL
+        SwitchControlStyle.ART_DECO_DIAMOND -> {
+            // Art Deco architectural rule switch with rotated diamond thumb
+            val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
+            val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(width = 48.dp, height = 24.dp)
+                    .clip(resolved.controlTrackShape)
+                    .background(trackBg)
+                    .border(resolved.controlBorderWidth, if (checked) resolved.controlTrackOn else resolved.controlBorder, resolved.controlTrackShape)
+                    .padding(horizontal = 4.dp, vertical = 3.dp)
+                    .testTag("skin_switch_artdeco"),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                        .size(14.dp)
+                        .rotate(45f)
+                        .clip(resolved.controlThumbShape)
+                        .background(thumbBg),
+                )
+            }
+        }
+
+        SwitchControlStyle.EDITORIAL_RULE -> {
+            // Press editorial switch with hairline rule framing and crisp square block thumb
+            val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
+            val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(width = 46.dp, height = 24.dp)
+                    .clip(resolved.controlTrackShape)
+                    .background(trackBg)
+                    .border(1.dp, if (checked) resolved.controlTrackOn else resolved.controlBorder, resolved.controlTrackShape)
+                    .padding(3.dp)
+                    .testTag("skin_switch_editorial"),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                        .size(width = 16.dp, height = 16.dp)
+                        .clip(resolved.controlThumbShape)
+                        .background(thumbBg),
+                )
+            }
+        }
+
+        SwitchControlStyle.ORBITAL_BEACON -> {
+            // Orbital HUD capsule canopy switch with illuminated beacon thumb
+            val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
+            val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(width = 48.dp, height = 26.dp)
+                    .clip(resolved.controlTrackShape)
+                    .background(trackBg)
+                    .border(1.25.dp, if (checked) cs.primary else resolved.controlBorder, resolved.controlTrackShape)
+                    .padding(3.dp)
+                    .testTag("skin_switch_orbital"),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                        .size(18.dp)
+                        .clip(resolved.controlThumbShape)
+                        .background(thumbBg)
+                        .border(1.dp, if (checked) lp.specularHighlight.copy(alpha = 0.75f) else Color.Transparent, resolved.controlThumbShape),
+                )
+            }
+        }
+
+        SwitchControlStyle.COMPACT_CAPSULE -> {
+            // Ultra-slim compact dock switch conserving horizontal chrome
+            val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
+            val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(width = 42.dp, height = 22.dp)
+                    .clip(resolved.controlTrackShape)
+                    .background(trackBg)
+                    .border(1.dp, if (checked) resolved.controlTrackOn else resolved.controlBorder, resolved.controlTrackShape)
+                    .padding(2.dp)
+                    .testTag("skin_switch_compact"),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                        .size(16.dp)
+                        .clip(resolved.controlThumbShape)
+                        .background(thumbBg),
+                )
+            }
+        }
+
+        SwitchControlStyle.M3_EXPRESSIVE_PILL -> {
+            // Bold M3 Expressive pill switch with emphasized thumb scale contrast
+            val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
+            val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(width = 52.dp, height = 28.dp)
+                    .clip(resolved.controlTrackShape)
+                    .background(trackBg)
+                    .border(if (checked) 1.5.dp else resolved.controlBorderWidth, if (checked) resolved.controlTrackOn else resolved.controlBorder, resolved.controlTrackShape)
+                    .padding(horizontal = 4.dp, vertical = 3.dp)
+                    .testTag("skin_switch_m3_expressive"),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                        .size(if (checked) 20.dp else 16.dp)
+                        .clip(resolved.controlThumbShape)
+                        .background(thumbBg),
+                )
+            }
+        }
+
+        SwitchControlStyle.DOCK_PILL -> {
+            // Polished floating dock pill switch
             val trackBg = if (checked) resolved.controlTrackOn else resolved.controlTrackOff
             val thumbBg = if (checked) resolved.controlThumbOn else resolved.controlThumbOff
             Box(
@@ -437,13 +556,12 @@ fun SkinSwitchIndicator(
                     .background(trackBg)
                     .border(resolved.controlBorderWidth, if (checked) resolved.controlTrackOn else resolved.controlBorder, resolved.controlTrackShape)
                     .padding(3.dp)
-                    .testTag("skin_switch_${resolved.layoutKey}"),
+                    .testTag("skin_switch_polished"),
             ) {
                 Box(
                     modifier = Modifier
                         .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
-                        .size(if (isArtDeco) 14.dp else 18.dp)
-                        .then(if (isArtDeco) Modifier.rotate(45f) else Modifier)
+                        .size(18.dp)
                         .clip(resolved.controlThumbShape)
                         .background(thumbBg),
                 )
@@ -461,12 +579,13 @@ fun SkinCheckboxIndicator(
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val navChrome = LocalLinkpointLayout.current.navChrome
+    val resolved = LocalLinkpointLook.current
+    val profile = resolved.controlProfile
     val cs = MaterialTheme.colorScheme
     val disabledAlpha = if (enabled) 1f else 0.45f
 
-    when (navChrome) {
-        NavChrome.PIP_BOY, NavChrome.BOTTOM_TERMINAL -> {
+    when (profile.checkboxStyle) {
+        CheckboxControlStyle.TERMINAL_BOX -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -484,7 +603,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.TOP_PIVOT -> {
+        CheckboxControlStyle.METRO_SQUARE -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -500,7 +619,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.LCARS_SPLIT_FRAME -> {
+        CheckboxControlStyle.LCARS_PILL -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -517,7 +636,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.STARGATE_COMMAND -> {
+        CheckboxControlStyle.STARGATE_CHAMFER -> {
             val shape = ChamferedCornerShape(4.dp)
             Box(
                 modifier = modifier
@@ -535,7 +654,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.WIN95_CLASSIC -> {
+        CheckboxControlStyle.WIN95_INSET -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -551,7 +670,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.WINAMP_CLASSIC -> {
+        CheckboxControlStyle.WINAMP_LED -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -571,7 +690,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.FRUTIGER_AERO, NavChrome.MAC_AQUA, NavChrome.LIQUID_GLASS -> {
+        CheckboxControlStyle.AQUA_GEL -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -595,7 +714,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.LEFT_RAIL -> {
+        CheckboxControlStyle.ART_DECO_DIAMOND -> {
             // Art Deco geometric rotated diamond checkbox
             Box(
                 modifier = modifier
@@ -614,7 +733,7 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.PSP_XMB -> {
+        CheckboxControlStyle.XMB_GLOW -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -631,9 +750,8 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.SWISS_GRID -> {
+        CheckboxControlStyle.SWISS_HAIRLINE -> {
             // International Typographic Style crisp 0dp square with 1dp hairline border
-            val resolved = LocalLinkpointLook.current
             val borderColor = if (checked) resolved.controlTrackOn else resolved.controlBorder
             Box(
                 modifier = modifier
@@ -655,9 +773,8 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.BRUTALIST -> {
+        CheckboxControlStyle.BRUTALIST_BLOCK -> {
             // Raw brutalist 0dp block with heavy 2dp border
-            val resolved = LocalLinkpointLook.current
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -678,9 +795,8 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.SKEUOMORPH -> {
+        CheckboxControlStyle.SKEUOMORPH_WELL -> {
             // Tactile rounded inset well with recessed vertical gradient & beveled rim
-            val resolved = LocalLinkpointLook.current
             val wellShape = resolved.checkboxShape
             val wellBrush = if (checked) {
                 Brush.verticalGradient(
@@ -718,9 +834,8 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        NavChrome.CYBERPUNK -> {
+        CheckboxControlStyle.CYBERPUNK_HUD -> {
             // Chamfered HUD frame with high-contrast telemetry border
-            val resolved = LocalLinkpointLook.current
             val hudShape = resolved.checkboxShape
             Box(
                 modifier = modifier
@@ -743,33 +858,92 @@ fun SkinCheckboxIndicator(
             }
         }
 
-        else -> {
-            // Semantic look-driven checkbox driven by ResolvedLook.checkboxShape
-            val resolved = LocalLinkpointLook.current
+        CheckboxControlStyle.EDITORIAL_RULE -> {
             val boxShape = resolved.checkboxShape
-            val fill = if (checked) resolved.controlTrackOn else Color.Transparent
-            val borderColor = if (checked) resolved.controlTrackOn else resolved.controlBorder
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
                     .size(20.dp)
                     .clip(boxShape)
-                    .background(fill)
-                    .border(
-                        width = 1.5.dp,
-                        color = borderColor,
-                        shape = boxShape,
-                    )
-                    .testTag("skin_checkbox_${resolved.layoutKey}"),
+                    .background(if (checked) resolved.controlTrackOn else Color.Transparent)
+                    .border(1.dp, if (checked) resolved.controlTrackOn else resolved.controlBorder, boxShape)
+                    .testTag("skin_checkbox_editorial"),
                 contentAlignment = Alignment.Center,
             ) {
                 if (checked) {
-                    Icon(
-                        Icons.Filled.Check,
-                        contentDescription = null,
-                        tint = resolved.controlThumbOn,
-                        modifier = Modifier.size(14.dp),
-                    )
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = resolved.controlThumbOn, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+
+        CheckboxControlStyle.ORBITAL_BEACON -> {
+            val boxShape = resolved.checkboxShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(20.dp)
+                    .clip(boxShape)
+                    .background(if (checked) resolved.controlTrackOn else cs.surfaceContainerLow)
+                    .border(1.5.dp, if (checked) cs.primary else resolved.controlBorder, boxShape)
+                    .testTag("skin_checkbox_orbital"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = resolved.controlThumbOn, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+
+        CheckboxControlStyle.COMPACT_ROUNDED -> {
+            val boxShape = resolved.checkboxShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(18.dp)
+                    .clip(boxShape)
+                    .background(if (checked) resolved.controlTrackOn else Color.Transparent)
+                    .border(1.25.dp, if (checked) resolved.controlTrackOn else resolved.controlBorder, boxShape)
+                    .testTag("skin_checkbox_compact"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = resolved.controlThumbOn, modifier = Modifier.size(12.dp))
+                }
+            }
+        }
+
+        CheckboxControlStyle.M3_EXPRESSIVE_BOX -> {
+            val boxShape = resolved.checkboxShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(22.dp)
+                    .clip(boxShape)
+                    .background(if (checked) resolved.controlTrackOn else Color.Transparent)
+                    .border(2.dp, if (checked) resolved.controlTrackOn else resolved.controlBorder, boxShape)
+                    .testTag("skin_checkbox_m3_expressive"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = resolved.controlThumbOn, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
+
+        CheckboxControlStyle.DOCK_ROUNDED -> {
+            val boxShape = resolved.checkboxShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(20.dp)
+                    .clip(boxShape)
+                    .background(if (checked) resolved.controlTrackOn else Color.Transparent)
+                    .border(1.5.dp, if (checked) resolved.controlTrackOn else resolved.controlBorder, boxShape)
+                    .testTag("skin_checkbox_polished"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = resolved.controlThumbOn, modifier = Modifier.size(14.dp))
                 }
             }
         }
@@ -785,12 +959,13 @@ fun SkinRadioIndicator(
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val navChrome = LocalLinkpointLayout.current.navChrome
+    val resolved = LocalLinkpointLook.current
+    val profile = resolved.controlProfile
     val cs = MaterialTheme.colorScheme
     val disabledAlpha = if (enabled) 1f else 0.45f
 
-    when (navChrome) {
-        NavChrome.PIP_BOY, NavChrome.BOTTOM_TERMINAL -> {
+    when (profile.radioStyle) {
+        RadioControlStyle.TERMINAL_RING -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -806,7 +981,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.TOP_PIVOT -> {
+        RadioControlStyle.METRO_RING -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -822,7 +997,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.LCARS_SPLIT_FRAME -> {
+        RadioControlStyle.LCARS_PILL -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -834,7 +1009,7 @@ fun SkinRadioIndicator(
             )
         }
 
-        NavChrome.STARGATE_COMMAND -> {
+        RadioControlStyle.STARGATE_CHAMFER -> {
             val shape = ChamferedCornerShape(5.dp)
             Box(
                 modifier = modifier
@@ -851,7 +1026,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.WIN95_CLASSIC -> {
+        RadioControlStyle.WIN95_INSET -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -868,7 +1043,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.WINAMP_CLASSIC -> {
+        RadioControlStyle.WINAMP_LED -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -885,7 +1060,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.FRUTIGER_AERO, NavChrome.MAC_AQUA, NavChrome.LIQUID_GLASS -> {
+        RadioControlStyle.AQUA_GEL -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -909,7 +1084,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.LEFT_RAIL -> {
+        RadioControlStyle.ART_DECO_DIAMOND -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -934,7 +1109,7 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.PSP_XMB -> {
+        RadioControlStyle.XMB_RING -> {
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -950,9 +1125,8 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.SWISS_GRID -> {
+        RadioControlStyle.SWISS_SQUARE -> {
             // International Typographic Style 0dp square frame with crisp square inner pip
-            val resolved = LocalLinkpointLook.current
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -971,9 +1145,8 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.BRUTALIST -> {
+        RadioControlStyle.BRUTALIST_SQUARE -> {
             // Raw brutalist 0dp heavy-bordered square frame with solid inner block
-            val resolved = LocalLinkpointLook.current
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -992,9 +1165,8 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.SKEUOMORPH -> {
+        RadioControlStyle.SKEUOMORPH_WELL -> {
             // Tactile recessed circular well with raised glossy inner pip
-            val resolved = LocalLinkpointLook.current
             val wellBrush = Brush.verticalGradient(
                 listOf(
                     cs.surfaceContainerHigh,
@@ -1028,9 +1200,8 @@ fun SkinRadioIndicator(
             }
         }
 
-        NavChrome.CYBERPUNK -> {
+        RadioControlStyle.CYBERPUNK_HUD -> {
             // Chamfered HUD radio frame with matching chamfered inner pip
-            val resolved = LocalLinkpointLook.current
             val hudShape = resolved.radioShape
             Box(
                 modifier = modifier
@@ -1053,11 +1224,113 @@ fun SkinRadioIndicator(
             }
         }
 
-        else -> {
-            // Semantic look-driven radio indicator driven by ResolvedLook.radioShape
-            val resolved = LocalLinkpointLook.current
+        RadioControlStyle.EDITORIAL_SQUARE -> {
             val ringShape = resolved.radioShape
-            val pipShape = resolved.controlThumbShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(20.dp)
+                    .clip(ringShape)
+                    .border(
+                        width = if (selected) 1.5.dp else 1.dp,
+                        color = if (selected) resolved.controlTrackOn else resolved.controlBorder,
+                        shape = ringShape,
+                    )
+                    .testTag("skin_radio_editorial"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(resolved.controlThumbShape)
+                            .background(resolved.controlTrackOn),
+                    )
+                }
+            }
+        }
+
+        RadioControlStyle.ORBITAL_BEACON -> {
+            val ringShape = resolved.radioShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(20.dp)
+                    .clip(ringShape)
+                    .background(if (selected) cs.primary.copy(alpha = 0.14f) else Color.Transparent)
+                    .border(
+                        width = if (selected) 2.dp else 1.5.dp,
+                        color = if (selected) cs.primary else resolved.controlBorder,
+                        shape = ringShape,
+                    )
+                    .testTag("skin_radio_orbital"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(resolved.controlThumbShape)
+                            .background(resolved.controlTrackOn),
+                    )
+                }
+            }
+        }
+
+        RadioControlStyle.COMPACT_RING -> {
+            val ringShape = resolved.radioShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(18.dp)
+                    .clip(ringShape)
+                    .border(
+                        width = if (selected) 1.75.dp else 1.25.dp,
+                        color = if (selected) resolved.controlTrackOn else resolved.controlBorder,
+                        shape = ringShape,
+                    )
+                    .testTag("skin_radio_compact"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(resolved.controlThumbShape)
+                            .background(resolved.controlTrackOn),
+                    )
+                }
+            }
+        }
+
+        RadioControlStyle.M3_EXPRESSIVE_RING -> {
+            val ringShape = resolved.radioShape
+            Box(
+                modifier = modifier
+                    .alpha(disabledAlpha)
+                    .size(22.dp)
+                    .clip(ringShape)
+                    .border(
+                        width = 2.dp,
+                        color = if (selected) resolved.controlTrackOn else resolved.controlBorder,
+                        shape = ringShape,
+                    )
+                    .testTag("skin_radio_m3_expressive"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(11.dp)
+                            .clip(resolved.controlThumbShape)
+                            .background(resolved.controlTrackOn),
+                    )
+                }
+            }
+        }
+
+        RadioControlStyle.DOCK_RING -> {
+            val ringShape = resolved.radioShape
             Box(
                 modifier = modifier
                     .alpha(disabledAlpha)
@@ -1068,14 +1341,14 @@ fun SkinRadioIndicator(
                         color = if (selected) resolved.controlTrackOn else resolved.controlBorder,
                         shape = ringShape,
                     )
-                    .testTag("skin_radio_${resolved.layoutKey}"),
+                    .testTag("skin_radio_polished"),
                 contentAlignment = Alignment.Center,
             ) {
                 if (selected) {
                     Box(
                         modifier = Modifier
                             .size(10.dp)
-                            .clip(pipShape)
+                            .clip(resolved.controlThumbShape)
                             .background(resolved.controlTrackOn),
                     )
                 }
@@ -1100,8 +1373,8 @@ fun SkinSlider(
     onValueChangeFinished: (() -> Unit)? = null,
     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
 ) {
-    val navChrome = LocalLinkpointLayout.current.navChrome
     val resolved = LocalLinkpointLook.current
+    val profile = resolved.controlProfile
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
 
@@ -1117,8 +1390,8 @@ fun SkinSlider(
             interactionSource = interactionSource,
             modifier = modifier,
             thumb = {
-                when (navChrome) {
-                    NavChrome.PIP_BOY, NavChrome.BOTTOM_TERMINAL -> {
+                when (profile.sliderThumbStyle) {
+                    SliderThumbStyle.TERMINAL_BLOCK -> {
                         val shape = RoundedCornerShape(1.dp)
                         Box(
                             modifier = Modifier
@@ -1129,7 +1402,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.TOP_PIVOT -> {
+                    SliderThumbStyle.METRO_BAR -> {
                         Box(
                             modifier = Modifier
                                 .size(width = 10.dp, height = 22.dp)
@@ -1138,7 +1411,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.LCARS_SPLIT_FRAME -> {
+                    SliderThumbStyle.LCARS_PILL -> {
                         val shape = RoundedCornerShape(999.dp)
                         Box(
                             modifier = Modifier
@@ -1150,7 +1423,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.STARGATE_COMMAND -> {
+                    SliderThumbStyle.STARGATE_CHAMFER -> {
                         val shape = ChamferedCornerShape(3.dp)
                         Box(
                             modifier = Modifier
@@ -1162,7 +1435,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.WINAMP_CLASSIC -> {
+                    SliderThumbStyle.WINAMP_FADER -> {
                         // Beveled horizontal EQ fader knob with center grip line
                         Box(
                             modifier = Modifier
@@ -1181,7 +1454,7 @@ fun SkinSlider(
                         }
                     }
 
-                    NavChrome.WIN95_CLASSIC -> {
+                    SliderThumbStyle.WIN95_BEVEL -> {
                         Box(
                             modifier = Modifier
                                 .size(width = 12.dp, height = 22.dp)
@@ -1191,7 +1464,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.FRUTIGER_AERO, NavChrome.MAC_AQUA, NavChrome.LIQUID_GLASS -> {
+                    SliderThumbStyle.AQUA_ORB -> {
                         Box(
                             modifier = Modifier
                                 .size(20.dp)
@@ -1206,7 +1479,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.PSP_XMB -> {
+                    SliderThumbStyle.XMB_ORB -> {
                         Box(
                             modifier = Modifier
                                 .size(16.dp)
@@ -1217,7 +1490,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.LEFT_RAIL -> {
+                    SliderThumbStyle.ART_DECO_DIAMOND -> {
                         Box(
                             modifier = Modifier
                                 .size(16.dp)
@@ -1228,7 +1501,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.BOTTOM_EDITORIAL -> {
+                    SliderThumbStyle.EDITORIAL_MARKER -> {
                         val shape = RoundedCornerShape(2.dp)
                         Box(
                             modifier = Modifier
@@ -1240,7 +1513,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.M3_EXPRESSIVE -> {
+                    SliderThumbStyle.M3_EXPRESSIVE_BAR -> {
                         val shape = RoundedCornerShape(999.dp)
                         Box(
                             modifier = Modifier
@@ -1252,7 +1525,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.SWISS_GRID -> {
+                    SliderThumbStyle.SWISS_BAR -> {
                         Box(
                             modifier = Modifier
                                 .size(width = 10.dp, height = 20.dp)
@@ -1263,7 +1536,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.BRUTALIST -> {
+                    SliderThumbStyle.BRUTALIST_BLOCK -> {
                         Box(
                             modifier = Modifier
                                 .size(width = 12.dp, height = 22.dp)
@@ -1274,7 +1547,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.SKEUOMORPH -> {
+                    SliderThumbStyle.SKEUOMORPH_KNOB -> {
                         Box(
                             modifier = Modifier
                                 .size(20.dp)
@@ -1289,7 +1562,7 @@ fun SkinSlider(
                         )
                     }
 
-                    NavChrome.CYBERPUNK -> {
+                    SliderThumbStyle.CYBERPUNK_HUD -> {
                         Box(
                             modifier = Modifier
                                 .size(width = 14.dp, height = 20.dp)
@@ -1300,7 +1573,29 @@ fun SkinSlider(
                         )
                     }
 
-                    else -> {
+                    SliderThumbStyle.ORBITAL_BEACON -> {
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .linkpointFocusRing(interactionSource = interactionSource, shape = resolved.controlThumbShape)
+                                .clip(resolved.controlThumbShape)
+                                .background(resolved.controlTrackOn)
+                                .border(1.5.dp, lp.specularHighlight.copy(alpha = 0.85f), resolved.controlThumbShape),
+                        )
+                    }
+
+                    SliderThumbStyle.COMPACT_DOT -> {
+                        Box(
+                            modifier = Modifier
+                                .size(15.dp)
+                                .linkpointFocusRing(interactionSource = interactionSource, shape = resolved.controlThumbShape)
+                                .clip(resolved.controlThumbShape)
+                                .background(resolved.controlTrackOn)
+                                .border(1.25.dp, resolved.controlThumbOn, resolved.controlThumbShape),
+                        )
+                    }
+
+                    SliderThumbStyle.DOCK_ORB -> {
                         Box(
                             modifier = Modifier
                                 .size(18.dp)
@@ -1402,12 +1697,15 @@ fun SkinSlider(
                         }
 
                         SliderTrackStyle.SHARP -> {
-                            val h = when (navChrome) {
-                                NavChrome.BRUTALIST -> 8.dp.toPx()
-                                NavChrome.PSP_XMB -> 5.dp.toPx()
-                                else -> 6.dp.toPx()
+                            val h = if (profile.sliderThumbStyle == SliderThumbStyle.BRUTALIST_BLOCK) {
+                                8.dp.toPx()
+                            } else if (profile.sliderThumbStyle == SliderThumbStyle.XMB_ORB) {
+                                5.dp.toPx()
+                            } else {
+                                6.dp.toPx()
                             }
-                            val insetFill = navChrome == NavChrome.WINAMP_CLASSIC || navChrome == NavChrome.WIN95_CLASSIC
+                            val insetFill = profile.sliderThumbStyle == SliderThumbStyle.WINAMP_FADER ||
+                                profile.sliderThumbStyle == SliderThumbStyle.WIN95_BEVEL
                             drawRect(
                                 color = lp.trackFill,
                                 topLeft = Offset(0f, centerY - h / 2f),
@@ -1419,7 +1717,11 @@ fun SkinSlider(
                                 size = Size(size.width * frac, (h - if (insetFill) 2f else 0f).coerceAtLeast(1f)),
                             )
                             drawRect(
-                                color = if (navChrome == NavChrome.BRUTALIST) resolved.controlBorder else lp.trackOutline,
+                                color = if (profile.sliderThumbStyle == SliderThumbStyle.BRUTALIST_BLOCK) {
+                                    resolved.controlBorder
+                                } else {
+                                    lp.trackOutline
+                                },
                                 topLeft = Offset(strokePx / 2f, centerY - h / 2f + strokePx / 2f),
                                 size = Size((size.width - strokePx).coerceAtLeast(1f), (h - strokePx).coerceAtLeast(1f)),
                                 style = Stroke(width = strokePx),

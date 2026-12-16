@@ -4,6 +4,7 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdList
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.login.LoginResult
+import app.linkpoint.core.model.AgentExperienceAction
 import app.linkpoint.core.model.ExperiencePermissionDecision
 import app.linkpoint.core.model.NotificationKind
 import app.linkpoint.core.model.NotificationStatus
@@ -570,6 +571,370 @@ class ExperiencePermissionTest {
                 }
                 assertEquals("Portal Hub Experience", expAlert.subtitle)
                 assertTrue(s.chat.value.any { it.text.contains("Experience portal is currently paused.") })
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun parseAgentExperiencesAndEncodeForgetAllowBlockPayloads() {
+        val expA = UUID.fromString("aaaaaaaa-1111-2222-3333-444444444444")
+        val expB = UUID.fromString("bbbbbbbb-1111-2222-3333-444444444444")
+        val expC = UUID.fromString("cccccccc-1111-2222-3333-444444444444")
+
+        val canonical = ExperienceProtocol.parseAgentExperiences(
+            mapOf(
+                "experiences" to listOf(expA, expA.toString(), UUID(0L, 0L), "not-a-uuid", expB.toString()),
+                "blocked" to listOf(expC, UUID(0L, 0L)),
+            ),
+        )
+        assertNotNull(canonical)
+        assertEquals(listOf(expA, expB), canonical!!.allowed)
+        assertEquals(listOf(expC), canonical.blocked)
+
+        val alias = ExperienceProtocol.parseAgentExperiences(
+            mapOf(
+                "allowed" to listOf(expA.toString()),
+                "blocked_experiences" to listOf(expB.toString()),
+            ),
+        )
+        assertNotNull(alias)
+        assertEquals(listOf(expA), alias!!.allowed)
+        assertEquals(listOf(expB), alias.blocked)
+
+        assertNull(ExperienceProtocol.parseAgentExperiences("invalid"))
+
+        val forgetMap = Llsd.parseXml(
+            ExperienceProtocol.encodeUpdateAgentExperiencesPayload(expA, AgentExperienceAction.FORGET),
+        ).asLlsdMap()
+        assertEquals(listOf(expA), forgetMap?.get("forget").asLlsdList())
+        assertNull(forgetMap?.get("allowed"))
+        assertNull(forgetMap?.get("blocked"))
+
+        val allowMap = Llsd.parseXml(
+            ExperienceProtocol.encodeUpdateAgentExperiencesPayload(expB, AgentExperienceAction.ALLOW),
+        ).asLlsdMap()
+        assertEquals(listOf(expB), allowMap?.get("allowed").asLlsdList())
+
+        val blockMap = Llsd.parseXml(
+            ExperienceProtocol.encodeUpdateAgentExperiencesPayload(expC, AgentExperienceAction.BLOCK),
+        ).asLlsdMap()
+        assertEquals(listOf(expC), blockMap?.get("blocked").asLlsdList())
+    }
+
+    @Test
+    fun buildGetExperienceInfoBatchUrlAndParseExperienceSummaries() {
+        val expA = UUID.fromString("11111111-aaaa-bbbb-cccc-000000000001")
+        val expB = UUID.fromString("11111111-aaaa-bbbb-cccc-000000000002")
+        val expSpoof = UUID.fromString("11111111-aaaa-bbbb-cccc-000000000099")
+
+        val batchUrl = ExperienceProtocol.buildGetExperienceInfoBatchUrl(
+            capUrl = "https://sim.example/cap/exp-info",
+            experienceIds = listOf(expA, expA, UUID(0L, 0L), expB),
+        )
+        assertEquals(
+            "https://sim.example/cap/exp-info?experience_id=$expA&experience_id=$expB",
+            batchUrl,
+        )
+
+        val batchUrlWithExistingQuery = ExperienceProtocol.buildGetExperienceInfoBatchUrl(
+            capUrl = "https://sim.example/cap/exp-info?foo=1",
+            experienceIds = listOf(expA),
+        )
+        assertEquals(
+            "https://sim.example/cap/exp-info?foo=1&experience_id=$expA",
+            batchUrlWithExistingQuery,
+        )
+
+        val summaries = ExperienceProtocol.parseExperienceSummaries(
+            raw = mapOf(
+                "experience_keys" to listOf(
+                    mapOf(
+                        "public_id" to expA,
+                        "name" to "General Adventure",
+                        "description" to "PG quest",
+                        "maturity" to 13,
+                        "slurl" to "secondlife://Welcome%20Hub/128/128/25",
+                    ),
+                    mapOf(
+                        "public_id" to expSpoof,
+                        "name" to "Spoofed",
+                        "description" to "Should be rejected",
+                        "maturity" to 42,
+                    ),
+                    mapOf(
+                        "ExperienceID" to expB.toString(),
+                        "name" to "Moderate Venue",
+                        "maturity" to 21,
+                    ),
+                ),
+            ),
+            requestedExperienceIds = listOf(expA, expB),
+        )
+        assertEquals(2, summaries.size)
+        assertEquals(expA, summaries[0].experienceId)
+        assertEquals("General", summaries[0].maturityLabel)
+        assertEquals("secondlife://Welcome%20Hub/128/128/25", summaries[0].slurl)
+        assertEquals(expB, summaries[1].experienceId)
+        assertEquals("Moderate", summaries[1].maturityLabel)
+    }
+
+    @Test
+    fun sessionLazySyncsAgentExperiencesCachesSummariesReusesOnPromptsAndClearsOnDisconnect() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = testScope()
+            val eq = ScriptedEventQueue()
+            val expAllowed = UUID.fromString("30000000-0000-0000-0000-000000000001")
+            val expBlocked = UUID.fromString("30000000-0000-0000-0000-000000000002")
+            val expLiveNew = UUID.fromString("30000000-0000-0000-0000-000000000003")
+            val ownerId = UUID.fromString("40000000-0000-0000-0000-000000000001")
+
+            val agentExpHits = AtomicInteger(0)
+            val expInfoHits = AtomicInteger(0)
+            val updatePosts = CopyOnWriteArrayList<Map<String, Any?>>()
+            val nextUpdateStatus = AtomicInteger(200)
+
+            val http = FakeHttp { url, body ->
+                when {
+                    url.endsWith("/seed") -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "EventQueueGet" to "http://caps.test/eq",
+                                "AgentExperiences" to "http://caps.test/agent-exp",
+                                "GetExperienceInfo" to "http://caps.test/exp-info",
+                                "UpdateAgentExperiences" to "http://caps.test/exp-update",
+                            ),
+                        ).toByteArray(Charsets.UTF_8),
+                    )
+
+                    url.endsWith("/eq") -> eq.pollResponse()
+
+                    url == "http://caps.test/agent-exp" -> {
+                        val _ = agentExpHits.incrementAndGet()
+                        HttpResponse(
+                            200,
+                            Llsd.toXml(
+                                mapOf(
+                                    "experiences" to listOf(expAllowed),
+                                    "blocked" to listOf(expBlocked),
+                                ),
+                            ).toByteArray(Charsets.UTF_8),
+                        )
+                    }
+
+                    url.startsWith("http://caps.test/exp-info") -> {
+                        val _ = expInfoHits.incrementAndGet()
+                        val keys = buildList<Map<String, Any?>> {
+                            if (url.contains(expAllowed.toString())) {
+                                add(
+                                    mapOf(
+                                        "public_id" to expAllowed,
+                                        "name" to "Skyrail Network",
+                                        "description" to "Fast transit across regions.",
+                                        "agent_id" to ownerId,
+                                        "maturity" to 13,
+                                        "slurl" to "secondlife://Skyrail/128/128/30",
+                                    ),
+                                )
+                            }
+                            if (url.contains(expBlocked.toString())) {
+                                add(
+                                    mapOf(
+                                        "public_id" to expBlocked,
+                                        "name" to "Noisy Club HUD",
+                                        "description" to "Venue HUD.",
+                                        "owner_name" to "Club Host",
+                                        "maturity" to 21,
+                                    ),
+                                )
+                            }
+                            if (url.contains(expLiveNew.toString())) {
+                                add(
+                                    mapOf(
+                                        "public_id" to expLiveNew,
+                                        "name" to "Live Quest",
+                                        "description" to "Interactive quest.",
+                                        "owner_name" to "Quest Master",
+                                        "maturity" to 13,
+                                    ),
+                                )
+                            }
+                        }
+                        HttpResponse(
+                            200,
+                            Llsd.toXml(mapOf("experience_keys" to keys)).toByteArray(Charsets.UTF_8),
+                        )
+                    }
+
+                    url == "http://caps.test/exp-update" -> {
+                        val status = nextUpdateStatus.get()
+                        if (status in 200..299 && body.isNotEmpty()) {
+                            Llsd.parseXml(body).asLlsdMap()?.let { updatePosts.add(it) }
+                        }
+                        HttpResponse(status, Llsd.toXml(mapOf("ok" to (status in 200..299))).toByteArray(Charsets.UTF_8))
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val s = createTestViewerSession(http = http, scope = sc)
+            try {
+                s.connect(testLogin(sim.socket.localPort, sim.agent, "http://caps.test/seed"))
+
+                // 1. Lazy sync: AgentExperiences must NOT be fetched at login.
+                val initial = s.agentExperiences.awaitStateValue(what = "experience caps available") {
+                    it.takeIf { st -> st.capabilitiesAvailable && st.canManage }
+                }
+                assertFalse(initial.loaded)
+                assertEquals(0, agentExpHits.get())
+                assertEquals(0, expInfoHits.get())
+
+                // 2. First refresh fetches AgentExperiences once and batch-fetches uncached summaries once.
+                val refresh1 = s.refreshAgentExperiences(force = false)
+                assertTrue(refresh1.isSuccess)
+                assertEquals(1, agentExpHits.get())
+                assertEquals(1, expInfoHits.get())
+                assertEquals(listOf(expAllowed), s.agentExperiences.value.allowedIds)
+                assertEquals(listOf(expBlocked), s.agentExperiences.value.blockedIds)
+                assertEquals("Skyrail Network", s.agentExperiences.value.summaries[expAllowed]?.name)
+                assertEquals("Noisy Club HUD", s.agentExperiences.value.summaries[expBlocked]?.name)
+
+                // Owner name backfill from FakeSim UUIDNameReply updates cached summary.
+                val backfilledState = s.agentExperiences.awaitStateValue(what = "cached summary owner backfill") { st ->
+                    st.takeIf { it.summaries[expAllowed]?.ownerName == "Pal Friendly" }
+                }
+                assertEquals("Pal Friendly", backfilledState.summaries[expAllowed]?.ownerName)
+
+                // 3. Non-forced refresh reuses loaded lists and cached summaries with zero extra HTTP calls.
+                val refresh2 = s.refreshAgentExperiences(force = false)
+                assertTrue(refresh2.isSuccess)
+                assertEquals(1, agentExpHits.get())
+                assertEquals(1, expInfoHits.get())
+
+                // 4. Repeat permission prompt for an already-cached Experience hits cache (zero GetExperienceInfo calls).
+                eq.enqueue(
+                    mapOf(
+                        "message" to "ExperiencePermissionRequest",
+                        "body" to mapOf(
+                            "experience_id" to expAllowed,
+                            "object_name" to "Skyrail Gate",
+                        ),
+                    ),
+                )
+                val cachedPrompt = s.experiencePermissions.awaitStateValue(what = "cached experience prompt") { queue ->
+                    queue.firstOrNull { it.experienceId == expAllowed }
+                }
+                assertNotNull(cachedPrompt.summary)
+                assertEquals("Skyrail Network", cachedPrompt.displayTitle)
+                assertEquals("Pal Friendly", cachedPrompt.displayOwner)
+                assertEquals("Repeat prompt must reuse cached summary", 1, expInfoHits.get())
+
+                // 5. Failed FORGET keeps entry in allowedIds.
+                nextUpdateStatus.set(500)
+                val failedForget = s.updateAgentExperience(expAllowed, AgentExperienceAction.FORGET)
+                assertTrue(failedForget.isFailure)
+                assertTrue(expAllowed in s.agentExperiences.value.allowedIds)
+
+                // 6. Successful FORGET posts {"forget": [uuid]}, removes entry, and logs audit line.
+                nextUpdateStatus.set(200)
+                val okForget = s.updateAgentExperience(expAllowed, AgentExperienceAction.FORGET)
+                assertTrue(okForget.isSuccess)
+                assertEquals(listOf(expAllowed), updatePosts.last()["forget"].asLlsdList())
+                assertFalse(expAllowed in s.agentExperiences.value.allowedIds)
+                assertTrue(
+                    s.chat.value.any { it.text.contains("[Experience Permissions] Forgot Skyrail Network") },
+                )
+
+                // 7. ALLOW on blocked entry moves it from blockedIds to allowedIds; BLOCK moves it back.
+                val okAllow = s.updateAgentExperience(expBlocked, AgentExperienceAction.ALLOW)
+                assertTrue(okAllow.isSuccess)
+                assertEquals(listOf(expBlocked), updatePosts.last()["allowed"].asLlsdList())
+                assertTrue(expBlocked in s.agentExperiences.value.allowedIds)
+                assertFalse(expBlocked in s.agentExperiences.value.blockedIds)
+
+                val okBlock = s.updateAgentExperience(expBlocked, AgentExperienceAction.BLOCK)
+                assertTrue(okBlock.isSuccess)
+                assertEquals(listOf(expBlocked), updatePosts.last()["blocked"].asLlsdList())
+                assertFalse(expBlocked in s.agentExperiences.value.allowedIds)
+                assertTrue(expBlocked in s.agentExperiences.value.blockedIds)
+
+                // 8. Answering a live prompt updates cached Experience lists without manual reload.
+                eq.enqueue(
+                    mapOf(
+                        "message" to "ExperiencePermissionRequest",
+                        "body" to mapOf(
+                            "experience_id" to expLiveNew,
+                            "object_name" to "Quest Pedestal",
+                        ),
+                    ),
+                )
+                val livePrompt = s.experiencePermissions.awaitStateValue(what = "live new experience prompt") { queue ->
+                    queue.firstOrNull { it.experienceId == expLiveNew && it.summary != null }
+                }
+                assertEquals(2, expInfoHits.get())
+                val liveAllow = s.answerExperiencePermission(livePrompt, ExperiencePermissionDecision.ALLOW)
+                assertTrue(liveAllow.isSuccess)
+                assertTrue(expLiveNew in s.agentExperiences.value.allowedIds)
+                assertEquals("Live Quest", s.agentExperiences.value.summaries[expLiveNew]?.name)
+                assertEquals(1, agentExpHits.get())
+
+                // 9. Logout clears Experience lists and metadata cache.
+                s.logout()
+                val cleared = s.agentExperiences.value
+                assertTrue(cleared.allowedIds.isEmpty())
+                assertTrue(cleared.blockedIds.isEmpty())
+                assertTrue(cleared.summaries.isEmpty())
+                assertFalse(cleared.loaded)
+                assertFalse(cleared.capabilitiesAvailable)
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun sessionWithoutExperienceCapsReportsUnsupportedWithoutIssuingRequests() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = testScope()
+            val eq = ScriptedEventQueue()
+            val unexpectedExpCalls = AtomicInteger(0)
+
+            val http = FakeHttp { url, _ ->
+                when {
+                    url.endsWith("/seed") -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("EventQueueGet" to "http://caps.test/eq")).toByteArray(Charsets.UTF_8),
+                    )
+
+                    url.endsWith("/eq") -> eq.pollResponse()
+
+                    else -> {
+                        val _ = unexpectedExpCalls.incrementAndGet()
+                        HttpResponse(404, ByteArray(0))
+                    }
+                }
+            }
+
+            val s = createTestViewerSession(http = http, scope = sc)
+            try {
+                s.connect(testLogin(sim.socket.localPort, sim.agent, "http://caps.test/seed"))
+                val refresh = s.refreshAgentExperiences(force = true)
+                assertTrue(refresh.isSuccess)
+                assertFalse(s.agentExperiences.value.capabilitiesAvailable)
+                assertFalse(s.agentExperiences.value.canManage)
+                assertEquals(0, unexpectedExpCalls.get())
+
+                val writeResult = s.updateAgentExperience(
+                    UUID.fromString("50000000-0000-0000-0000-000000000001"),
+                    AgentExperienceAction.FORGET,
+                )
+                assertTrue(writeResult.isFailure)
+                assertEquals(0, unexpectedExpCalls.get())
             } finally {
                 s.logout()
                 sc.cancel()

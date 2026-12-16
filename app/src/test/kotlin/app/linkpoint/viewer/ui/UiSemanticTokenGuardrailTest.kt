@@ -49,11 +49,7 @@ class UiSemanticTokenGuardrailTest {
      * live inside explicit per-`NavChrome` shell or skin definitions.
      */
     private val packBranchedShapeExemptFiles = setOf(
-        "ClassicAppShells.kt",
-        "DesignPackShells.kt",
-        "LoginScreen.kt",
         "MoreScreens.kt",
-        "Root.kt",
         "SettingsThemeStyle.kt",
         "components/SkinNativeControls.kt",
         "components/ThemedBottomSheet.kt",
@@ -372,6 +368,33 @@ class UiSemanticTokenGuardrailTest {
         assertTrue(
             "Found forbidden CircleShape inside MasterAudioMuteButton or ThemedStatusBadge " +
                 "(use LocalLinkpointLook.current.buttonShape / badgeShape instead):\n" +
+                violations.joinToString("\n"),
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun noIconButtonWrapperUsesCircleShape() {
+        val uiDir = resolveUiDir()
+        val controlsFile = File(uiDir, "components/ThemedControls.kt")
+        val lines = readSourceLines(controlsFile)
+        val violations = mutableListOf<String>()
+
+        for (fnName in listOf("fun ThemedIconButton(", "fun ThemedFilledTonalIconButton(")) {
+            val fnLines = extractFunctionLines(lines, fnName)
+            assertTrue("Expected to locate $fnName in ThemedControls.kt", fnLines.isNotEmpty())
+            for ((lineNo, line) in fnLines) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue
+                if (circleShapeRegex.find(line) != null) {
+                    violations += "components/ThemedControls.kt:$lineNo ($fnName): $trimmed"
+                }
+            }
+        }
+
+        assertTrue(
+            "Found forbidden CircleShape inside ThemedIconButton or ThemedFilledTonalIconButton " +
+                "(use LocalLinkpointLook.current.buttonShape instead):\n" +
                 violations.joinToString("\n"),
             violations.isEmpty(),
         )

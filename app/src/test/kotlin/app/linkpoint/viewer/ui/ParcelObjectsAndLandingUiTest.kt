@@ -1,6 +1,9 @@
 package app.linkpoint.viewer.ui
 
+import app.linkpoint.viewer.R
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -55,5 +58,89 @@ class ParcelObjectsAndLandingUiTest {
         assertTrue("General tab must save with ParcelUpdateFlags.GENERAL", src.contains("ParcelUpdateFlags.GENERAL"))
         assertTrue("Options flags must save with ParcelUpdateFlags.OPTIONS_FLAGS", src.contains("ParcelUpdateFlags.OPTIONS_FLAGS"))
         assertTrue("Landing card must save with ParcelUpdateFlags.LANDING", src.contains("ParcelUpdateFlags.LANDING"))
+    }
+
+    @Test
+    fun validateParcelPassInputEnforcesPositivePriceAndHoursWhenEnabled() {
+        val valid =
+            validateParcelPassInput(
+                sellPasses = true,
+                priceText = " 50 ",
+                hoursText = " 2.5 ",
+            )
+        assertTrue(valid.isValid)
+        assertEquals(50, valid.passPrice)
+        assertEquals(2.5f, valid.passHours, 0.0001f)
+        assertNull(valid.priceErrorRes)
+        assertNull(valid.hoursErrorRes)
+
+        val zeroValues =
+            validateParcelPassInput(
+                sellPasses = true,
+                priceText = "0",
+                hoursText = "0",
+            )
+        assertFalse(zeroValues.isValid)
+        assertEquals(R.string.settings_parcel_admin_pass_price_invalid, zeroValues.priceErrorRes)
+        assertEquals(R.string.settings_parcel_admin_pass_hours_invalid, zeroValues.hoursErrorRes)
+
+        val invalidText =
+            validateParcelPassInput(
+                sellPasses = true,
+                priceText = "-10",
+                hoursText = "NaN",
+            )
+        assertFalse(invalidText.isValid)
+        assertEquals(R.string.settings_parcel_admin_pass_price_invalid, invalidText.priceErrorRes)
+        assertEquals(R.string.settings_parcel_admin_pass_hours_invalid, invalidText.hoursErrorRes)
+
+        val infiniteHours =
+            validateParcelPassInput(
+                sellPasses = true,
+                priceText = "25",
+                hoursText = "Infinity",
+            )
+        assertFalse(infiniteHours.isValid)
+        assertNull(infiniteHours.priceErrorRes)
+        assertEquals(R.string.settings_parcel_admin_pass_hours_invalid, infiniteHours.hoursErrorRes)
+    }
+
+    @Test
+    fun validateParcelPassInputAllowsSavingImmediatelyWhenDisabled() {
+        val blankDisabled =
+            validateParcelPassInput(
+                sellPasses = false,
+                priceText = "",
+                hoursText = "",
+                fallbackPrice = 40,
+                fallbackHours = 3f,
+            )
+        assertTrue(blankDisabled.isValid)
+        assertEquals(40, blankDisabled.passPrice)
+        assertEquals(3f, blankDisabled.passHours, 0.0001f)
+        assertNull(blankDisabled.priceErrorRes)
+        assertNull(blankDisabled.hoursErrorRes)
+
+        val zeroDisabled =
+            validateParcelPassInput(
+                sellPasses = false,
+                priceText = "0",
+                hoursText = "0",
+                fallbackPrice = 40,
+                fallbackHours = 3f,
+            )
+        assertTrue(zeroDisabled.isValid)
+        assertEquals(0, zeroDisabled.passPrice)
+        assertEquals(0f, zeroDisabled.passHours, 0.0001f)
+    }
+
+    @Test
+    fun formatParcelPassHoursInputFormatsWholeDecimalAndNonPositiveValues() {
+        assertEquals("0", formatParcelPassHoursInput(0f))
+        assertEquals("0", formatParcelPassHoursInput(-1f))
+        assertEquals("0", formatParcelPassHoursInput(Float.NaN))
+        assertEquals("1", formatParcelPassHoursInput(1f))
+        assertEquals("24", formatParcelPassHoursInput(24.0f))
+        assertEquals("1.5", formatParcelPassHoursInput(1.5f))
     }
 }

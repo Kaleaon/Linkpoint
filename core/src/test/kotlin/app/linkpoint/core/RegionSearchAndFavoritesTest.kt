@@ -352,4 +352,280 @@ class RegionSearchAndFavoritesTest {
         }
         scope.cancel()
     }
+
+    @Test
+    fun extractAllLandmarksExcludesTrashedSubfoldersAndLibraryItems() {
+        val rootId = UUID.randomUUID()
+        val favId = UUID.randomUUID()
+        val lmId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val trashSubId = UUID.randomUUID()
+        val trashNestedId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libLandmarksId = UUID.randomUUID()
+        val orphanLibFolderId = UUID.randomUUID()
+        val libOwnerId = UUID.randomUUID()
+
+        val activeLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = lmId,
+            name = "Ahern Hub",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+        val trashedSubLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = trashSubId,
+            name = "Trashed Trip",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+        val trashedNestedLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = trashNestedId,
+            name = "Nested Trashed Trip",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+        val favLinkToTrashedSub = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = favId,
+            name = "Pinned Trashed Link",
+            assetType = ViewerSession.AT_LINK,
+            invType = 3,
+            description = "",
+            assetId = trashedSubLm.id,
+        )
+        val libLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = libLandmarksId,
+            name = "Library Hub",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = libOwnerId,
+        )
+        val orphanLibLm = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = orphanLibFolderId,
+            name = "Orphan Library Hub",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = libOwnerId,
+        )
+
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                favId to InventoryFolder(favId, rootId, "Favorites", ViewerSession.FT_FAVORITES, 1),
+                lmId to InventoryFolder(lmId, rootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+                trashId to InventoryFolder(trashId, rootId, "Trash", 14, 1),
+                trashSubId to InventoryFolder(trashSubId, trashId, "Old Folder", -1, 1),
+                trashNestedId to InventoryFolder(trashNestedId, trashSubId, "Deeper Folder", -1, 1),
+                libRootId to InventoryFolder(libRootId, null, "Library", 8, 1),
+                libLandmarksId to InventoryFolder(libLandmarksId, libRootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+            ),
+            items = mapOf(
+                favId to listOf(favLinkToTrashedSub),
+                lmId to listOf(activeLm),
+                trashSubId to listOf(trashedSubLm),
+                trashNestedId to listOf(trashedNestedLm),
+                libLandmarksId to listOf(libLm),
+                orphanLibFolderId to listOf(orphanLibLm),
+            ),
+            loaded = setOf(rootId, favId, lmId, trashId, trashSubId, trashNestedId, libRootId, libLandmarksId),
+            libraryRootId = libRootId,
+            libraryOwnerId = libOwnerId,
+        )
+
+        val allLandmarks = ViewerSession.extractAllLandmarks(inv)
+        assertEquals(listOf("Ahern Hub", "Pinned Trashed Link"), allLandmarks.map { it.name })
+    }
+
+    @Test
+    fun unpinLandmarkFromFavoritesMovesToLandmarksWhenOnlyTrashedSubfolderOrLibraryCopyExists() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootId = UUID.randomUUID()
+        val favId = UUID.randomUUID()
+        val lmId = UUID.randomUUID()
+        val customId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val trashSubId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libLandmarksId = UUID.randomUUID()
+        val orphanLibFolderId = UUID.randomUUID()
+        val libOwnerId = UUID.randomUUID()
+
+        val folders = listOf(
+            InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            InventoryFolder(favId, rootId, "Favorites", ViewerSession.FT_FAVORITES, 1),
+            InventoryFolder(lmId, rootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+            InventoryFolder(customId, rootId, "Custom Places", -1, 1),
+            InventoryFolder(trashId, rootId, "Trash", 14, 1),
+            InventoryFolder(trashSubId, trashId, "Trashed Subfolder", -1, 1),
+            InventoryFolder(libRootId, null, "Library", 8, 1),
+            InventoryFolder(libLandmarksId, libRootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+        )
+
+        val trashedSubAsset = UUID.randomUUID()
+        val libAsset = UUID.randomUUID()
+        val orphanLibAsset = UUID.randomUUID()
+        val trashedLinkTargetAsset = UUID.randomUUID()
+        val activeDuplicateAsset = UUID.randomUUID()
+
+        val favWithTrashedSubCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = favId,
+            name = "Trashed Sub Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = trashedSubAsset,
+        )
+        val trashedSubCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = trashSubId,
+            name = "Trashed Sub Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = trashedSubAsset,
+        )
+        val favWithLibCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = favId,
+            name = "Library Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = libAsset,
+        )
+        val libCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = libLandmarksId,
+            name = "Library Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = libAsset,
+            ownerId = libOwnerId,
+        )
+        val favWithOrphanLibCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = favId,
+            name = "Orphan Library Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = orphanLibAsset,
+        )
+        val orphanLibCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = orphanLibFolderId,
+            name = "Orphan Library Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = orphanLibAsset,
+            ownerId = libOwnerId,
+        )
+        val trashedLinkTarget = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = trashSubId,
+            name = "Trashed Link Target",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = trashedLinkTargetAsset,
+        )
+        val favLinkToTrashedTarget = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = favId,
+            name = "Trashed Link Target",
+            assetType = ViewerSession.AT_LINK,
+            invType = 3,
+            description = "",
+            assetId = trashedLinkTarget.id,
+        )
+        val favWithActiveCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = favId,
+            name = "Active Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = activeDuplicateAsset,
+        )
+        val activeCopy = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = customId,
+            name = "Active Copy",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = activeDuplicateAsset,
+        )
+
+        FakeSim(regionName = "UnpinGuard").use { sim ->
+            val session = ViewerSession(fakeHttp(), scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            session.connect(makeLogin(sim, folders = folders, rootId = rootId))
+
+            @Suppress("UNCHECKED_CAST")
+            val invFlow = ViewerSession::class.java.getDeclaredField("_inventory").apply { isAccessible = true }
+                .get(session) as kotlinx.coroutines.flow.MutableStateFlow<InventoryState>
+            invFlow.value = session.inventory.value.copy(
+                items = mapOf(
+                    favId to listOf(
+                        favWithTrashedSubCopy,
+                        favWithLibCopy,
+                        favWithOrphanLibCopy,
+                        favLinkToTrashedTarget,
+                        favWithActiveCopy,
+                    ),
+                    lmId to emptyList(),
+                    customId to listOf(activeCopy),
+                    trashId to emptyList(),
+                    trashSubId to listOf(trashedSubCopy, trashedLinkTarget),
+                    libLandmarksId to listOf(libCopy),
+                    orphanLibFolderId to listOf(orphanLibCopy),
+                ),
+                loaded = setOf(rootId, favId, lmId, customId, trashId, trashSubId, libRootId, libLandmarksId),
+                libraryRootId = libRootId,
+                libraryOwnerId = libOwnerId,
+            )
+
+            assertTrue(session.unpinLandmarkFromFavoritesAsync(favWithTrashedSubCopy.id))
+            assertTrue(session.unpinLandmarkFromFavoritesAsync(favWithLibCopy.id))
+            assertTrue(session.unpinLandmarkFromFavoritesAsync(favWithOrphanLibCopy.id))
+            assertTrue(session.unpinLandmarkFromFavoritesAsync(favLinkToTrashedTarget.id))
+            assertTrue(session.unpinLandmarkFromFavoritesAsync(favWithActiveCopy.id))
+
+            val landmarksIds = session.inventory.value.items[lmId].orEmpty().map { it.id }.toSet()
+            val trashIds = session.inventory.value.items[trashId].orEmpty().map { it.id }.toSet()
+
+            assertTrue("Copy only in trashed subfolder must move to Landmarks", favWithTrashedSubCopy.id in landmarksIds)
+            assertTrue("Copy only in Library must move to Landmarks", favWithLibCopy.id in landmarksIds)
+            assertTrue("Copy only in orphan Library must move to Landmarks", favWithOrphanLibCopy.id in landmarksIds)
+            assertTrue("AT_LINK to trashed subfolder landmark must move to Landmarks", favLinkToTrashedTarget.id in landmarksIds)
+            assertTrue("Copy with active personal backup should move to Trash", favWithActiveCopy.id in trashIds)
+            assertFalse(favWithTrashedSubCopy.id in trashIds)
+            assertFalse(favWithLibCopy.id in trashIds)
+            assertFalse(favWithOrphanLibCopy.id in trashIds)
+            assertFalse(favLinkToTrashedTarget.id in trashIds)
+            assertTrue(session.inventory.value.items[favId].orEmpty().isEmpty())
+
+            session.logout()
+        }
+        scope.cancel()
+    }
 }

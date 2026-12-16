@@ -71,47 +71,96 @@ data class PresenceConfig(
 }
 
 /**
- * Pure, JVM-testable inactivity tracker that distinguishes automatic Away transitions from manual
+ * Pure, JVM-testable inactivity tracker that tracks app foreground state and distinguishes
+ * background-triggered automatic Away, inactivity-triggered automatic Away, and manual
  * Away or Busy selections.
  */
 class PresenceInactivityTracker(
     initialActivityMs: Long = 0L,
+    initialInForeground: Boolean = true,
 ) {
     var lastActivityMs: Long = initialActivityMs
+        private set
+
+    var inForeground: Boolean = initialInForeground
         private set
 
     var autoAwayActive: Boolean = false
         private set
 
-    fun reset(nowMs: Long) {
+    var backgroundAutoAwayActive: Boolean = false
+        private set
+
+    fun reset(nowMs: Long, inForeground: Boolean = this.inForeground) {
         lastActivityMs = nowMs
+        this.inForeground = inForeground
         autoAwayActive = false
+        backgroundAutoAwayActive = false
+    }
+
+    /** Updates tracked foreground visibility without triggering a status transition. */
+    fun setForeground(inForeground: Boolean) {
+        this.inForeground = inForeground
     }
 
     /**
-     * Records user interaction or input. Restores [PresenceStatus.ONLINE] only if automatic Away
-     * was active; manual Away and manual Busy are never cleared.
+     * Records user interaction or input. Always updates [lastActivityMs]. Restores
+     * [PresenceStatus.ONLINE] only if automatic Away was active and not held by background
+     * auto-away while the app remains backgrounded; manual Away and manual Busy are never cleared.
      */
     fun recordActivity(nowMs: Long, currentStatus: PresenceStatus): PresenceStatus? {
         lastActivityMs = nowMs
         if (!autoAwayActive) return null
+        if (!inForeground && backgroundAutoAwayActive) return null
         autoAwayActive = false
+        backgroundAutoAwayActive = false
         return if (currentStatus == PresenceStatus.AWAY) PresenceStatus.ONLINE else null
     }
 
-    /** Records an explicit manual presence selection, clearing any automatic-Away flag. */
+    /**
+     * Handles the app entering the foreground. Records foreground activity and restores
+     * [PresenceStatus.ONLINE] if any automatic Away (background or inactivity) was active;
+     * manual Away and manual Busy are never cleared.
+     */
+    fun onForegrounded(nowMs: Long, currentStatus: PresenceStatus): PresenceStatus? {
+        inForeground = true
+        return recordActivity(nowMs, currentStatus)
+    }
+
+    /** Records an explicit manual presence selection, clearing any automatic-Away flags. */
     fun onManualStatusSelected(status: PresenceStatus, nowMs: Long) {
         autoAwayActive = false
+        backgroundAutoAwayActive = false
         lastActivityMs = nowMs
     }
 
     /**
-     * Handles the app entering the background. If [PresenceConfig.autoAwayOnBackground] is enabled
-     * and the resident is currently [PresenceStatus.ONLINE], marks automatic Away active.
+     * Handles the app entering the background. Marks [inForeground] false and evaluates whether
+     * background auto-away should activate.
      */
     fun onBackgrounded(config: PresenceConfig, currentStatus: PresenceStatus, nowMs: Long): PresenceStatus? {
-        if (!config.autoAwayOnBackground || currentStatus != PresenceStatus.ONLINE) return null
+        inForeground = false
+        return evaluateBackgroundAutoAway(config, currentStatus, nowMs)
+    }
+
+    /**
+     * Evaluates whether background auto-away should be active given the current foreground state
+     * and [PresenceConfig.autoAwayOnBackground]. Safe to invoke on reconnect recovery or config
+     * updates without affecting manual Away or Busy selections.
+     */
+    fun evaluateBackgroundAutoAway(
+        config: PresenceConfig,
+        currentStatus: PresenceStatus,
+        nowMs: Long,
+    ): PresenceStatus? {
+        if (inForeground || !config.autoAwayOnBackground) return null
+        if (currentStatus == PresenceStatus.AWAY && autoAwayActive) {
+            backgroundAutoAwayActive = true
+            return null
+        }
+        if (currentStatus != PresenceStatus.ONLINE) return null
         autoAwayActive = true
+        backgroundAutoAwayActive = true
         return PresenceStatus.AWAY
     }
 
@@ -138,6 +187,7 @@ class PresenceInactivityTracker(
         val remaining = remainingTimeoutMs(config, currentStatus, nowMs) ?: return null
         if (remaining > 0L) return null
         autoAwayActive = true
+        backgroundAutoAwayActive = false
         return PresenceStatus.AWAY
     }
 }

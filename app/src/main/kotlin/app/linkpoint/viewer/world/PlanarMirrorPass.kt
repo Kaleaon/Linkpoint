@@ -9,12 +9,10 @@ import app.linkpoint.core.scene.WaterRenderLayers
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
-import com.google.android.filament.RenderTarget
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Texture
 import com.google.android.filament.View
-import com.google.android.filament.Viewport
 import kotlin.math.max
 
 /**
@@ -32,19 +30,12 @@ import kotlin.math.max
 class PlanarMirrorPass(
     private val engine: Engine,
     scene: Scene,
-    private val textureDestroyer: FilamentTextureDestroyer? = null,
+    textureDestroyer: FilamentTextureDestroyer? = null,
 ) {
     private val cameraEntity: Int = EntityManager.get().create()
     private val camera: Camera = engine.createCamera(cameraEntity)
     private val view: View = engine.createView()
-    private var colorTexture: Texture? = null
-    private var depthTexture: Texture? = null
-    private var renderTarget: RenderTarget? = null
-    private var requestedWidth = 0
-    private var requestedHeight = 0
-    private var targetWidth = 0
-    private var targetHeight = 0
-    private var resolvedColorFormat: Texture.InternalFormat? = null
+    private val target = OffscreenRenderTarget2D(engine, view, textureDestroyer)
     private val standardProjMatrixBuf = DoubleArray(16)
     private val obliqueProjMatrixBuf = DoubleArray(16)
     private val projMatrixBuf = DoubleArray(16)
@@ -52,13 +43,13 @@ class PlanarMirrorPass(
     private val mirrorMatrixBuf = FloatArray(16)
 
     /** Sampleable offscreen linear mirror reflection texture, or `null` before first [render]. */
-    val texture: Texture? get() = colorTexture
+    val texture: Texture? get() = target.texture
 
     /** True once an offscreen target is currently allocated. */
-    val isReady: Boolean get() = renderTarget != null
+    val isReady: Boolean get() = target.isReady
 
     /** True once [resize] has recorded a valid positive viewport dimension. */
-    val hasViewportSize: Boolean get() = requestedWidth > 0 && requestedHeight > 0
+    val hasViewportSize: Boolean get() = target.hasViewportSize
 
     init {
         view.scene = scene
@@ -95,21 +86,6 @@ class PlanarMirrorPass(
         setExposure(plan.aperture, plan.shutterSpeed, plan.sensitivity)
     }
 
-    private fun selectColorFormat(): Texture.InternalFormat {
-        resolvedColorFormat?.let { return it }
-        val colorRenderableHdr = runCatching {
-            Texture.isTextureFormatSupported(engine, Texture.InternalFormat.R11F_G11F_B10F) &&
-                Texture.isTextureFormatMipmappable(engine, Texture.InternalFormat.R11F_G11F_B10F)
-        }.getOrDefault(false)
-        val format = if (colorRenderableHdr) {
-            Texture.InternalFormat.R11F_G11F_B10F
-        } else {
-            Texture.InternalFormat.RGBA8
-        }
-        resolvedColorFormat = format
-        return format
-    }
-
     /**
      * Record the half-resolution (capped at 512 px) target size without allocating GPU textures.
      * Callers MUST unbind [texture] via `materials.bindPlanarMirrorMap(null, null)` before calling
@@ -117,87 +93,7 @@ class PlanarMirrorPass(
      */
     fun resize(viewportWidth: Int, viewportHeight: Int) {
         val (w, h) = PlanarMirrorMath.resolveMirrorTargetSize(viewportWidth, viewportHeight)
-        if (w <= 0 || h <= 0) {
-            requestedWidth = 0
-            requestedHeight = 0
-            destroyTarget()
-            return
-        }
-        requestedWidth = w
-        requestedHeight = h
-        if (renderTarget != null && (w != targetWidth || h != targetHeight)) {
-            destroyTarget()
-        }
-    }
-
-    private fun ensureTarget(): Boolean {
-        val w = requestedWidth
-        val h = requestedHeight
-        if (w <= 0 || h <= 0) return false
-        if (renderTarget != null && w == targetWidth && h == targetHeight) return true
-        destroyTarget()
-        val initialFormat = selectColorFormat()
-        val created = if (tryCreateTarget(w, h, initialFormat)) {
-            true
-        } else if (initialFormat != Texture.InternalFormat.RGBA8) {
-            resolvedColorFormat = Texture.InternalFormat.RGBA8
-            tryCreateTarget(w, h, Texture.InternalFormat.RGBA8)
-        } else {
-            false
-        }
-        if (created) {
-            targetWidth = w
-            targetHeight = h
-        } else {
-            targetWidth = 0
-            targetHeight = 0
-        }
-        return created
-    }
-
-    private fun tryCreateTarget(w: Int, h: Int, colorFormat: Texture.InternalFormat): Boolean {
-        var color: Texture? = null
-        var depth: Texture? = null
-        var target: RenderTarget? = null
-        return try {
-            val builtColor = Texture.Builder()
-                .width(w)
-                .height(h)
-                .levels(1)
-                .sampler(Texture.Sampler.SAMPLER_2D)
-                .format(colorFormat)
-                .usage(Texture.Usage.COLOR_ATTACHMENT or Texture.Usage.SAMPLEABLE)
-                .build(engine)
-            color = builtColor
-            val builtDepth = Texture.Builder()
-                .width(w)
-                .height(h)
-                .levels(1)
-                .sampler(Texture.Sampler.SAMPLER_2D)
-                .format(Texture.InternalFormat.DEPTH24)
-                .usage(Texture.Usage.DEPTH_ATTACHMENT)
-                .build(engine)
-            depth = builtDepth
-            val builtTarget = RenderTarget.Builder()
-                .texture(RenderTarget.AttachmentPoint.COLOR0, builtColor)
-                .texture(RenderTarget.AttachmentPoint.DEPTH, builtDepth)
-                .build(engine)
-            target = builtTarget
-            view.renderTarget = builtTarget
-            view.viewport = Viewport(0, 0, w, h)
-            colorTexture = builtColor
-            depthTexture = builtDepth
-            renderTarget = builtTarget
-            true
-        } catch (_: Exception) {
-            target?.let {
-                view.renderTarget = null
-                engine.destroyRenderTarget(it)
-            }
-            color?.let { engine.destroyTexture(it) }
-            depth?.let { engine.destroyTexture(it) }
-            false
-        }
+        target.setRequestedSize(w, h)
     }
 
     /**
@@ -217,7 +113,7 @@ class PlanarMirrorPass(
         cameraNear: Float,
         cameraFar: Float,
     ): FloatArray? {
-        if (!ensureTarget()) return null
+        if (!target.ensureTarget()) return null
         val reflected = PlanarMirrorMath.reflectCameraPose(
             cameraPose = mainCameraPose,
             planePoint = mirror.planePoint,
@@ -279,31 +175,7 @@ class PlanarMirrorPass(
      * viewport dimensions for lazy reallocation. Callers MUST unbind [texture] first.
      */
     fun releaseTarget() {
-        destroyTarget()
-    }
-
-    private fun destroyTarget() {
-        view.renderTarget = null
-        renderTarget?.let { engine.destroyRenderTarget(it) }
-        renderTarget = null
-        colorTexture?.let {
-            if (textureDestroyer != null) {
-                textureDestroyer.enqueue(it)
-            } else {
-                engine.destroyTexture(it)
-            }
-        }
-        colorTexture = null
-        depthTexture?.let {
-            if (textureDestroyer != null) {
-                textureDestroyer.enqueue(it)
-            } else {
-                engine.destroyTexture(it)
-            }
-        }
-        depthTexture = null
-        targetWidth = 0
-        targetHeight = 0
+        target.destroyTarget()
     }
 
     /**
@@ -311,7 +183,7 @@ class PlanarMirrorPass(
      * live `MaterialInstance` still references [texture].
      */
     fun destroy() {
-        destroyTarget()
+        target.destroyTarget()
         engine.destroyView(view)
         engine.destroyCameraComponent(cameraEntity)
         EntityManager.get().destroy(cameraEntity)

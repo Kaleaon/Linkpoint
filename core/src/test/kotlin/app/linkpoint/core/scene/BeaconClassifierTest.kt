@@ -1,11 +1,16 @@
 package app.linkpoint.core.scene
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 class BeaconClassifierTest {
     private fun sampleParticles(): ParticleParams = ParticleParams(
@@ -176,5 +181,118 @@ class BeaconClassifierTest {
         assertFalse(cleared.hasActiveCategoryBeacons)
         assertFalse(cleared.hasActiveDiagnosticOverlays)
         assertFalse(cleared.hideSelfInMouselook)
+    }
+
+    @Test
+    fun renderDebugFilterCachesEnabledBeaconCategoriesAndBitmask() {
+        val filter = RenderDebugFilter(showScriptedBeacons = true, showMediaBeacons = true)
+        assertEquals(BeaconCategory.SCRIPTED.bit or BeaconCategory.MEDIA.bit, filter.enabledBeaconCategoryMask)
+        val first = filter.enabledBeaconCategories
+        val second = filter.enabledBeaconCategories
+        assertSame(first, second)
+        assertEquals(setOf(BeaconCategory.SCRIPTED, BeaconCategory.MEDIA), first)
+
+        val empty = RenderDebugFilter()
+        assertEquals(0, empty.enabledBeaconCategoryMask)
+        assertSame(empty.enabledBeaconCategories, empty.enabledBeaconCategories)
+        assertTrue(empty.enabledBeaconCategories.isEmpty())
+    }
+
+    @Test
+    fun renderTierPolicyDefinesCategoryBeaconCeilingsPerTier() {
+        assertEquals(
+            RenderTierPolicy.CONSTRAINED_MAX_CATEGORY_BEACONS,
+            RenderTierPolicy.forTier(DeviceTier.CONSTRAINED).maxCategoryBeacons,
+        )
+        assertEquals(
+            BeaconClassifier.DEFAULT_MAX_BEACONS,
+            RenderTierPolicy.forTier(DeviceTier.STANDARD).maxCategoryBeacons,
+        )
+        assertEquals(
+            BeaconClassifier.DEFAULT_MAX_BEACONS,
+            RenderTierPolicy.forTier(DeviceTier.HIGH_END).maxCategoryBeacons,
+        )
+        assertTrue(
+            RenderTierPolicy.forTier(DeviceTier.CONSTRAINED).maxCategoryBeacons <
+                RenderTierPolicy.forTier(DeviceTier.STANDARD).maxCategoryBeacons,
+        )
+    }
+
+    @Test
+    fun sceneStoreWorldPositionMatchesWorldTransformWithoutAllocatingPair() {
+        val scene = SceneStore()
+        val halfAngle = (PI / 4.0).toFloat() // 90 deg around Z
+        val rootRot = Quat(0f, 0f, sin(halfAngle), cos(halfAngle))
+        val root = SimObject(
+            localId = 10L,
+            position = Vec3(100f, 50f, 20f),
+            rotation = rootRot,
+        )
+        val child = SimObject(
+            localId = 11L,
+            parentId = 10L,
+            position = Vec3(2f, 0f, 3f),
+        )
+        val orphan = SimObject(
+            localId = 12L,
+            parentId = 999L,
+            position = Vec3(1f, 2f, 3f),
+        )
+        scene.putForTest(root)
+        scene.putForTest(child)
+        scene.putForTest(orphan)
+
+        val out = FloatArray(3)
+        assertTrue(scene.worldPosition(child, out))
+        val expected = scene.worldTransform(child)!!.first
+        assertEquals(expected.x, out[0], 1e-4f)
+        assertEquals(expected.y, out[1], 1e-4f)
+        assertEquals(expected.z, out[2], 1e-4f)
+        assertFalse(scene.worldPosition(orphan, out))
+    }
+
+    @Test
+    fun collectCategoryBeaconsFrustumCullsOffScreenColumns() {
+        val scene = SceneStore()
+        scene.putForTest(
+            SimObject(
+                localId = 1L,
+                updateFlags = BeaconClassifier.FLAG_SCRIPTED,
+                position = Vec3(25f, 0f, 0f), // directly ahead
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 2L,
+                updateFlags = BeaconClassifier.FLAG_SCRIPTED,
+                position = Vec3(-15f, 0f, 0f), // behind camera
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 3L,
+                updateFlags = BeaconClassifier.FLAG_SCRIPTED,
+                position = Vec3(25f, 0f, -20f), // base below frustum bottom, but 48m column enters frustum
+            ),
+        )
+        val pose = CameraPose(
+            eye = Vec3(0f, 0f, 10f),
+            center = Vec3(10f, 0f, 10f),
+            up = Vec3(0f, 0f, 1f),
+            fovYDegrees = 60f,
+        )
+        val culler = FrustumCuller.fromCamera(pose = pose, aspect = 1.5f, near = 0.1f, far = 128f)
+
+        val visible = BeaconClassifier.collectCategoryBeacons(
+            scene = scene,
+            cameraPos = pose.eye,
+            enabledCategories = setOf(BeaconCategory.SCRIPTED),
+            maxRangeMeters = 128f,
+            maxBeacons = 64,
+            frustumCuller = culler,
+            columnHeightMeters = 48f,
+            columnHalfWidthMeters = 0.22f,
+        )
+        assertEquals(listOf(1L, 3L), visible.map { it.localId })
     }
 }

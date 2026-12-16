@@ -690,8 +690,10 @@ data class OutfitLinkDiff(
  *
  * - Ignores `AT_LINK_FOLDER` (`assetType == 25`) entries.
  * - Unwraps `AT_LINK` (`assetType == 24`) entries to their target `assetId` when present.
- * - Marks entries whose target UUID is not in [desiredTargetIds] — as well as duplicate links
- *   to the same target UUID — as [OutfitLinkDiff.staleLinkIds].
+ * - Marks `AT_LINK` (`assetType == 24`) entries whose target UUID is not in [desiredTargetIds] — as
+ *   well as duplicate links to the same target UUID — as [OutfitLinkDiff.staleLinkIds]. Non-link
+ *   items (`assetType != 24`) are never marked stale, though worn non-link items still satisfy
+ *   [desiredTargetIds] so duplicate links are not created for them.
  * - For kept `AT_LINK` entries (`assetType == 24`, non-null `assetId`, `id != assetId`) whose target
  *   UUID has an entry in [desiredDescriptions] that differs from the existing link's description,
  *   records an in-place [OutfitLinkDescriptionUpdate] in [OutfitLinkDiff.descriptionUpdates] instead
@@ -728,7 +730,9 @@ fun computeOutfitLinkDiff(
             }
             continue
         }
-        staleLinkIds += item.id
+        if (item.assetType == 24) {
+            staleLinkIds += item.id
+        }
     }
     val missingTargetIds = ArrayList<UUID>()
     for (desiredId in desiredUnique) {
@@ -1290,7 +1294,7 @@ data class InventoryState(
     }
 
     /**
-     * Extract all non-Trash landmarks across loaded inventory folders, preferring entries
+     * Extract all non-Trash, non-Library landmarks across loaded inventory folders, preferring entries
      * outside `Favorites` (`typeDefault == 23`) to avoid duplicating pinned copies while
      * still including landmarks that only live inside `Favorites`, without building [itemById].
      */
@@ -1303,8 +1307,10 @@ data class InventoryState(
         val seenAssetIds = HashSet<UUID>()
         val seenNameDesc = HashSet<Pair<String, String>>()
         for ((folderId, candidates) in index.candidatesByFolder) {
-            if (folderId == trashId || folderId == favId) continue
+            if (folderId == trashId || folderId == favId || isFolderInTrash(folderId) || isLibraryFolder(folderId)) continue
+            val checkOrphanLibrary = folderId !in folders
             for (item in candidates) {
+                if (checkOrphanLibrary && isLibraryItem(item)) continue
                 val resolved = index.resolveItem(item)
                 if (effectiveAssetTypeForResolved(resolved) != 3) continue
                 primary += item
@@ -1826,6 +1832,9 @@ object GroupPowers {
     /** Set parcel sale price and authorized buyer for group-owned land (`GP_LAND_SET_SALE_INFO = 0x1 << 14`). */
     const val GP_LAND_SET_SALE_INFO: Long = 1L shl 14
 
+    /** Subdivide and join group-owned land parcels (`GP_LAND_DIVIDE_JOIN = 0x1 << 15`). */
+    const val GP_LAND_DIVIDE_JOIN: Long = 1L shl 15
+
     /** Moderate group chat and voice sessions (`GP_SESSION_MODERATOR = 0x1 << 37`). */
     const val SESSION_MODERATE: Long = 1L shl 37
 
@@ -1979,6 +1988,31 @@ fun canReleaseParcel(
     return GroupPowers.hasPower(owningGroup.powers, GroupPowers.GP_LAND_RELEASE)
 }
 
+/**
+ * Returns true when [selfId] is authorized to subdivide or join [parcel]:
+ * - Godlike agents
+ * - Estate owners of the current region
+ * - Direct individual parcel owners (`!parcel.isGroupOwned && parcel.ownerId == selfId`)
+ * - Members of the owning group who hold `GroupPowers.GP_LAND_DIVIDE_JOIN`
+ */
+fun canDivideOrJoinParcel(
+    parcel: ParcelInfo?,
+    selfId: UUID?,
+    groups: List<GroupInfo>,
+    estateOwnerId: UUID? = null,
+    isGodlike: Boolean = false,
+): Boolean {
+    if (parcel == null || parcel.localId < 0) return false
+    if (isGodlike) return true
+    if (selfId == null || (selfId.mostSignificantBits == 0L && selfId.leastSignificantBits == 0L)) return false
+    if (estateOwnerId != null && estateOwnerId == selfId) return true
+    val owner = parcel.ownerId ?: return false
+    if (owner.mostSignificantBits == 0L && owner.leastSignificantBits == 0L) return false
+    if (!parcel.isGroupOwned && owner == selfId) return true
+    val owningGroup = groups.firstOrNull { it.id == owner } ?: return false
+    return GroupPowers.hasPower(owningGroup.powers, GroupPowers.GP_LAND_DIVIDE_JOIN)
+}
+
 data class ParcelInfo(
     val localId: Int,
     val name: String,
@@ -2073,6 +2107,9 @@ object ParcelUpdateFlags {
 
     /** Sale listing fields only: `FOR_SALE` parcel flag, sale price, and authorized buyer UUID. */
     const val SALE: Long = PARCEL_FLAGS or SALE_PRICE or AUTH_BUYER_ID
+
+    /** Entry pass selling fields only: `USE_PASS_LIST` parcel flag, pass price, and pass duration in hours. */
+    const val PASS: Long = PARCEL_FLAGS or PASS_PRICE or PASS_HOURS
 
     /** All 17 defined `ParcelPropertiesUpdate` fields. */
     const val ALL: Long =
@@ -3110,6 +3147,13 @@ enum class ExperiencePermissionDecision {
     BLOCK,
 }
 
+/** Management action submitted to the `UpdateAgentExperiences` capability. */
+enum class AgentExperienceAction {
+    ALLOW,
+    BLOCK,
+    FORGET,
+}
+
 /**
  * Metadata summary for a Second Life Experience fetched from the `GetExperienceInfo` capability.
  */
@@ -3124,6 +3168,30 @@ data class ExperienceSummary(
     val maturity: Int = 0,
     val properties: Int = 0,
     val slurl: String = "",
+) {
+    /** Human-readable maturity rating label derived from Second Life sim access codes (13/21/42). */
+    val maturityLabel: String
+        get() = when (maturity) {
+            13 -> "General"
+            21 -> "Moderate"
+            42 -> "Adult"
+            else -> "—"
+        }
+}
+
+/**
+ * Session-scoped state for a resident's allowed and blocked Second Life Experiences,
+ * synced lazily via `AgentExperiences` and enriched via cached `GetExperienceInfo` lookups.
+ */
+data class AgentExperiencesState(
+    val allowedIds: List<UUID> = emptyList(),
+    val blockedIds: List<UUID> = emptyList(),
+    val summaries: Map<UUID, ExperienceSummary> = emptyMap(),
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val capabilitiesAvailable: Boolean = false,
+    val canManage: Boolean = false,
 )
 
 /**
@@ -4696,6 +4764,8 @@ data class GroupMembersState(
     val members: List<GroupMember> = emptyList(),
     val loading: Boolean = false,
     val complete: Boolean = false,
+    val truncated: Boolean = false,
+    val totalContribution: Int? = null,
 )
 
 /** Banned resident entry returned by the `GroupBanList` capability. */
@@ -4959,12 +5029,14 @@ object TaskInventoryParser {
             "sound" to 1,
             "callcard" to 2,
             "landmark" to 3,
+            "lndmrk" to 3,
             "clothing" to 5,
             "object" to 6,
             "notecard" to 7,
             "lsltext" to 10,
             "lslbyte" to 11,
             "bodypart" to 13,
+            "animatn" to 20,
             "animation" to 20,
             "gesture" to 21,
             "mesh" to 49,
@@ -4978,6 +5050,7 @@ object TaskInventoryParser {
             "sound" to 1,
             "callcard" to 2,
             "landmark" to 3,
+            "lndmrk" to 3,
             "clothing" to 18,
             "wearable" to 18,
             "bodypart" to 18,
@@ -4990,6 +5063,7 @@ object TaskInventoryParser {
             "snapshot" to 15,
             "attach" to 17,
             "attachment" to 17,
+            "animatn" to 19,
             "animation" to 19,
             "gesture" to 20,
             "mesh" to 22,

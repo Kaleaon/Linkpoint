@@ -16,6 +16,10 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
@@ -89,6 +93,7 @@ class AutoBugReporterTest {
 
             val deferredDispatcher = QueuedDispatcher()
             val uploads = AtomicInteger(0)
+            val releaseUpload = CountDownLatch(1)
             val second = AutoBugReporter(
                 context = null,
                 prefs = prefs,
@@ -96,17 +101,21 @@ class AutoBugReporterTest {
                 installDefaultHandler = false,
                 appKey = "test-key",
                 reportUploader = { _, _, _ ->
-                    uploads.incrementAndGet()
-                    Thread.sleep(300)
+                    val _ = uploads.incrementAndGet()
+                    val _ = releaseUpload.await(5, TimeUnit.SECONDS)
                     200
                 },
                 ioDispatcher = deferredDispatcher,
             )
-            second.flushPendingReportsBlocking()
-            assertEquals("Normal cold start must not synchronously scan disk", 0, second.diskLoadCount.get())
-            assertEquals("Normal cold start must not spawn or join a flush thread", 0, second.startupFlushThreadJoinCount.get())
-            assertEquals("Normal cold start must not block on upload", 0, uploads.get())
-            assertTrue("Reports must remain unloaded on the calling thread", second.reports.value.isEmpty())
+            try {
+                second.flushPendingReportsBlocking()
+                assertEquals("Normal cold start must not synchronously scan disk", 0, second.diskLoadCount.get())
+                assertEquals("Normal cold start must not spawn or join a flush thread", 0, second.startupFlushThreadJoinCount.get())
+                assertEquals("Normal cold start must not block on upload", 0, uploads.get())
+                assertTrue("Reports must remain unloaded on the calling thread", second.reports.value.isEmpty())
+            } finally {
+                releaseUpload.countDown()
+            }
         } finally {
             reportsDir.deleteRecursively()
         }
@@ -136,6 +145,11 @@ class AutoBugReporterTest {
             assertTrue("markPreUiCrash must create the marker file", markerFile.exists())
 
             val uploads = AtomicInteger(0)
+            val uploadStarted = CountDownLatch(1)
+            val allowUploadFinish = CountDownLatch(1)
+            val flushFinished = CountDownLatch(1)
+            val flushReturned = AtomicBoolean(false)
+            val flushReturnedBeforeUploadCompleted = AtomicBoolean(false)
             val second = AutoBugReporter(
                 context = null,
                 prefs = prefs,
@@ -143,15 +157,39 @@ class AutoBugReporterTest {
                 installDefaultHandler = false,
                 appKey = "test-key",
                 reportUploader = { _, _, _ ->
-                    uploads.incrementAndGet()
-                    Thread.sleep(150)
+                    val _ = uploads.incrementAndGet()
+                    uploadStarted.countDown()
+                    val released = allowUploadFinish.await(5, TimeUnit.SECONDS)
+                    assertTrue("Test must release upload barrier", released)
+                    if (flushReturned.get()) {
+                        flushReturnedBeforeUploadCompleted.set(true)
+                    }
                     200
                 },
             )
-            val startedMs = System.currentTimeMillis()
-            second.flushPendingReportsBlocking()
-            val elapsedMs = System.currentTimeMillis() - startedMs
-            assertTrue("flush must wait for the in-flight upload", elapsedMs >= 100)
+            val flushExecutor = Executors.newSingleThreadExecutor()
+            try {
+                val flushFuture = flushExecutor.submit {
+                    try {
+                        second.flushPendingReportsBlocking()
+                        flushReturned.set(true)
+                    } finally {
+                        flushFinished.countDown()
+                    }
+                }
+                assertTrue("Expected flush to start in-flight upload", uploadStarted.await(5, TimeUnit.SECONDS))
+                assertFalse("flush must remain blocked while upload is in-flight", flushReturned.get())
+                allowUploadFinish.countDown()
+                assertTrue("Expected flush to complete after upload finishes", flushFinished.await(5, TimeUnit.SECONDS))
+                val _ = flushFuture.get(5, TimeUnit.SECONDS)
+                assertFalse(
+                    "flush must wait for the in-flight upload to complete before returning",
+                    flushReturnedBeforeUploadCompleted.get(),
+                )
+            } finally {
+                allowUploadFinish.countDown()
+                val _ = flushExecutor.shutdownNow()
+            }
             assertEquals(1, second.startupFlushThreadJoinCount.get())
             assertEquals(1, uploads.get())
             assertEquals(

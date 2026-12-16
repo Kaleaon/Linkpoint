@@ -380,8 +380,11 @@ fun AlertToastHost(
     modifier: Modifier = Modifier,
 ) {
     val toasts by host.activeAlertToasts.collectAsState()
+    val privacyShield by host.privacyShieldState.collectAsState()
     if (toasts.isEmpty()) return
     val cs = MaterialTheme.colorScheme
+    val redactedTitle = stringResource(R.string.privacy_shield_redacted_notification_title)
+    val redactedBody = stringResource(R.string.privacy_shield_redacted_notification_body)
 
     Column(
         modifier = modifier
@@ -397,12 +400,13 @@ fun AlertToastHost(
             val isGroupNotice = item.kind == NotificationKind.GROUP_NOTICE
             val isFriendPresence = item.kind == NotificationKind.FRIEND_PRESENCE
             val isFriendOnline = isFriendPresence && item.referenceId != NotificationRecord.FRIEND_PRESENCE_OFFLINE
-            val friendUuid = if (isFriendPresence) {
+            val friendUuid = if (isFriendPresence && !privacyShield.isActive) {
                 item.senderId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
             } else {
                 null
             }
             val toastClickLabel = when {
+                privacyShield.isActive -> stringResource(R.string.shell_notification_center_dismiss)
                 isGroupNotice -> stringResource(R.string.shell_notification_center_notifications)
                 isFriendPresence && friendUuid != null -> stringResource(R.string.friend_presence_open_profile)
                 else -> stringResource(R.string.shell_notification_center_dismiss)
@@ -431,6 +435,8 @@ fun AlertToastHost(
                             onClickLabel = toastClickLabel,
                             onClick = {
                                 when {
+                                    privacyShield.isActive -> host.dismissAlertToast(item.id)
+
                                     isGroupNotice -> {
                                         host.dismissAlertToast(item.id, markRead = false)
                                         host.openNotificationDrawer()
@@ -468,6 +474,9 @@ fun AlertToastHost(
                             .padding(top = 2.dp)
                             .size(20.dp),
                     )
+                    val displayTitle = if (privacyShield.isActive) redactedTitle else item.title
+                    val displaySubtitle = if (privacyShield.isActive) "" else item.subtitle
+                    val displayBody = if (privacyShield.isActive) redactedBody else item.body
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -475,25 +484,25 @@ fun AlertToastHost(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = item.title,
+                            text = displayTitle,
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = cs.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (item.subtitle.isNotBlank()) {
+                        if (displaySubtitle.isNotBlank()) {
                             Text(
-                                text = item.subtitle,
+                                text = displaySubtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (item.body.isNotBlank()) {
+                        if (displayBody.isNotBlank()) {
                             Text(
-                                text = item.body,
+                                text = displayBody,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = cs.onSurfaceVariant,
                                 maxLines = 4,

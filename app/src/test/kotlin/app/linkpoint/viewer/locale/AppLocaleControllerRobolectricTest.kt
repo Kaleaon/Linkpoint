@@ -1,6 +1,8 @@
 package app.linkpoint.viewer.locale
 
+import android.Manifest
 import android.app.LocaleManager
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.res.Configuration
@@ -17,16 +19,21 @@ import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.data.SettingsBackupCodec
 import app.linkpoint.viewer.data.SettingsBackupParseResult
 import app.linkpoint.viewer.data.SettingsCategory
+import app.linkpoint.viewer.update.AndroidUpdateNotificationPoster
+import app.linkpoint.viewer.update.ReleaseInfo
+import app.linkpoint.viewer.update.UpdateNotifications
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -44,12 +51,14 @@ class AppLocaleControllerRobolectricTest {
         localeManager = app.getSystemService(LocaleManager::class.java)
         LocaleRefreshCoordinator.refreshObserverForTest = null
         AppLocaleController.clearPendingConfigRefreshForTest()
+        UpdateNotifications.activeRelease = null
     }
 
     @After
     fun tearDown() {
         LocaleRefreshCoordinator.refreshObserverForTest = null
         AppLocaleController.clearPendingConfigRefreshForTest()
+        UpdateNotifications.activeRelease = null
     }
 
     @Test
@@ -141,6 +150,16 @@ class AppLocaleControllerRobolectricTest {
         }
         app.onConfigurationChanged(enConfig)
 
+        // Post an active update-ready notification in English before switching language
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val release = ReleaseInfo(
+            tag = "v2.0.0.400",
+            name = "Linkpoint 2.0.0.400",
+            run = 400,
+            apk = null,
+        )
+        AndroidUpdateNotificationPoster(app).postReadyToInstall(release)
+
         val observedRefreshLocales = mutableListOf<String>()
         LocaleRefreshCoordinator.refreshObserverForTest = { ctx ->
             observedRefreshLocales += ctx.resources.configuration.locales.toLanguageTags()
@@ -168,12 +187,74 @@ class AppLocaleControllerRobolectricTest {
             observedRefreshLocales.single().startsWith("ja"),
         )
 
-        // Verify notification channel was re-registered with the Japanese string rather than English
+        // Verify notification channels were re-registered with Japanese strings rather than English
         val nm = app.getSystemService(NotificationManager::class.java)
+        val jaContext = app.createConfigurationContext(jaConfig)
         val serviceChannel = nm.getNotificationChannel("connection")
         assertNotNull(serviceChannel)
-        val expectedJaChannelName = app.createConfigurationContext(jaConfig).getString(R.string.service_channel)
+        val expectedJaChannelName = jaContext.getString(R.string.service_channel)
         assertEquals(expectedJaChannelName, serviceChannel.name.toString())
+
+        val expectedUpdatesChannelId = UpdateNotifications.channelId(prefs.appUpdatesChannelRevision)
+        val updatesChannel = nm.getNotificationChannel(expectedUpdatesChannelId)
+        assertNotNull(updatesChannel)
+        assertEquals(
+            jaContext.getString(R.string.notif_channel_app_updates_name),
+            updatesChannel.name.toString(),
+        )
+        assertEquals(
+            jaContext.getString(R.string.notif_channel_app_updates_desc),
+            updatesChannel.description,
+        )
+
+        // Verify active ReadyToInstall notification was re-posted in Japanese with FLAG_ONLY_ALERT_ONCE
+        val refreshedUpdateNotification = shadowOf(nm).getNotification(UpdateNotifications.NOTIFICATION_ID)
+        assertNotNull(refreshedUpdateNotification)
+        assertEquals(expectedUpdatesChannelId, refreshedUpdateNotification.channelId)
+        assertEquals(
+            jaContext.getString(R.string.shell_update_ready_title),
+            refreshedUpdateNotification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+        )
+        assertEquals(
+            jaContext.getString(R.string.shell_update_notification_body, release.tag),
+            refreshedUpdateNotification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
+        )
+        assertTrue(
+            "Expected refreshed update notification to set FLAG_ONLY_ALERT_ONCE",
+            (refreshedUpdateNotification.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0,
+        )
+    }
+
+    @Test
+    fun updateNotificationRefreshSkipsDismissedNotificationAndClearsTrackedRelease() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val release = ReleaseInfo(
+            tag = "v2.0.0.401",
+            name = "Linkpoint 2.0.0.401",
+            run = 401,
+            apk = null,
+        )
+        AndroidUpdateNotificationPoster(app).postReadyToInstall(release)
+        assertEquals(release, UpdateNotifications.activeRelease)
+
+        // Simulate user dismissing the notification from the shade
+        val nm = app.getSystemService(NotificationManager::class.java)
+        nm.cancel(UpdateNotifications.NOTIFICATION_ID)
+
+        val jaConfig = Configuration(app.resources.configuration).apply {
+            setLocales(LocaleList.forLanguageTags("ja"))
+        }
+        val jaContext = app.createConfigurationContext(jaConfig)
+        UpdateNotifications.refreshActiveNotification(jaContext)
+
+        assertNull(
+            "Dismissed update notification must not be re-posted on locale refresh",
+            shadowOf(nm).getNotification(UpdateNotifications.NOTIFICATION_ID),
+        )
+        assertNull(
+            "Tracked activeRelease should be cleared once notification is dismissed",
+            UpdateNotifications.activeRelease,
+        )
     }
 
     @Test

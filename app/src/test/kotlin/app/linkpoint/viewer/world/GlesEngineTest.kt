@@ -17,6 +17,7 @@ import app.linkpoint.viewer.ui.resolveShadowBackendCapability
 import app.linkpoint.viewer.world.gles.GlesDrawItem
 import app.linkpoint.viewer.world.gles.GlesDrawListPlanner
 import app.linkpoint.viewer.world.gles.GlesLightUniform
+import app.linkpoint.viewer.world.gles.GlesPresentationPacingPolicy
 import app.linkpoint.viewer.world.gles.GlesProgram
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
 import app.linkpoint.viewer.world.gles.GlesShaderLibrary
@@ -1358,5 +1359,187 @@ class GlesEngineTest {
         assertEquals(1536, resolveGlesSunShadowMapSize(1920, 1080, 2, 1.0f, deviceTier = DeviceTier.STANDARD))
         assertEquals(1936, resolveGlesSunShadowMapSize(1920, 1080, 3, 1.0f, deviceTier = DeviceTier.STANDARD))
         assertEquals(2048, resolveGlesSunShadowMapSize(1920, 1080, 3, 1.5f, deviceTier = DeviceTier.HIGH_END))
+    }
+
+    @Test
+    fun eglPresentationTimeExtensionParserMatchesExactTokenOnly() {
+        assertTrue(
+            GlesPresentationPacingPolicy.supportsPresentationTime(
+                "EGL_KHR_image_base EGL_ANDROID_presentation_time EGL_KHR_fence_sync",
+            ),
+        )
+        assertTrue(
+            GlesPresentationPacingPolicy.supportsPresentationTime(
+                "EGL_ANDROID_presentation_time\nEGL_KHR_swap_buffers_with_damage",
+            ),
+        )
+        assertFalse(GlesPresentationPacingPolicy.supportsPresentationTime(null))
+        assertFalse(GlesPresentationPacingPolicy.supportsPresentationTime(""))
+        assertFalse(
+            GlesPresentationPacingPolicy.supportsPresentationTime(
+                "EGL_KHR_image_base EGL_ANDROID_presentation_time_ext EGL_ANDROID_recordable",
+            ),
+        )
+    }
+
+    @Test
+    fun glesPresentationPacingPolicySpaces30Fps24FpsAnd45FpsMonotonicallyAndClampsDrift() {
+        val controller = AdaptiveVSyncController()
+        val telemetry60 = DisplayPowerTelemetry(
+            refreshRateHz = 60f,
+            appVsyncOffsetNanos = 0L,
+            presentationDeadlineNanos = 16_666_666L,
+        )
+        val policy = GlesPresentationPacingPolicy()
+
+        // 1. 30 FPS cap on 60 Hz: exact 33.33 ms monotonic spacing even with minor Choreographer jitter.
+        val decision30 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 60f,
+            power = DevicePowerState(isCharging = true),
+            userFrameRateCap = FrameRateCap.FPS_30,
+        )
+        val period30 = GlesPresentationPacingPolicy.targetFramePeriodNanos(30f)
+        val t0 = policy.computePresentationTimeNanos(1_000_000_000L, decision30, telemetry60)!!
+        val t1 = policy.computePresentationTimeNanos(1_034_000_000L, decision30, telemetry60)!!
+        val t2 = policy.computePresentationTimeNanos(1_066_000_000L, decision30, telemetry60)!!
+        assertEquals(1_016_666_666L, t0)
+        assertEquals(period30, t1 - t0)
+        assertEquals(period30, t2 - t1)
+
+        // 2. Drift clamping/reset: a long stall (> 1 frame period) re-anchors cleanly to nominal time.
+        val stalledFrameNs = 1_200_000_000L
+        val tStall = policy.computePresentationTimeNanos(stalledFrameNs, decision30, telemetry60)!!
+        assertEquals(stalledFrameNs + 16_666_666L, tStall)
+
+        // 3. Target FPS change to 24 FPS resets anchor and spaces frames by exact 41.67 ms (2:3 pulldown input).
+        val decision24 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 60f,
+            power = DevicePowerState(isCharging = true),
+            userFrameRateCap = FrameRateCap.FPS_24,
+        )
+        val period24 = GlesPresentationPacingPolicy.targetFramePeriodNanos(24f)
+        val f24a = policy.computePresentationTimeNanos(2_000_000_000L, decision24, telemetry60)!!
+        val f24b = policy.computePresentationTimeNanos(2_033_333_333L, decision24, telemetry60)!!
+        val f24c = policy.computePresentationTimeNanos(2_083_333_333L, decision24, telemetry60)!!
+        assertEquals(2_016_666_666L, f24a)
+        assertEquals(period24, f24b - f24a)
+        assertEquals(period24, f24c - f24b)
+
+        // 4. 45 FPS non-divisor cap on 60 Hz spaces frames by exact 22.22 ms.
+        val decision45 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 60f,
+            power = DevicePowerState(isCharging = true),
+            userFrameRateCap = FrameRateCap.FPS_45,
+        )
+        val period45 = GlesPresentationPacingPolicy.targetFramePeriodNanos(45f)
+        val f45a = policy.computePresentationTimeNanos(3_000_000_000L, decision45, telemetry60)!!
+        val f45b = policy.computePresentationTimeNanos(3_016_666_666L, decision45, telemetry60)!!
+        val f45c = policy.computePresentationTimeNanos(3_050_000_000L, decision45, telemetry60)!!
+        assertEquals(3_016_666_666L, f45a)
+        assertEquals(period45, f45b - f45a)
+        assertEquals(period45, f45c - f45b)
+    }
+
+    @Test
+    fun glesPresentationPacingBypassesUncappedLowLatencyAndCubemapAndResolvesFallbackSwapInterval() {
+        val controller = AdaptiveVSyncController()
+        val telemetry60 = DisplayPowerTelemetry(refreshRateHz = 60f)
+        val policy = GlesPresentationPacingPolicy()
+
+        val native60 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 60f,
+            power = DevicePowerState(isCharging = true),
+            userFrameRateCap = FrameRateCap.AUTO,
+        )
+        val lowLatency60 = controller.resolve(
+            mode = VSyncMode.LOW_LATENCY,
+            displayRefreshHz = 60f,
+            power = DevicePowerState(isCharging = true),
+            userFrameRateCap = FrameRateCap.AUTO,
+        )
+        val capped30 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 60f,
+            power = DevicePowerState(isCharging = true),
+            userFrameRateCap = FrameRateCap.FPS_30,
+        )
+
+        assertNull(policy.computePresentationTimeNanos(1_000_000_000L, native60, telemetry60))
+        assertNull(policy.computePresentationTimeNanos(1_016_666_666L, lowLatency60, telemetry60))
+        assertNull(
+            policy.computePresentationTimeNanos(
+                frameTimeNanos = 1_033_333_333L,
+                decision = capped30,
+                telemetry = telemetry60,
+                capturingCubemap = true,
+            ),
+        )
+
+        // Swap interval fallback: 1 when EGL_ANDROID_presentation_time is supported, decision.vsyncInterval when absent.
+        assertEquals(1, GlesPresentationPacingPolicy.resolveFallbackSwapInterval(capped30, supportsPresentationTime = true))
+        assertEquals(2, GlesPresentationPacingPolicy.resolveFallbackSwapInterval(capped30, supportsPresentationTime = false))
+        assertEquals(1, GlesPresentationPacingPolicy.resolveFallbackSwapInterval(native60, supportsPresentationTime = false))
+    }
+
+    @Test
+    fun sharedFramePacingCoordinatorAvoidsFalseDeadlineMissUnderPaced24FpsWhileDetectingRealStalls() {
+        val coordinator = app.linkpoint.viewer.world.shared.SharedFramePacingCoordinator()
+        val telemetry60 = DisplayPowerTelemetry(
+            refreshRateHz = 60f,
+            powerState = DevicePowerState(isCharging = true),
+        )
+        val sync = coordinator.syncDisplayTelemetry(
+            telemetry = telemetry60,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.FPS_24,
+            batterySaverEnabled = false,
+            forceSync = true,
+        )
+        val pacing = GlesPresentationPacingPolicy()
+
+        // 2:3 pulldown Choreographer callbacks (33.33 ms / 50.00 ms) with steady 41.67 ms presentation timestamps
+        // must not trigger false deadline misses or GPU overload step-downs.
+        val pulldownDeltas = longArrayOf(33_333_333L, 50_000_000L, 33_333_333L, 50_000_000L, 33_333_333L, 50_000_000L)
+        var frameNs = 1_000_000_000L
+        val firstTarget = pacing.computePresentationTimeNanos(frameNs, sync.decision, telemetry60)
+        val _ = coordinator.recordRenderedFrame(
+            frameTimeNanos = frameNs,
+            workNanos = 5_000_000L,
+            batterySaverEnabled = false,
+            thermalPressure = ThermalPressure.NONE,
+            targetFps = sync.decision.targetFps,
+            presentationTimeNanos = firstTarget,
+        )
+        for (delta in pulldownDeltas) {
+            frameNs += delta
+            val target = pacing.computePresentationTimeNanos(frameNs, sync.decision, telemetry60)
+            val result = coordinator.recordRenderedFrame(
+                frameTimeNanos = frameNs,
+                workNanos = 5_000_000L,
+                batterySaverEnabled = false,
+                thermalPressure = ThermalPressure.NONE,
+                targetFps = sync.decision.targetFps,
+                presentationTimeNanos = target,
+            )
+            assertFalse("Intentional 24 FPS presentation pacing must not flag deadline miss", result.deadlineMissed)
+        }
+        assertFalse("Coordinator must remain healthy under intentional 24 FPS pacing", coordinator.isGpuOverloaded)
+
+        // A genuine 120 ms GPU stall resets the anchor and is still detected as a deadline miss.
+        frameNs += 120_000_000L
+        val stalledTarget = pacing.computePresentationTimeNanos(frameNs, sync.decision, telemetry60)
+        val stalledResult = coordinator.recordRenderedFrame(
+            frameTimeNanos = frameNs,
+            workNanos = 5_000_000L,
+            batterySaverEnabled = false,
+            thermalPressure = ThermalPressure.NONE,
+            targetFps = sync.decision.targetFps,
+            presentationTimeNanos = stalledTarget,
+        )
+        assertTrue("Genuine stall exceeding target frame period must still flag deadline miss", stalledResult.deadlineMissed)
     }
 }

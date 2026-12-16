@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world
 
 import android.os.Handler
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.MemoryTrimTier
 import java.lang.ref.WeakReference
@@ -145,6 +146,30 @@ internal class RenderThreadTrimDispatcher(
  */
 interface RenderMemoryTrimmable {
     fun trimMemory(tier: MemoryTrimTier)
+
+    /**
+     * Apply a runtime [DeviceTier] reclassification on the owning render thread without
+     * recreating the active surface.
+     */
+    fun applyDeviceTier(tier: DeviceTier) {}
+}
+
+/**
+ * Thread-safe coalescing signal for runtime [DeviceTier] reclassifications arriving from
+ * background GPU probes so renderers update pacing, resolution, dithering, and reflection
+ * targets safely on their owning render or GL thread.
+ */
+internal class PendingDeviceTierSignal {
+    private val pending = AtomicReference<DeviceTier?>(null)
+
+    fun request(tier: DeviceTier) {
+        pending.set(tier)
+    }
+
+    /** Atomically consumes and clears the pending tier update, or returns `null` if none is pending. */
+    fun consume(): DeviceTier? = pending.getAndSet(null)
+
+    val isPending: Boolean get() = pending.get() != null
 }
 
 /**
@@ -161,24 +186,6 @@ internal class PendingBudgetSignal {
 
     /** Atomically consumes and clears the pending budget update, or returns `null` if none is pending. */
     fun consume(): MemoryBudgetProfile? = pending.getAndSet(null)
-
-    val isPending: Boolean get() = pending.get() != null
-}
-
-/**
- * Thread-safe coalescing signal for runtime [app.linkpoint.core.DeviceTier] updates arriving from
- * background GPU probes or Compose UI so Filament `View`/`Materials` mutations and OpenGL ES
- * surface scaling always execute on the owning render or GL thread.
- */
-internal class PendingDeviceTierSignal {
-    private val pending = AtomicReference<app.linkpoint.core.DeviceTier?>(null)
-
-    fun request(tier: app.linkpoint.core.DeviceTier) {
-        pending.set(tier)
-    }
-
-    /** Atomically consumes and clears the pending device tier update, or returns `null` if none is pending. */
-    fun consume(): app.linkpoint.core.DeviceTier? = pending.getAndSet(null)
 
     val isPending: Boolean get() = pending.get() != null
 }
@@ -286,11 +293,19 @@ internal class ActiveRenderEngineRegistry {
         return true
     }
 
-    fun dispatchUpdateDeviceTier(tier: app.linkpoint.core.DeviceTier): Boolean {
+    fun dispatchDeviceTier(tier: DeviceTier): Boolean {
+        val engine = current() ?: return false
+        engine.applyDeviceTier(tier)
+        return true
+    }
+
+    fun dispatchUpdateDeviceTier(tier: DeviceTier): Boolean {
         val engine = current() as? WorldRenderEngine ?: return false
         engine.updateDeviceTier(tier)
         return true
     }
+
+    fun currentCameraEyePosition(): app.linkpoint.core.scene.Vec3? = (current() as? WorldRenderEngine)?.currentEyePosition()
 }
 
 /**

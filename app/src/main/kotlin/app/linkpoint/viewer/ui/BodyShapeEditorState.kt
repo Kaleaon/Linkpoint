@@ -18,28 +18,28 @@ internal sealed interface WearableLoadState {
 }
 
 /**
- * Immutable history snapshot of editable shape/appearance state for step-level Undo/Redo.
+ * Immutable history snapshot of editable [WearableType.SHAPE] state for step-level Undo/Redo.
  */
 internal data class ShapeHistorySnapshot(
-    val params: ByteArray,
-    val draftWearables: Map<Pair<WearableType, UUID?>, LLWearable>,
-    val dirtySlots: Set<Pair<WearableType, UUID?>>,
-    val dirty: Boolean,
+    val shapeParams: ByteArray,
+    val shapeDraftKey: Pair<WearableType, UUID?>?,
+    val shapeDraft: LLWearable?,
+    val shapeDirtyKey: Pair<WearableType, UUID?>?,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is ShapeHistorySnapshot) return false
-        return dirty == other.dirty &&
-            params.contentEquals(other.params) &&
-            draftWearables == other.draftWearables &&
-            dirtySlots == other.dirtySlots
+        return shapeParams.contentEquals(other.shapeParams) &&
+            shapeDraftKey == other.shapeDraftKey &&
+            shapeDraft == other.shapeDraft &&
+            shapeDirtyKey == other.shapeDirtyKey
     }
 
     override fun hashCode(): Int {
-        var result = params.contentHashCode()
-        result = 31 * result + draftWearables.hashCode()
-        result = 31 * result + dirtySlots.hashCode()
-        result = 31 * result + dirty.hashCode()
+        var result = shapeParams.contentHashCode()
+        result = 31 * result + (shapeDraftKey?.hashCode() ?: 0)
+        result = 31 * result + (shapeDraft?.hashCode() ?: 0)
+        result = 31 * result + (shapeDirtyKey?.hashCode() ?: 0)
         return result
     }
 }
@@ -102,12 +102,61 @@ internal data class BodyShapeEditorState(
         return params[idx] != base[idx]
     }
 
-    private fun currentHistorySnapshot(): ShapeHistorySnapshot = ShapeHistorySnapshot(
-        params = params.copyOf(),
-        draftWearables = draftWearables.toMap(),
-        dirtySlots = dirtySlots.toSet(),
-        dirty = dirty,
-    )
+    private fun currentHistorySnapshot(): ShapeHistorySnapshot {
+        val shapeDraftEntry = draftWearables.entries.firstOrNull { it.key.first == WearableType.SHAPE }
+        val shapeDirtyKey = dirtySlots.firstOrNull { it.first == WearableType.SHAPE }
+        return ShapeHistorySnapshot(
+            shapeParams = copySlotParamBytes(
+                from = params,
+                into = ByteArray(maxOf(params.size, VisualParams.STANDARD_PARAM_COUNT)),
+                slot = WearableType.SHAPE,
+            ),
+            shapeDraftKey = shapeDraftEntry?.key,
+            shapeDraft = shapeDraftEntry?.value,
+            shapeDirtyKey = shapeDirtyKey,
+        )
+    }
+
+    private fun applyHistorySnapshot(
+        target: ShapeHistorySnapshot,
+        nextUndoStack: List<ShapeHistorySnapshot>,
+        nextRedoStack: List<ShapeHistorySnapshot>,
+    ): BodyShapeEditorState {
+        val nextParams = copySlotParamBytes(
+            from = target.shapeParams,
+            into = padVisualParams(params),
+            slot = WearableType.SHAPE,
+        )
+        val nextDraftWearables = if (target.shapeDraft != null) {
+            val shapeKey = target.shapeDraftKey?.takeIf { it.second != null } ?: activeKeyFor(WearableType.SHAPE)
+            draftWearables.putCanonical(WearableType.SHAPE, shapeKey, target.shapeDraft)
+        } else {
+            val savedShapeEntry = savedWearables.entries.firstOrNull { it.key.first == WearableType.SHAPE }
+            if (savedShapeEntry != null) {
+                val rebuilt = savedShapeEntry.value.withVisualParams(nextParams, VisualParams.EDITABLE_SLIDERS)
+                draftWearables.putCanonical(WearableType.SHAPE, savedShapeEntry.key, rebuilt)
+            } else {
+                draftWearables.filterKeys { it.first != WearableType.SHAPE }
+            }
+        }
+        val nonShapeDirty = dirtySlots.filterNot { it.first == WearableType.SHAPE }.toSet()
+        val nextDirtySlots = if (target.shapeDirtyKey != null) {
+            val dirtyKey = target.shapeDirtyKey.takeIf { it.second != null } ?: activeKeyFor(WearableType.SHAPE)
+            nonShapeDirty + dirtyKey
+        } else {
+            nonShapeDirty
+        }
+        return copy(
+            params = nextParams,
+            draftWearables = nextDraftWearables,
+            dirtySlots = nextDirtySlots,
+            dirty = nextDirtySlots.isNotEmpty(),
+            undoStack = nextUndoStack,
+            redoStack = nextRedoStack,
+            dragStartSnapshot = null,
+            comparingBaseline = false,
+        )
+    }
 
     private fun pushHistory(
         stack: List<ShapeHistorySnapshot>,
@@ -258,7 +307,8 @@ internal data class BodyShapeEditorState(
         } else {
             wearableLoadStates
         }
-        val dragAnchor = dragStartSnapshot ?: currentHistorySnapshot()
+        val isShape = slot == WearableType.SHAPE
+        val dragAnchor = if (isShape) dragStartSnapshot ?: currentHistorySnapshot() else dragStartSnapshot
         return copy(
             params = next,
             dirty = true,
@@ -266,7 +316,7 @@ internal data class BodyShapeEditorState(
             wearableLoadStates = migratedLoadStates,
             savedWearables = migratedSaved,
             draftWearables = nextDraftWearables,
-            redoStack = emptyList(),
+            redoStack = if (isShape) emptyList() else redoStack,
             dragStartSnapshot = dragAnchor,
             comparingBaseline = false,
         )
@@ -277,7 +327,9 @@ internal data class BodyShapeEditorState(
      */
     fun onSliderDragFinished(): BodyShapeEditorState {
         val anchor = dragStartSnapshot ?: return this
-        val changed = !anchor.params.contentEquals(params) || anchor.draftWearables != draftWearables
+        val currentShapeDraft = draftWearables.entries.firstOrNull { it.key.first == WearableType.SHAPE }?.value
+        val changed = !slotBytesEqual(anchor.shapeParams, params, WearableType.SHAPE) ||
+            anchor.shapeDraft != currentShapeDraft
         return copy(
             undoStack = if (changed) pushHistory(undoStack, anchor) else undoStack,
             dragStartSnapshot = null,
@@ -293,7 +345,8 @@ internal data class BodyShapeEditorState(
         normalized: Float,
         itemId: UUID? = null,
     ): BodyShapeEditorState {
-        val settled = onSliderDragFinished()
+        val isShape = spec.wearableType == WearableType.SHAPE
+        val settled = if (isShape) onSliderDragFinished() else this
         val next = VisualParams.writeSlider(settled.params, spec, normalized)
         val slot = spec.wearableType
         val key = settled.activeKeyFor(slot, itemId)
@@ -313,7 +366,7 @@ internal data class BodyShapeEditorState(
         } else {
             settled.wearableLoadStates
         }
-        val prevSnapshot = settled.currentHistorySnapshot()
+        val nextUndo = if (isShape) pushHistory(settled.undoStack, settled.currentHistorySnapshot()) else settled.undoStack
         return settled.copy(
             params = next,
             dirty = true,
@@ -321,9 +374,9 @@ internal data class BodyShapeEditorState(
             wearableLoadStates = migratedLoadStates,
             savedWearables = migratedSaved,
             draftWearables = nextDraftWearables,
-            undoStack = pushHistory(settled.undoStack, prevSnapshot),
-            redoStack = emptyList(),
-            dragStartSnapshot = null,
+            undoStack = nextUndo,
+            redoStack = if (isShape) emptyList() else settled.redoStack,
+            dragStartSnapshot = if (isShape) null else settled.dragStartSnapshot,
             comparingBaseline = false,
         )
     }
@@ -335,13 +388,14 @@ internal data class BodyShapeEditorState(
         spec: ShapeSliderSpec,
         itemId: UUID? = null,
     ): BodyShapeEditorState {
-        val settled = onSliderDragFinished()
+        val isShape = spec.wearableType == WearableType.SHAPE
+        val settled = if (isShape) onSliderDragFinished() else this
         val base = settled.baselineParams ?: return settled
         val idx = spec.paramIndex
         if (idx !in settled.params.indices || idx !in base.indices) return settled
         if (settled.params[idx] == base[idx]) return settled.copy(comparingBaseline = false)
 
-        val prevSnapshot = settled.currentHistorySnapshot()
+        val nextUndo = if (isShape) pushHistory(settled.undoStack, settled.currentHistorySnapshot()) else settled.undoStack
         val nextParams = settled.params.copyOf().also { it[idx] = base[idx] }
         val baseNormalized = VisualParams.readSlider(base, spec)
         val slot = spec.wearableType
@@ -360,9 +414,9 @@ internal data class BodyShapeEditorState(
             dirty = nextDirtySlots.isNotEmpty(),
             dirtySlots = nextDirtySlots,
             draftWearables = nextDraftWearables,
-            undoStack = pushHistory(settled.undoStack, prevSnapshot),
-            redoStack = emptyList(),
-            dragStartSnapshot = null,
+            undoStack = nextUndo,
+            redoStack = if (isShape) emptyList() else settled.redoStack,
+            dragStartSnapshot = if (isShape) null else settled.dragStartSnapshot,
             comparingBaseline = false,
         )
     }
@@ -382,15 +436,10 @@ internal data class BodyShapeEditorState(
             return this
         }
         val current = currentHistorySnapshot()
-        return copy(
-            params = target.params.copyOf(),
-            draftWearables = target.draftWearables.toMap(),
-            dirtySlots = target.dirtySlots.toSet(),
-            dirty = target.dirty,
-            undoStack = nextUndo,
-            redoStack = pushHistory(redoStack, current),
-            dragStartSnapshot = null,
-            comparingBaseline = false,
+        return applyHistorySnapshot(
+            target = target,
+            nextUndoStack = nextUndo,
+            nextRedoStack = pushHistory(redoStack, current),
         )
     }
 
@@ -399,15 +448,10 @@ internal data class BodyShapeEditorState(
         if (!hydrated || redoStack.isEmpty()) return this
         val target = redoStack.last()
         val current = currentHistorySnapshot()
-        return copy(
-            params = target.params.copyOf(),
-            draftWearables = target.draftWearables.toMap(),
-            dirtySlots = target.dirtySlots.toSet(),
-            dirty = target.dirty,
-            undoStack = pushHistory(undoStack, current),
-            redoStack = redoStack.dropLast(1),
-            dragStartSnapshot = null,
-            comparingBaseline = false,
+        return applyHistorySnapshot(
+            target = target,
+            nextUndoStack = pushHistory(undoStack, current),
+            nextRedoStack = redoStack.dropLast(1),
         )
     }
 
@@ -650,7 +694,7 @@ internal data class BodyShapeEditorState(
             dirty = true,
             dirtySlots = dirtySlots.addCanonical(slot, key),
             draftWearables = if (nextWearable != null) draftWearables.putCanonical(slot, key, nextWearable) else draftWearables,
-            redoStack = emptyList(),
+            redoStack = if (slot == WearableType.SHAPE) emptyList() else redoStack,
             comparingBaseline = false,
         )
     }
@@ -711,7 +755,8 @@ internal data class BodyShapeEditorState(
         } else {
             draftWearables
         }
-        val clearHistory = slot == WearableType.SHAPE || remainingDirty.isEmpty()
+        val clearHistory = slot == WearableType.SHAPE
+        val clearCompare = clearHistory || remainingDirty.isEmpty()
         return copy(
             baselineParams = nextBaseline,
             dirty = remainingDirty.isNotEmpty(),
@@ -720,7 +765,7 @@ internal data class BodyShapeEditorState(
             undoStack = if (clearHistory) emptyList() else undoStack,
             redoStack = if (clearHistory) emptyList() else redoStack,
             dragStartSnapshot = if (clearHistory) null else dragStartSnapshot,
-            comparingBaseline = if (clearHistory) false else comparingBaseline,
+            comparingBaseline = if (clearCompare) false else comparingBaseline,
             wearableLoadStates = nextLoadStates,
             savedWearables = nextSaved,
             draftWearables = nextDrafts,
@@ -738,7 +783,8 @@ internal data class BodyShapeEditorState(
         val restoredSlotParams = copySlotParamBytes(from = baseParams, into = padVisualParams(params), slot = slot)
         val restoredParams = saved?.applyToVisualParams(restoredSlotParams) ?: restoredSlotParams
         val remainingDirty = dirtySlots.removeSlotKey(slot, key)
-        val clearHistory = slot == WearableType.SHAPE || remainingDirty.isEmpty()
+        val clearHistory = slot == WearableType.SHAPE
+        val clearCompare = clearHistory || remainingDirty.isEmpty()
         return copy(
             params = restoredParams,
             dirty = remainingDirty.isNotEmpty(),
@@ -751,7 +797,7 @@ internal data class BodyShapeEditorState(
             undoStack = if (clearHistory) emptyList() else undoStack,
             redoStack = if (clearHistory) emptyList() else redoStack,
             dragStartSnapshot = if (clearHistory) null else dragStartSnapshot,
-            comparingBaseline = if (clearHistory) false else comparingBaseline,
+            comparingBaseline = if (clearCompare) false else comparingBaseline,
         )
     }
 

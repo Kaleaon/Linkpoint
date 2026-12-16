@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Verifies that the target commit on refs/heads/main either is a merge commit
+# Verifies that the target commit (or every first-parent commit in the pushed
+# range before..commit_ref) on refs/heads/main either is a merge commit
 # (>= 2 parents) or maps to an associated merged pull request via the GitHub API
 # (GET /repos/{owner}/{repo}/commits/{sha}/pulls), rejecting unauthorized
 # single-parent direct pushes.
 #
 # Usage:
-#   ./tools/ci/check_main_merge_commit.sh [commit_ref]
+#   ./tools/ci/check_main_merge_commit.sh [--before <sha>] [commit_ref]
 #
-# Environment variables (used when parent count < 2):
-#   GITHUB_REPOSITORY                 Repository in "owner/repo" format (required)
+# Environment variables:
+#   GITHUB_EVENT_BEFORE               Optional base commit SHA when --before is omitted
+#   GITHUB_REPOSITORY                 Repository in "owner/repo" format (required when parent count < 2)
 #   GITHUB_TOKEN                      Optional Bearer token (read-only pull-requests: read)
 #   GITHUB_API_URL                    GitHub REST API base URL (default: https://api.github.com)
 #   CHECK_MAIN_MERGE_TARGET_BRANCH    Expected PR base branch (default: main)
@@ -18,31 +20,87 @@
 
 set -euo pipefail
 
-COMMIT_REF="${1:-HEAD}"
-PARENTS_LINE="$(git rev-list --parents -n 1 "$COMMIT_REF")"
+ZERO_SHA="0000000000000000000000000000000000000000"
+BEFORE_SHA="${GITHUB_EVENT_BEFORE:-}"
+COMMIT_REF=""
 
-# Format: "<commit_sha> [<parent1_sha> [<parent2_sha> ...]]"
-read -r -a FIELDS <<< "$PARENTS_LINE"
-COMMIT_SHA="${FIELDS[0]}"
-PARENT_COUNT=$((${#FIELDS[@]} - 1))
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --before)
+            if [ "$#" -lt 2 ]; then
+                echo "check_main_merge_commit error: --before requires a commit SHA argument." >&2
+                exit 2
+            fi
+            BEFORE_SHA="$2"
+            shift 2
+            ;;
+        --before=*)
+            BEFORE_SHA="${1#*=}"
+            shift
+            ;;
+        --)
+            shift
+            if [ "$#" -gt 0 ]; then
+                if [ -n "$COMMIT_REF" ] || [ "$#" -gt 1 ]; then
+                    echo "check_main_merge_commit error: unexpected extra positional arguments: $*" >&2
+                    exit 2
+                fi
+                COMMIT_REF="$1"
+                shift
+            fi
+            ;;
+        -*)
+            echo "check_main_merge_commit error: unknown option '$1'." >&2
+            exit 2
+            ;;
+        *)
+            if [ -n "$COMMIT_REF" ]; then
+                echo "check_main_merge_commit error: unexpected extra positional argument '$1'." >&2
+                exit 2
+            fi
+            COMMIT_REF="$1"
+            shift
+            ;;
+    esac
+done
 
-if [ "$PARENT_COUNT" -ge 2 ]; then
-    echo "[check_main_merge_commit] OK: ${COMMIT_SHA} is a merge commit with ${PARENT_COUNT} parents."
-    exit 0
-fi
+COMMIT_REF="${COMMIT_REF:-HEAD}"
 
-SUBJECT="$(git log -1 --pretty=format:%s "$COMMIT_SHA")"
-
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "::error title=GitHub API error verifying PR provenance::python3 is required to verify pull request provenance for commit ${COMMIT_SHA}"
-    echo "check_main_merge_commit error: python3 is required to verify pull request provenance for ${COMMIT_SHA}." >&2
+if ! TARGET_SHA="$(git rev-parse --verify "${COMMIT_REF}^{commit}" 2>/dev/null)"; then
+    echo "::error title=Invalid target commit for main push verification::Target commit ref '${COMMIT_REF}' could not be resolved in local git history."
+    echo "check_main_merge_commit error: target commit ref '${COMMIT_REF}' does not exist in local git history." >&2
     exit 1
 fi
 
-COMMIT_SHA="$COMMIT_SHA" \
-PARENT_COUNT="$PARENT_COUNT" \
-COMMIT_SUBJECT="$SUBJECT" \
-python3 - <<'PY'
+check_commit() {
+    local target_commit="$1"
+    local parents_line
+    parents_line="$(git rev-list --parents -n 1 "$target_commit")"
+
+    # Format: "<commit_sha> [<parent1_sha> [<parent2_sha> ...]]"
+    local -a fields
+    read -r -a fields <<< "$parents_line"
+    local commit_sha="${fields[0]}"
+    local parent_count=$((${#fields[@]} - 1))
+
+    if [ "$parent_count" -ge 2 ]; then
+        echo "[check_main_merge_commit] OK: ${commit_sha} is a merge commit with ${parent_count} parents."
+        return 0
+    fi
+
+    local subject
+    subject="$(git log -1 --pretty=format:%s "$commit_sha")"
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "::error title=GitHub API error verifying PR provenance::python3 is required to verify pull request provenance for commit ${commit_sha}"
+        echo "check_main_merge_commit error: python3 is required to verify pull request provenance for ${commit_sha}." >&2
+        return 1
+    fi
+
+    COMMIT_SHA="$commit_sha" \
+    PARENT_COUNT="$parent_count" \
+    COMMIT_SUBJECT="$subject" \
+    python3 - <<'PY'
 import json
 import os
 import sys
@@ -221,3 +279,28 @@ print(
 )
 sys.exit(1)
 PY
+}
+
+COMMITS=()
+if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "$ZERO_SHA" ]; then
+    COMMITS=("$TARGET_SHA")
+else
+    if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+        echo "::error title=Missing base commit for main push verification::Base commit '${BEFORE_SHA}' is missing from local git history (ensure full git history is fetched with fetch-depth: 0)."
+        echo "check_main_merge_commit error: base commit '${BEFORE_SHA}' is missing from local git history; cannot verify pushed commit range '${BEFORE_SHA}..${COMMIT_REF}'." >&2
+        exit 1
+    fi
+
+    RANGE_OUTPUT="$(git rev-list --first-parent "${BEFORE_SHA}..${COMMIT_REF}")"
+    if [ -n "$RANGE_OUTPUT" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && COMMITS+=("$line")
+        done <<< "$RANGE_OUTPUT"
+    else
+        COMMITS=("$TARGET_SHA")
+    fi
+fi
+
+for commit_sha in "${COMMITS[@]}"; do
+    check_commit "$commit_sha"
+done

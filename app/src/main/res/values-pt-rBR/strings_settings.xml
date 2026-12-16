@@ -215,6 +215,9 @@
     <string name="settings_cellular_data_saver_title">Economia de dados móveis</string>
     <string name="settings_cellular_data_saver_usage_label">Uso tarifado na sessão: %1$s MB</string>
     <string name="settings_cellular_data_saver_usage_reset">Zerar</string>
+    <string name="settings_chat_bar_command_line_summary_off">Exigir barra inicial para comandos de chat; palavras simples vão para o chat local</string>
+    <string name="settings_chat_bar_command_line_summary_on">Executar comandos Firestorm (gth, gtp, flr, tp2cam, dd, cao, calc) sem barra inicial</string>
+    <string name="settings_chat_bar_command_line_title">Linha de comando da barra de chat</string>
     <string name="settings_chat_translation_downloaded_packs_header">Pacotes offline baixados</string>
     <string name="settings_chat_translation_local_auto_summary">Traduz automaticamente mensagens recebidas de outros idiomas no chat local no dispositivo</string>
     <string name="settings_chat_translation_local_auto_title">Traduzir chat local automaticamente</string>
@@ -249,7 +252,7 @@
     <string name="settings_connection_subtitle_reconnect_on">Reconectar automaticamente.</string>
     <string name="settings_controller_mapping_dia_actions">ACÇÕES</string>
     <string name="settings_controller_mapping_dia_all">Todos.</string>
-    <string name="settings_controller_mapping_dia_bind">BIND %1$s</string>
+    <string name="settings_controller_mapping_dia_bind">Vincular %1$s</string>
     <string name="settings_controller_mapping_dia_clear_pad">Afastem-se.</string>
     <string name="settings_controller_mapping_dia_d_pad">D-PAD</string>
     <string name="settings_controller_mapping_dia_left_stick_horizontal_axis">Eixo Horizontal da Vara Esquerda</string>
@@ -260,8 +263,8 @@
     <string name="settings_controls_clear_pad_undo">Limpamos todas as ligações do gamepad.</string>
     <string name="settings_controls_panel_title">Controles e entrada</string>
     <string name="settings_controls_reset_defaults_undo">Reinicie as ligações de teclado e gamepad para os padrões.</string>
-    <string name="settings_controls_settings_bind_esc">Bind Esc.</string>
-    <string name="settings_controls_settings_bind_tab">Bind Tab.</string>
+    <string name="settings_controls_settings_bind_esc">Vincular Esc</string>
+    <string name="settings_controls_settings_bind_tab">Vincular Tab</string>
     <string name="settings_controls_settings_binding_conflict">Conflito de ligação</string>
     <string name="settings_controls_settings_camera_look_sensitivity">Sensitividade da câmera %1$s</string>
     <string name="settings_controls_settings_clear_binding">Limpar a ligação</string>
@@ -360,7 +363,7 @@
     <string name="settings_graphics_aa_summary_battery_saver">TAA e MSAA pararam enquanto Battery Saver está ativa.</string>
     <string name="settings_graphics_aa_summary_constrained">TAA e MSAA 4x ficam desativados em dispositivos limitados; Nenhum e FXAA continuam disponíveis</string>
     <string name="settings_graphics_aa_summary_gles">Modos anti-aliasing requerem o motor Filament PBR</string>
-    <string name="settings_graphics_aa_title">Anti-Aliasing.</string>
+    <string name="settings_graphics_aa_title">Anti-Aliasing</string>
     <string name="settings_graphics_badge_battery_saver">Economia de bateria</string>
     <string name="settings_graphics_badge_constrained_tier">Nível limitado</string>
     <string name="settings_graphics_badge_filament_only">Somente Filament</string>
@@ -463,7 +466,7 @@
     <string name="settings_lovense_consent_deny">Negar</string>
     <string name="settings_lovense_consent_requested">Solicitado: %1$s (intensidade limitada em %2$d/20)</string>
     <string name="settings_lovense_consent_subtitle">%1$s · Proprietário: %2$s</string>
-    <string name="settings_lovense_consent_title">Lovense Haptic consent.</string>
+    <string name="settings_lovense_consent_title">Consentimento háptico Lovense</string>
     <string name="settings_lovense_consent_trust_owner">Dono da Confiança</string>
     <string name="settings_lovense_disable_action">Desativar Lovense</string>
     <string name="settings_lovense_discover_toys">Descobrir brinquedos</string>
@@ -612,7 +615,7 @@
     <string name="settings_outfit_bom_dialogs_links_all_currently_worn_body">Liga todas as partes do corpo, roupas, camadas de plástico e acessórios em uma nova pasta em Minhas Roupas.</string>
     <string name="settings_outfit_bom_dialogs_open_shape_studio">Editar no estúdio de forma corporal</string>
     <string name="settings_outfit_bom_dialogs_outfit_name">Nome da roupa</string>
-    <string name="settings_outfit_bom_dialogs_rebake">Rebake.</string>
+    <string name="settings_outfit_bom_dialogs_rebake">Reprocessar</string>
     <string name="settings_outfit_bom_dialogs_rebaking">Recalculando aparência…</string>
     <string name="settings_outfit_bom_dialogs_rename">Renomear</string>
     <string name="settings_outfit_bom_dialogs_rename_outfit">Renomear Outfit</string>
@@ -685,7 +688,7 @@
     <string name="settings_outfits_appearance_shape_baking">Solicitando grelha de bolo…</string>
     <string name="settings_outfits_appearance_shape_cat_arms">Braços.</string>
     <string name="settings_outfits_appearance_shape_cat_body">Corpo.</string>
-    <string name="settings_outfits_appearance_shape_cat_chin">Chin.</string>
+    <string name="settings_outfits_appearance_shape_cat_chin">Queixo</string>
     <string name="settings_outfits_appearance_shape_cat_ears">Orelhas</string>
     <string name="settings_outfits_appearance_shape_cat_extremities">Extremidades</string>
     <string name="settings_outfits_appearance_shape_cat_eyes">Olhos</string>
@@ -693,7 +696,7 @@
     <string name="settings_outfits_appearance_shape_cat_legs">Pernas</string>
     <string name="settings_outfits_appearance_shape_cat_mouth">Boca</string>
     <string name="settings_outfits_appearance_shape_cat_nose">Nariz</string>
-    <string name="settings_outfits_appearance_shape_cat_torso">Torso.</string>
+    <string name="settings_outfits_appearance_shape_cat_torso">Torso</string>
     <string name="settings_outfits_appearance_shape_disconnected">Reconectar para salvar e sincronizar sua forma.</string>
     <string name="settings_outfits_appearance_shape_search_clear_cd">Limpar a busca</string>
     <string name="settings_outfits_appearance_shape_search_empty">Nenhuma barra de formato combina com \"%1$s\".</string>
@@ -774,6 +777,15 @@
     <string name="settings_parcel_admin_parcel_media_url">URL de mídia de parcels</string>
     <string name="settings_parcel_admin_parcel_music_stream_url">URL do fluxo de música parcel</string>
     <string name="settings_parcel_admin_parcel_name">Nome do Parcel</string>
+    <string name="settings_parcel_admin_pass_apply">Aplicar configurações de passe</string>
+    <string name="settings_parcel_admin_pass_confirmed">Configurações de passe do terreno atualizadas (confirmado pelo simulador).</string>
+    <string name="settings_parcel_admin_pass_hours_invalid">Digite uma duração positiva em horas (ex.: 1 ou 2.5).</string>
+    <string name="settings_parcel_admin_pass_hours_label">Duração do passe (horas)</string>
+    <string name="settings_parcel_admin_pass_price_invalid">Digite um número inteiro maior que 0 L$.</string>
+    <string name="settings_parcel_admin_pass_price_label">Preço do passe (L$)</string>
+    <string name="settings_parcel_admin_pass_sell_summary">Permitir que visitantes paguem uma taxa de entrada para acesso temporário a este terreno.</string>
+    <string name="settings_parcel_admin_pass_sell_switch">Vender passes de entrada</string>
+    <string name="settings_parcel_admin_pass_title">Passes de entrada</string>
     <string name="settings_parcel_admin_permissions_confirmed">Permissões de encomendas aplicadas (confirmadas pelo simulador).</string>
     <string name="settings_parcel_admin_readonly_notice">Somente leitura: apenas o proprietário ou oficiais autorizados podem modificar as configurações dos pacotes ou devolver objetos.</string>
     <string name="settings_parcel_admin_refresh_owners">Atualizar</string>
@@ -882,6 +894,8 @@
     <string name="settings_world_haptics_title">Háptica de eventos do mundo</string>
     <string name="sound_metered_audio_paused_notice">O áudio da parcela está pausado pela economia de dados móveis para proteger seu plano.</string>
     <string name="sound_metered_audio_play_anyway">Reproduzir mesmo assim</string>
+    <string name="sound_notif_channel_app_updates_desc">Atualizações do aplicativo baixadas e prontas para instalar</string>
+    <string name="sound_notif_channel_app_updates_title">Atualizações do aplicativo</string>
     <string name="sound_notif_channel_group_chat_desc">Chat e avisos de grupo</string>
     <string name="sound_notif_channel_group_chat_title">Chat e avisos de grupo</string>
     <string name="sound_notif_channel_inventory_offers_desc">Ofertas de itens e marcos</string>
@@ -897,6 +911,8 @@
     <string name="sound_notif_channel_summary_with_tone">%1$s · Toque: %2$s</string>
     <string name="sound_notif_channel_voice_incoming_call_desc">Toque de chamada de voz recebida (no aplicativo e em segundo plano)</string>
     <string name="sound_notif_channel_voice_incoming_call_title">Chamadas de voz recebidas</string>
+    <string name="sound_notif_channel_voice_missed_call_desc">Alertas de chamadas de voz perdidas em segundo plano</string>
+    <string name="sound_notif_channel_voice_missed_call_title">Chamadas de voz perdidas</string>
     <string name="sound_notif_channel_world_alerts_desc">Convites, pedidos de amizade e diálogos</string>
     <string name="sound_notif_channel_world_alerts_title">Alertas do mundo</string>
     <string name="sound_notif_choose_tone">Escolher toque</string>
@@ -950,9 +966,16 @@
     <string name="theme_studio_contrast_ink2_bg">Texto suave sobre fundo</string>
     <string name="theme_studio_contrast_ink2_surf">Texto suave sobre superfície</string>
     <string name="theme_studio_contrast_ink2_surf2">Texto suave sobre superfície elevada</string>
+    <string name="theme_studio_contrast_ink2_surface_container">Texto suave sobre contêiner de superfície</string>
+    <string name="theme_studio_contrast_ink2_surface_container_high">Texto suave sobre contêiner de superfície alto</string>
+    <string name="theme_studio_contrast_ink2_surface_container_low">Texto suave sobre contêiner de superfície baixo</string>
     <string name="theme_studio_contrast_ink_bg">Texto sobre fundo</string>
+    <string name="theme_studio_contrast_ink_pric">Texto sobre contêiner primário</string>
     <string name="theme_studio_contrast_ink_surf">Texto sobre superfície</string>
     <string name="theme_studio_contrast_ink_surf2">Texto sobre superfície elevada</string>
+    <string name="theme_studio_contrast_ink_surface_container">Texto sobre contêiner de superfície</string>
+    <string name="theme_studio_contrast_ink_surface_container_high">Texto sobre contêiner de superfície alto</string>
+    <string name="theme_studio_contrast_ink_surface_container_low">Texto sobre contêiner de superfície baixo</string>
     <string name="theme_studio_contrast_muted_bg">Texto de carimbo de hora sobre fundo</string>
     <string name="theme_studio_contrast_muted_surf">Texto de carimbo de hora sobre superfície</string>
     <string name="theme_studio_contrast_muted_surf2">Texto de carimbo de hora sobre superfície elevada</string>

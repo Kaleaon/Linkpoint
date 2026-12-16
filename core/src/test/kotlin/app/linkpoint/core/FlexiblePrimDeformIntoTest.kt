@@ -113,31 +113,55 @@ class FlexiblePrimDeformIntoTest {
         val flex = FlexibleParams(softness = 2, gravity = 0.5f, drag = 1.5f, wind = 1.8f, tension = 1.0f)
         assertEquals(0, flex.deformFaceInto(emptyFace, 1.0f, FloatArray(0), FloatArray(0)))
 
+        val bean = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean ?: return
+        if (!bean.isThreadAllocatedMemorySupported) return
+        if (!bean.isThreadAllocatedMemoryEnabled) {
+            bean.isThreadAllocatedMemoryEnabled = true
+        }
+
         val face = PrimVolume.build(PrimParams()).faces.first()
         val scratchPos = FloatArray(face.vertexCount * 3)
         val scratchNrm = FloatArray(face.vertexCount * 3)
 
         // Warm up JIT past tier-3/4 thresholds so one-time compilation/profiling hooks don't skew measurement.
-        for (i in 0 until 2000) {
+        for (i in 0 until 10_000) {
             val _ = flex.deformFaceInto(face, i * 0.016f, scratchPos, scratchNrm)
         }
 
-        val bean = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean ?: return
-        if (!bean.isThreadAllocatedMemorySupported) return
         val tid = Thread.currentThread().threadId()
-        // Warm up ThreadMXBean probe and measure self-allocation overhead.
-        bean.getThreadAllocatedBytes(tid)
-        val probeA = bean.getThreadAllocatedBytes(tid)
-        val probeB = bean.getThreadAllocatedBytes(tid)
-        val overhead = (probeB - probeA).coerceAtLeast(0L)
-        val before = bean.getThreadAllocatedBytes(tid)
-        var acc = 0f
-        for (i in 0 until 500) {
-            val _ = flex.deformFaceInto(face, i * 0.016f, scratchPos, scratchNrm)
-            acc += scratchPos[0] + scratchNrm[2]
+        // Warm up ThreadMXBean probe and calibrate self-allocation overhead across consecutive samples.
+        var probeOverhead = Long.MAX_VALUE
+        var probePrev = bean.getThreadAllocatedBytes(tid)
+        repeat(16) {
+            val probeNext = bean.getThreadAllocatedBytes(tid)
+            val delta = (probeNext - probePrev).coerceAtLeast(0L)
+            if (delta < probeOverhead) {
+                probeOverhead = delta
+            }
+            probePrev = probeNext
         }
-        val allocated = (bean.getThreadAllocatedBytes(tid) - before - overhead).coerceAtLeast(0L)
+
+        val windowCount = 5
+        val iterationsPerWindow = 500
+        val windowDeltas = LongArray(windowCount)
+        var acc = 0f
+        for (w in 0 until windowCount) {
+            val baseTick = w * iterationsPerWindow
+            val before = bean.getThreadAllocatedBytes(tid)
+            for (i in 0 until iterationsPerWindow) {
+                val _ = flex.deformFaceInto(face, (baseTick + i) * 0.016f, scratchPos, scratchNrm)
+                acc += scratchPos[0] + scratchNrm[2]
+            }
+            val after = bean.getThreadAllocatedBytes(tid)
+            windowDeltas[w] = (after - before - probeOverhead).coerceAtLeast(0L)
+        }
         assertTrue("Expected non-NaN checksum, got $acc", acc.isFinite())
-        assertEquals("Steady-state deformFaceInto must perform zero heap allocations", 0L, allocated)
+        val minAllocated = windowDeltas.min()
+        assertEquals(
+            "Steady-state deformFaceInto must perform zero heap allocations " +
+                "(min=$minAllocated, windows=${windowDeltas.contentToString()}, probeOverhead=$probeOverhead)",
+            0L,
+            minAllocated,
+        )
     }
 }

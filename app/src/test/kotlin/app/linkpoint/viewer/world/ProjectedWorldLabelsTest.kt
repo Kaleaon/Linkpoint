@@ -2,6 +2,7 @@ package app.linkpoint.viewer.world
 
 import androidx.compose.ui.graphics.Color
 import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.Quat
@@ -85,7 +86,7 @@ class ProjectedWorldLabelsTest {
     }
 
     @Test
-    fun `projectLabels filters blank, zero-alpha, water markers, attachments, local avatar, and blacklisted items`() {
+    fun `projectLabels filters blank, zero-alpha, water markers, HUD attachments, local avatar, and blacklisted items`() {
         val store = SceneStore()
         val selfId = UUID(1L, 1L)
         val friendId = UUID(1L, 2L)
@@ -169,7 +170,7 @@ class ProjectedWorldLabelsTest {
                 textColor = SimObject.DEFAULT_TEXT_COLOR,
             ),
         )
-        // Worn attachment with hover text (must be excluded)
+        // Worn body attachment with hover text (must be projected via owner avatar bone transform)
         store.putForTest(
             SimObject(
                 localId = 14L,
@@ -179,6 +180,19 @@ class ProjectedWorldLabelsTest {
                 pcode = PCode.PRIM,
                 position = Vec3(0f, 0f, 0.2f),
                 text = "Worn title",
+                textColor = SimObject.DEFAULT_TEXT_COLOR,
+            ),
+        )
+        // Worn HUD attachment with hover text (must be excluded from world projection; handled by HUD pass)
+        store.putForTest(
+            SimObject(
+                localId = 16L,
+                fullId = UUID(2L, 17L),
+                parentId = 1L,
+                attachmentPoint = AttachmentPoint.HUD_CENTER,
+                pcode = PCode.PRIM,
+                position = Vec3.ZERO,
+                text = "HUD status",
                 textColor = SimObject.DEFAULT_TEXT_COLOR,
             ),
         )
@@ -214,18 +228,22 @@ class ProjectedWorldLabelsTest {
             derenderedIds = setOf(blockedAvId, blockedObjId),
         )
 
-        assertEquals(2, labels.size)
-        val nameplate = labels[0]
+        assertEquals(3, labels.size)
+        val byId = labels.associateBy { it.localId }
+        val nameplate = byId.getValue(2L)
         assertEquals(ProjectedWorldLabelKind.AVATAR_NAMEPLATE, nameplate.kind)
-        assertEquals(2L, nameplate.localId)
         assertEquals("Aria Vance", nameplate.text)
         assertEquals(WorldLabelProjector.formatDistanceMeters(10f), nameplate.secondaryText)
 
-        val hover = labels[1]
+        val wornTitle = byId.getValue(14L)
+        assertEquals(ProjectedWorldLabelKind.HOVER_TEXT, wornTitle.kind)
+        assertEquals("Worn title", wornTitle.text)
+
+        val hover = byId.getValue(10L)
         assertEquals(ProjectedWorldLabelKind.HOVER_TEXT, hover.kind)
-        assertEquals(10L, hover.localId)
         assertEquals("Cyber Jacket · L\$250\nTap to buy", hover.text)
         assertEquals(goldArgb, hover.textColorArgb)
+        assertFalse("HUD attachment must be excluded from world label projection", byId.containsKey(16L))
 
         // When RLVa disables names (allowAvatarNames = false), avatar nameplates disappear immediately while hover text remains.
         val rlvaRestricted = WorldLabelProjector.projectLabels(
@@ -244,7 +262,7 @@ class ProjectedWorldLabelsTest {
             allowAvatarNames = false,
             derenderedIds = setOf(blockedAvId, blockedObjId),
         )
-        assertEquals(listOf(10L), rlvaRestricted.map { it.localId })
+        assertEquals(listOf(14L, 10L), rlvaRestricted.map { it.localId })
     }
 
     @Test
@@ -718,7 +736,7 @@ class ProjectedWorldLabelsTest {
         var visibleHudIds = listOf(500L)
         var now = 1_000_000_000L
 
-        fun tick(stereo: Boolean = false) {
+        fun tick(stereo: Boolean = false, hideSelfAttachments: Boolean = true) {
             now += WorldLabelProjector.MIN_UPDATE_INTERVAL_NANOS
             labelCoordinator.update(
                 scene = store,
@@ -739,10 +757,11 @@ class ProjectedWorldLabelsTest {
                 hudHoverLabelsProvider = {
                     hudPass.projectedHoverLabels(visibleHudIds, { HudLayoutTransform() }, 1000, 1000)
                 },
+                hideSelfAttachments = hideSelfAttachments,
             )
         }
 
-        // Visible HUD prim produces screen-space label with decoded RGBA color; body attachment stays excluded.
+        // Visible HUD prim produces screen-space label with decoded RGBA color without duplicating HUD in world pass.
         tick(stereo = false)
         val labels = labelCoordinator.projectedWorldLabels.value
         assertEquals(1, labels.size)
@@ -773,6 +792,439 @@ class ProjectedWorldLabelsTest {
         assertEquals(1, labelCoordinator.projectedWorldLabels.value.size)
         labelCoordinator.showHoverTextLabels = false
         assertTrue(labelCoordinator.projectedWorldLabels.value.isEmpty())
+    }
+
+    @Test
+    fun `body attachment hovertext projects across body points and excludes all HUD points`() {
+        val store = SceneStore()
+        val residentId = UUID(7L, 1L)
+        store.putForTest(
+            SimObject(
+                localId = 100L,
+                fullId = residentId,
+                pcode = PCode.AVATAR,
+                position = Vec3(10f, 0f, 2f),
+                scale = Vec3(0.5f, 0.5f, 1.8f),
+            ),
+        )
+        val bodyPoints = listOf(1, 2, 39, 40, 44, 55)
+        for ((idx, point) in bodyPoints.withIndex()) {
+            store.putForTest(
+                SimObject(
+                    localId = 200L + idx,
+                    fullId = UUID(7L, 200L + idx),
+                    parentId = 100L,
+                    attachmentPoint = point,
+                    pcode = PCode.PRIM,
+                    position = Vec3(0f, 0f, 0.05f),
+                    scale = Vec3(0.2f, 0.2f, 0.2f),
+                    text = "Body #$point",
+                    textColor = SimObject.DEFAULT_TEXT_COLOR,
+                ),
+            )
+        }
+        val hudPoints = (AttachmentPoint.HUD_CENTER_2..AttachmentPoint.HUD_BOTTOM_RIGHT).toList()
+        for ((idx, point) in hudPoints.withIndex()) {
+            store.putForTest(
+                SimObject(
+                    localId = 300L + idx,
+                    fullId = UUID(7L, 300L + idx),
+                    parentId = 100L,
+                    attachmentPoint = point,
+                    pcode = PCode.PRIM,
+                    position = Vec3.ZERO,
+                    scale = Vec3(0.2f, 0.2f, 0.2f),
+                    text = "HUD #$point",
+                    textColor = SimObject.DEFAULT_TEXT_COLOR,
+                ),
+            )
+        }
+
+        val pose = CameraPose(eye = Vec3(0f, 0f, 2f), center = Vec3(10f, 0f, 2f), up = Vec3(0f, 0f, 1f))
+        val labels = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = pose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1080,
+            height = 2400,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+        )
+
+        val projectedTexts = labels.map { it.text }.toSet()
+        for (point in bodyPoints) {
+            assertTrue("Expected body attachment point $point to project", "Body #$point" in projectedTexts)
+        }
+        for (point in hudPoints) {
+            assertFalse("Expected HUD attachment point $point to be excluded", "HUD #$point" in projectedTexts)
+        }
+    }
+
+    @Test
+    fun `body attachment hovertext tracks avatarPoseProvider bone transforms and falls back to AvatarRig`() {
+        val store = SceneStore()
+        val avPos = Vec3(10f, 0f, 2f)
+        val avRot = Quat.IDENTITY
+        val ownerAv = SimObject(
+            localId = 101L,
+            fullId = UUID(8L, 1L),
+            pcode = PCode.AVATAR,
+            position = avPos,
+            rotation = avRot,
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val titler = SimObject(
+            localId = 201L,
+            fullId = UUID(8L, 2L),
+            parentId = ownerAv.localId,
+            attachmentPoint = 2, // Skull
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 0.25f),
+            scale = Vec3(0.1f, 0.1f, 0.2f),
+            text = "Roleplay Titler",
+            textColor = SimObject.DEFAULT_TEXT_COLOR,
+        )
+        store.putForTest(ownerAv)
+        store.putForTest(titler)
+
+        val cameraPose = CameraPose(eye = Vec3(0f, 0f, 2.5f), center = Vec3(10f, 0f, 2.5f), up = Vec3(0f, 0f, 1f))
+
+        // Fallback pose when avatarPoseProvider returns null matches AvatarRig.computePose(ownerAv.scale.z)
+        val fallbackLabels = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1000,
+            height = 2000,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+        )
+        assertEquals(1, fallbackLabels.size)
+
+        val defaultRigPose = AvatarRig.computePose(ownerAv.scale.z)
+        val (defBonePos, defBoneRot) = defaultRigPose.attachmentTransform(titler.attachmentPoint)
+        val expectedDefWorld = avPos + avRot.rotate(defBonePos + defBoneRot.rotate(titler.position))
+        val expectedDefAnchor = Vec3(expectedDefWorld.x, expectedDefWorld.y, expectedDefWorld.z + 0.1f + 0.25f)
+        val expectedDefScreen = WorldLabelProjector.projectWorldPoint(
+            worldPoint = expectedDefAnchor,
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            width = 1000,
+            height = 2000,
+        )!!
+        assertEquals(expectedDefScreen.x, fallbackLabels[0].screenX, 0.5f)
+        assertEquals(expectedDefScreen.y, fallbackLabels[0].screenY, 0.5f)
+
+        // Elevated custom pose via avatarPoseProvider shifts projected screenY upward (smaller Y)
+        val elevatedPose = AvatarRig.computePose(ownerAv.scale.z, hoverZ = 0.8f)
+        val elevatedLabels = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1000,
+            height = 2000,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+            avatarPoseProvider = { id -> if (id == ownerAv.localId) elevatedPose else null },
+        )
+        assertEquals(1, elevatedLabels.size)
+        assertTrue(
+            "Elevated avatarPoseProvider must move projected label higher on screen (smaller Y)",
+            elevatedLabels[0].screenY < fallbackLabels[0].screenY - 20f,
+        )
+    }
+
+    @Test
+    fun `multi-prim body attachment child prim applies relativeTransform to attachment bone`() {
+        val store = SceneStore()
+        val avPos = Vec3(10f, 0f, 2f)
+        val avRot = Quat.IDENTITY
+        val ownerAv = SimObject(
+            localId = 102L,
+            fullId = UUID(8L, 10L),
+            pcode = PCode.AVATAR,
+            position = avPos,
+            rotation = avRot,
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val attachRoot = SimObject(
+            localId = 202L,
+            fullId = UUID(8L, 11L),
+            parentId = ownerAv.localId,
+            attachmentPoint = 1, // Chest
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0.1f, 0.1f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.2f, 0.2f, 0.2f),
+        )
+        val childPrim = SimObject(
+            localId = 203L,
+            fullId = UUID(8L, 12L),
+            parentId = attachRoot.localId,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, -0.6f, 0.5f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.2f, 0.2f, 0.4f),
+            text = "Combat Meter Child",
+            textColor = SimObject.DEFAULT_TEXT_COLOR,
+        )
+        store.putForTest(ownerAv)
+        store.putForTest(attachRoot)
+        store.putForTest(childPrim)
+
+        val pose = AvatarRig.computePose(ownerAv.scale.z)
+        val cameraPose = CameraPose(eye = Vec3(0f, 0f, 2.5f), center = Vec3(10f, 0f, 2.5f), up = Vec3(0f, 0f, 1f))
+        val labels = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1000,
+            height = 2000,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+            avatarPoseProvider = { pose },
+        )
+
+        assertEquals(1, labels.size)
+        assertEquals(childPrim.localId, labels[0].localId)
+
+        val (bonePos, boneRot) = pose.attachmentTransform(attachRoot.attachmentPoint)
+        val (relPos, _) = store.relativeTransform(childPrim, attachRoot)!!
+        val expectedWorld = avPos + avRot.rotate(bonePos + boneRot.rotate(relPos))
+        val expectedAnchor = Vec3(expectedWorld.x, expectedWorld.y, expectedWorld.z + 0.2f + 0.25f)
+        val expectedScreen = WorldLabelProjector.projectWorldPoint(
+            worldPoint = expectedAnchor,
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            width = 1000,
+            height = 2000,
+        )!!
+        assertEquals(expectedScreen.x, labels[0].screenX, 0.5f)
+        assertEquals(expectedScreen.y, labels[0].screenY, 0.5f)
+    }
+
+    @Test
+    fun `derendering wearing avatar or attachment root suppresses worn body attachment hovertext`() {
+        val store = SceneStore()
+        val avId = UUID(8L, 20L)
+        val rootId = UUID(8L, 21L)
+        val childId = UUID(8L, 22L)
+        val ownerAv = SimObject(
+            localId = 103L,
+            fullId = avId,
+            pcode = PCode.AVATAR,
+            position = Vec3(10f, 0f, 2f),
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val attachRoot = SimObject(
+            localId = 204L,
+            fullId = rootId,
+            parentId = ownerAv.localId,
+            attachmentPoint = 2,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 0.2f),
+            text = "Root Titler",
+            textColor = SimObject.DEFAULT_TEXT_COLOR,
+        )
+        val attachChild = SimObject(
+            localId = 205L,
+            fullId = childId,
+            parentId = attachRoot.localId,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 0.1f),
+            text = "Child Titler",
+            textColor = SimObject.DEFAULT_TEXT_COLOR,
+        )
+        store.putForTest(ownerAv)
+        store.putForTest(attachRoot)
+        store.putForTest(attachChild)
+
+        val cameraPose = CameraPose(eye = Vec3(0f, 0f, 2.5f), center = Vec3(10f, 0f, 2.5f), up = Vec3(0f, 0f, 1f))
+
+        // Baseline: both root and child hovertext project.
+        val visible = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1000,
+            height = 2000,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+        )
+        assertEquals(setOf(204L, 205L), visible.map { it.localId }.toSet())
+
+        // Derendering the wearing avatar suppresses both root and child attachment hovertext.
+        val avatarDerendered = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1000,
+            height = 2000,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+            derenderedIds = setOf(avId),
+        )
+        assertTrue("Derendered avatar must suppress worn attachment hovertext", avatarDerendered.isEmpty())
+
+        // Derendering the attachment root suppresses both root and child hovertext.
+        val rootDerendered = WorldLabelProjector.projectLabels(
+            scene = store,
+            selfAvatarId = null,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = null,
+            width = 1000,
+            height = 2000,
+            showHoverText = true,
+            showAvatarNameplates = false,
+            allowAvatarNames = false,
+            derenderedIds = setOf(rootId),
+        )
+        assertTrue("Derendered attachment root must suppress root and child hovertext", rootDerendered.isEmpty())
+    }
+
+    @Test
+    fun `local avatar worn attachment hovertext shows in third-person and hides in mouselook`() {
+        val store = SceneStore()
+        val selfUuid = UUID(8L, 30L)
+        val otherUuid = UUID(8L, 31L)
+        val selfAv = SimObject(
+            localId = 1L,
+            fullId = selfUuid,
+            pcode = PCode.AVATAR,
+            position = Vec3(8f, 0f, 2f),
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val otherAv = SimObject(
+            localId = 2L,
+            fullId = otherUuid,
+            pcode = PCode.AVATAR,
+            position = Vec3(12f, 0f, 2f),
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val selfTitler = SimObject(
+            localId = 301L,
+            fullId = UUID(8L, 32L),
+            parentId = selfAv.localId,
+            attachmentPoint = 2,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 0.2f),
+            text = "My Titler",
+            textColor = SimObject.DEFAULT_TEXT_COLOR,
+        )
+        val otherTitler = SimObject(
+            localId = 302L,
+            fullId = UUID(8L, 33L),
+            parentId = otherAv.localId,
+            attachmentPoint = 2,
+            pcode = PCode.PRIM,
+            position = Vec3(0f, 0f, 0.2f),
+            text = "Friend Titler",
+            textColor = SimObject.DEFAULT_TEXT_COLOR,
+        )
+        store.putForTest(selfAv)
+        store.putForTest(otherAv)
+        store.putForTest(selfTitler)
+        store.putForTest(otherTitler)
+
+        val cameraPose = CameraPose(eye = Vec3(0f, 0f, 2.5f), center = Vec3(10f, 0f, 2.5f), up = Vec3(0f, 0f, 1f))
+        val coordinator = SharedProjectedWorldLabelCoordinator()
+        coordinator.showAvatarNameplateLabels = false
+        var now = 5_000_000_000L
+
+        // Third-person (hideSelfAttachments = false): both self and friend titlers project.
+        coordinator.update(
+            scene = store,
+            selfAvatarId = selfUuid,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = selfAv.localId,
+            viewportWidth = 1000,
+            viewportHeight = 2000,
+            nowNanos = now,
+            destroyed = false,
+            cubemapPoseOverride = null,
+            stereoPreviewEnabled = false,
+            lastStereoEyes = null,
+            avatarPoseProvider = { id -> AvatarRig.computePose(if (id == selfAv.localId) 1.8f else 1.8f) },
+            hideSelfAttachments = false,
+        )
+        assertEquals(
+            listOf(301L, 302L),
+            coordinator.projectedWorldLabels.value.map { it.localId },
+        )
+
+        // Mouselook with hideSelfAttachments = true: self titler hides, friend titler remains.
+        now += WorldLabelProjector.MIN_UPDATE_INTERVAL_NANOS
+        coordinator.update(
+            scene = store,
+            selfAvatarId = selfUuid,
+            knownNameProvider = { null },
+            pose = cameraPose,
+            fovDegrees = 60f,
+            nearPlane = 0.1f,
+            farPlane = 128f,
+            selfLocalId = selfAv.localId,
+            viewportWidth = 1000,
+            viewportHeight = 2000,
+            nowNanos = now,
+            destroyed = false,
+            cubemapPoseOverride = null,
+            stereoPreviewEnabled = false,
+            lastStereoEyes = null,
+            avatarPoseProvider = { id -> AvatarRig.computePose(if (id == selfAv.localId) 1.8f else 1.8f) },
+            hideSelfAttachments = true,
+        )
+        assertEquals(
+            listOf(302L),
+            coordinator.projectedWorldLabels.value.map { it.localId },
+        )
     }
 
     private fun compositeSrgbOverOpaque(fg: Color, bg: Color): Color {

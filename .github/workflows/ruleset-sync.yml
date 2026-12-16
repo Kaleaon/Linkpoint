@@ -1,0 +1,123 @@
+name: Ruleset Sync
+
+# Administrator-gated manual synchronization for declarative GitHub Repository
+# Rulesets in `.github/rulesets/` and repository merge settings
+# (`delete_branch_on_merge=true`).
+#
+# - Triggered strictly via manual `workflow_dispatch` (never on `pull_request`
+#   or automatic `push` events).
+# - Defaults to `dry_run: true`, running offline validation and payload preview
+#   without touching live GitHub settings or requiring environment approval.
+# - When dispatched on `refs/heads/main` with `dry_run: false`, requires
+#   approval in the protected `ruleset-admin` GitHub Environment before
+#   exposing `secrets.RULESET_ADMIN_TOKEN` to apply and `--verify` live rulesets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate declarative rulesets and preview payloads without modifying live GitHub settings'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruleset-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    name: Validate & Dry-Run Rulesets
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+
+      - name: Validate declarative rulesets (dry-run)
+        run: |
+          set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/ruleset-sync-dry-run.log"
+          ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --dry-run 2>&1 | tee "${LOG_FILE}"
+          {
+            echo "### Ruleset Sync Dry-Run Passed"
+            echo ""
+            echo "Validated declarative rulesets in \`.github/rulesets/\` for \`${GITHUB_REPOSITORY}\` without modifying live GitHub settings."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  apply-rulesets:
+    name: Apply & Verify Live Rulesets
+    needs: [dry-run]
+    if: github.ref == 'refs/heads/main' && inputs.dry_run == false
+    environment: ruleset-admin
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+
+      - name: Apply and verify live rulesets
+        env:
+          RULESET_ADMIN_TOKEN: ${{ secrets.RULESET_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RULESET_ADMIN_TOKEN:-}" ]; then
+            echo "::error title=Missing RULESET_ADMIN_TOKEN::Configure the environment-scoped RULESET_ADMIN_TOKEN secret (Administration: Read and write) in the 'ruleset-admin' GitHub Environment before running ruleset-sync.yml with dry_run=false."
+            {
+              echo "### Ruleset Sync Failed"
+              echo ""
+              echo "\`RULESET_ADMIN_TOKEN\` is not configured in the \`ruleset-admin\` GitHub Environment."
+              echo ""
+              echo "Configure a fine-grained personal access token scoped to \`${GITHUB_REPOSITORY}\` with **Administration: Read and write** permission as the \`RULESET_ADMIN_TOKEN\` environment secret, or run locally with repository administrator credentials:"
+              echo '```sh'
+              echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY}"
+              echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY} --verify"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          APPLY_LOG="${RUNNER_TEMP}/ruleset-sync-apply.log"
+          VERIFY_LOG="${RUNNER_TEMP}/ruleset-sync-verify.log"
+
+          if ! env -u GITHUB_TOKEN GH_TOKEN="${RULESET_ADMIN_TOKEN}" ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" 2>&1 | tee "${APPLY_LOG}"; then
+            echo "::error title=Ruleset apply failed::Failed to apply declarative rulesets to ${GITHUB_REPOSITORY}."
+            {
+              echo "### Ruleset Sync Failed (Apply)"
+              echo ""
+              echo '```text'
+              cat "${APPLY_LOG}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          if ! env -u GITHUB_TOKEN GH_TOKEN="${RULESET_ADMIN_TOKEN}" ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --verify 2>&1 | tee "${VERIFY_LOG}"; then
+            echo "::error title=Ruleset verification failed::Applied rulesets failed post-apply --verify on ${GITHUB_REPOSITORY}."
+            {
+              echo "### Ruleset Sync Failed (Verify)"
+              echo ""
+              echo '```text'
+              cat "${VERIFY_LOG}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          {
+            echo "### Ruleset Sync Applied & Verified"
+            echo ""
+            echo "Applied and verified \`.github/rulesets/main-protection.json\`, \`.github/rulesets/shared-branches-protection.json\`, and \`delete_branch_on_merge=true\` on \`${GITHUB_REPOSITORY}\`."
+          } >> "${GITHUB_STEP_SUMMARY}"

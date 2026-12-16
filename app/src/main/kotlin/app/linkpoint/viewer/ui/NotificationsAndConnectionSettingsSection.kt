@@ -52,6 +52,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -82,9 +83,11 @@ import app.linkpoint.viewer.theme.ResolvedKeywordAlertStyle
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.KeywordAlertBadge
 import app.linkpoint.viewer.ui.components.LinkifiedMessageText
+import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
@@ -1110,24 +1113,16 @@ internal fun ConnectionSettingsPanel(
                 }
             }
             if (budgetWarningActive && dataBudgetMb > 0) {
-                Surface(
-                    color = cs.errorContainer,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("settings_cellular_budget_warning"),
-                ) {
-                    Text(
-                        text = stringResource(
-                            R.string.settings_cellular_data_saver_budget_warning,
-                            sessionMbText,
-                            dataBudgetMb,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.onErrorContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
-                }
+                ThemedInlineStatusBanner(
+                    message = stringResource(
+                        R.string.settings_cellular_data_saver_budget_warning,
+                        sessionMbText,
+                        dataBudgetMb,
+                    ),
+                    tone = StatusBadgeTone.ERROR,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("settings_cellular_budget_warning"),
+                )
             }
         }
     }

@@ -7,6 +7,7 @@ import app.linkpoint.core.model.MuteType
 import app.linkpoint.core.net.AgentControl
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.ImDialog
+import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.WireReader
@@ -17,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -279,6 +281,192 @@ class PresenceInactivityAndAutoResponseSessionTest {
                 val _ = sim.awaitState(what = "muted inventory decline") {
                     sim.imsSent.any { it.first == ImDialog.INVENTORY_DECLINED && it.second == mutedId }
                 }
+
+                session.logout()
+            } finally {
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `background reconnect re-applies auto-away, sends away auto-replies, and restores Online on foreground`() = runBlocking {
+        FakeSim().use { sim ->
+            val monoMs = AtomicLong(10_000L)
+            val wallMs = AtomicLong(1_700_000_000_000L)
+            val sc = testScope()
+            val session = createTestViewerSession(
+                http = noHttp,
+                scope = sc,
+                clock = { wallMs.get() },
+                monotonicClock = { monoMs.get() },
+                reconnectProbeMs = 200L,
+            )
+            try {
+                session.connect(loginResult(sim))
+                val _ = session.state.awaitState(what = "CONNECTED") { it == ConnectionState.CONNECTED }
+
+                session.updatePresenceConfig(
+                    session.presenceConfig.value.copy(
+                        autoAwayOnBackground = true,
+                        autoAwayTimeoutSeconds = 0,
+                        awayMessage = "Away in background",
+                    ),
+                )
+
+                // Move app to background -> enters automatic AWAY
+                session.setForeground(false)
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                // Full reconnect via logout() + connect() while still backgrounded
+                session.logout()
+                val _ = session.state.awaitState(what = "DISCONNECTED") { it == ConnectionState.DISCONNECTED }
+                sim.agentUpdates.clear()
+                sim.packets.clear()
+
+                session.connect(loginResult(sim))
+                val _ = session.state.awaitState(what = "reconnected CONNECTED") { it == ConnectionState.CONNECTED }
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                val _ = sim.awaitState(what = "AgentControl.AWAY after background reconnect") {
+                    sim.agentUpdates.any { (agentUpdateControlFlags(it) and AgentControl.AWAY) != 0L }
+                }
+                val _ = sim.awaitState(what = "AgentAnimation AWAY after background reconnect") {
+                    sim.packets.any { it.first == Msg.AgentAnimation }
+                }
+
+                // Incoming IM receives away auto-reply after background reconnect
+                val alice = UUID.randomUUID()
+                injectAgentIm(sim, alice, "Alice Resident", "Ping after reconnect")
+                val reply = sim.awaitState(what = "away auto-reply after background reconnect") {
+                    sim.imsSent.firstOrNull { it.first == ImDialog.BUSY_AUTO_RESPONSE && it.second == alice }
+                }
+                assertEquals("Away in background", reply.third)
+
+                // Handover recovery (RECONNECTING -> CONNECTED via syncAgentPauseOnConnected) also keeps background auto-away
+                val clientsBeforeHandover = sim.distinctClients
+                sim.silent = true
+                val handoverJob = sc.launch { session.probeOrReconnectAfterHandover() }
+                val _ = sim.awaitState(what = "handover probe client") {
+                    it.distinctClients.takeIf { c -> c >= clientsBeforeHandover + 1 }
+                }
+                monoMs.addAndGet(250L)
+                val _ = session.state.awaitState(what = "RECONNECTING") { it == ConnectionState.RECONNECTING }
+                val _ = sim.awaitState(what = "handover retry client") {
+                    it.distinctClients.takeIf { c -> c >= clientsBeforeHandover + 2 }
+                }
+                sim.silent = false
+                sim.inject(Messages.completePingCheck(0))
+                handoverJob.join()
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                // Returning to foreground clears automatic AWAY and restores ONLINE
+                session.setForeground(true)
+                assertEquals(PresenceStatus.ONLINE, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
+
+                // Auto-reply history was cleared on returning to Online, so re-entering background away replies to Alice again
+                sim.imsSent.clear()
+                session.setForeground(false)
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                injectAgentIm(sim, alice, "Alice Resident", "Second ping")
+                val secondReply = sim.awaitState(what = "second away auto-reply after history clear") {
+                    sim.imsSent.firstOrNull { it.first == ImDialog.BUSY_AUTO_RESPONSE && it.second == alice }
+                }
+                assertEquals("Away in background", secondReply.third)
+
+                session.logout()
+            } finally {
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `background chat replies preserve auto-away and enabling autoAwayOnBackground while backgrounded activates immediately`() = runBlocking {
+        FakeSim().use { sim ->
+            val monoMs = AtomicLong(10_000L)
+            val wallMs = AtomicLong(1_700_000_000_000L)
+            val sc = testScope()
+            val session = createTestViewerSession(
+                http = noHttp,
+                scope = sc,
+                clock = { wallMs.get() },
+                monotonicClock = { monoMs.get() },
+            )
+            try {
+                session.connect(loginResult(sim))
+                val _ = session.state.awaitState(what = "CONNECTED") { it == ConnectionState.CONNECTED }
+
+                // Background first with autoAwayOnBackground disabled -> stays ONLINE
+                session.setForeground(false)
+                assertEquals(PresenceStatus.ONLINE, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
+
+                // Enabling autoAwayOnBackground via updatePresenceConfig while connected and backgrounded triggers AWAY immediately
+                session.updatePresenceConfig(
+                    session.presenceConfig.value.copy(
+                        autoAwayOnBackground = true,
+                        autoAwayTimeoutSeconds = 0,
+                        awayMessage = "Still away",
+                    ),
+                )
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                // Background replies via sendInstantMessage, sendGroupChat, sendConferenceChat keep AWAY + autoAwayActive
+                val peerId = UUID.randomUUID()
+                val groupId = UUID.randomUUID()
+                val confId = UUID.randomUUID()
+                session.sendInstantMessage(peerId, "Quick notification reply")
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                session.sendGroupChat(groupId, "Quick group reply")
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                session.sendConferenceChat(confId, "Quick conference reply")
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertTrue(session.autoAwayActive.value)
+
+                // Other incoming IMs still receive away auto-replies
+                val bob = UUID.randomUUID()
+                injectAgentIm(sim, bob, "Bob Resident", "Are you around?")
+                val bobReply = sim.awaitState(what = "away auto-reply after background replies") {
+                    sim.imsSent.firstOrNull { it.first == ImDialog.BUSY_AUTO_RESPONSE && it.second == bob }
+                }
+                assertEquals("Still away", bobReply.third)
+
+                // Returning to foreground restores ONLINE
+                session.setForeground(true)
+                assertEquals(PresenceStatus.ONLINE, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
+
+                // Manual AWAY and BUSY are never cleared by foreground/background transitions or background replies
+                session.setPresence(PresenceStatus.AWAY)
+                assertFalse(session.autoAwayActive.value)
+                session.setForeground(false)
+                session.sendInstantMessage(peerId, "Reply while manual away")
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
+                session.setForeground(true)
+                assertEquals(PresenceStatus.AWAY, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
+
+                session.setPresence(PresenceStatus.BUSY)
+                assertFalse(session.autoAwayActive.value)
+                session.setForeground(false)
+                session.sendInstantMessage(peerId, "Reply while manual busy")
+                assertEquals(PresenceStatus.BUSY, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
+                session.setForeground(true)
+                assertEquals(PresenceStatus.BUSY, session.presenceConfig.value.status)
+                assertFalse(session.autoAwayActive.value)
 
                 session.logout()
             } finally {

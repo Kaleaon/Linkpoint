@@ -169,6 +169,7 @@
     <string name="group_land_accounting_panel_title">グループ L$ 会計</string>
     <string name="group_land_accounting_period_current">今週</string>
     <string name="group_land_accounting_period_weeks_ago">%1$d週間前</string>
+    <string name="group_land_accounting_planning_empty">この期間の計画概要は読み込まれていません。</string>
     <string name="group_land_accounting_prev_period_cd">前の期間</string>
     <string name="group_land_accounting_projected_stipend">予定配当</string>
     <string name="group_land_accounting_sales_empty">この期間の取引はありません。</string>
@@ -181,10 +182,12 @@
     <string name="group_land_apply_button">適用</string>
     <string name="group_land_area_sqm">%1$s 平方メートル</string>
     <string name="group_land_contribution_invalid">0 以上の整数（平方メートル）を入力してください。</string>
+    <string name="group_land_contribution_offline">シミュレーターに接続されていません。寄付を更新する前に再接続してください。</string>
     <string name="group_land_contribution_saved">土地貢献の更新をシミュレーターに送信しました。</string>
     <string name="group_land_metric_available">利用可能</string>
     <string name="group_land_metric_contributed">貢献済み</string>
     <string name="group_land_metric_in_use">使用中</string>
+    <string name="group_land_offline_error">シミュレーターに接続されていません。再接続してから更新をタップしてください。</string>
     <string name="group_land_parcels_empty">このグループが所有する区画はありません。</string>
     <string name="group_land_parcels_loading">グループ区画を読み込み中…</string>
     <string name="group_land_parcels_panel_title">グループ区画</string>
@@ -276,10 +279,17 @@
     <string name="group_roles_panel_subtitle">役職の肩書き、説明、メンバー権限を管理</string>
     <string name="group_roles_panel_title">グループ役職</string>
     <string name="group_roles_this_group">このグループ</string>
+    <string name="group_search_clear_cd">グループ検索をクリア</string>
+    <string name="group_search_empty_title">「%1$s」に一致するグループはありません。</string>
     <string name="group_search_members_generic">会員検索</string>
     <plurals name="group_search_members_hint">
         <item quantity="other">%1$dメンバーを検索する…</item>
     </plurals>
+    <string name="group_search_placeholder">グループを絞り込む…</string>
+    <string name="group_search_reset_action">フィルターをクリア</string>
+    <string name="group_sort_alphabetical">名前順</string>
+    <string name="group_sort_recent_activity">最近のアクティビティ</string>
+    <string name="group_sort_unread_first">未読を優先</string>
     <string name="group_tab_bans">追放リスト</string>
     <string name="group_tab_land_and_money">土地と L$</string>
     <string name="group_tab_members">メンバー紹介</string>
@@ -413,6 +423,7 @@
     <string name="inventory_multi_select_done">出口の選択モード</string>
     <string name="inventory_multi_select_select_all">全て選択</string>
     <string name="inventory_multi_select_toggle">アイテムを選択</string>
+    <string name="inventory_picker_root_my_inventory">マイインベントリ</string>
     <string name="inventory_properties_acquired">買収について</string>
     <string name="inventory_properties_asset_uuid">アセットUUID</string>
     <string name="inventory_properties_copied_uuid">%1$sをクリップボードにコピーしました。</string>
@@ -663,6 +674,13 @@
     <string name="phototools_status_saved_2d">保存%1$s に 映像/Linkpoint</string>
     <string name="phototools_status_snapshot_failed">スナップショットが失敗しました</string>
     <string name="phototools_status_upload_failed">アップロード失敗: %1$s</string>
+    <string name="phototools_video_block_battery_saver">バッテリーセーバー有効時は動画の録画が無効になります</string>
+    <string name="phototools_video_block_conserve_budget">レンダラーが省電力モードの間は動画の録画が無効になります</string>
+    <string name="phototools_video_block_constrained_device">リソース制限のある端末では動画の録画が無効になります</string>
+    <string name="phototools_video_block_gpu_overloaded">GPUが高負荷の間は動画の録画が無効になります</string>
+    <string name="phototools_video_block_insufficient_storage">動画の録画を開始するための空きキャッシュ容量が不足しています</string>
+    <string name="phototools_video_block_low_graphics_preset">低グラフィックプリセットでは動画の録画が無効になります</string>
+    <string name="phototools_video_block_thermal_throttling">端末のサーマルスロットリング中は動画の録画が無効になります</string>
     <string name="phototools_video_fps_note">HUDなし H.264 MP4 · 最大30 fps</string>
     <string name="phototools_video_record">クリップを録画</string>
     <string name="phototools_video_share_chooser">動画クリップを共有</string>
@@ -706,6 +724,10 @@
     <string name="qs_tile_away_label">Linkpoint とにかく</string>
     <string name="qs_tile_busy_label">Linkpoint 取り込み中</string>
     <string name="qs_tile_content_description">%1$s、%2$s</string>
+    <string name="qs_tile_privacy_shield_label">プライバシーシールド</string>
+    <string name="qs_tile_privacy_shield_off">オフ</string>
+    <string name="qs_tile_privacy_shield_on">保護中</string>
+    <string name="qs_tile_privacy_shield_recording">自動（録画中）</string>
     <string name="qs_tile_voice_mic_live">マイク有効</string>
     <string name="qs_tile_voice_mute_label">Linkpoint 音声</string>
     <string name="qs_tile_voice_off">ボイスオフ</string>
@@ -797,6 +819,7 @@
     <plurals name="settings_backup_restore_success_undo">
         <item quantity="other">%1$d件の設定を復元しました</item>
     </plurals>
+    <string name="settings_backup_restore_too_large">バックアップファイルが大きすぎます（最大 %1$d MB）。</string>
     <string name="settings_backup_security_note">保存済みパスワード、MFAデバイスハッシュ、MCPトークン、デバイスID、利用規約フラグはエクスポート、上書き、リセットされることはありません。</string>
     <string name="settings_backup_select_all">すべて選択</string>
     <string name="settings_backup_select_none">選択を解除</string>

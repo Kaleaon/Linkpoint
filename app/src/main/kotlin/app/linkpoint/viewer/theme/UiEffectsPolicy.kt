@@ -21,6 +21,8 @@ data class UiEffectsState(
     val powerOrThermalSuspended: Boolean,
     val crtPausedByPowerPolicy: Boolean,
     val glassPausedByPowerPolicy: Boolean,
+    val expressiveMotionEnabled: Boolean = false,
+    val expressiveMotionDowngraded: Boolean = false,
 )
 
 /**
@@ -76,7 +78,8 @@ object UiEffectsPolicy {
 
     /**
      * Resolves effective UI effects from optional persisted preferences (`null` = unset),
-     * hardware tier, live power/thermal state, and reduced-motion preference.
+     * hardware tier, live power/thermal state, reduced-motion preference, and active
+     * layout [motionProfile].
      */
     fun resolve(
         crtPreference: Boolean?,
@@ -86,6 +89,7 @@ object UiEffectsPolicy {
         osPowerSaveMode: Boolean = false,
         thermalThrottling: Boolean = false,
         reducedMotion: Boolean = false,
+        motionProfile: MotionProfile = MotionProfile.STANDARD,
     ): UiEffectsState {
         val defaultOn = defaultEffectsEnabled(hardwareTier)
         val desiredCrt = crtPreference ?: defaultOn
@@ -99,6 +103,8 @@ object UiEffectsPolicy {
         val effectiveGlass = desiredGlass && !suspended
         val effectiveDecorativeAnimations =
             hardwareTier != DeviceHardwareTier.CONSTRAINED && !suspended && !reducedMotion
+        val expressiveRequested = motionProfile == MotionProfile.EXPRESSIVE
+        val expressiveMotionEnabled = expressiveRequested && effectiveDecorativeAnimations
         return UiEffectsState(
             crtEffectsEnabled = effectiveCrt,
             glassEffectsEnabled = effectiveGlass,
@@ -106,6 +112,8 @@ object UiEffectsPolicy {
             powerOrThermalSuspended = suspended,
             crtPausedByPowerPolicy = desiredCrt && suspended,
             glassPausedByPowerPolicy = desiredGlass && suspended,
+            expressiveMotionEnabled = expressiveMotionEnabled,
+            expressiveMotionDowngraded = expressiveRequested && !expressiveMotionEnabled,
         )
     }
 
@@ -116,6 +124,7 @@ object UiEffectsPolicy {
         hardwareTier: DeviceHardwareTier = DeviceHardwareTier.STANDARD,
         powerState: DevicePowerState,
         reducedMotion: Boolean = false,
+        motionProfile: MotionProfile = MotionProfile.STANDARD,
     ): UiEffectsState = resolve(
         crtPreference = crtPreference,
         glassPreference = glassPreference,
@@ -124,5 +133,6 @@ object UiEffectsPolicy {
         osPowerSaveMode = powerState.osPowerSaveMode,
         thermalThrottling = powerState.isThermalProtectionActive,
         reducedMotion = reducedMotion,
+        motionProfile = motionProfile,
     )
 }

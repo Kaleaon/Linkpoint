@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsModifier
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ChatEntry
@@ -1479,60 +1480,47 @@ class AccessibleControlsTest {
         assertTrue(Modifier.linkpointFieldError("   ") === Modifier)
     }
 
+    @Test
+    fun fieldLabelSemanticsBuilderAndModifierExposeContentDescriptionOnlyWhenNonBlank() {
+        val validCfg =
+            SemanticsConfiguration().apply(
+                AccessibleControlsDefaults.buildFieldLabelSemantics("Message Local Chat"),
+            )
+        assertEquals(listOf("Message Local Chat"), validCfg[SemanticsProperties.ContentDescription])
+
+        val nullCfg =
+            SemanticsConfiguration().apply(
+                AccessibleControlsDefaults.buildFieldLabelSemantics(null),
+            )
+        assertNull(nullCfg.getOrNull(SemanticsProperties.ContentDescription))
+
+        val blankCfg =
+            SemanticsConfiguration().apply(
+                AccessibleControlsDefaults.buildFieldLabelSemantics("   "),
+            )
+        assertNull(blankCfg.getOrNull(SemanticsProperties.ContentDescription))
+
+        val labelMod = Modifier.linkpointFieldLabel("Theme name") as SemanticsModifier
+        assertEquals(listOf("Theme name"), labelMod.semanticsConfiguration[SemanticsProperties.ContentDescription])
+
+        assertTrue(Modifier.linkpointFieldLabel(null) === Modifier)
+        assertTrue(Modifier.linkpointFieldLabel("   ") === Modifier)
+    }
+
     private fun scanThemedTextFieldErrorViolations(
         fileName: String,
         source: String,
-    ): Pair<Int, List<String>> {
-        val callPattern = Regex("""\bThemedTextField\s*\(""")
-        val isErrorPattern = Regex("""\bisError\s*=\s*([^,\n)]+)""")
-        val errorSemanticsPattern = Regex("""\berrorMessage\s*=|\.linkpointFieldError\s*\(""")
-        val violations = mutableListOf<String>()
-        var validatedCallCount = 0
+    ): Pair<Int, List<String>> = ThemedTextFieldSourceScanner.scanErrorViolations(fileName, source)
 
-        for (match in callPattern.findAll(source)) {
-            val prefixStart = (match.range.first - 12).coerceAtLeast(0)
-            if (source.substring(prefixStart, match.range.first).contains("fun ")) continue
-            // Balance parentheses to extract the full call expression.
-            var depth = 0
-            var i = match.range.last
-            var inStr = false
-            var escaped = false
-            while (i < source.length) {
-                val ch = source[i]
-                if (inStr) {
-                    if (escaped) {
-                        escaped = false
-                    } else if (ch == '\\') {
-                        escaped = true
-                    } else if (ch == '"') {
-                        inStr = false
-                    }
-                } else {
-                    when (ch) {
-                        '"' -> inStr = true
-
-                        '(' -> depth++
-
-                        ')' -> {
-                            depth--
-                            if (depth == 0) break
-                        }
-                    }
-                }
-                i++
-            }
-            val callSource = source.substring(match.range.first, (i + 1).coerceAtMost(source.length))
-            val isErrorMatch = isErrorPattern.find(callSource) ?: continue
-            val isErrorExpr = isErrorMatch.groupValues[1].trim()
-            if (isErrorExpr == "false") continue
-            validatedCallCount++
-            if (!errorSemanticsPattern.containsMatchIn(callSource)) {
-                val line = source.substring(0, match.range.first).count { it == '\n' } + 1
-                violations +=
-                    "$fileName:$line sets isError=$isErrorExpr without errorMessage or linkpointFieldError"
-            }
-        }
-        return validatedCallCount to violations
+    private fun readUiKtSourceFiles(): List<Pair<String, String>> {
+        val uiDir = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui")
+        assertTrue("Expected UI directory to exist: ${uiDir.path}", uiDir.isDirectory)
+        return uiDir
+            .walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .sortedBy { it.path }
+            .map { file -> file.name to file.readText() }
+            .toList()
     }
 
     @Test
@@ -1541,15 +1529,15 @@ class AccessibleControlsTest {
             resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/components/ThemedControls.kt").readText()
         assertTrue(
             "ThemedTextField must derive effectiveIsError from isError and errorMessage",
-            themedControlsSrc.contains("effectiveIsError") && themedControlsSrc.contains("errorMessage: String? = null"),
+            "effectiveIsError" in themedControlsSrc && "errorMessage: String? = null" in themedControlsSrc,
         )
         assertTrue(
             "ThemedTextField must chain Modifier.linkpointFieldError(errorMessage)",
-            themedControlsSrc.contains(".linkpointFieldError(errorMessage)"),
+            ".linkpointFieldError(errorMessage)" in themedControlsSrc,
         )
         assertTrue(
             "ThemedTextField must render polite live-region supportingText when supportingText is null",
-            themedControlsSrc.contains("Modifier.linkpointPoliteStatus()"),
+            "Modifier.linkpointPoliteStatus()" in themedControlsSrc,
         )
 
         // Verify the scanner itself detects violations and accepts compliant call sites.
@@ -1608,18 +1596,10 @@ class AccessibleControlsTest {
         assertTrue(okModifier.isEmpty())
 
         // Scan every Compose UI file under app/src/main/kotlin/app/linkpoint/viewer/ui/.
-        val uiDir = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui")
-        assertTrue("Expected UI directory to exist: ${uiDir.path}", uiDir.isDirectory)
-        val ktFiles =
-            uiDir
-                .walkTopDown()
-                .filter { it.isFile && it.extension == "kt" }
-                .sortedBy { it.path }
-                .toList()
         var totalValidatedCalls = 0
         val violations = mutableListOf<String>()
-        for (file in ktFiles) {
-            val (count, fileViolations) = scanThemedTextFieldErrorViolations(file.name, file.readText())
+        for ((fileName, source) in readUiKtSourceFiles()) {
+            val (count, fileViolations) = scanThemedTextFieldErrorViolations(fileName, source)
             totalValidatedCalls += count
             violations += fileViolations
         }
@@ -1630,6 +1610,122 @@ class AccessibleControlsTest {
         )
         assertTrue(
             "Found validated ThemedTextField call sites missing errorMessage or linkpointFieldError:\n" +
+                violations.joinToString("\n"),
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun themedTextFieldSourceGuardrailBlocksUnlabeledInputs() {
+        val themedControlsSrc =
+            resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/components/ThemedControls.kt").readText()
+        assertTrue(
+            "ThemedTextField must accept optional accessibilityLabel parameter",
+            "accessibilityLabel: String? = null" in themedControlsSrc,
+        )
+        assertTrue(
+            "ThemedTextField must chain Modifier.linkpointFieldLabel(accessibilityLabel)",
+            ".linkpointFieldLabel(accessibilityLabel)" in themedControlsSrc,
+        )
+
+        // Verify the scanner detects unlabeled / placeholder-only call sites.
+        val (_, badPlaceholderOnly) =
+            ThemedTextFieldSourceScanner.scanLabelViolations(
+                "Sample.kt",
+                """
+                ThemedTextField(
+                    value = v,
+                    onValueChange = { v = it },
+                    placeholder = { Text("Search") },
+                )
+                """.trimIndent(),
+            )
+        assertEquals(1, badPlaceholderOnly.size)
+
+        val (_, badNullLabel) =
+            ThemedTextFieldSourceScanner.scanLabelViolations(
+                "Sample.kt",
+                """
+                ThemedTextField(
+                    value = v,
+                    onValueChange = { v = it },
+                    label = null,
+                    placeholder = { Text("Search") },
+                )
+                """.trimIndent(),
+            )
+        assertEquals(1, badNullLabel.size)
+
+        // Verify the scanner accepts label, accessibilityLabel, contentDescription, and linkpointFieldLabel.
+        val (_, okLabel) =
+            ThemedTextFieldSourceScanner.scanLabelViolations(
+                "Sample.kt",
+                """
+                ThemedTextField(
+                    value = v,
+                    onValueChange = { v = it },
+                    label = { Text("Search") },
+                )
+                """.trimIndent(),
+            )
+        assertTrue(okLabel.isEmpty())
+
+        val (_, okAccessibilityLabel) =
+            ThemedTextFieldSourceScanner.scanLabelViolations(
+                "Sample.kt",
+                """
+                ThemedTextField(
+                    value = v,
+                    onValueChange = { v = it },
+                    placeholder = { Text("Message") },
+                    accessibilityLabel = "Message",
+                )
+                """.trimIndent(),
+            )
+        assertTrue(okAccessibilityLabel.isEmpty())
+
+        val (_, okContentDescription) =
+            ThemedTextFieldSourceScanner.scanLabelViolations(
+                "Sample.kt",
+                """
+                ThemedTextField(
+                    value = v,
+                    onValueChange = { v = it },
+                    placeholder = { Text("Search") },
+                    modifier = Modifier.semantics { contentDescription = "Search" },
+                )
+                """.trimIndent(),
+            )
+        assertTrue(okContentDescription.isEmpty())
+
+        val (_, okModifierHelper) =
+            ThemedTextFieldSourceScanner.scanLabelViolations(
+                "Sample.kt",
+                """
+                ThemedTextField(
+                    value = v,
+                    onValueChange = { v = it },
+                    modifier = Modifier.linkpointFieldLabel("Search"),
+                )
+                """.trimIndent(),
+            )
+        assertTrue(okModifierHelper.isEmpty())
+
+        // Scan every Compose UI file under app/src/main/kotlin/app/linkpoint/viewer/ui/.
+        var totalCalls = 0
+        val violations = mutableListOf<String>()
+        for ((fileName, source) in readUiKtSourceFiles()) {
+            val (count, fileViolations) = ThemedTextFieldSourceScanner.scanLabelViolations(fileName, source)
+            totalCalls += count
+            violations += fileViolations
+        }
+
+        assertTrue(
+            "Expected at least 180 ThemedTextField call sites across UI sources, found $totalCalls",
+            totalCalls >= 180,
+        )
+        assertTrue(
+            "Found ThemedTextField call sites missing label, accessibilityLabel, or contentDescription:\n" +
                 violations.joinToString("\n"),
             violations.isEmpty(),
         )
@@ -2509,5 +2605,284 @@ class AccessibleControlsTest {
             emptyList<String>(),
             violations,
         )
+    }
+
+    private fun stripCommentsPreservingLineCount(lines: List<String>): List<String> {
+        val result = ArrayList<String>(lines.size)
+        var inBlockComment = false
+        for (line in lines) {
+            val out = mutableListOf<Char>()
+            var inString = false
+            var escaped = false
+            var i = 0
+            while (i < line.length) {
+                val ch = line[i]
+                val next = if (i + 1 < line.length) line[i + 1] else '\u0000'
+                if (inBlockComment) {
+                    if (ch == '*' && next == '/') {
+                        inBlockComment = false
+                        i += 2
+                    } else {
+                        i++
+                    }
+                    continue
+                }
+                if (inString) {
+                    out += ch
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                    i++
+                    continue
+                }
+                if (ch == '/' && next == '/') {
+                    break
+                }
+                if (ch == '/' && next == '*') {
+                    inBlockComment = true
+                    i += 2
+                    continue
+                }
+                if (ch == '"') {
+                    inString = true
+                }
+                out += ch
+                i++
+            }
+            result += String(out.toCharArray())
+        }
+        return result
+    }
+
+    private fun extractTopLevelCallArgs(codeLines: List<String>, startLine: Int, openParenCol: Int): String {
+        val topLevelChars = mutableListOf<Char>()
+        var depth = 0
+        var started = false
+        var inString = false
+        var escaped = false
+        val endLine = minOf(codeLines.size, startLine + 40)
+        for (lineIdx in startLine until endLine) {
+            val line = codeLines[lineIdx]
+            val startCol = if (lineIdx == startLine) openParenCol else 0
+            for (col in startCol until line.length) {
+                val ch = line[col]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                if (ch == '"') {
+                    inString = true
+                    continue
+                }
+                if (ch == '(') {
+                    depth++
+                    started = true
+                } else if (ch == ')') {
+                    depth--
+                    if (started && depth <= 0) {
+                        return String(topLevelChars.toCharArray())
+                    }
+                } else if (depth == 1) {
+                    topLevelChars += ch
+                }
+            }
+            if (depth == 1) {
+                topLevelChars += '\n'
+            }
+        }
+        return String(topLevelChars.toCharArray())
+    }
+
+    private fun findRawMaterial3FocusBypassControls(relPath: String, lines: List<String>): List<String> {
+        val codeLines = stripCommentsPreservingLineCount(lines)
+        val rawControlRegex = Regex("""(?<![A-Za-z0-9_])(DropdownMenuItem|IconButton|FilledTonalIconButton|Surface)\s*\(""")
+        val onClickArgRegex = Regex("""\bonClick\s*=""")
+        val requiredWrappers = mapOf(
+            "DropdownMenuItem" to "ThemedDropdownMenuItem",
+            "IconButton" to "ThemedIconButton",
+            "FilledTonalIconButton" to "ThemedFilledTonalIconButton",
+            "Surface" to "ThemedClickableSurface",
+        )
+        val violations = mutableListOf<String>()
+
+        for (idx in codeLines.indices) {
+            val codeLine = codeLines[idx]
+            var searchFrom = 0
+            while (searchFrom < codeLine.length) {
+                val match = rawControlRegex.find(codeLine, searchFrom) ?: break
+                searchFrom = match.range.last + 1
+                val controlName = match.groupValues[1]
+                val openParenCol = match.range.last
+                if (controlName == "Surface") {
+                    val topLevelArgs = extractTopLevelCallArgs(codeLines, idx, openParenCol)
+                    if (onClickArgRegex.find(topLevelArgs) == null) {
+                        continue
+                    }
+                }
+                val requiredWrapper = requiredWrappers.getValue(controlName)
+                val label = if (controlName == "Surface") "clickable Surface(onClick = ...)" else controlName
+                violations += "$relPath:${idx + 1}: raw Material 3 $label bypasses LocalIndication; use $requiredWrapper"
+            }
+        }
+        return violations
+    }
+
+    @Test
+    fun allUiControlsUseThemedFocusRingWrappers() {
+        val uiRoot = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui")
+        assertTrue("UI root must exist: ${uiRoot.absolutePath}", uiRoot.isDirectory)
+
+        val violations = mutableListOf<String>()
+        val ktFiles = uiRoot
+            .walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .sortedBy { it.relativeTo(uiRoot).path }
+            .toList()
+
+        for (file in ktFiles) {
+            val relPath = file.relativeTo(uiRoot).path.replace('\\', '/')
+            if (relPath == "components/ThemedControls.kt") continue
+            val lines = file.useLines { it.toList() }
+            violations += findRawMaterial3FocusBypassControls(relPath, lines)
+        }
+
+        assertEquals(
+            "Expected 0 raw Material 3 DropdownMenuItem/IconButton/FilledTonalIconButton/clickable Surface(onClick = ...) " +
+                "calls outside components/ThemedControls.kt, found:\n${violations.joinToString("\n")}",
+            emptyList<String>(),
+            violations,
+        )
+    }
+
+    @Test
+    fun rawMaterial3FocusBypassScannerCatchesAllFourControlsAndIgnoresSafeUsages() {
+        val safeLines = listOf(
+            "// DropdownMenuItem(text = {}, onClick = {})",
+            "/* IconButton(onClick = {}) {} */",
+            "ThemedDropdownMenuItem(text = {}, onClick = {})",
+            "ThemedIconButton(onClick = {}) {}",
+            "ThemedFilledTonalIconButton(onClick = {}) {}",
+            "ThemedClickableSurface(onClick = {}) {}",
+            "Surface(",
+            "    color = Color.Transparent,",
+            "    modifier = Modifier.clickable(role = Role.Button, onClick = {}),",
+            ") {",
+            "    Text(\"onClick = inside string\")",
+            "}",
+        )
+        assertEquals(emptyList<String>(), findRawMaterial3FocusBypassControls("SafeScreen.kt", safeLines))
+
+        val violatingLines = listOf(
+            "DropdownMenuItem(text = {}, onClick = {})",
+            "IconButton(onClick = {}) {}",
+            "FilledTonalIconButton(onClick = {}) {}",
+            "Surface(",
+            "    onClick = {},",
+            "    color = Color.Transparent,",
+            ") {}",
+        )
+        val violations = findRawMaterial3FocusBypassControls("ViolationScreen.kt", violatingLines)
+        assertEquals(
+            listOf(
+                "ViolationScreen.kt:1: raw Material 3 DropdownMenuItem bypasses LocalIndication; use ThemedDropdownMenuItem",
+                "ViolationScreen.kt:2: raw Material 3 IconButton bypasses LocalIndication; use ThemedIconButton",
+                "ViolationScreen.kt:3: raw Material 3 FilledTonalIconButton bypasses LocalIndication; use ThemedFilledTonalIconButton",
+                "ViolationScreen.kt:4: raw Material 3 clickable Surface(onClick = ...) bypasses LocalIndication; use ThemedClickableSurface",
+            ),
+            violations,
+        )
+    }
+}
+
+internal object ThemedTextFieldSourceScanner {
+    private val callPattern = Regex("""\bThemedTextField\s*\(""")
+    private val isErrorPattern = Regex("""\bisError\s*=\s*([^,\n)]+)""")
+    private val errorSemanticsPattern = Regex("""\berrorMessage\s*=|\.linkpointFieldError\s*\(""")
+    private val labelSemanticsPattern = Regex(
+        """\blabel\s*=(?!\s*null\b)|\baccessibilityLabel\s*=(?!\s*(?:null\b|"\s*"))|\bcontentDescription\s*=(?!\s*(?:null\b|"\s*"))|\.linkpointFieldLabel\s*\(""",
+    )
+
+    private fun extractCalls(source: String): List<Pair<Int, String>> {
+        val calls = mutableListOf<Pair<Int, String>>()
+        for (match in callPattern.findAll(source)) {
+            val prefixStart = (match.range.first - 12).coerceAtLeast(0)
+            if ("fun " in source.slice(prefixStart until match.range.first)) continue
+            var depth = 0
+            var i = match.range.last
+            var inStr = false
+            var escaped = false
+            while (i < source.length) {
+                val ch = source[i]
+                if (inStr) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inStr = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inStr = true
+
+                        '(' -> depth++
+
+                        ')' -> {
+                            depth--
+                            if (depth == 0) break
+                        }
+                    }
+                }
+                i++
+            }
+            val callSource = source.slice(match.range.first..i.coerceAtMost(source.length - 1))
+            val line = source.slice(0 until match.range.first).count { it == '\n' } + 1
+            calls += line to callSource
+        }
+        return calls
+    }
+
+    fun scanErrorViolations(
+        fileName: String,
+        source: String,
+    ): Pair<Int, List<String>> {
+        val violations = mutableListOf<String>()
+        var validatedCallCount = 0
+        for ((line, callSource) in extractCalls(source)) {
+            val isErrorMatch = isErrorPattern.find(callSource) ?: continue
+            val isErrorExpr = isErrorMatch.groupValues[1].trim()
+            if (isErrorExpr == "false") continue
+            validatedCallCount++
+            if (errorSemanticsPattern.find(callSource) == null) {
+                violations +=
+                    "$fileName:$line sets isError=$isErrorExpr without errorMessage or linkpointFieldError"
+            }
+        }
+        return validatedCallCount to violations
+    }
+
+    fun scanLabelViolations(
+        fileName: String,
+        source: String,
+    ): Pair<Int, List<String>> {
+        val violations = mutableListOf<String>()
+        val calls = extractCalls(source)
+        for ((line, callSource) in calls) {
+            if (labelSemanticsPattern.find(callSource) == null) {
+                violations +=
+                    "$fileName:$line omits label, accessibilityLabel, and contentDescription"
+            }
+        }
+        return calls.size to violations
     }
 }

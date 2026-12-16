@@ -8,6 +8,7 @@ import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.CameraSnapAngle
 import app.linkpoint.core.scene.CameraSnapPreset
+import app.linkpoint.core.scene.FollowCamParams
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.SceneStore
@@ -43,7 +44,7 @@ class CameraRigCouplingTest {
         assertEquals(avatarPos.x, poseBehind.center.x, 1e-4f)
         assertEquals(avatarPos.y, poseBehind.center.y, 1e-4f)
 
-        // Dragging camera horizontally turns camera yaw and produces a coupled avatar turn step.
+        // Dragging camera horizontally turns camera yaw and dispatches a passive heading update without synthetic turn flags.
         rig.handleTouchDrag(deltaXPx = -60f, deltaYPx = 0f)
         assertTrue(rig.yaw > 0.2f)
 
@@ -62,9 +63,10 @@ class CameraRigCouplingTest {
         )
         assertTrue(turnStep.shouldDispatch)
         assertEquals(rig.yaw, turnStep.avatarYaw, 1e-4f)
-        assertEquals(1, turnStep.effectiveTurn)
+        assertEquals(0, turnStep.effectiveTurn)
+        assertTrue(turnStep.headingChangedFromCamera)
 
-        // Once the drag ends, one clean turn=0 settle tick is dispatched so the simulator locks onto the new yaw.
+        // Once the drag ends, one clean settle tick is dispatched so the simulator locks onto the new yaw.
         val settleStep = CameraRig.resolveMovementStep(
             mode = rig.mode,
             cameraYaw = rig.yaw,
@@ -80,6 +82,7 @@ class CameraRigCouplingTest {
         )
         assertTrue(settleStep.shouldDispatch)
         assertEquals(0, settleStep.effectiveTurn)
+        assertFalse(settleStep.headingChangedFromCamera)
         assertEquals(rig.yaw, settleStep.avatarYaw, 1e-4f)
 
         // After settling, idle ticks do not spam updates.
@@ -98,6 +101,58 @@ class CameraRigCouplingTest {
         )
         assertFalse(idleStep.shouldDispatch)
         assertEquals(0, idleStep.effectiveTurn)
+        assertFalse(idleStep.headingChangedFromCamera)
+    }
+
+    @Test
+    fun followAndMouselookCameraDragsUpdateAvatarYawWithoutSynthesizingTurnFlags() {
+        for (mode in listOf(CameraMode.ORBIT, CameraMode.MOUSELOOK)) {
+            val rig = CameraRig()
+            if (mode == CameraMode.MOUSELOOK) {
+                rig.toggleMouselook(avatarYaw = 0f)
+            } else {
+                rig.enterMovementFollow(avatarYaw = 0f)
+            }
+            assertEquals(mode, rig.mode)
+            assertTrue(rig.mode.couplesAvatarHeading)
+
+            rig.handleTouchDrag(deltaXPx = -80f, deltaYPx = 0f)
+            val leftDrag = CameraRig.resolveMovementStep(
+                mode = rig.mode,
+                cameraYaw = rig.yaw,
+                lockedYawOffset = rig.lockedYawOffset,
+                currentAvatarYaw = 0f,
+                lastDispatchedAvatarYaw = 0f,
+                hasMovementInput = false,
+                explicitTurn = 0,
+                stateChanged = false,
+                moveRefreshDue = false,
+                autoPilotIdle = true,
+                cameraTurnPulseActive = false,
+            )
+            assertTrue("Passive drag in $mode must dispatch avatarYaw", leftDrag.shouldDispatch)
+            assertEquals(rig.yaw, leftDrag.avatarYaw, 1e-4f)
+            assertEquals("Passive drag in $mode must not synthesize effectiveTurn", 0, leftDrag.effectiveTurn)
+            assertTrue("Passive drag in $mode must flag headingChangedFromCamera", leftDrag.headingChangedFromCamera)
+
+            // Explicit turn input in the same mode must still pass through effectiveTurn.
+            val explicitStep = CameraRig.resolveMovementStep(
+                mode = rig.mode,
+                cameraYaw = rig.yaw,
+                lockedYawOffset = rig.lockedYawOffset,
+                currentAvatarYaw = leftDrag.avatarYaw,
+                lastDispatchedAvatarYaw = leftDrag.avatarYaw,
+                hasMovementInput = true,
+                explicitTurn = -1,
+                stateChanged = true,
+                moveRefreshDue = false,
+                autoPilotIdle = true,
+                cameraTurnPulseActive = false,
+            )
+            assertTrue(explicitStep.shouldDispatch)
+            assertEquals(-1, explicitStep.effectiveTurn)
+            assertFalse(explicitStep.headingChangedFromCamera)
+        }
     }
 
     @Test
@@ -384,7 +439,7 @@ class CameraRigCouplingTest {
         rig.pan(deltaRight = 1.5f, deltaUp = 0.8f)
         assertEquals(CameraMode.FREE_PAN, rig.mode)
 
-        // Activating @camdistmax:0 forces immediate entry into MOUSELOOK and clears pan/sit/focus offsets.
+        // Activating @camdistmax:0 forces immediate entry into MOUSELOOK, clears pan/focus, and preserves sit offsets.
         rig.applyDistanceLimits(minMeters = null, maxMeters = 0f)
         assertTrue(rig.isMouselookForced())
         assertTrue(rig.isMouselookAllowed())
@@ -392,8 +447,8 @@ class CameraRigCouplingTest {
         assertEquals(0f, rig.distance, 1e-5f)
         assertEquals(Vec3.ZERO, rig.freeOffset)
         assertEquals(null, rig.focusTarget)
-        assertEquals(null, rig.sitEyeOffset)
-        assertEquals(null, rig.sitAtOffset)
+        assertEquals(Vec3(0f, -2f, 1f), rig.sitEyeOffset)
+        assertEquals(Vec3(0f, 2f, 0f), rig.sitAtOffset)
 
         // When both @camdistmax:0 and @camdistmin:2 are active, forced mouselook takes precedence without oscillation.
         repeat(3) {
@@ -469,8 +524,8 @@ class CameraRigCouplingTest {
 
         rig.applySitCamera(eyeOffset = Vec3(0f, -3f, 1f), atOffset = Vec3(0f, 2f, 0f), forceMouselook = false)
         assertEquals(CameraMode.MOUSELOOK, rig.mode)
-        assertEquals(null, rig.sitEyeOffset)
-        assertEquals(null, rig.sitAtOffset)
+        assertEquals(Vec3(0f, -3f, 1f), rig.sitEyeOffset)
+        assertEquals(Vec3(0f, 2f, 0f), rig.sitAtOffset)
 
         rig.applyBookmark(
             CameraBookmark(
@@ -802,7 +857,7 @@ class CameraRigCouplingTest {
         rig.handleTouchDrag(deltaXPx = -60f, deltaYPx = 0f)
         val firstYaw = rig.yaw
 
-        // Initial camera drag edge starts the turn pulse immediately.
+        // Initial camera drag edge starts the passive heading update immediately without synthetic turn flags.
         val startStep = CameraRig.resolveMovementStep(
             mode = rig.mode,
             cameraYaw = firstYaw,
@@ -817,7 +872,8 @@ class CameraRigCouplingTest {
             cameraTurnPulseActive = false,
         )
         assertTrue(startStep.shouldDispatch)
-        assertEquals(1, startStep.effectiveTurn)
+        assertEquals(0, startStep.effectiveTurn)
+        assertTrue(startStep.headingChangedFromCamera)
 
         // Subsequent 16ms frames during a continuous camera drag must wait for moveRefreshDue (96ms cadence).
         rig.handleTouchDrag(deltaXPx = -60f, deltaYPx = 0f)
@@ -836,7 +892,7 @@ class CameraRigCouplingTest {
         )
         assertFalse("Continuous coupled camera drag must not flood at 60 Hz", midDragThrottled.shouldDispatch)
 
-        // Once the 96ms refresh is due, dispatch occurs with the latest yaw.
+        // Once the 96ms refresh is due, dispatch occurs with the latest yaw and without synthetic turn flags.
         val midDragDue = CameraRig.resolveMovementStep(
             mode = rig.mode,
             cameraYaw = rig.yaw,
@@ -852,7 +908,8 @@ class CameraRigCouplingTest {
         )
         assertTrue(midDragDue.shouldDispatch)
         assertEquals(rig.yaw, midDragDue.avatarYaw, 1e-4f)
-        assertEquals(1, midDragDue.effectiveTurn)
+        assertEquals(0, midDragDue.effectiveTurn)
+        assertTrue(midDragDue.headingChangedFromCamera)
 
         // Held explicit turn in coupled mode (hasMovementInput=true, stateChanged=false) also respects moveRefreshDue.
         rig.orbit(deltaYaw = 0.2f, deltaPitch = 0f)
@@ -1099,22 +1156,46 @@ class CameraRigCouplingTest {
         assertMatchesFreshOrbitPose(followRig, "enterMovementFollow")
         assertResetRestoresSitPose(followRig, "enterMovementFollow")
 
-        // toggleMouselook enter and exit
+        // toggleMouselook enter and exit suspend sit camera without erasing offsets; reset restores sit pose
         val mouselookRig = seatedRig()
         mouselookRig.toggleMouselook(avatarYaw = 0.4f)
         assertEquals(CameraMode.MOUSELOOK, mouselookRig.mode)
-        assertSitCleared(mouselookRig, "toggleMouselook(enter)")
+        assertSitSuspended(mouselookRig, "toggleMouselook(enter)")
         mouselookRig.toggleMouselook(avatarYaw = 0.4f)
         assertEquals(CameraMode.ORBIT, mouselookRig.mode)
-        assertSitCleared(mouselookRig, "toggleMouselook(exit)")
+        assertSitSuspended(mouselookRig, "toggleMouselook(exit)")
         assertMatchesFreshOrbitPose(mouselookRig, "toggleMouselook(exit)")
+        assertResetRestoresSitPose(mouselookRig, "toggleMouselook")
 
         // Direct toggleMouselook exit when sit offsets were present while in MOUSELOOK
         val directExitRig = seatedRig().apply { mode = CameraMode.MOUSELOOK }
         directExitRig.toggleMouselook()
         assertEquals(CameraMode.ORBIT, directExitRig.mode)
-        assertSitCleared(directExitRig, "toggleMouselook(direct exit)")
+        assertSitSuspended(directExitRig, "toggleMouselook(direct exit)")
         assertMatchesFreshOrbitPose(directExitRig, "toggleMouselook(direct exit)")
+        assertResetRestoresSitPose(directExitRig, "toggleMouselook(direct exit)")
+
+        // Forced-mouselook sit with non-zero offsets enters MOUSELOOK, preserves offsets, exits to manual ORBIT, and restores on reset
+        val forcedMlSitRig = CameraRig().apply {
+            applySitCamera(eyeOffset, atOffset, forceMouselook = true)
+            updateSitFrame(seatOrigin, seatRot)
+        }
+        assertEquals(CameraMode.MOUSELOOK, forcedMlSitRig.mode)
+        assertEquals(eyeOffset, forcedMlSitRig.sitEyeOffset)
+        assertEquals(atOffset, forcedMlSitRig.sitAtOffset)
+        forcedMlSitRig.toggleMouselook(avatarYaw = 0.4f)
+        assertEquals(CameraMode.ORBIT, forcedMlSitRig.mode)
+        assertSitSuspended(forcedMlSitRig, "forceMouselook->toggleMouselook(exit)")
+        assertMatchesFreshOrbitPose(forcedMlSitRig, "forceMouselook->toggleMouselook(exit)")
+        assertResetRestoresSitPose(forcedMlSitRig, "forceMouselook->resetToDefault")
+
+        // Direct resetToDefault from forced-mouselook sit also restores sit pose
+        val forcedMlResetRig = CameraRig().apply {
+            applySitCamera(eyeOffset, atOffset, forceMouselook = true)
+            updateSitFrame(seatOrigin, seatRot)
+        }
+        assertEquals(CameraMode.MOUSELOOK, forcedMlResetRig.mode)
+        assertResetRestoresSitPose(forcedMlResetRig, "forceMouselook->direct resetToDefault")
 
         // cycleMode suspends sit camera immediately and stays suspended when cycling back to ORBIT
         val cycleRig = seatedRig()
@@ -1424,5 +1505,228 @@ class CameraRigCouplingTest {
         )
         val retainedAfterDespawn = rig.updateFocusTargetPosition(scene, fakeNowNanos + 100_000_000L)
         assertEquals(Vec3(160f, 170f, 30f), retainedAfterDespawn)
+    }
+
+    @Test
+    fun rlvaDistanceLimitsClampFreePanEyeToHeadAndAllowInBoundsPanning() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val eyeHeight = 1.62f
+        val head = Vec3(avatarPos.x, avatarPos.y, avatarPos.z + eyeHeight)
+
+        // Large freeOffset under @camdistmax:5 clamps eye-to-head distance to 5m.
+        val rig = CameraRig()
+        rig.yaw = 0f
+        rig.pitch = 0f
+        rig.distance = 3f
+        rig.mode = CameraMode.FREE_PAN
+        rig.freeOffset = Vec3(35f, 12f, 4f)
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 5f)
+
+        val maxClamped = rig.resolveMono(avatarPos, eyeHeight)
+        val maxDist = (maxClamped.eye - head).length()
+        assertEquals("FREE_PAN eye-to-head distance must clamp to maxDistanceLimit", 5f, maxDist, 1e-3f)
+        assertTrue("View vector must stay non-degenerate", (maxClamped.center - maxClamped.eye).length() >= 1e-4f)
+
+        // Small pan inside the allowed shell is preserved without clamping.
+        rig.freeOffset = Vec3(0.5f, 0.5f, 0.2f)
+        rig.distance = 2.5f
+        val inBounds = rig.resolveMono(avatarPos, eyeHeight)
+        val inBoundsDist = (inBounds.eye - head).length()
+        assertTrue("In-bounds FREE_PAN must stay inside maxDistanceLimit (got $inBoundsDist)", inBoundsDist < 5f)
+        assertEquals(head.x + 0.5f, inBounds.center.x, 1e-4f)
+        assertEquals(head.y + 0.5f, inBounds.center.y, 1e-4f)
+
+        // FREE_PAN placing eye closer than @camdistmin:4 pushes eye out to at least 4m from head.
+        rig.applyDistanceLimits(minMeters = 4f, maxMeters = 10f)
+        rig.distance = 4f
+        rig.yaw = 0f
+        rig.pitch = 0f
+        // Anchor at head + (3.5, 0, 0) with eye 4m behind anchor -> eye is at head + (-0.5, 0, 0) (0.5m from head).
+        rig.freeOffset = Vec3(3.5f, 0f, 0f)
+        val minClamped = rig.resolveMono(avatarPos, eyeHeight)
+        val minDist = (minClamped.eye - head).length()
+        assertEquals("FREE_PAN eye-to-head distance must clamp to minDistanceLimit", 4f, minDist, 1e-3f)
+        assertTrue("View vector must stay non-degenerate", (minClamped.center - minClamped.eye).length() >= 1e-4f)
+    }
+
+    @Test
+    fun rlvaDistanceLimitsClampFocusModeOnDistantTargetAndPreserveNearbyFocus() {
+        val avatarPos = Vec3(100f, 100f, 20f)
+        val eyeHeight = 1.62f
+        val head = Vec3(avatarPos.x, avatarPos.y, avatarPos.z + eyeHeight)
+        val distantTarget = Vec3(head.x + 50f, head.y, head.z)
+
+        // Focusing on an object 50m away under @camdistmax:5 keeps eye within 5m of head while looking at target.
+        val rig = CameraRig()
+        rig.yaw = 0f
+        rig.pitch = 0f
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 5f)
+        rig.focusOn(distantTarget, focusDistance = 4.5f)
+        assertEquals(CameraMode.FOCUS, rig.mode)
+
+        val maxClamped = rig.resolveMono(avatarPos, eyeHeight)
+        val maxDist = (maxClamped.eye - head).length()
+        assertEquals("FOCUS eye-to-head distance must clamp to maxDistanceLimit", 5f, maxDist, 1e-3f)
+        assertEquals(distantTarget, maxClamped.center)
+        assertTrue("Camera must still look toward distant target", (maxClamped.center - maxClamped.eye).x > 1f)
+
+        // Focusing on a nearby object inside @camdistmax:10 works without distorting eye position.
+        val nearbyTarget = Vec3(head.x + 2f, head.y, head.z)
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 10f)
+        rig.focusOn(nearbyTarget, focusDistance = 3f)
+        val nearbyPose = rig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(nearbyTarget, nearbyPose.center)
+        assertEquals(1f, (nearbyPose.eye - head).length(), 1e-3f)
+
+        // Under @camdistmin:4, focusing so eye lands near head pushes eye out to 4m from head.
+        rig.applyDistanceLimits(minMeters = 4f, maxMeters = 12f)
+        rig.yaw = 0f
+        rig.pitch = 0f
+        val closeTarget = Vec3(head.x + 4.5f, head.y, head.z)
+        rig.focusOn(closeTarget, focusDistance = 4.5f)
+        // Unclamped eye = closeTarget - (4.5, 0, 0) = head (0m from head); fallback dir pushes eye to -X at 4m.
+        val minClamped = rig.resolveMono(avatarPos, eyeHeight)
+        val minDist = (minClamped.eye - head).length()
+        assertEquals("FOCUS eye-to-head distance must clamp to minDistanceLimit", 4f, minDist, 1e-3f)
+        assertEquals(closeTarget, minClamped.center)
+        assertTrue("View vector must stay non-degenerate", (minClamped.center - minClamped.eye).length() >= 1e-4f)
+    }
+
+    @Test
+    fun rlvaDistanceLimitsClampScriptedSitCameraAndDisplacedFollowCamRelativeToHead() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val eyeHeight = 1.62f
+        val head = Vec3(avatarPos.x, avatarPos.y, avatarPos.z + eyeHeight)
+
+        // 1. Scripted sit camera 20m away under @camdistmax:4 clamps eye to 4m from head.
+        val sitRig = CameraRig()
+        sitRig.applyDistanceLimits(minMeters = 2f, maxMeters = 4f)
+        sitRig.applySitCamera(
+            eyeOffset = Vec3(20f, 0f, 1.62f),
+            atOffset = Vec3(0f, 0f, 1.62f),
+            forceMouselook = false,
+        )
+        sitRig.updateSitFrame(origin = avatarPos, rotation = Quat.aroundZ((PI / 2.0).toFloat()))
+        val sitMaxPose = sitRig.resolveMono(avatarPos, eyeHeight)
+        assertEquals("Sit camera eye-to-head distance must clamp to maxDistanceLimit", 4f, (sitMaxPose.eye - head).length(), 1e-3f)
+        assertTrue("Sit camera view vector must be non-degenerate", (sitMaxPose.center - sitMaxPose.eye).length() >= 1e-4f)
+
+        // Scripted sit camera 0.5m from head under @camdistmin:3 pushes eye out to 3m from head.
+        sitRig.applyDistanceLimits(minMeters = 3f, maxMeters = 10f)
+        sitRig.applySitCamera(
+            eyeOffset = Vec3(0.5f, 0f, 1.62f),
+            atOffset = Vec3(5f, 0f, 1.62f),
+            forceMouselook = false,
+        )
+        sitRig.updateSitFrame(origin = avatarPos, rotation = Quat.IDENTITY)
+        val sitMinPose = sitRig.resolveMono(avatarPos, eyeHeight)
+        assertEquals("Sit camera eye-to-head distance must clamp to minDistanceLimit", 3f, (sitMinPose.eye - head).length(), 1e-3f)
+        assertTrue("Sit camera view vector must be non-degenerate", (sitMinPose.center - sitMinPose.eye).length() >= 1e-4f)
+
+        // 2. FollowCam with displaced focus (30m away) under @camdistmax:5 clamps eye to 5m from head.
+        val followRig = CameraRig()
+        followRig.applyDistanceLimits(minMeters = 2f, maxMeters = 5f)
+        followRig.applyFollowCam(
+            FollowCamParams(
+                sourceObjectId = UUID.randomUUID(),
+                active = true,
+                distance = 4f,
+                pitchDegrees = 0f,
+                focusOffset = Vec3(30f, 0f, 0f),
+                positionLag = 0f,
+                focusLag = 0f,
+                positionThreshold = 0f,
+                focusThreshold = 0f,
+            ),
+        )
+        followRig.stepFollowCam(0.016f, avatarPos, eyeHeight, avatarHeadingRad = 0f)
+        val followMaxPose = followRig.resolveMono(avatarPos, eyeHeight)
+        assertEquals("FollowCam eye-to-head distance must clamp to maxDistanceLimit", 5f, (followMaxPose.eye - head).length(), 1e-3f)
+        assertTrue("FollowCam view vector must be non-degenerate", (followMaxPose.center - followMaxPose.eye).length() >= 1e-4f)
+
+        // FollowCam with locked explicit position inside @camdistmin:4 pushes eye out to 4m from head.
+        val lockedFollowRig = CameraRig()
+        lockedFollowRig.applyDistanceLimits(minMeters = 4f, maxMeters = 12f)
+        lockedFollowRig.applyFollowCam(
+            FollowCamParams(
+                sourceObjectId = UUID.randomUUID(),
+                active = true,
+                explicitPosition = head + Vec3(0.5f, 0f, 0f),
+                explicitPositionSeq = 1L,
+                explicitFocus = head + Vec3(10f, 0f, 0f),
+                explicitFocusSeq = 1L,
+                positionLocked = true,
+                focusLocked = true,
+            ),
+        )
+        lockedFollowRig.stepFollowCam(0.016f, avatarPos, eyeHeight, avatarHeadingRad = 0f)
+        val followMinPose = lockedFollowRig.resolveMono(avatarPos, eyeHeight)
+        assertEquals("FollowCam eye-to-head distance must clamp to minDistanceLimit", 4f, (followMinPose.eye - head).length(), 1e-3f)
+        assertTrue("FollowCam view vector must be non-degenerate", (followMinPose.center - followMinPose.eye).length() >= 1e-4f)
+    }
+
+    @Test
+    fun panBoundsFreeOffsetUnderMaxDistanceLimitAndResolveMonoGuardsDegenerateViewsAndStereo() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val eyeHeight = 1.62f
+        val head = Vec3(avatarPos.x, avatarPos.y, avatarPos.z + eyeHeight)
+
+        // Repeated pan() gestures under @camdistmax:5 cap freeOffset.length() to effectiveMaxDistance() + distance.
+        val rig = CameraRig()
+        rig.yaw = 0f
+        rig.pitch = 0f
+        rig.distance = 3f
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 5f)
+        repeat(50) { rig.pan(deltaRight = 2f, deltaUp = 1f) }
+        val expectedCap = rig.effectiveMaxDistance() + rig.distance
+        assertTrue(
+            "freeOffset length (${rig.freeOffset.length()}) must be capped at $expectedCap under maxDistanceLimit",
+            rig.freeOffset.length() <= expectedCap + 1e-3f,
+        )
+        val pannedPose = rig.resolveMono(avatarPos, eyeHeight)
+        assertTrue(
+            "Resolved eye-to-head distance (${(pannedPose.eye - head).length()}) must respect maxDistanceLimit",
+            (pannedPose.eye - head).length() <= 5f + 1e-3f,
+        )
+
+        // Unrestricted panning (maxDistanceLimit == null) allows arbitrary freeOffset growth.
+        val unrestricted = CameraRig()
+        unrestricted.distance = 3f
+        repeat(50) { unrestricted.pan(deltaRight = 2f, deltaUp = 0f) }
+        assertTrue("Unrestricted pan must remain unconstrained", unrestricted.freeOffset.length() > 50f)
+
+        // Degenerate view guard: clamping eye directly onto focus target repairs center so eye != center.
+        val degenerateRig = CameraRig()
+        degenerateRig.yaw = 0f
+        degenerateRig.pitch = 0f
+        degenerateRig.applyDistanceLimits(minMeters = null, maxMeters = 5f)
+        // Target is at head + (-5, 0, 0); with yaw=0, pitch=0, distance=5, unclamped eye is at head + (-10, 0, 0).
+        // Clamping eye to 5m from head projects clampedEye onto head + (-5, 0, 0) == target (center).
+        val targetOnClampSphere = Vec3(head.x - 5f, head.y, head.z)
+        degenerateRig.focusOn(targetOnClampSphere, focusDistance = 5f)
+        val repairedPose = degenerateRig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(5f, (repairedPose.eye - head).length(), 1e-3f)
+        assertTrue(
+            "resolveMono must repair degenerate eye == center after clamping",
+            (repairedPose.center - repairedPose.eye).length() >= 0.5f,
+        )
+        assertTrue(repairedPose.eye.x.isFinite() && repairedPose.center.x.isFinite())
+
+        // Stereo derivation flows through resolveMono cleanly without NaN or zero-length view vectors.
+        val (leftEye, rightEye) = degenerateRig.resolveStereoEyes(avatarPos, eyeHeight)
+        assertTrue(leftEye.eye.x.isFinite() && leftEye.center.x.isFinite())
+        assertTrue(rightEye.eye.x.isFinite() && rightEye.center.x.isFinite())
+        assertTrue((leftEye.center - leftEye.eye).length() > 0.5f)
+        assertTrue((rightEye.center - rightEye.eye).length() > 0.5f)
+
+        // MOUSELOOK is never clamped by clampPoseToHeadDistanceLimits (eye stays fixed at head + stereo.headOffset).
+        val mlRig = CameraRig()
+        mlRig.stereo = app.linkpoint.core.scene.StereoConfig(enabled = true, headOffset = Vec3(0.2f, 0f, 0.1f))
+        mlRig.applyDistanceLimits(minMeters = null, maxMeters = 0f)
+        assertEquals(CameraMode.MOUSELOOK, mlRig.mode)
+        val mlPose = mlRig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(head.x + 0.2f, mlPose.eye.x, 1e-4f)
+        assertEquals(head.y, mlPose.eye.y, 1e-4f)
+        assertEquals(head.z + 0.1f, mlPose.eye.z, 1e-4f)
     }
 }

@@ -10,8 +10,13 @@ import app.linkpoint.core.mcp.McpPolicyController
 import app.linkpoint.core.mcp.McpRelayProtocol
 import app.linkpoint.core.mcp.McpSessionBridge
 import app.linkpoint.core.mcp.McpToolPermission
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -884,50 +889,46 @@ class McpServerAndPolicyTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `extendApproval keeps request alive past original deadline and allows late approval`() = runBlocking {
+    fun `extendApproval keeps request alive past original deadline and allows late approval`() = runTest {
+        val baseNowMs = 100_000L
         val policy = McpPolicyController(
             approvalTimeoutMs = 150L,
+            clock = { baseNowMs + testScheduler.currentTime },
             extensionIncrementMs = 500L,
             maxApprovalExtensions = McpPolicyController.MAX_APPROVAL_EXTENSIONS,
         )
         policy.setPermission("rez_prim", McpToolPermission.ASK)
         val bridge = FakeBridge()
 
-        val exec = Executors.newSingleThreadExecutor()
-        try {
-            val fut = exec.submit<McpExecutionResult> {
-                runBlocking {
-                    policy.authorizeAndExecuteTool(
-                        clientName = "AssistiveClient",
-                        toolName = "rez_prim",
-                        arguments = JsonObject(emptyMap()),
-                        bridge = bridge,
-                    )
-                }
-            }
-
-            val pending = withTimeout(3_000L) {
-                policy.pendingApprovals.first { it.isNotEmpty() }.first()
-            }
-            assertTrue(policy.extendApproval(pending.id))
-
-            // Wait past the original 150ms deadline while still within the extended 650ms window
-            Thread.sleep(250L)
-            assertFalse("Request must still be pending past original deadline", fut.isDone)
-            assertTrue(policy.resolveApproval(pending.id, McpApprovalChoice.APPROVE_ONCE))
-
-            val result = fut.get(3, TimeUnit.SECONDS)
-            assertFalse("Late approval within extended deadline must succeed", result.isError)
-            assertEquals(1, bridge.executedTools.size)
-            assertTrue(
-                policy.auditLog.value.any {
-                    it.action == "rez_prim" && it.decision == McpAuditDecision.APPROVED_ONCE
-                },
+        val authDeferred = async {
+            policy.authorizeAndExecuteTool(
+                clientName = "AssistiveClient",
+                toolName = "rez_prim",
+                arguments = JsonObject(emptyMap()),
+                bridge = bridge,
             )
-        } finally {
-            exec.shutdownNow()
         }
+
+        runCurrent()
+        val pending = policy.pendingApprovals.value.single()
+        assertTrue(policy.extendApproval(pending.id))
+
+        // Advance virtual time past the original 150ms deadline while still within the extended 650ms window.
+        advanceTimeBy(250L)
+        runCurrent()
+        assertFalse("Request must still be pending past original deadline", authDeferred.isCompleted)
+        assertTrue(policy.resolveApproval(pending.id, McpApprovalChoice.APPROVE_ONCE))
+
+        val result = authDeferred.await()
+        assertFalse("Late approval within extended deadline must succeed", result.isError)
+        assertEquals(1, bridge.executedTools.size)
+        assertTrue(
+            policy.auditLog.value.any {
+                it.action == "rez_prim" && it.decision == McpAuditDecision.APPROVED_ONCE
+            },
+        )
     }
 
     @Test
@@ -967,6 +968,191 @@ class McpServerAndPolicyTest {
             assertTrue(policy.resolveApproval(pending.id, McpApprovalChoice.DENY))
             val res = fut.get(3, TimeUnit.SECONDS)
             assertTrue(res.isError)
+        } finally {
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `resetSessionState clears session approvals, pending prompts, and audit log while preserving persistent config`() = runBlocking {
+        val policy = McpPolicyController(approvalTimeoutMs = 90_000L)
+        policy.setPermission("send_local_chat", McpToolPermission.ASK)
+        policy.setPermission("walk_to_position", McpToolPermission.ALLOW)
+        policy.setApprovalTimeoutMs(180_000L)
+        val bridge = FakeBridge()
+
+        assertEquals(0L, policy.currentSessionEpoch())
+        assertEquals(0L, policy.sessionEpoch.value)
+
+        // 1. Approve send_local_chat for session on sandbox grid
+        val exec = Executors.newSingleThreadExecutor()
+        try {
+            val firstCall = exec.submit<McpExecutionResult> {
+                runBlocking {
+                    policy.authorizeAndExecuteTool(
+                        clientName = "SandboxAgent",
+                        toolName = "send_local_chat",
+                        arguments = kotlinx.serialization.json.buildJsonObject {
+                            put("message", kotlinx.serialization.json.JsonPrimitive("Sandbox message"))
+                        },
+                        bridge = bridge,
+                    )
+                }
+            }
+            val firstPending = withTimeout(3_000L) {
+                policy.pendingApprovals.first { it.isNotEmpty() }.first()
+            }
+            assertEquals(0L, firstPending.sessionEpoch)
+            assertTrue(policy.resolveApproval(firstPending.id, McpApprovalChoice.APPROVE_FOR_SESSION))
+            val firstResult = firstCall.get(3, TimeUnit.SECONDS)
+            assertFalse(firstResult.isError)
+            assertEquals(1, bridge.executedTools.size)
+            assertTrue(policy.auditLog.value.isNotEmpty())
+
+            // Subsequent call auto-allows within the same session
+            val secondResult = policy.authorizeAndExecuteTool(
+                clientName = "SandboxAgent",
+                toolName = "send_local_chat",
+                arguments = kotlinx.serialization.json.buildJsonObject {
+                    put("message", kotlinx.serialization.json.JsonPrimitive("Second sandbox message"))
+                },
+                bridge = bridge,
+            )
+            assertFalse(secondResult.isError)
+            assertEquals(2, bridge.executedTools.size)
+
+            // Start a new pending approval on rez_prim before grid switch
+            policy.setPermission("rez_prim", McpToolPermission.ASK)
+            val pendingCall = exec.submit<McpExecutionResult> {
+                runBlocking {
+                    policy.authorizeAndExecuteTool(
+                        clientName = "SandboxAgent",
+                        toolName = "rez_prim",
+                        arguments = kotlinx.serialization.json.buildJsonObject {
+                            put("shape", kotlinx.serialization.json.JsonPrimitive("box"))
+                        },
+                        bridge = bridge,
+                    )
+                }
+            }
+            val pendingBeforeReset = withTimeout(3_000L) {
+                policy.pendingApprovals.first { it.isNotEmpty() }.first()
+            }
+            assertEquals(0L, pendingBeforeReset.sessionEpoch)
+
+            // 2. Switch grid -> resetSessionState(clearAuditLog = true)
+            policy.resetSessionState(reason = "grid_switch", clearAuditLog = true)
+
+            val cancelledResult = pendingCall.get(3, TimeUnit.SECONDS)
+            assertTrue("Pending approval cancelled by session reset must fail closed", cancelledResult.isError)
+            assertEquals(2, bridge.executedTools.size)
+            assertEquals(1L, policy.currentSessionEpoch())
+            assertEquals(1L, policy.sessionEpoch.value)
+            assertTrue("Pending approvals must be empty after reset", policy.pendingApprovals.value.isEmpty())
+            assertTrue("Audit log must be cleared when clearAuditLog=true", policy.auditLog.value.isEmpty())
+            assertFalse(
+                "Session reset must never record a KILLED audit event",
+                policy.auditLog.value.any { it.decision == McpAuditDecision.KILLED },
+            )
+
+            // Stale resolution/extension attempts must return false
+            assertFalse(policy.resolveApproval(pendingBeforeReset.id, McpApprovalChoice.APPROVE_ONCE))
+            assertFalse(policy.extendApproval(pendingBeforeReset.id))
+
+            // Persistent user configuration must remain intact
+            assertEquals(McpToolPermission.ASK, policy.permissionFor("send_local_chat"))
+            assertEquals(McpToolPermission.ALLOW, policy.permissionFor("walk_to_position"))
+            assertEquals(180_000L, policy.approvalTimeoutMs.value)
+            assertFalse(policy.killSwitchEngaged.value)
+
+            // 3. Previously session-approved tool must prompt again on the new grid with epoch 1
+            val mainGridCall = exec.submit<McpExecutionResult> {
+                runBlocking {
+                    policy.authorizeAndExecuteTool(
+                        clientName = "MainGridAgent",
+                        toolName = "send_local_chat",
+                        arguments = kotlinx.serialization.json.buildJsonObject {
+                            put("message", kotlinx.serialization.json.JsonPrimitive("Main grid message"))
+                        },
+                        bridge = bridge,
+                    )
+                }
+            }
+            val mainGridPending = withTimeout(3_000L) {
+                policy.pendingApprovals.first { it.isNotEmpty() }.first()
+            }
+            assertEquals(1L, mainGridPending.sessionEpoch)
+            // Stale epoch 0 must be rejected even against a live epoch 1 request
+            assertFalse(
+                policy.resolveApproval(
+                    requestId = mainGridPending.id,
+                    choice = McpApprovalChoice.APPROVE_ONCE,
+                    expectedSessionEpoch = 0L,
+                ),
+            )
+            assertFalse(
+                policy.extendApproval(
+                    requestId = mainGridPending.id,
+                    expectedSessionEpoch = 0L,
+                ),
+            )
+            // Matching epoch 1 succeeds
+            assertTrue(
+                policy.resolveApproval(
+                    requestId = mainGridPending.id,
+                    choice = McpApprovalChoice.DENY,
+                    expectedSessionEpoch = 1L,
+                ),
+            )
+            val deniedMainGrid = mainGridCall.get(3, TimeUnit.SECONDS)
+            assertTrue(deniedMainGrid.isError)
+            assertEquals(2, bridge.executedTools.size)
+
+            // 4. resetSessionState with clearAuditLog = false preserves audit log and engaged Kill Switch
+            val auditCountBeforeDisconnect = policy.auditLog.value.size
+            assertTrue(auditCountBeforeDisconnect > 0)
+            policy.triggerKillSwitch("UnitTest")
+            assertTrue(policy.killSwitchEngaged.value)
+            policy.resetSessionState(reason = "disconnect_reconnecting", clearAuditLog = false)
+            assertEquals(2L, policy.currentSessionEpoch())
+            assertTrue("Kill switch must remain engaged across session reset", policy.killSwitchEngaged.value)
+            assertTrue(
+                "Audit log must be preserved when clearAuditLog=false",
+                policy.auditLog.value.size >= auditCountBeforeDisconnect,
+            )
+        } finally {
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `in-flight authorizeAndExecuteTool never invokes bridge executeTool after epoch advances`() = runBlocking {
+        val policy = McpPolicyController(approvalTimeoutMs = 5_000L)
+        policy.setPermission("send_local_chat", McpToolPermission.ASK)
+        val bridge = FakeBridge()
+        val exec = Executors.newSingleThreadExecutor()
+        try {
+            val call = exec.submit<McpExecutionResult> {
+                runBlocking {
+                    policy.authorizeAndExecuteTool(
+                        clientName = "RaceAgent",
+                        toolName = "send_local_chat",
+                        arguments = kotlinx.serialization.json.buildJsonObject {
+                            put("message", kotlinx.serialization.json.JsonPrimitive("Should not execute"))
+                        },
+                        bridge = bridge,
+                    )
+                }
+            }
+            val pending = withTimeout(3_000L) {
+                policy.pendingApprovals.first { it.isNotEmpty() }.first()
+            }
+            policy.resetSessionState(reason = "account_switch", clearAuditLog = true)
+            assertFalse(policy.resolveApproval(pending.id, McpApprovalChoice.APPROVE_ONCE))
+            val result = call.get(3, TimeUnit.SECONDS)
+            assertTrue(result.isError)
+            assertTrue(bridge.executedTools.isEmpty())
+            assertTrue(policy.auditLog.value.isEmpty())
         } finally {
             exec.shutdownNow()
         }

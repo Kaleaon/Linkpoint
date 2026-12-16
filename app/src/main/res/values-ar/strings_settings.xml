@@ -211,7 +211,7 @@
     <string name="settings_cache_settings_purge_older_assets_now">تنظيف الأصول الأقدم الآن</string>
     <string name="settings_cache_settings_remove_passwords">نقل كلمات السر</string>
     <string name="settings_cache_settings_removes_all_saved_encrypted_passwords">تزيل كل كلمة سر مشفّرة من هذا الجهاز، ستحتاج إلى إعادة إدخال كلمة سرك في المرة القادمة التي تُوقع فيها.</string>
-    <string name="settings_cache_settings_saved_login_passwords_aes_gcm">مصاريف لوجين المنقذة (AES-GCM Keystore)</string>
+    <string name="settings_cache_settings_saved_login_passwords_aes_gcm">كلمات مرور تسجيل الدخول المحفوظة (AES-GCM Keystore)</string>
     <string name="settings_cache_settings_store_caches_in_app_private">مخازن في المخزن الخارجي</string>
     <string name="settings_cache_shared_storage_subtitle">%1$s مشتركة عبر جميع الشبكات</string>
     <string name="settings_cache_shared_storage_title">تخزين التطبيق المشترك</string>
@@ -233,6 +233,9 @@
     <string name="settings_cellular_data_saver_title">موفر بيانات الجوال</string>
     <string name="settings_cellular_data_saver_usage_label">استخدام الجلسة المحدود: %1$s MB</string>
     <string name="settings_cellular_data_saver_usage_reset">إعادة تعيين</string>
+    <string name="settings_chat_bar_command_line_summary_off">طلب شرطة مائلة في البداية لأوامر الدردشة؛ تُرسل الكلمات العادية إلى الدردشة المحلية</string>
+    <string name="settings_chat_bar_command_line_summary_on">تشغيل أوامر Firestorm (gth و gtp و flr و tp2cam و dd و cao و calc) بدون شرطة مائلة</string>
+    <string name="settings_chat_bar_command_line_title">سطر أوامر شريط الدردشة</string>
     <string name="settings_chat_translation_downloaded_packs_header">الحزم غير المتصلة التي تم تنزيلها</string>
     <string name="settings_chat_translation_local_auto_summary">ترجمة رسائل الدردشة القريبة الواردة بلغات أجنبية تلقائيًا على الجهاز</string>
     <string name="settings_chat_translation_local_auto_title">ترجمة الدردشة المحلية تلقائيًا</string>
@@ -286,7 +289,7 @@
     <string name="settings_controls_settings_binding_conflict">النزاع الملزم</string>
     <string name="settings_controls_settings_camera_look_sensitivity">حساسية حركة الكاميرا: %1$s</string>
     <string name="settings_controls_settings_clear_binding">تطهير</string>
-    <string name="settings_controls_settings_game_controller_second_life_twin">المراقب المالي للألعاب (Second Life Twin-Stick)</string>
+    <string name="settings_controls_settings_game_controller_second_life_twin">وحدة تحكم الألعاب (Second Life Twin-Stick)</string>
     <string name="settings_controls_settings_hardware_keyboard_sl_standard">لوحة مفاتيح البرمجيات الصلبة (مقياس SL)</string>
     <string name="settings_controls_settings_invert_look_x_yaw">عكس محور الرؤية X (الالتفاف)</string>
     <string name="settings_controls_settings_invert_look_y_pitch">عكس محور الرؤية Y (الإمالة)</string>
@@ -342,7 +345,7 @@
     <string name="settings_estate_tools_estate">العقار: %1$s</string>
     <string name="settings_estate_tools_estate_owner">مالك عقارات: %1$s</string>
     <string name="settings_estate_tools_for_sale_status">للبيع: L$ %1$s (%2$s m2)</string>
-    <string name="settings_estate_tools_not_for_sale_status">المنطقة: %1$s m2 · Not currently marked for sale</string>
+    <string name="settings_estate_tools_not_for_sale_status">المساحة: %1$s م² · غير معروض للبيع حالياً</string>
     <string name="settings_estate_tools_reclaim">الاستدعاء</string>
     <string name="settings_estate_tools_refresh_estate_covenant">العهد الدولي الخاص بالحقوق الاقتصادية</string>
     <string name="settings_estate_tools_restart_2m">إعادة التشغيل (2م)</string>
@@ -433,8 +436,8 @@
     <string name="settings_graphics_settings_save">حفظ</string>
     <string name="settings_graphics_settings_save_custom_graphics_profiles_e">وفر صور الرسوم البيانية العرفية (مثل النوادي، والبيع، والتصوير) للتبديل في صنبور واحد.</string>
     <string name="settings_graphics_settings_save_graphics_preset">انقذوا مسرحية الرسم البياني</string>
-    <string name="settings_graphics_settings_store_your_current_draw_distance">تم تخزين ازدراء الدراجة الحالي، والدم، والظل، والزلاج، والسماء، والسماء، والتصوير الإشعاعي، والتوقيت الجنوبي، كبداية قابلة لإعادة الاستخدام.</string>
-    <string name="settings_graphics_settings_switch_between_filament_pbr_and">ابدلوا بين محرك Filament PBR و Linkpoint Lumiya-inpired OpenGL ES 3.0</string>
+    <string name="settings_graphics_settings_store_your_current_draw_distance">احفظ إعداداتك الحالية لمسافة الرؤية ومستوى التفاصيل والظلال والتوهج والسماء وذاكرة الفيديو وARC كإعداد مسبق قابل لإعادة الاستخدام.</string>
+    <string name="settings_graphics_settings_switch_between_filament_pbr_and">التبديل بين محرك Filament PBR ومحرك OpenGL ES 3.0 المستوحى من Lumiya في Linkpoint (مع الرجوع التلقائي إلى ES 2.0).</string>
     <string name="settings_graphics_sky_aurora_summary">ستائر الشفق القطبي المتحركة عبر سماء الليل والشفق</string>
     <string name="settings_graphics_sky_aurora_summary_battery_saver">متوقف مؤقتاً أثناء تفعيل موفر البطارية للحفاظ على عمر البطارية</string>
     <string name="settings_graphics_sky_aurora_summary_constrained">معطّل على الأجهزة المحدودة أثناء إيقاف المؤثرات اللاحقة الاختيارية</string>
@@ -589,11 +592,11 @@
         <item quantity="many">سيؤدي هذا إلى إزالة %1$d إدخالًا مسجلًا لتدقيق أدوات MCP نهائيًا.</item>
         <item quantity="other">سيؤدي هذا إلى إزالة جميع إدخالات تدقيق أدوات MCP المسجلة (%1$d) نهائيًا.</item>
     </plurals>
-    <string name="settings_mcp_confirm_clear_audit_title">تطهير سجل مراجعة حسابات برنامج المقارنات المتعددة الكلور؟</string>
-    <string name="settings_mcp_confirm_rotate_token_message">يبطلون فوراً سيارة (بيرر) الحالية، وسيحتاج عملاء (إم بي سي) المُنتخبون إلى مُعدّة جديدة لإعادة التواصل.</string>
-    <string name="settings_mcp_confirm_rotate_token_title">(توكين) من (ماي بي سي بي)</string>
-    <string name="settings_mcp_control_center_apply_public_url">تطبيق القانون العام</string>
-    <string name="settings_mcp_control_center_apply_relay_url">المبلغ المنفق</string>
+    <string name="settings_mcp_confirm_clear_audit_title">مسح سجل تدقيق MCP؟</string>
+    <string name="settings_mcp_confirm_rotate_token_message">سيؤدي هذا إلى إبطال رمز Bearer الحالي فوراً، وسيحتاج عملاء MCP المتصلون إلى الرمز الجديد لإعادة الاتصال.</string>
+    <string name="settings_mcp_confirm_rotate_token_title">تدوير رمز MCP؟</string>
+    <string name="settings_mcp_control_center_apply_public_url">تطبيق الرابط العام</string>
+    <string name="settings_mcp_control_center_apply_relay_url">تطبيق رابط الترحيل</string>
     <string name="settings_mcp_control_center_approval_timeout_summary">المدة الافتراضية لبقاء مطالبة إجراء الوكيل مفتوحة قبل انتهاء مهلتها بأمان. يمكن أيضًا تمديد المطالبات النشطة بمقدار 45 ثانية حتى 10 مرات.</string>
     <string name="settings_mcp_control_center_approval_timeout_title">مهلة مطالبة الموافقة</string>
     <string name="settings_mcp_control_center_bearer_token_android_keystore">بيرة توكين (معهد أندرويد كيسور)</string>
@@ -825,6 +828,15 @@
     <string name="settings_parcel_admin_parcel_media_url">رابط وسائط القطعة</string>
     <string name="settings_parcel_admin_parcel_music_stream_url">رابط بث موسيقى القطعة</string>
     <string name="settings_parcel_admin_parcel_name">اسم بارسيل</string>
+    <string name="settings_parcel_admin_pass_apply">تطبيق إعدادات التصاريح</string>
+    <string name="settings_parcel_admin_pass_confirmed">تم تحديث إعدادات تصاريح قطعة الأرض (مؤكد من المحاكي).</string>
+    <string name="settings_parcel_admin_pass_hours_invalid">أدخل مدة موجبة بالساعات (مثلاً 1 أو 2.5).</string>
+    <string name="settings_parcel_admin_pass_hours_label">مدة التصريح (بالساعات)</string>
+    <string name="settings_parcel_admin_pass_price_invalid">أدخل عدداً صحيحاً أكبر من 0 L$.</string>
+    <string name="settings_parcel_admin_pass_price_label">سعر التصريح (L$)</string>
+    <string name="settings_parcel_admin_pass_sell_summary">السماح للزوار بدفع رسوم دخول للحصول على وصول مؤقت إلى قطعة الأرض هذه.</string>
+    <string name="settings_parcel_admin_pass_sell_switch">بيع تصاريح الدخول</string>
+    <string name="settings_parcel_admin_pass_title">تصاريح الدخول</string>
     <string name="settings_parcel_admin_permissions_confirmed">إذن بالقطعة التطبيقية (يؤكده المتحرك).</string>
     <string name="settings_parcel_admin_readonly_notice">القراءة فقط: لا يجوز إلا لمالك الطرد أو لضباط المجموعات المأذون لهم تعديل أوضاع الطرود أو إعادة الأشياء.</string>
     <string name="settings_parcel_admin_refresh_owners">تحديث</string>
@@ -933,6 +945,8 @@
     <string name="settings_world_haptics_title">اهتزازات أحداث العالم</string>
     <string name="sound_metered_audio_paused_notice">تم إيقاف صوت القطعة مؤقتاً بواسطة موفر بيانات الجوال لحماية باقة البيانات.</string>
     <string name="sound_metered_audio_play_anyway">تشغيل على أي حال</string>
+    <string name="sound_notif_channel_app_updates_desc">تحديثات التطبيق التي تم تنزيلها والجاهزة للتثبيت</string>
+    <string name="sound_notif_channel_app_updates_title">تحديثات التطبيق</string>
     <string name="sound_notif_channel_group_chat_desc">دردشة وإشعارات المجموعات</string>
     <string name="sound_notif_channel_group_chat_title">دردشة وإشعارات المجموعات</string>
     <string name="sound_notif_channel_inventory_offers_desc">عروض العناصر والمعالم</string>
@@ -948,6 +962,8 @@
     <string name="sound_notif_channel_summary_with_tone">%1$s · النغمة: %2$s</string>
     <string name="sound_notif_channel_voice_incoming_call_desc">نغمة رنين المكالمات الصوتية الواردة (داخل التطبيق وفي الخلفية)</string>
     <string name="sound_notif_channel_voice_incoming_call_title">المكالمات الصوتية الواردة</string>
+    <string name="sound_notif_channel_voice_missed_call_desc">تنبيهات المكالمات الصوتية الفائتة في الخلفية</string>
+    <string name="sound_notif_channel_voice_missed_call_title">المكالمات الصوتية الفائتة</string>
     <string name="sound_notif_channel_world_alerts_desc">الدعوات وطلبات الصداقة ومربعات الحوار</string>
     <string name="sound_notif_channel_world_alerts_title">تنبيهات العالم</string>
     <string name="sound_notif_choose_tone">اختر نغمة</string>
@@ -1001,9 +1017,16 @@
     <string name="theme_studio_contrast_ink2_bg">النص الخافت على الخلفية</string>
     <string name="theme_studio_contrast_ink2_surf">النص الخافت على السطح</string>
     <string name="theme_studio_contrast_ink2_surf2">النص الخافت على السطح البارز</string>
+    <string name="theme_studio_contrast_ink2_surface_container">النص الخافت على حاوية السطح</string>
+    <string name="theme_studio_contrast_ink2_surface_container_high">النص الخافت على حاوية السطح المرتفعة</string>
+    <string name="theme_studio_contrast_ink2_surface_container_low">النص الخافت على حاوية السطح المنخفضة</string>
     <string name="theme_studio_contrast_ink_bg">النص على الخلفية</string>
+    <string name="theme_studio_contrast_ink_pric">النص على الحاوية الأساسية</string>
     <string name="theme_studio_contrast_ink_surf">النص على السطح</string>
     <string name="theme_studio_contrast_ink_surf2">النص على السطح البارز</string>
+    <string name="theme_studio_contrast_ink_surface_container">النص على حاوية السطح</string>
+    <string name="theme_studio_contrast_ink_surface_container_high">النص على حاوية السطح المرتفعة</string>
+    <string name="theme_studio_contrast_ink_surface_container_low">النص على حاوية السطح المنخفضة</string>
     <string name="theme_studio_contrast_muted_bg">نص الطابع الزمني على الخلفية</string>
     <string name="theme_studio_contrast_muted_surf">نص الطابع الزمني على السطح</string>
     <string name="theme_studio_contrast_muted_surf2">نص الطابع الزمني على السطح البارز</string>

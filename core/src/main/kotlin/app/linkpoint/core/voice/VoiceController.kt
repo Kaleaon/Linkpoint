@@ -179,6 +179,8 @@ class VoiceController(
 
     internal var simulatorFeaturesRetryBaseBackoffMs: Long = DEFAULT_SIMULATOR_FEATURES_RETRY_BASE_BACKOFF_MS
 
+    internal var resolveAvailability: (Map<String, Any?>?) -> VoiceAvailability = VoiceAvailability::fromFeatures
+
     internal fun hasPendingParcelForRejoinForTesting(): Boolean = pendingParcelForRejoin != null
 
     internal fun hasPendingMultiagentForRejoinForTesting(): Boolean = pendingMultiagentForRejoin != null
@@ -258,6 +260,20 @@ class VoiceController(
     // Region lifecycle (driven by ViewerSession)
     // ------------------------------------------------------------------
 
+    private fun clearContinuityIfNoActiveSessionOrRecovery(expectedRegionGen: Long) {
+        if (regionGeneration.get() != expectedRegionGen) return
+        val hasPendingOffline = synchronized(offlineRecoveryLock) { pendingOfflineRecovery != null }
+        synchronized(sessionStateLock) {
+            if (regionGeneration.get() != expectedRegionGen) return
+            val hasActiveSession = session != null &&
+                (_state.value == VoiceSessionState.CONNECTING || _state.value == VoiceSessionState.CONNECTED)
+            val hasActiveRecovery = iceRetryJob?.isActive == true || hasPendingOffline
+            if (!hasActiveSession && !hasActiveRecovery) {
+                _voiceContinuityActive.value = false
+            }
+        }
+    }
+
     /**
      * Fetch SimulatorFeatures from the region's seed capability and
      * apply the gate. Called on every region entry: active [VoiceChannelSpec.Multiagent]
@@ -273,17 +289,25 @@ class VoiceController(
     ) {
         val gen = regionGeneration.incrementAndGet()
         pendingParcelForRejoin = null
-        synchronized(offlineRecoveryLock) {
+        val hasPendingMultiagentOffline = synchronized(offlineRecoveryLock) {
             if (pendingOfflineRecovery?.spec !is VoiceChannelSpec.Multiagent) {
                 pendingOfflineRecovery = null
+                false
+            } else {
+                true
             }
         }
-        if (activeSpec !is VoiceChannelSpec.Multiagent) {
+        if (activeSpec !is VoiceChannelSpec.Multiagent && !hasPendingMultiagentOffline) {
             leaveInternal(clearSpatialIntent = false)
         }
         _availability.value = VoiceAvailability.Unknown
         _parcelVoice.value = null
-        if (seedUrl.isBlank() && prefetchedFeatures == null && featuresCapUrl.isNullOrBlank()) return
+        if (seedUrl.isBlank() && prefetchedFeatures == null && featuresCapUrl.isNullOrBlank()) {
+            pendingParcelForRejoin = null
+            pendingMultiagentForRejoin = null
+            clearContinuityIfNoActiveSessionOrRecovery(gen)
+            return
+        }
         val features = when {
             prefetchedFeatures != null -> prefetchedFeatures
 
@@ -300,42 +324,103 @@ class VoiceController(
             }
         }
         if (regionGeneration.get() != gen) return
-        if (features != null) {
-            _availability.value = VoiceAvailability.fromFeatures(features)
-            val pendingMulti = pendingMultiagentForRejoin
-            if (pendingMulti != null && _availability.value is VoiceAvailability.WebRtc) {
-                try {
-                    joinInternal(pendingMulti, primary = true, iceRetryAttempt = 0)
-                    if (pendingMultiagentForRejoin === pendingMulti) {
-                        pendingMultiagentForRejoin = null
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    if (pendingMultiagentForRejoin === pendingMulti) {
-                        pendingMultiagentForRejoin = null
-                    }
-                    // Failure is reflected in state/failure flows.
+        if (features == null) {
+            pendingParcelForRejoin = null
+            pendingMultiagentForRejoin = null
+            clearContinuityIfNoActiveSessionOrRecovery(gen)
+            return
+        }
+        val resolvedAvailability = resolveAvailability(features)
+        _availability.value = resolvedAvailability
+        if (resolvedAvailability !is VoiceAvailability.WebRtc) {
+            pendingParcelForRejoin = null
+            pendingMultiagentForRejoin = null
+            clearContinuityIfNoActiveSessionOrRecovery(gen)
+            return
+        }
+        val pendingMulti = pendingMultiagentForRejoin
+        if (pendingMulti != null) {
+            if (!isOnline()) {
+                parkPendingOfflineRecovery(
+                    spec = pendingMulti,
+                    primary = true,
+                    expectedRegionGeneration = gen,
+                    expectedSessionGeneration = sessionGeneration.get(),
+                    requiredSession = null,
+                )
+                if (pendingMultiagentForRejoin === pendingMulti) {
+                    pendingMultiagentForRejoin = null
                 }
                 return
             }
-            val pendingInfo = pendingParcelForRejoin
-            if (pendingInfo != null &&
-                spatialJoinDesired &&
-                activeSpec !is VoiceChannelSpec.Multiagent &&
-                _availability.value is VoiceAvailability.WebRtc
-            ) {
-                try {
-                    applyParcelVoiceForSpatial(pendingInfo, gen)
-                    if (pendingParcelForRejoin === pendingInfo) {
-                        pendingParcelForRejoin = null
-                    }
-                } catch (e: CancellationException) {
-                    throw e
+            var attemptSessionGen = sessionGeneration.get()
+            try {
+                joinInternal(
+                    spec = pendingMulti,
+                    primary = true,
+                    iceRetryAttempt = 0,
+                    isRecovery = true,
+                    expectedRecoveryRegionGeneration = gen,
+                    onSessionGenerationAssigned = { newSessionGen, _ ->
+                        attemptSessionGen = newSessionGen
+                    },
+                )
+                if (pendingMultiagentForRejoin === pendingMulti) {
+                    pendingMultiagentForRejoin = null
                 }
-            } else if (pendingInfo != null && pendingParcelForRejoin === pendingInfo) {
-                pendingParcelForRejoin = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (pendingMultiagentForRejoin === pendingMulti) {
+                    pendingMultiagentForRejoin = null
+                }
+                if (!isRecoveryGenerationCurrent(pendingMulti, gen, attemptSessionGen)) {
+                    return
+                }
+                val retryable = (e as? VoiceException)?.isRetryable == true
+                if (!retryable) {
+                    terminateRecoveryContinuity(pendingMulti, gen, attemptSessionGen)
+                } else if (!isOnline()) {
+                    parkPendingOfflineRecovery(
+                        spec = pendingMulti,
+                        primary = true,
+                        expectedRegionGeneration = gen,
+                        expectedSessionGeneration = attemptSessionGen,
+                        requiredSession = null,
+                    )
+                } else {
+                    launchRecovery(
+                        spec = pendingMulti,
+                        primary = true,
+                        expectedRegionGeneration = gen,
+                        expectedSessionGeneration = attemptSessionGen,
+                        requiredSession = null,
+                        initialAttempt = 1,
+                        immediateFirstAttempt = false,
+                        resetBudgetOnFirstAttemptSuccess = true,
+                    )
+                }
             }
+            return
+        }
+        val pendingInfo = pendingParcelForRejoin
+        if (pendingInfo != null &&
+            spatialJoinDesired &&
+            activeSpec !is VoiceChannelSpec.Multiagent
+        ) {
+            try {
+                applyParcelVoiceForSpatial(pendingInfo, gen)
+                if (pendingParcelForRejoin === pendingInfo) {
+                    pendingParcelForRejoin = null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        } else if (pendingInfo != null && pendingParcelForRejoin === pendingInfo) {
+            pendingParcelForRejoin = null
+        }
+        if (!spatialJoinDesired) {
+            clearContinuityIfNoActiveSessionOrRecovery(gen)
         }
     }
 

@@ -155,6 +155,32 @@ class GlobAndClassificationTest(unittest.TestCase):
         self.assertEqual(empty["sensitive_categories"], ["diff_unavailable"])
         self.assertFalse(empty["automerge_eligible"])
 
+    def test_actions_gradle_helper_scripts_and_revyl_are_classified_as_security(self) -> None:
+        newly_protected_paths = (
+            ".github/actions/setup-android-sdk/action.yml",
+            ".github/actions/setup-android-gmd/action.yml",
+            ".github/actions/setup-filament-matc/action.yml",
+            ".revyl/config.yaml",
+            "build.gradle.kts",
+            "settings.gradle.kts",
+            "gradlew",
+            "gradlew.bat",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "core/build.gradle.kts",
+            "mockgrid/build.gradle.kts",
+            "tools/opensim/install_libgdiplus.sh",
+            "tools/opensim/live.py",
+            "tools/compile_materials.sh",
+        )
+        policy = sp.load_sensitive_path_policy(repo_root=REPO_ROOT)
+        for path in newly_protected_paths:
+            with self.subTest(path=path):
+                result = sp.classify_sensitive_paths([path], policy=policy)
+                self.assertTrue(result["sensitive"])
+                self.assertEqual(result["sensitive_categories"], ["security"])
+                self.assertFalse(result["automerge_eligible"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 APPLY_SCRIPT = REPO_ROOT / "tools/ci/apply_main_ruleset.sh"
 RULESET_FILE = REPO_ROOT / ".github/rulesets/main-protection.json"
 SHARED_RULESET_FILE = REPO_ROOT / ".github/rulesets/shared-branches-protection.json"
+SYNC_RULESET_FILE = REPO_ROOT / ".github/rulesets/sync-branches-protection.json"
 
 
 def _build_matching_effective_rules() -> list[dict]:
@@ -189,6 +190,7 @@ else:
         self.assertEqual(result.returncode, 0, msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
         self.assertIn("Verified active ruleset #42", result.stdout)
         self.assertIn("Verified active ruleset #43", result.stdout)
+        self.assertIn("Verified active ruleset #44", result.stdout)
         self.assertIn("Verified delete_branch_on_merge=true", result.stdout)
 
         live_repo = json.loads((state_dir / "live_repo.json").read_text(encoding="utf-8"))
@@ -202,11 +204,13 @@ else:
         ruleset["id"] = 42
         shared_ruleset = json.loads(SHARED_RULESET_FILE.read_text(encoding="utf-8"))
         shared_ruleset["id"] = 43
+        sync_ruleset = json.loads(SYNC_RULESET_FILE.read_text(encoding="utf-8"))
+        sync_ruleset["id"] = 44
 
         ruleset_no_mq = dict(ruleset)
         ruleset_no_mq["rules"] = [r for r in ruleset["rules"] if r.get("type") != "merge_queue"]
         (state_dir / "live_rulesets.json").write_text(
-            json.dumps([ruleset_no_mq, shared_ruleset]), encoding="utf-8"
+            json.dumps([ruleset_no_mq, shared_ruleset, sync_ruleset]), encoding="utf-8"
         )
         (state_dir / "live_repo.json").write_text(json.dumps({"delete_branch_on_merge": True}), encoding="utf-8")
 
@@ -215,7 +219,7 @@ else:
         self.assertIn("missing rule type merge_queue", res_no_mq.stderr)
 
         (state_dir / "live_rulesets.json").write_text(
-            json.dumps([ruleset, shared_ruleset]), encoding="utf-8"
+            json.dumps([ruleset, shared_ruleset, sync_ruleset]), encoding="utf-8"
         )
         (state_dir / "live_repo.json").write_text(json.dumps({"delete_branch_on_merge": False}), encoding="utf-8")
 

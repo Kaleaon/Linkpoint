@@ -156,6 +156,8 @@ echo "[pre-commit] Running Kotlin style check (Spotless), design token parity, n
 if ! ./gradlew \
     spotlessCheck \
     :core:test \
+    :core:compileBenchmarkTestKotlin \
+    :core:compileLiveTestKotlin \
     :mockgrid:test \
     :app:verifyDesignTokensParity \
     :app:testNativeTexcomp \

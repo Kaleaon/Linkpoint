@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.ObjectPermissionsLogic
@@ -437,33 +438,48 @@ class BuildAndTaskInventoryTest {
         assertEquals(0x0000c000L, note.nextOwnerMask)
     }
 
+    private data class TaskInventoryTypeCase(
+        val assetTypeToken: String,
+        val invTypeToken: String,
+        val expectedAssetType: Int,
+        val expectedInvType: Int,
+        val expectedTypeLabel: String,
+    )
+
     @Test
     fun taskInventoryParserMapsStringAndIntegerInvTypes() {
         val cases = listOf(
-            Triple("texture", "texture", 0),
-            Triple("sound", "sound", 1),
-            Triple("landmark", "landmark", 3),
-            Triple("clothing", "clothing", 18),
-            Triple("object", "object", 6),
-            Triple("notecard", "notecard", 7),
-            Triple("lsltext", "lsl", 10),
-            Triple("bodypart", "bodypart", 18),
-            Triple("animation", "animation", 19),
-            Triple("gesture", "gesture", 20),
-            Triple("mesh", "mesh", 22),
-            Triple("settings", "settings", 25),
-            Triple("mesh", "22", 22),
+            TaskInventoryTypeCase("texture", "texture", 0, 0, "Texture"),
+            TaskInventoryTypeCase("sound", "sound", 1, 1, "Sound"),
+            TaskInventoryTypeCase("landmark", "landmark", 3, 3, "Landmark"),
+            TaskInventoryTypeCase("lndmrk", "lndmrk", 3, 3, "Landmark"),
+            TaskInventoryTypeCase("LNDMRK", "LnDmRk", 3, 3, "Landmark"),
+            TaskInventoryTypeCase("3", "3", 3, 3, "Landmark"),
+            TaskInventoryTypeCase("clothing", "clothing", 5, 18, "Clothing"),
+            TaskInventoryTypeCase("object", "object", 6, 6, "Object"),
+            TaskInventoryTypeCase("notecard", "notecard", 7, 7, "Notecard"),
+            TaskInventoryTypeCase("lsltext", "lsl", 10, 10, "LSL Script"),
+            TaskInventoryTypeCase("bodypart", "bodypart", 13, 18, "Body Part"),
+            TaskInventoryTypeCase("animation", "animation", 20, 19, "Animation"),
+            TaskInventoryTypeCase("animatn", "animatn", 20, 19, "Animation"),
+            TaskInventoryTypeCase("AnImAtN", "ANIMATN", 20, 19, "Animation"),
+            TaskInventoryTypeCase("20", "19", 20, 19, "Animation"),
+            TaskInventoryTypeCase("gesture", "gesture", 21, 20, "Gesture"),
+            TaskInventoryTypeCase("mesh", "mesh", 49, 22, "Mesh"),
+            TaskInventoryTypeCase("settings", "settings", 56, 25, "Settings"),
+            TaskInventoryTypeCase("mesh", "22", 49, 22, "Mesh"),
+            TaskInventoryTypeCase("unknown_type", "unknown_inv_type", -1, -1, "Asset (-1)"),
         )
         val raw = buildString {
-            cases.forEachIndexed { idx, (assetTypeStr, invTypeStr, _) ->
+            cases.forEachIndexed { idx, testCase ->
                 val id = UUID(0L, (idx + 1).toLong())
                 val assetId = UUID(1L, (idx + 1).toLong())
                 appendLine("inv_item\t0")
                 appendLine("{")
                 appendLine("\titem_id\t$id")
                 appendLine("\tasset_id\t$assetId")
-                appendLine("\ttype\t$assetTypeStr")
-                appendLine("\tinv_type\t$invTypeStr")
+                appendLine("\ttype\t${testCase.assetTypeToken}")
+                appendLine("\tinv_type\t${testCase.invTypeToken}")
                 appendLine("\tname\tItem_${idx.toString().padStart(2, '0')}|")
                 appendLine("\tdesc\tDesc_$idx|")
                 appendLine("}")
@@ -471,11 +487,13 @@ class BuildAndTaskInventoryTest {
         }
         val items = TaskInventoryParser.parse(raw).associateBy { it.itemId }
         assertEquals(cases.size, items.size)
-        cases.forEachIndexed { idx, (_, invTypeStr, expectedInvType) ->
+        cases.forEachIndexed { idx, testCase ->
             val id = UUID(0L, (idx + 1).toLong())
             val parsed = items[id]
-            assertNotNull("Missing parsed item for inv_type=$invTypeStr", parsed)
-            assertEquals("Unexpected invType for '$invTypeStr'", expectedInvType, parsed!!.invType)
+            assertNotNull("Missing parsed item for type=${testCase.assetTypeToken}, inv_type=${testCase.invTypeToken}", parsed)
+            assertEquals("Unexpected assetType for '${testCase.assetTypeToken}'", testCase.expectedAssetType, parsed!!.assetType)
+            assertEquals("Unexpected invType for '${testCase.invTypeToken}'", testCase.expectedInvType, parsed.invType)
+            assertEquals("Unexpected typeLabel for '${testCase.assetTypeToken}'", testCase.expectedTypeLabel, parsed.typeLabel)
         }
     }
 
@@ -871,14 +889,14 @@ class BuildAndTaskInventoryTest {
             start()
         }
 
-        fun login() = LoginResult(
+        fun login(seedCapability: String = "") = LoginResult(
             agentId = agent.toString(),
             sessionId = UUID.randomUUID().toString(),
             secureSessionId = "",
             circuitCode = 77,
             simIp = "127.0.0.1",
             simPort = socket.localPort,
-            seedCapability = "",
+            seedCapability = seedCapability,
             firstName = "Test",
             lastName = "Resident",
             regionX = 256000,
@@ -1464,6 +1482,284 @@ class BuildAndTaskInventoryTest {
                 }
                 assertTrue(
                     "Missing asset error should explain failure: ${missingErr.message}",
+                    missingErr.message.orEmpty().contains("not found", ignoreCase = true),
+                )
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    private fun sampleNotecardAssetBytes(
+        embeddedItemId: UUID,
+        embeddedName: String,
+        bodyText: String,
+    ): ByteArray {
+        val bodyBytes = bodyText.toByteArray(Charsets.UTF_8)
+        val raw = buildString {
+            append("Linden text version 2\n")
+            append("{\n")
+            append("LLEmbeddedItems version 1\n")
+            append("{\n")
+            append("count 1\n")
+            append("{\n")
+            append("\text_char index 0\n")
+            append("\tinv_item\t0\n")
+            append("\t{\n")
+            append("\t\titem_id\t$embeddedItemId\n")
+            append("\t\tparent_id\t00000000-0000-0000-0000-000000000000\n")
+            append("\t\ttype\tlndmrk\n")
+            append("\t\tinv_type\tlndmrk\n")
+            append("\t\tname\t$embeddedName|\n")
+            append("\t\tdesc\tMain entrance|\n")
+            append("\t}\n")
+            append("}\n")
+            append("}\n")
+            append("Text length ${bodyBytes.size}\n")
+            append(bodyText)
+            append("}\n")
+        }
+        return raw.toByteArray(Charsets.UTF_8)
+    }
+
+    @Test
+    fun fetchTaskNotecardTransfersMaskedNotecardViaSimInvItemAndParsesEmbeddedItems() = runBlocking {
+        val taskId = UUID.fromString("11111111-bbbb-4ccc-8ddd-111111111111")
+        val itemId = UUID.fromString("22222222-bbbb-4ccc-8ddd-222222222222")
+        val ownerId = UUID.fromString("33333333-bbbb-4ccc-8ddd-333333333333")
+        val embeddedItemId = UUID.fromString("44444444-bbbb-4ccc-8ddd-444444444444")
+        val expectedBody = "Visit \uDBC0\uDC00 or secondlife://Autumn%20Plaza/128/64/25"
+        val payloadBytes = sampleNotecardAssetBytes(
+            embeddedItemId = embeddedItemId,
+            embeddedName = "Autumn Plaza Landmark",
+            bodyText = expectedBody,
+        )
+        val splitAt = payloadBytes.size / 2
+        val capturedRequests = CopyOnWriteArrayList<Triple<Int, UUID, Int>>()
+
+        TaskInvSim(
+            taskId = taskId,
+            onTransferRequest = { sim, transferId, channelType, sourceType, params ->
+                val pr = WireReader(params)
+                val _ = pr.uuid() // agentId
+                val _ = pr.uuid() // sessionId
+                val reqOwner = pr.uuid()
+                val reqTask = pr.uuid()
+                val reqItem = pr.uuid()
+                val reqAsset = pr.uuid()
+                val reqType = pr.s32()
+                assertEquals(ownerId, reqOwner)
+                assertEquals(taskId, reqTask)
+                assertEquals(itemId, reqItem)
+                assertEquals(Messages.NULL_UUID, reqAsset)
+                capturedRequests += Triple(sourceType, reqAsset, reqType)
+
+                sim.send(
+                    Messages.transferInfo(
+                        transferId = transferId,
+                        channelType = channelType,
+                        status = Messages.TRANSFER_STATUS_OK,
+                        size = payloadBytes.size,
+                    ),
+                    zero = true,
+                )
+                sim.send(
+                    Messages.transferPacket(
+                        transferId = transferId,
+                        channelType = channelType,
+                        packet = 0,
+                        status = Messages.TRANSFER_STATUS_OK,
+                        data = payloadBytes.copyOfRange(0, splitAt),
+                    ),
+                )
+                sim.send(
+                    Messages.transferPacket(
+                        transferId = transferId,
+                        channelType = channelType,
+                        packet = 1,
+                        status = Messages.TRANSFER_STATUS_DONE,
+                        data = payloadBytes.copyOfRange(splitAt, payloadBytes.size),
+                    ),
+                )
+            },
+        ).use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(sim.login())
+                val parsedFromNull = session.fetchTaskNotecard(
+                    taskId = taskId,
+                    itemId = itemId,
+                    ownerId = ownerId,
+                    assetId = null,
+                )
+                assertEquals(expectedBody, parsedFromNull.bodyText)
+                assertEquals(1, parsedFromNull.embeddedItemCount)
+                assertEquals(1, parsedFromNull.embeddedItems.size)
+                assertEquals(embeddedItemId, parsedFromNull.embeddedItems[0].itemId)
+                assertEquals("Autumn Plaza Landmark", parsedFromNull.embeddedItems[0].name)
+                assertEquals(3, parsedFromNull.embeddedItems[0].assetType)
+
+                val parsedFromNullUuid = session.fetchTaskNotecard(
+                    taskId = taskId,
+                    itemId = itemId,
+                    ownerId = ownerId,
+                    assetId = Messages.NULL_UUID,
+                )
+                assertEquals(expectedBody, parsedFromNullUuid.bodyText)
+                assertEquals(2, capturedRequests.size)
+                for ((sourceType, reqAsset, reqType) in capturedRequests) {
+                    assertEquals(Messages.TRANSFER_SOURCE_SIM_INV_ITEM, sourceType)
+                    assertEquals(Messages.NULL_UUID, reqAsset)
+                    assertEquals(7, reqType)
+                }
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun fetchTaskNotecardFetchesUnmaskedNotecardViaViewerAssetCapability() = runBlocking {
+        val taskId = UUID.fromString("55555555-bbbb-4ccc-8ddd-555555555555")
+        val itemId = UUID.fromString("66666666-bbbb-4ccc-8ddd-666666666666")
+        val assetId = UUID.fromString("77777777-bbbb-4ccc-8ddd-777777777777")
+        val embeddedItemId = UUID.fromString("88888888-bbbb-4ccc-8ddd-888888888888")
+        val expectedBody = "Unmasked card with \uDBC0\uDC00"
+        val payloadBytes = sampleNotecardAssetBytes(
+            embeddedItemId = embeddedItemId,
+            embeddedName = "Store Landmark",
+            bodyText = expectedBody,
+        )
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val udpTransfers = CopyOnWriteArrayList<UUID>()
+        val fakeHttp = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse {
+                requestedUrls += url
+                return if (url == "http://127.0.0.1/viewer-asset?notecard_id=$assetId") {
+                    HttpResponse(200, payloadBytes)
+                } else {
+                    HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse {
+                requestedUrls += url
+                return if (url == "http://127.0.0.1/seed") {
+                    val xml = Llsd.toXml(mapOf("ViewerAsset" to "http://127.0.0.1/viewer-asset"))
+                    HttpResponse(200, xml.toByteArray(Charsets.UTF_8))
+                } else {
+                    HttpResponse(404, ByteArray(0))
+                }
+            }
+        }
+
+        TaskInvSim(
+            taskId = taskId,
+            onTransferRequest = { _, transferId, _, _, _ ->
+                udpTransfers += transferId
+            },
+        ).use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(fakeHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(sim.login(seedCapability = "http://127.0.0.1/seed"))
+                val _ = session.capabilities.awaitState(what = "ViewerAsset capability") { it["ViewerAsset"] != null }
+                val parsed = session.fetchTaskNotecard(
+                    taskId = taskId,
+                    itemId = itemId,
+                    assetId = assetId,
+                )
+                assertEquals(expectedBody, parsed.bodyText)
+                assertEquals(1, parsed.embeddedItems.size)
+                assertEquals(embeddedItemId, parsed.embeddedItems[0].itemId)
+                assertEquals("Store Landmark", parsed.embeddedItems[0].name)
+                assertTrue(
+                    "Expected ViewerAsset request for notecard_id=$assetId",
+                    requestedUrls.contains("http://127.0.0.1/viewer-asset?notecard_id=$assetId"),
+                )
+                assertTrue("Unmasked notecard should not trigger UDP transfer", udpTransfers.isEmpty())
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun fetchTaskNotecardThrowsNotecardAwareErrorsOnPermissionDeniedAndUnknownSource() = runBlocking {
+        val taskId = UUID.fromString("99999999-bbbb-4ccc-8ddd-999999999999")
+        val deniedItemId = UUID.fromString("aaaaaaaa-bbbb-4ccc-8ddd-aaaaaaaaaaaa")
+        val missingItemId = UUID.fromString("bbbbbbbb-bbbb-4ccc-8ddd-bbbbbbbbbbbb")
+
+        TaskInvSim(
+            taskId = taskId,
+            onTransferRequest = { sim, transferId, channelType, _, params ->
+                val pr = WireReader(params)
+                val _ = pr.uuid() // agentId
+                val _ = pr.uuid() // sessionId
+                val _ = pr.uuid() // ownerId
+                val _ = pr.uuid() // taskId
+                val reqItem = pr.uuid()
+                val status = if (reqItem == deniedItemId) {
+                    Messages.TRANSFER_STATUS_INSUFFICIENT_PERMISSIONS
+                } else {
+                    Messages.TRANSFER_STATUS_UNKNOWN_SOURCE
+                }
+                sim.send(
+                    Messages.transferInfo(
+                        transferId = transferId,
+                        channelType = channelType,
+                        status = status,
+                        size = 0,
+                    ),
+                    zero = true,
+                )
+            },
+        ).use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(sim.login())
+                val permErr = assertThrows(java.io.IOException::class.java) {
+                    runBlocking {
+                        session.fetchTaskNotecard(taskId = taskId, itemId = deniedItemId, assetId = null)
+                    }
+                }
+                assertTrue(
+                    "Permission error should mention notecard: ${permErr.message}",
+                    permErr.message.orEmpty().contains("notecard", ignoreCase = true),
+                )
+                assertTrue(
+                    "Permission error should mention permissions: ${permErr.message}",
+                    permErr.message.orEmpty().contains("permission", ignoreCase = true),
+                )
+
+                val missingErr = assertThrows(java.io.IOException::class.java) {
+                    runBlocking {
+                        session.fetchTaskNotecard(taskId = taskId, itemId = missingItemId, assetId = null)
+                    }
+                }
+                assertTrue(
+                    "Missing notecard error should mention notecard: ${missingErr.message}",
+                    missingErr.message.orEmpty().contains("notecard", ignoreCase = true),
+                )
+                assertTrue(
+                    "Missing notecard error should mention not found: ${missingErr.message}",
                     missingErr.message.orEmpty().contains("not found", ignoreCase = true),
                 )
             } finally {
