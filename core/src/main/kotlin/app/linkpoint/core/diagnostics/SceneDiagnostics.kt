@@ -1,12 +1,15 @@
 package app.linkpoint.core.diagnostics
 
+import app.linkpoint.core.scene.BeaconCategory
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PrimParams
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.Ray3
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.WorldPicker
 import java.time.Instant
+import java.util.EnumSet
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -26,6 +29,8 @@ data class RenderDebugFilter(
     val showMeshes: Boolean = true,
     val showSculpts: Boolean = true,
     val showPrims: Boolean = true,
+    /** Reflection probe volumes (`PARAMS_REFLECTION_PROBE`, 0x90) stay hidden in normal mode; enable in build/debug mode to inspect bounds. */
+    val showReflectionProbes: Boolean = false,
     val showParticles: Boolean = true,
     val showTerrain: Boolean = true,
     val showWater: Boolean = true,
@@ -39,7 +44,67 @@ data class RenderDebugFilter(
     val enableDynamicResolution: Boolean = true,
     val hiddenLocalIds: Set<Long> = emptySet(),
     val isolatedLocalId: Long? = null,
+    val showScriptedBeacons: Boolean = false,
+    val showTouchScriptedBeacons: Boolean = false,
+    val showPhysicalBeacons: Boolean = false,
+    val showSoundBeacons: Boolean = false,
+    val showParticleBeacons: Boolean = false,
+    val showMediaBeacons: Boolean = false,
+    val highlightTransparent: Boolean = false,
+    val beaconWidthMeters: Float = DEFAULT_BEACON_WIDTH_METERS,
+    val beaconRangeMeters: Float = DEFAULT_BEACON_RANGE_METERS,
 ) {
+    val enabledBeaconCategories: Set<BeaconCategory>
+        get() {
+            val out = EnumSet.noneOf(BeaconCategory::class.java)
+            if (showScriptedBeacons) out.add(BeaconCategory.SCRIPTED)
+            if (showTouchScriptedBeacons) out.add(BeaconCategory.TOUCH_SCRIPTED)
+            if (showPhysicalBeacons) out.add(BeaconCategory.PHYSICAL)
+            if (showSoundBeacons) out.add(BeaconCategory.SOUND)
+            if (showParticleBeacons) out.add(BeaconCategory.PARTICLE)
+            if (showMediaBeacons) out.add(BeaconCategory.MEDIA)
+            return out
+        }
+
+    val hasActiveCategoryBeacons: Boolean
+        get() = showScriptedBeacons ||
+            showTouchScriptedBeacons ||
+            showPhysicalBeacons ||
+            showSoundBeacons ||
+            showParticleBeacons ||
+            showMediaBeacons
+
+    val hasActiveDiagnosticOverlays: Boolean
+        get() = hasActiveCategoryBeacons || highlightTransparent
+
+    fun isBeaconCategoryEnabled(category: BeaconCategory): Boolean = when (category) {
+        BeaconCategory.SCRIPTED -> showScriptedBeacons
+        BeaconCategory.TOUCH_SCRIPTED -> showTouchScriptedBeacons
+        BeaconCategory.PHYSICAL -> showPhysicalBeacons
+        BeaconCategory.SOUND -> showSoundBeacons
+        BeaconCategory.PARTICLE -> showParticleBeacons
+        BeaconCategory.MEDIA -> showMediaBeacons
+    }
+
+    fun withBeaconCategory(category: BeaconCategory, enabled: Boolean): RenderDebugFilter = when (category) {
+        BeaconCategory.SCRIPTED -> copy(showScriptedBeacons = enabled)
+        BeaconCategory.TOUCH_SCRIPTED -> copy(showTouchScriptedBeacons = enabled)
+        BeaconCategory.PHYSICAL -> copy(showPhysicalBeacons = enabled)
+        BeaconCategory.SOUND -> copy(showSoundBeacons = enabled)
+        BeaconCategory.PARTICLE -> copy(showParticleBeacons = enabled)
+        BeaconCategory.MEDIA -> copy(showMediaBeacons = enabled)
+    }
+
+    fun clearDiagnosticOverlays(): RenderDebugFilter = copy(
+        showScriptedBeacons = false,
+        showTouchScriptedBeacons = false,
+        showPhysicalBeacons = false,
+        showSoundBeacons = false,
+        showParticleBeacons = false,
+        showMediaBeacons = false,
+        highlightTransparent = false,
+    )
+
     val hasActiveOverrides: Boolean
         get() = !showSelfAvatar ||
             !showSelfAttachments ||
@@ -48,6 +113,7 @@ data class RenderDebugFilter(
             !showMeshes ||
             !showSculpts ||
             !showPrims ||
+            showReflectionProbes ||
             !showParticles ||
             !showTerrain ||
             !showWater ||
@@ -59,7 +125,18 @@ data class RenderDebugFilter(
             showFilamentViewFog ||
             !enableDynamicResolution ||
             hiddenLocalIds.isNotEmpty() ||
-            isolatedLocalId != null
+            isolatedLocalId != null ||
+            hasActiveCategoryBeacons ||
+            highlightTransparent
+
+    companion object {
+        const val DEFAULT_BEACON_WIDTH_METERS: Float = 0.22f
+        const val MIN_BEACON_WIDTH_METERS: Float = 0.08f
+        const val MAX_BEACON_WIDTH_METERS: Float = 1.0f
+        const val DEFAULT_BEACON_RANGE_METERS: Float = 128f
+        const val MIN_BEACON_RANGE_METERS: Float = 16f
+        const val MAX_BEACON_RANGE_METERS: Float = 256f
+    }
 
     fun shouldDrawObject(
         localId: Long,
@@ -71,10 +148,12 @@ data class RenderDebugFilter(
         isSculpt: Boolean,
         isPrim: Boolean,
         isMouselook: Boolean,
+        isReflectionProbe: Boolean = false,
     ): Boolean {
         val isolated = isolatedLocalId
         if (isolated != null) return localId == isolated
         if (localId in hiddenLocalIds) return false
+        if (isReflectionProbe && !showReflectionProbes) return false
         if (isAvatar) {
             if (isSelfAvatar) {
                 if (!showSelfAvatar) return false
@@ -267,6 +346,7 @@ data class RayTestableEntity(
 )
 
 object SceneDiagnosticsAnalyzer {
+    private const val DIAGNOSTIC_MIN_PICK_DIST = 0.01f
 
     fun estimateScreenCoverage(
         eye: Vec3,
@@ -536,13 +616,20 @@ object SceneDiagnosticsAnalyzer {
 
             val faces = entity.faces
             if (!faces.isNullOrEmpty()) {
-                val triHit = intersectFacesClosest(localOrigin, localDir, entity.scale, faces, maxDistance)
+                val triHit = WorldPicker.intersectMeshFaces(
+                    localOrigin = localOrigin,
+                    localDir = localDir,
+                    scale = entity.scale,
+                    faces = faces,
+                    maxT = maxDistance,
+                    minDist = DIAGNOSTIC_MIN_PICK_DIST,
+                )
                 if (triHit != null) {
                     hits += DiagnosticPickHit(
                         obj = diag,
-                        hitDistanceMeters = triHit.first,
-                        hitPoint = ray.pointAt(triHit.first),
-                        faceIndex = triHit.second,
+                        hitDistanceMeters = triHit.t,
+                        hitPoint = ray.pointAt(triHit.t),
+                        faceIndex = triHit.faceIndex,
                         hitSource = if (diag.cameraInsideBounds) "Triangle (Inside Bounds)" else "Triangle",
                     )
                     continue
@@ -595,76 +682,6 @@ object SceneDiagnosticsAnalyzer {
         if (tMax < 0f) return null
         return tMin to tMax
     }
-
-    private fun intersectFacesClosest(
-        localOrigin: Vec3,
-        localDir: Vec3,
-        scale: Vec3,
-        faces: List<MeshFace>,
-        maxT: Float,
-    ): Pair<Float, Int>? {
-        val sx = if (abs(scale.x) < 0.001f) if (scale.x < 0f) -0.001f else 0.001f else scale.x
-        val sy = if (abs(scale.y) < 0.001f) if (scale.y < 0f) -0.001f else 0.001f else scale.y
-        val sz = if (abs(scale.z) < 0.001f) if (scale.z < 0f) -0.001f else 0.001f else scale.z
-        val ox = localOrigin.x / sx
-        val oy = localOrigin.y / sy
-        val oz = localOrigin.z / sz
-        val dx = localDir.x / sx
-        val dy = localDir.y / sy
-        val dz = localDir.z / sz
-
-        var bestT = maxT
-        var bestFace = 0
-        var hit = false
-        for (face in faces) {
-            val pos = face.positions
-            val idx = face.indices
-            var i = 0
-            while (i + 2 < idx.size) {
-                val a = idx[i] * 3
-                val b = idx[i + 1] * 3
-                val c = idx[i + 2] * 3
-                if (a + 2 < pos.size && b + 2 < pos.size && c + 2 < pos.size) {
-                    val v0x = pos[a]
-                    val v0y = pos[a + 1]
-                    val v0z = pos[a + 2]
-                    val e1x = pos[b] - v0x
-                    val e1y = pos[b + 1] - v0y
-                    val e1z = pos[b + 2] - v0z
-                    val e2x = pos[c] - v0x
-                    val e2y = pos[c + 1] - v0y
-                    val e2z = pos[c + 2] - v0z
-                    val px = dy * e2z - dz * e2y
-                    val py = dz * e2x - dx * e2z
-                    val pz = dx * e2y - dy * e2x
-                    val det = e1x * px + e1y * py + e1z * pz
-                    if (abs(det) >= 1e-8f) {
-                        val inv = 1f / det
-                        val tx = ox - v0x
-                        val ty = oy - v0y
-                        val tz = oz - v0z
-                        val bu = (tx * px + ty * py + tz * pz) * inv
-                        if (bu >= -1e-5f && bu <= 1f + 1e-5f) {
-                            val qx = ty * e1z - tz * e1y
-                            val qy = tz * e1x - tx * e1z
-                            val qz = tx * e1y - ty * e1x
-                            val bv = (dx * qx + dy * qy + dz * qz) * inv
-                            if (bv >= -1e-5f && bu + bv <= 1f + 1e-5f) {
-                                val t = (e2x * qx + e2y * qy + e2z * qz) * inv
-                                if (t >= 0.01f && t < bestT) {
-                                    bestT = t
-                                    bestFace = face.faceIndex
-                                    hit = true
-                                }
-                            }
-                        }
-                    }
-                }
-                i += 3
-            }
-        }
-        return if (hit) bestT to bestFace else null
-    }
 }
 
 object SceneDiagnosticsFormatter {
@@ -706,7 +723,7 @@ object SceneDiagnosticsFormatter {
             appendLine(
                 "- **Active Layer Filters:** SelfAv=${f.showSelfAvatar}, HideSelfMouselook=${f.hideSelfInMouselook}, SelfAtt=${f.showSelfAttachments}, " +
                     "OtherAv=${f.showOtherAvatars}, OtherAtt=${f.showOtherAttachments}, Meshes=${f.showMeshes}, Sculpts=${f.showSculpts}, " +
-                    "Prims=${f.showPrims}, Particles=${f.showParticles}, Terrain=${f.showTerrain}, Water=${f.showWater}, Sky=${f.showSky}, " +
+                    "Prims=${f.showPrims}, ReflectionProbes=${f.showReflectionProbes}, Particles=${f.showParticles}, Terrain=${f.showTerrain}, Water=${f.showWater}, Sky=${f.showSky}, " +
                     "CloudsStars=${f.showCloudsAndStars}, Aurora=${f.showSkyAurora}, GodRays=${f.showGodRays}, " +
                     "FilamentBloom=${f.showFilamentBloom}, FilamentViewFog=${f.showFilamentViewFog}, DynRes=${f.enableDynamicResolution}, " +
                     "HiddenIDs=${f.hiddenLocalIds.size}, Isolated=${f.isolatedLocalId ?: "none"}",

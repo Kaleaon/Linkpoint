@@ -62,9 +62,11 @@ object DynamicSH {
     private val COS_2_DEG = cos(Math.toRadians(2.0))
     private val COS_8_DEG = cos(Math.toRadians(8.0))
 
-    // Pre-scale factors A_l^m / pi are applied per coefficient; the A table (Filament
-    // IndirectLight.h, same as gen_noon_sky.py) carries the sign convention — note the
-    // negatives on Y1-1, Y11, Y2-1, Y21, so a +X lobe is a NEGATIVE pre-scaled L11.
+    // Pre-scale factors A_l^m / pi are applied per coefficient; both [basis] and this A table
+    // (Filament IndirectLight.h, same as gen_noon_sky.py) share the Condon-Shortley sign
+    // convention (negative on Y1-1, Y11, Y2-1, Y21). The matching signs cancel during
+    // projection so a +X lobe produces a POSITIVE pre-scaled L11 for Filament's positive-sign
+    // shader evaluation.
     private val PRE_SCALE_A = doubleArrayOf(
         0.282095, -0.488602, 0.488602, -0.488602,
         1.092548, -1.092548, 0.315392, -1.092548, 0.546274,
@@ -107,16 +109,22 @@ object DynamicSH {
     /** sRGB EOTF (display -> linear), the formula cmgen applies to the PNG on input. */
     fun srgbToLinear(c: Double): Double = if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
 
-    /** Real SH basis, Filament/cmgen convention, order Y00 Y1-1 Y10 Y11 Y2-2 Y2-1 Y20 Y21 Y22. */
+    /** IEC 61966-2-1 sRGB OETF (linear -> display). */
+    fun linearToSrgb(c: Double): Double {
+        if (!(c > 0.0)) return 0.0
+        return if (c <= 0.0031308) 12.92 * c else 1.055 * c.pow(1.0 / 2.4) - 0.055
+    }
+
+    /** Real SH basis with Condon-Shortley signs (Filament/cmgen convention), order Y00 Y1-1 Y10 Y11 Y2-2 Y2-1 Y20 Y21 Y22. */
     fun basis(x: Double, y: Double, z: Double, out: DoubleArray) {
         out[0] = 0.282095
-        out[1] = 0.488603 * y
+        out[1] = -0.488603 * y
         out[2] = 0.488603 * z
-        out[3] = 0.488603 * x
+        out[3] = -0.488603 * x
         out[4] = 1.092548 * x * y
-        out[5] = 1.092548 * y * z
+        out[5] = -1.092548 * y * z
         out[6] = 0.315392 * (3.0 * z * z - 1.0)
-        out[7] = 1.092548 * x * z
+        out[7] = -1.092548 * x * z
         out[8] = 0.546274 * (x * x - y * y)
     }
 
@@ -335,20 +343,38 @@ object DynamicSH {
     private fun quantize(value: Float, step: Float): Long = if (step <= 0f) 0L else Math.round(value / step).toLong()
 
     /**
-     * Irradiance in one direction from pre-scaled SH coefficients. The stored coefficients
-     * are pre-scaled by A_l^m / pi, so they are un-scaled first and the standard basis is
-     * then used (the proto's sh_eval; gen_noon_sky.py evaluates the raw SH the same way):
-     * E(n) = sum_lm (sh_lm / (A_lm / pi)) * Y_lm(n). For a uniform radiance-1 field this
-     * returns pi, as the irradiance integral must. Used by the tests to pin the noon
-     * calibration (+Z / -Z) and by the renderer-side change detection later.
+     * Irradiance in one direction from pre-scaled SH coefficients, evaluated directly with
+     * Filament's positive-sign `Irradiance_SphericalHarmonics` polynomial scaled by `PI`:
+     * E(n) = pi * (sh[0] + sh[1]*y + sh[2]*z + sh[3]*x + sh[4]*x*y + sh[5]*y*z
+     *   + sh[6]*(3*z^2 - 1) + sh[7]*x*z + sh[8]*(x^2 - y^2)).
+     * For a uniform radiance-1 field this returns pi, as the irradiance integral must.
+     * Used by the tests to pin the noon calibration (+Z / -Z) and directional sun lobes.
      */
     fun irradianceAt(sh: FloatArray, dir: DoubleArray): DoubleArray {
-        val y = DoubleArray(9)
-        basis(dir[0], dir[1], dir[2], y)
+        val x = dir[0]
+        val y = dir[1]
+        val z = dir[2]
+        val p0 = 1.0
+        val p1 = y
+        val p2 = z
+        val p3 = x
+        val p4 = x * y
+        val p5 = y * z
+        val p6 = 3.0 * z * z - 1.0
+        val p7 = x * z
+        val p8 = x * x - y * y
         return DoubleArray(3) { c ->
-            var sum = 0.0
-            for (lm in 0 until 9) sum += sh[lm * 3 + c] * PI / PRE_SCALE_A[lm] * y[lm]
-            sum
+            (
+                sh[0 * 3 + c] * p0 +
+                    sh[1 * 3 + c] * p1 +
+                    sh[2 * 3 + c] * p2 +
+                    sh[3 * 3 + c] * p3 +
+                    sh[4 * 3 + c] * p4 +
+                    sh[5 * 3 + c] * p5 +
+                    sh[6 * 3 + c] * p6 +
+                    sh[7 * 3 + c] * p7 +
+                    sh[8 * 3 + c] * p8
+                ) * PI
         }
     }
 }

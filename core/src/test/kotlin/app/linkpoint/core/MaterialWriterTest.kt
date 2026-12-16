@@ -174,6 +174,22 @@ class MaterialWriterTest {
         assertTrue(http.posts.isEmpty())
     }
 
+    @Test fun clearEmptiesPendingQueueWithoutSendingHttpRequest() = runBlocking {
+        val http = RecordingHttp(successReply())
+        val w = writer(http)
+        assertTrue(w.queueModify(objectId, 0, """{"materials":[{}]}"""))
+        assertTrue(w.queueApply(objectId, 1, assetId))
+        assertEquals(2, w.pendingCount)
+
+        w.clear()
+
+        assertEquals(0, w.pendingCount)
+        assertFalse(w.flushNeeded)
+        assertTrue(http.posts.isEmpty())
+        assertTrue(w.flush())
+        assertTrue(http.posts.isEmpty())
+    }
+
     @Test fun flushNeededAt255() {
         var calls = 0
         val w = MaterialWriter(RecordingHttp(successReply()), { capUrl }) { calls++ }
@@ -192,11 +208,18 @@ class MaterialWriterTest {
             metallicFactor = 0.2f, roughnessFactor = 0.8f,
             emissive = floatArrayOf(0.1f, 0.2f, 0.3f),
             alphaMode = AlphaMode.MASK, alphaCutoff = 0.25f, doubleSided = true,
-            textures = mapOf(TextureSlot.BASE_COLOR to baseUuid, TextureSlot.METALLIC_ROUGHNESS to mrUuid),
+            textures = mapOf(
+                TextureSlot.BASE_COLOR to baseUuid,
+                TextureSlot.NORMAL to baseUuid,
+                TextureSlot.METALLIC_ROUGHNESS to mrUuid,
+            ),
             transforms = mapOf(
                 TextureSlot.BASE_COLOR to TextureTransform(0.1f, 0.2f, 2f, 3f, 0.5f),
                 TextureSlot.METALLIC_ROUGHNESS to TextureTransform(),
             ),
+            normalScale = 0.4f,
+            occlusionStrength = 0.7f,
+            emissiveStrength = 3.5f,
         )
         val back = GltfMaterial.parseGltf(m.toGltfJson())
         assertArrayEquals(m.baseColor, back.baseColor, 0.001f)
@@ -208,6 +231,9 @@ class MaterialWriterTest {
         assertTrue(back.doubleSided)
         assertEquals(baseUuid, back.textures[TextureSlot.BASE_COLOR])
         assertEquals(mrUuid, back.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(0.4f, back.normalScale, 0.001f)
+        assertEquals(0.7f, back.occlusionStrength, 0.001f)
+        assertEquals(3.5f, back.emissiveStrength, 0.001f)
         val xf = back.transforms[TextureSlot.BASE_COLOR]!!
         assertEquals(0.1f, xf.offsetU, 0.001f)
         assertEquals(0.2f, xf.offsetV, 0.001f)
@@ -222,12 +248,17 @@ class MaterialWriterTest {
         val mat = obj["materials"]!!.jsonArray[0].jsonObject
         assertFalse(mat.containsKey("alphaMode"))
         assertFalse(mat.containsKey("doubleSided"))
+        assertFalse(mat.containsKey("occlusionTexture"))
+        assertFalse(mat.containsKey("extensions"))
         assertFalse(obj.containsKey("textures"))
         assertFalse(obj.containsKey("images"))
         val back = GltfMaterial.parseGltf(json)
         assertArrayEquals(floatArrayOf(1f, 1f, 1f, 1f), back.baseColor, 0f)
         assertEquals(1f, back.metallicFactor, 0f)
         assertEquals(AlphaMode.OPAQUE, back.alphaMode)
+        assertEquals(1f, back.normalScale, 0f)
+        assertEquals(1f, back.occlusionStrength, 0f)
+        assertEquals(1f, back.emissiveStrength, 0f)
         assertTrue(back.textures.isEmpty())
     }
 

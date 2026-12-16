@@ -55,6 +55,7 @@ class McpOkHttpRelayClient(
     }
 
     @Volatile private var activeSocket: WebSocket? = null
+
     @Volatile private var validatedUrl: String = ""
 
     fun start() {
@@ -95,6 +96,7 @@ class McpOkHttpRelayClient(
                 )
                 throw IllegalArgumentException(validation.reason)
             }
+
             is McpUrlValidation.Valid -> {
                 validatedUrl = validation.normalizedUrl
                 dial()
@@ -126,60 +128,65 @@ class McpOkHttpRelayClient(
             ),
         )
         val request = buildHandshakeRequest(validatedUrl)
-        activeSocket = webSocketFactory.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (closed.get()) {
-                    webSocket.close(1000, "Service stopped")
-                    return
-                }
-                reconnectAttempt.set(0)
-                onStateChanged(
-                    McpRelayConnectionState(
-                        active = true,
-                        connected = true,
-                        relayUrl = validatedUrl,
-                        statusText = "Connected via encrypted WSS relay",
-                    ),
-                )
-                // Send hello frame without credentials (registration verified at upgrade; requests verified per-envelope)
-                webSocket.send(
-                    """{"type":"linkpoint_ready","protocolVersion":"${app.linkpoint.core.mcp.McpCatalog.PROTOCOL_VERSION}"}""",
-                )
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (closed.get()) return
-                workerPool.execute {
-                    val outcome = McpRelayProtocol.handleIncomingRelayFrame(
-                        rawText = text,
-                        server = mcpServer,
-                        allowUnenvelopedOnAuthenticatedSocket = false,
-                        defaultClientName = "Internet WSS Relay",
+        activeSocket = webSocketFactory.newWebSocket(
+            request,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (closed.get()) {
+                        webSocket.close(1000, "Service stopped")
+                        return
+                    }
+                    reconnectAttempt.set(0)
+                    onStateChanged(
+                        McpRelayConnectionState(
+                            active = true,
+                            connected = true,
+                            relayUrl = validatedUrl,
+                            statusText = "Connected via encrypted WSS relay",
+                        ),
                     )
-                    when (outcome) {
-                        is McpRelayFrameOutcome.ReplyText -> webSocket.send(outcome.text)
-                        is McpRelayFrameOutcome.Rejected -> {
-                            outcome.errorResponseText?.let { webSocket.send(it) }
+                    // Send hello frame without credentials (registration verified at upgrade; requests verified per-envelope)
+                    webSocket.send(
+                        """{"type":"linkpoint_ready","protocolVersion":"${app.linkpoint.core.mcp.McpCatalog.PROTOCOL_VERSION}"}""",
+                    )
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (closed.get()) return
+                    workerPool.execute {
+                        val outcome = McpRelayProtocol.handleIncomingRelayFrame(
+                            rawText = text,
+                            server = mcpServer,
+                            allowUnenvelopedOnAuthenticatedSocket = false,
+                            defaultClientName = "Internet WSS Relay",
+                        )
+                        when (outcome) {
+                            is McpRelayFrameOutcome.ReplyText -> webSocket.send(outcome.text)
+
+                            is McpRelayFrameOutcome.Rejected -> {
+                                outcome.errorResponseText?.let { webSocket.send(it) }
+                            }
+
+                            McpRelayFrameOutcome.NoReply -> Unit
                         }
-                        McpRelayFrameOutcome.NoReply -> Unit
                     }
                 }
-            }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-                if (!closed.get()) {
-                    scheduleReconnect("Relay closed ($code)")
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    if (!closed.get()) {
+                        scheduleReconnect("Relay closed ($code)")
+                    }
                 }
-            }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (closed.get()) return
-                val codeMsg = response?.code?.let { "HTTP $it" } ?: (t::class.simpleName ?: "Network error")
-                val _ = runCatching { Log.w(TAG, "MCP relay connection interrupted: $codeMsg") }
-                scheduleReconnect("Reconnecting ($codeMsg)…")
-            }
-        })
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (closed.get()) return
+                    val codeMsg = response?.code?.let { "HTTP $it" } ?: (t::class.simpleName ?: "Network error")
+                    val _ = runCatching { Log.w(TAG, "MCP relay connection interrupted: $codeMsg") }
+                    scheduleReconnect("Reconnecting ($codeMsg)…")
+                }
+            },
+        )
     }
 
     private fun scheduleReconnect(status: String) {

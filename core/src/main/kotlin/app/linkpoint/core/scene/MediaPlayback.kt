@@ -1,3 +1,5 @@
+@file:Suppress("ktlint:standard:filename")
+
 package app.linkpoint.core.scene
 
 import java.util.UUID
@@ -54,10 +56,13 @@ import java.util.UUID
 object ObjectMediaPlayback {
     /** Entry w/h ceiling, `LLMediaEntry::MAX_WIDTH_PIXELS/MAX_HEIGHT_PIXELS`. */
     const val MAX_TEXTURE_SIZE = 2048
+
     /** LOW/SLIDESHOW priority halves the texture until it fits this size. */
     const val LOW_PRIORITY_MAX_SIZE = 256
+
     /** Media textures idle this long are dropped (`MAX_INACTIVE_TIME` = 30 s). */
     const val MAX_INACTIVE_MS = 30_000L
+
     /**
      * Trunk default texture size when neither the entry nor the decoder
      * reports a natural size. The viewer's default size value is NOT pinned at
@@ -93,8 +98,7 @@ object ObjectMediaPlayback {
      * LSL_STATUS_BOUNDS_ERROR and the entry keeps its previous value) — the
      * trunk keeps the previous entry on such a value, it never clamps.
      */
-    fun isValidEntrySize(widthPx: Int, heightPx: Int): Boolean =
-        widthPx in 0..MAX_TEXTURE_SIZE && heightPx in 0..MAX_TEXTURE_SIZE
+    fun isValidEntrySize(widthPx: Int, heightPx: Int): Boolean = widthPx in 0..MAX_TEXTURE_SIZE && heightPx in 0..MAX_TEXTURE_SIZE
 
     /**
      * The GL texture size for an impl. Entry size wins when set, else the
@@ -113,10 +117,25 @@ object ObjectMediaPlayback {
         naturalHeight: Int,
         lowPriority: Boolean,
     ): Pair<Int, Int> {
-        var w = if (entryWidth > 0) entryWidth else if (naturalWidth > 0) naturalWidth else DEFAULT_TEXTURE_SIZE
-        var h = if (entryHeight > 0) entryHeight else if (naturalHeight > 0) naturalHeight else DEFAULT_TEXTURE_SIZE
+        var w = if (entryWidth > 0) {
+            entryWidth
+        } else if (naturalWidth > 0) {
+            naturalWidth
+        } else {
+            DEFAULT_TEXTURE_SIZE
+        }
+        var h = if (entryHeight > 0) {
+            entryHeight
+        } else if (naturalHeight > 0) {
+            naturalHeight
+        } else {
+            DEFAULT_TEXTURE_SIZE
+        }
         if (lowPriority) {
-            while (maxOf(w, h) > LOW_PRIORITY_MAX_SIZE) { w = (w / 2).coerceAtLeast(1); h = (h / 2).coerceAtLeast(1) }
+            while (maxOf(w, h) > LOW_PRIORITY_MAX_SIZE) {
+                w = (w / 2).coerceAtLeast(1)
+                h = (h / 2).coerceAtLeast(1)
+            }
         }
         return nextPowerOfTwo(w).coerceAtMost(MAX_TEXTURE_SIZE) to nextPowerOfTwo(h).coerceAtMost(MAX_TEXTURE_SIZE)
     }
@@ -126,8 +145,7 @@ object ObjectMediaPlayback {
      * entry's auto_play AND the parcel auto-play setting AND the tentative
      * auto-play flag. The entry's flag alone never starts playback.
      */
-    fun isAutoPlayable(entry: MediaEntry, parcelMediaAutoPlayEnabled: Boolean, tentativeAutoPlay: Boolean): Boolean =
-        entry.autoPlay && parcelMediaAutoPlayEnabled && tentativeAutoPlay
+    fun isAutoPlayable(entry: MediaEntry, parcelMediaAutoPlayEnabled: Boolean, tentativeAutoPlay: Boolean): Boolean = entry.autoPlay && parcelMediaAutoPlayEnabled && tentativeAutoPlay
 
     /**
      * The `updateMediaImpl` rule (`llviewermedia.cpp:300`): on entry arrival
@@ -183,14 +201,12 @@ object ObjectMediaPlayback {
      * (`LLObjectMediaNavigateClient::navigate`, `llmediadataclient.cpp:1049`):
      * exactly `{object_id, current_url, texture_index}` — NO verb field.
      */
-    fun navigatePayload(objectId: UUID, faceIndex: Int, currentUrl: String): Map<String, Any?> =
-        mapOf("object_id" to objectId, "current_url" to currentUrl, "texture_index" to faceIndex)
+    fun navigatePayload(objectId: UUID, faceIndex: Int, currentUrl: String): Map<String, Any?> = mapOf("object_id" to objectId, "current_url" to currentUrl, "texture_index" to faceIndex)
 
     /** The PERM_INTERACT check: the actor may interact when any bit matches their relation to the object. */
-    fun permitsInteract(permsInteract: Int, isOwner: Boolean, isGroupMember: Boolean): Boolean =
-        (permsInteract and PERM_ANYONE) != 0 ||
-            (isOwner && (permsInteract and PERM_OWNER) != 0) ||
-            (isGroupMember && (permsInteract and PERM_GROUP) != 0)
+    fun permitsInteract(permsInteract: Int, isOwner: Boolean, isGroupMember: Boolean): Boolean = (permsInteract and PERM_ANYONE) != 0 ||
+        (isOwner && (permsInteract and PERM_OWNER) != 0) ||
+        (isGroupMember && (permsInteract and PERM_GROUP) != 0)
 
     /**
      * The whitelist check (`LLMediaEntry::checkCandidateUrl`): the URL passes
@@ -205,8 +221,7 @@ object ObjectMediaPlayback {
     }
 
     /** A navigation is allowed when it passes the whitelist AND the actor may interact. */
-    fun isNavigationAllowed(entry: MediaEntry, candidateUrl: String, isOwner: Boolean, isGroupMember: Boolean): Boolean =
-        passesWhitelist(entry, candidateUrl) && permitsInteract(entry.permsInteract, isOwner, isGroupMember)
+    fun isNavigationAllowed(entry: MediaEntry, candidateUrl: String, isOwner: Boolean, isGroupMember: Boolean): Boolean = passesWhitelist(entry, candidateUrl) && permitsInteract(entry.permsInteract, isOwner, isGroupMember)
 
     /**
      * First-click delivery (`LLToolPie::shouldAllowFirstMediaInteraction`,
@@ -216,8 +231,7 @@ object ObjectMediaPlayback {
      * first-click flag AND the shell's setting/relationship verdict
      * ([settingAllows], which already excludes the moap flag) both allow it.
      */
-    fun firstClickShouldInteract(focused: Boolean, firstClickInteract: Boolean, settingAllows: Boolean): Boolean =
-        focused || (firstClickInteract && settingAllows)
+    fun firstClickShouldInteract(focused: Boolean, firstClickInteract: Boolean, settingAllows: Boolean): Boolean = focused || (firstClickInteract && settingAllows)
 
     /** One media impl: the playback state of one (object, face). */
     data class MediaImplState(
@@ -302,18 +316,21 @@ object ObjectMediaPlayback {
     }
 
     /** `play` (`:2058`): init + load + start, unconditionally. */
-    fun play(state: MediaImplState): MediaImplState =
-        state.copy(state = MediaPlaybackState.PLAYING, previousState = null, hasSource = true)
+    fun play(state: MediaImplState): MediaImplState = state.copy(state = MediaPlaybackState.PLAYING, previousState = null, hasSource = true)
 
     /** `pause` (`:2088`): with a source it pauses; without one it only remembers to pause. */
-    fun pause(state: MediaImplState): MediaImplState =
-        if (state.hasSource) state.copy(state = MediaPlaybackState.PAUSED)
-        else state.copy(previousState = MediaPlaybackState.PAUSED)
+    fun pause(state: MediaImplState): MediaImplState = if (state.hasSource) {
+        state.copy(state = MediaPlaybackState.PAUSED)
+    } else {
+        state.copy(previousState = MediaPlaybackState.PAUSED)
+    }
 
     /** `start` (`:2101`): with a source it plays; without one it only remembers to play. */
-    fun start(state: MediaImplState): MediaImplState =
-        if (state.hasSource) state.copy(state = MediaPlaybackState.PLAYING)
-        else state.copy(previousState = MediaPlaybackState.PLAYING)
+    fun start(state: MediaImplState): MediaImplState = if (state.hasSource) {
+        state.copy(state = MediaPlaybackState.PLAYING)
+    } else {
+        state.copy(previousState = MediaPlaybackState.PLAYING)
+    }
 
     /** `stop` (`:2078`): stops the plugin only — the source is kept. */
     fun stop(state: MediaImplState): MediaImplState = state.copy(state = MediaPlaybackState.STOPPED)
@@ -339,19 +356,16 @@ object ObjectMediaPlayback {
     }
 
     /** The first frame arrived: a loading impl is now playing. */
-    fun onFrameArrived(state: MediaImplState): MediaImplState =
-        if (state.state == MediaPlaybackState.LOADING) state.copy(state = MediaPlaybackState.PLAYING) else state
+    fun onFrameArrived(state: MediaImplState): MediaImplState = if (state.state == MediaPlaybackState.LOADING) state.copy(state = MediaPlaybackState.PLAYING) else state
 
     /** The texture was (re)created: the next frame uploads into it directly. */
     fun onTextureCreated(state: MediaImplState): MediaImplState = state.copy(needsNewTexture = false)
 
     /** `unload`: the source is gone and the URLs are cleared. */
-    fun unload(state: MediaImplState): MediaImplState =
-        state.copy(state = MediaPlaybackState.IDLE, currentUrl = "", hasSource = false, previousState = null, previousTime = 0f)
+    fun unload(state: MediaImplState): MediaImplState = state.copy(state = MediaPlaybackState.IDLE, currentUrl = "", hasSource = false, previousState = null, previousTime = 0f)
 
     /** The plugin exited (`destroyMediaSource`): no source, new texture on the next update. */
-    fun onPluginExited(state: MediaImplState): MediaImplState =
-        state.copy(hasSource = false, needsNewTexture = true, state = MediaPlaybackState.IDLE)
+    fun onPluginExited(state: MediaImplState): MediaImplState = state.copy(hasSource = false, needsNewTexture = true, state = MediaPlaybackState.IDLE)
 
     /**
      * Bounce-back (`mediaNavigateBounceBack`): returns the impl state plus the
@@ -361,8 +375,11 @@ object ObjectMediaPlayback {
      */
     fun bounceBack(state: MediaImplState): Pair<MediaImplState, String?> {
         val back = state.currentUrl.ifEmpty { state.homeUrl }.ifEmpty { null }
-        return if (back == null) state.copy(state = MediaPlaybackState.IDLE, failed = true) to null
-        else state.copy(currentUrl = back, state = MediaPlaybackState.LOADING) to back
+        return if (back == null) {
+            state.copy(state = MediaPlaybackState.IDLE, failed = true) to null
+        } else {
+            state.copy(currentUrl = back, state = MediaPlaybackState.LOADING) to back
+        }
     }
 
     /** A decoded frame for one media face: RGBA8 pixels for the dirty rect only. */

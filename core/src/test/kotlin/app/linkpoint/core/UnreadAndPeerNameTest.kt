@@ -251,4 +251,50 @@ class UnreadAndPeerNameTest {
             sc.cancel()
         }
     }
+
+    @Test
+    fun silencedGroupChatAppendsTranscriptWithoutIncrementingUnreadAndResumesOnUnmute() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val silencedGroup = UUID.randomUUID()
+            val activeGroup = UUID.randomUUID()
+            var mutedGroups = setOf(silencedGroup)
+            val s = ViewerSession(
+                noHttp,
+                sc,
+                isGroupMuted = { it in mutedGroups },
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            s.connect(login(sim))
+            val _ = s.chat.awaitState(what = "welcome chat") { it.any { c -> c.text == "welcome" } }
+
+            val sender = UUID.randomUUID()
+            injectIm(sim, sender, "Alice", dialog = 17, text = "Silenced msg 1", sessionId = silencedGroup, fromGroup = true)
+            injectIm(sim, sender, "Bob", dialog = 17, text = "Active msg 1", sessionId = activeGroup, fromGroup = true)
+
+            val _ = s.groupChat.awaitState(what = "both group messages appended") {
+                it[silencedGroup]?.any { e -> e.text == "Silenced msg 1" } == true &&
+                    it[activeGroup]?.any { e -> e.text == "Active msg 1" } == true
+            }
+            val _ = s.unreadGroupCounts.awaitState(what = "active group unread == 1") { it[activeGroup] == 1 }
+
+            assertEquals("Silenced group must have zero unread count", 0, s.unreadGroupCounts.value[silencedGroup] ?: 0)
+            assertEquals("Transcript must still contain silenced message", 1, s.groupChat.value[silencedGroup]?.size)
+
+            // Unmuting must not retroactively count earlier silenced messages as unread.
+            mutedGroups = emptySet()
+            s.refreshChatUnreadState()
+            assertEquals(0, s.unreadGroupCounts.value[silencedGroup] ?: 0)
+
+            // Subsequent messages after unmute increment unread count normally.
+            injectIm(sim, sender, "Alice", dialog = 17, text = "Unmuted msg 2", sessionId = silencedGroup, fromGroup = true)
+            val _ = s.unreadGroupCounts.awaitState(what = "silenced group unread == 1 after unmute") {
+                it[silencedGroup] == 1
+            }
+            assertEquals(2, s.groupChat.value[silencedGroup]?.size)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
 }

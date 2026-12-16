@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -24,6 +25,8 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
+import java.util.zip.GZIPOutputStream
 
 class SimTelemetryAndLocalGridTest {
     @get:Rule
@@ -170,5 +173,141 @@ class SimTelemetryAndLocalGridTest {
         assertEquals(128f, imported.prims[0].x, 0.01f)
         assertEquals("Beacon", imported.prims[1].name)
         assertEquals(5f, imported.prims[1].sz, 0.01f)
+    }
+
+    @Test
+    fun `LocalGridOarCodec rejects archive exceeding total decompressed byte limit via oversized asset entry`() {
+        val compressed = buildGzipTar { tar ->
+            writeZeroTarEntry(tar, "assets/padding.bin", LocalGridOarCodec.MAX_TOTAL_DECOMPRESSED_BYTES)
+        }
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(compressed))
+        }
+        assertTrue(ex.message.orEmpty().contains("decompressed size"))
+    }
+
+    @Test
+    fun `LocalGridOarCodec rejects archive exceeding total decompressed byte limit across multiple entries`() {
+        val entrySize = LocalGridOarCodec.MAX_ENTRY_BYTES
+        val entriesNeeded = (LocalGridOarCodec.MAX_TOTAL_DECOMPRESSED_BYTES / entrySize).toInt() + 1
+        val compressed = buildGzipTar { tar ->
+            repeat(entriesNeeded) { idx ->
+                writeZeroTarEntry(tar, "assets/chunk_$idx.bin", entrySize)
+            }
+        }
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(compressed))
+        }
+        assertTrue(ex.message.orEmpty().contains("decompressed size"))
+    }
+
+    @Test
+    fun `LocalGridOarCodec rejects archive exceeding maximum tar entry count`() {
+        val compressed = buildGzipTar { tar ->
+            repeat(LocalGridOarCodec.MAX_TAR_ENTRIES + 1) { idx ->
+                writeTarEntry(tar, "assets/item_$idx.bin", ByteArray(0))
+            }
+        }
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(compressed))
+        }
+        assertTrue(ex.message.orEmpty().contains("tar entry count"))
+    }
+
+    @Test
+    fun `LocalGridOarCodec rejects archive exceeding maximum prim count`() {
+        val primXml = "<SceneObjectGroup><RootPart><SceneObjectPart><Name>Box</Name></SceneObjectPart></RootPart></SceneObjectGroup>"
+            .toByteArray(Charsets.UTF_8)
+        val compressed = buildGzipTar { tar ->
+            repeat(LocalGridOarCodec.MAX_IMPORT_PRIMS + 1) { idx ->
+                writeTarEntry(tar, "objects/prim_$idx.xml", primXml)
+            }
+        }
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(compressed))
+        }
+        assertTrue(ex.message.orEmpty().contains("prim count"))
+    }
+
+    @Test
+    fun `LocalGridOarCodec rejects negative and malformed tar entry sizes`() {
+        val negativeSizeOar = buildGzipTar { tar ->
+            writeRawTarHeader(tar, "assets/negative.bin", "-0000000001")
+        }
+        val negativeEx = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(negativeSizeOar))
+        }
+        assertTrue(negativeEx.message.orEmpty().contains("Negative"))
+
+        val malformedSizeOar = buildGzipTar { tar ->
+            writeRawTarHeader(tar, "assets/bad.bin", "00000009999")
+        }
+        val malformedEx = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(malformedSizeOar))
+        }
+        assertTrue(malformedEx.message.orEmpty().contains("Invalid"))
+    }
+
+    @Test
+    fun `LocalGridOarCodec fails fast on crafted OAR with 20000 prims and 64 MiB zero asset`() {
+        val primXml = "<SceneObjectGroup><RootPart><SceneObjectPart><Name>Crafted</Name></SceneObjectPart></RootPart></SceneObjectGroup>"
+            .toByteArray(Charsets.UTF_8)
+        val compressed = buildGzipTar { tar ->
+            repeat(20_000) { idx ->
+                writeTarEntry(tar, "objects/prim_$idx.xml", primXml)
+            }
+            writeZeroTarEntry(tar, "assets/padding.bin", 64L * 1024L * 1024L)
+        }
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            val _ = LocalGridOarCodec.importOar(ByteArrayInputStream(compressed))
+        }
+        assertNotNull(ex.message)
+    }
+
+    private fun buildGzipTar(writer: (OutputStream) -> Unit): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { gz ->
+            writer(gz)
+            gz.write(ByteArray(1024))
+        }
+        return out.toByteArray()
+    }
+
+    private fun writeTarEntry(out: OutputStream, name: String, data: ByteArray) {
+        writeRawTarHeader(out, name, "%011o".format(data.size.toLong()))
+        if (data.isNotEmpty()) {
+            out.write(data)
+            val pad = (512 - data.size % 512) % 512
+            if (pad > 0) out.write(ByteArray(pad))
+        }
+    }
+
+    private fun writeZeroTarEntry(out: OutputStream, name: String, size: Long) {
+        writeRawTarHeader(out, name, "%011o".format(size))
+        val chunk = ByteArray(8192)
+        var remaining = size
+        while (remaining > 0L) {
+            val toWrite = minOf(remaining, chunk.size.toLong()).toInt()
+            out.write(chunk, 0, toWrite)
+            remaining -= toWrite
+        }
+        val pad = ((512L - (size % 512L)) % 512L).toInt()
+        if (pad > 0) out.write(ByteArray(pad))
+    }
+
+    private fun writeRawTarHeader(out: OutputStream, name: String, sizeField: String) {
+        val header = ByteArray(512)
+        fun put(off: Int, value: String) = value.toByteArray(Charsets.UTF_8).copyInto(header, off)
+        put(0, name.take(99))
+        put(100, "0000644\u0000")
+        put(108, "0000000\u0000")
+        put(116, "0000000\u0000")
+        put(124, "$sizeField\u0000")
+        put(136, "00000000000\u0000")
+        put(156, "0")
+        put(257, "ustar\u000000")
+        for (i in 148 until 156) header[i] = ' '.code.toByte()
+        put(148, "%06o\u0000 ".format(header.sumOf { it.toInt() and 0xFF }))
+        out.write(header)
     }
 }

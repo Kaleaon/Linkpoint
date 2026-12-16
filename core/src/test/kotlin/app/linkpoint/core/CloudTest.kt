@@ -1,9 +1,9 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.env.Env
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Clouds (design §6, Phase 4 EEP polish): the viewer renders clouds as a procedural
@@ -31,12 +31,16 @@ class CloudTest {
     }
 
     @Test fun parseOverridesBothCasings() {
-        val s = Env.normalizeSky(mapOf(
-            "cloud_scale" to 0.8, "cloudScrollRate" to listOf(0.5, -0.25),
-            "cloud_variance" to 0.3, "cloud_pos_density1" to listOf(2.0, 0.5, 0.7, 0.0),
-            "cloudPosDensity2" to listOf(1.5, 0.4, 0.9, 0.0),
-            "cloud_id" to "9b8c7d6e-1111-2222-3333-444455556666",
-        ))
+        val s = Env.normalizeSky(
+            mapOf(
+                "cloud_scale" to 0.8,
+                "cloudScrollRate" to listOf(0.5, -0.25),
+                "cloud_variance" to 0.3,
+                "cloud_pos_density1" to listOf(2.0, 0.5, 0.7, 0.0),
+                "cloudPosDensity2" to listOf(1.5, 0.4, 0.9, 0.0),
+                "cloud_id" to "9b8c7d6e-1111-2222-3333-444455556666",
+            ),
+        )
         assertEquals(0.8, s.cloudScale, 1e-9)
         near("cloudScrollRate", doubleArrayOf(0.5, -0.25), s.cloudScrollRate)
         assertEquals(0.3, s.cloudVariance, 1e-9)
@@ -58,11 +62,15 @@ class CloudTest {
 
     @Test fun blendLerpsNumericsAndKeepsCurrentCloudId() {
         val a = Env.DEFAULT_SKY
-        val b = Env.normalizeSky(mapOf(
-            "cloud_scale" to 1.0, "cloud_scroll_rate" to listOf(1.0, 1.0),
-            "cloud_variance" to 0.5, "cloud_id" to "9b8c7d6e-1111-2222-3333-444455556666",
-            "cloud_pos_density1" to listOf(2.0, 2.0, 2.0, 0.0),
-        ))
+        val b = Env.normalizeSky(
+            mapOf(
+                "cloud_scale" to 1.0,
+                "cloud_scroll_rate" to listOf(1.0, 1.0),
+                "cloud_variance" to 0.5,
+                "cloud_id" to "9b8c7d6e-1111-2222-3333-444455556666",
+                "cloud_pos_density1" to listOf(2.0, 2.0, 2.0, 0.0),
+            ),
+        )
         val m = Env.blendSky(a, b, 0.5)
         assertEquals((0.4199 + 1.0) / 2, m.cloudScale, 1e-9)
         near("cloudScrollRate", doubleArrayOf(0.6, 0.505), m.cloudScrollRate)
@@ -152,7 +160,7 @@ class CloudTest {
 
     @Test fun skyPairWithoutABracketIsTheSameFrameTwice() {
         val single = mapOf<String, Any?>(
-            "frames" to mapOf("s0" to mapOf("type" to "sky", "cloud_id" to "9b8c7d6e-1111-2222-3333-444455556666"))
+            "frames" to mapOf("s0" to mapOf("type" to "sky", "cloud_id" to "9b8c7d6e-1111-2222-3333-444455556666")),
         )
         val (current, next, t) = Env.skyPair(single, 0.3)
         assertEquals(UUID.fromString("9b8c7d6e-1111-2222-3333-444455556666"), current.cloudId)

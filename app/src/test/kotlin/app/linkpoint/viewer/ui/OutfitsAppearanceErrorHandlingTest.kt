@@ -31,7 +31,10 @@ class OutfitsAppearanceErrorHandlingTest {
         val status = executeOutfitWearAction(folderName = "Formal", replace = true) {
             throw IOException("Inventory service returned an item without an ID.")
         }
-        assertEquals("Inventory service returned an item without an ID.", status)
+        assertEquals(
+            OutfitStatusMessage("Inventory service returned an item without an ID.", isError = true),
+            status,
+        )
     }
 
     @Test
@@ -39,22 +42,47 @@ class OutfitsAppearanceErrorHandlingTest {
         val status = executeOutfitWearAction(folderName = "Jacket", replace = false) {
             throw IOException("")
         }
-        assertEquals("Could not add Jacket", status)
+        assertEquals(
+            OutfitStatusMessage("Could not add Jacket", isError = true),
+            status,
+        )
     }
 
     @Test
     fun wearOutfitActionReportsSuccessAndRlvaBlock() = runBlocking {
         assertEquals(
-            "Wearing Casual",
+            OutfitStatusMessage("Wearing Casual", isError = false),
             executeOutfitWearAction(folderName = "Casual", replace = true) { true },
         )
         assertEquals(
-            "Added Hat",
+            OutfitStatusMessage("Added Hat", isError = false),
             executeOutfitWearAction(folderName = "Hat", replace = false) { true },
         )
         assertEquals(
-            "Blocked by RLVa",
+            OutfitStatusMessage("Blocked by RLVa", isError = true),
             executeOutfitWearAction(folderName = "Casual", replace = true) { false },
+        )
+        assertEquals(
+            OutfitStatusMessage("Wearing Evening", isError = false),
+            executeOutfitWearAction(folderName = "Evening", replace = true) {
+                app.linkpoint.core.model.OutfitActionResult.Success()
+            },
+        )
+        assertEquals(
+            OutfitStatusMessage("Restricted by collar", isError = true),
+            executeOutfitWearAction(folderName = "Evening", replace = true) {
+                app.linkpoint.core.model.OutfitActionResult.BlockedByRlva("Restricted by collar")
+            },
+        )
+        assertEquals(
+            OutfitStatusMessage("Simulator timed out", isError = true),
+            executeOutfitWearAction(folderName = "Evening", replace = false) {
+                app.linkpoint.core.model.OutfitActionResult.Failed("Simulator timed out")
+            },
+        )
+        assertEquals(
+            OutfitStatusMessage("Could not wear Evening", isError = true),
+            executeOutfitWearAction(folderName = "Evening", replace = true) { "unexpected" },
         )
     }
 

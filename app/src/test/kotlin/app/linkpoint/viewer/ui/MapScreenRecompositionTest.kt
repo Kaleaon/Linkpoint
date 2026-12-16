@@ -11,6 +11,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.unit.IntSize
+import app.linkpoint.core.DeviceTier
+import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.model.NearbyAvatar
 import app.linkpoint.core.model.RegionInfo
 import app.linkpoint.core.net.MapBlockInfo
@@ -394,6 +396,9 @@ class MapScreenRecompositionTest {
             mapScreenRoot.contains("host.session.agentPosition.collectAsState()"),
         )
         assertTrue("MapScreen must delegate tile grid to WorldMapTileLayer", mapScreenRoot.contains("WorldMapTileLayer("))
+        assertTrue("MapScreen must scale tile cache and span from host.deviceTier", mapScreenRoot.contains("DeviceTierDefaults.forTier(host.deviceTier)"))
+        assertTrue("MapScreen must clear tileBitmapCache when host.mapTileCacheTrimSignal fires", mapScreenRoot.contains("host.mapTileCacheTrimSignal"))
+        assertTrue("MapScreen must pass tier-scaled maxHalfSpan to WorldMapTileLayer", mapScreenRoot.contains("maxHalfSpan = tierDefaults.worldMapRenderHalfSpan"))
         assertTrue("MapScreen must delegate live overlay to WorldMapLiveOverlay", mapScreenRoot.contains("WorldMapLiveOverlay("))
         assertTrue("MapScreen must delegate inspector subtitle to MapInspectorSubtitle", mapScreenRoot.contains("MapInspectorSubtitle("))
         assertTrue("MapScreen must delegate mini-map to MiniMapView", mapScreenRoot.contains("MiniMapView("))
@@ -432,5 +437,55 @@ class MapScreenRecompositionTest {
         assertTrue("MapInspectorSubtitle must precede MiniMapView", miniMapIdx > subtitleIdx)
         val subtitleBody = src.substring(subtitleIdx, miniMapIdx)
         assertTrue("MapInspectorSubtitle must use derivedStateOf", subtitleBody.contains("derivedStateOf"))
+    }
+
+    @Test
+    fun tileLayerRespectsDeviceTierHalfSpanCapOnConstrainedVsStandard() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val frameContext = dispatcher + ImmediateFrameClock
+        val recomposer = Recomposer(frameContext)
+        val recomposerJob = launch(frameContext) { recomposer.runRecomposeAndApplyChanges() }
+        val composition = Composition(EmptyApplier, recomposer)
+
+        val region = sampleRegion()
+        val viewport = fullSpanViewport()
+        val canvasSize = IntSize(2200, 1600)
+        val constrainedHalfSpan = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED).worldMapRenderHalfSpan
+        var maxHalfSpan by mutableStateOf(constrainedHalfSpan)
+        val composedTiles = mutableSetOf<Pair<Int, Int>>()
+
+        try {
+            advanceUntilIdle()
+            Snapshot.sendApplyNotifications()
+            composition.setContent {
+                composedTiles.clear()
+                WorldMapTileLayer(
+                    viewport = viewport,
+                    canvasSize = canvasSize,
+                    region = region,
+                    mapBlocks = emptyMap(),
+                    mapServerUrl = null,
+                    localTerrainTile = null,
+                    onSelectTile = {},
+                    maxHalfSpan = maxHalfSpan,
+                    tileSlot = { spec ->
+                        composedTiles += spec.gx to spec.gy
+                    },
+                )
+            }
+            flushCompose()
+
+            val expectedConstrainedCount = (2 * constrainedHalfSpan + 1) * (2 * constrainedHalfSpan + 1)
+            assertEquals("CONSTRAINED tier must bound composed tiles to 13x13 = 169", 169, expectedConstrainedCount)
+            assertEquals(expectedConstrainedCount, composedTiles.size)
+
+            maxHalfSpan = DeviceTierDefaults.forTier(DeviceTier.STANDARD).worldMapRenderHalfSpan
+            flushCompose()
+            assertEquals("STANDARD tier must retain full 25x25 = 625 tile span", 625, composedTiles.size)
+        } finally {
+            composition.dispose()
+            recomposer.cancel()
+            recomposerJob.cancel()
+        }
     }
 }

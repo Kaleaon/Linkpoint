@@ -61,10 +61,14 @@ object AvatarBodyMesh {
     private fun jIdx(name: String): Int = AvatarRig.JOINT_INDEX.getValue(name)
 
     private data class SkinWeights(
-        val j0: Int, val w0: Float,
-        val j1: Int = 0, val w1: Float = 0f,
-        val j2: Int = 0, val w2: Float = 0f,
-        val j3: Int = 0, val w3: Float = 0f,
+        val j0: Int,
+        val w0: Float,
+        val j1: Int = 0,
+        val w1: Float = 0f,
+        val j2: Int = 0,
+        val w2: Float = 0f,
+        val j3: Int = 0,
+        val w3: Float = 0f,
     )
 
     private class Builder(private val faceIndex: Int) {
@@ -75,31 +79,48 @@ object AvatarBodyMesh {
         private val weights = ArrayList<Float>()
 
         fun vertex(
-            x: Float, y: Float, z: Float,
-            u: Float, v: Float,
-            j0: Int, w0: Float,
-            j1: Int = 0, w1: Float = 0f,
-            j2: Int = 0, w2: Float = 0f,
-            j3: Int = 0, w3: Float = 0f,
+            x: Float,
+            y: Float,
+            z: Float,
+            u: Float,
+            v: Float,
+            j0: Int,
+            w0: Float,
+            j1: Int = 0,
+            w1: Float = 0f,
+            j2: Int = 0,
+            w2: Float = 0f,
+            j3: Int = 0,
+            w3: Float = 0f,
         ): Int {
             val id = pos.size / 3
-            pos += x; pos += y; pos += z
-            uvs += u.coerceIn(0f, 1f); uvs += v.coerceIn(0f, 1f)
+            pos += x
+            pos += y
+            pos += z
+            uvs += u.coerceIn(0f, 1f)
+            uvs += v.coerceIn(0f, 1f)
             val cw0 = w0.coerceAtLeast(0f)
             val cw1 = w1.coerceAtLeast(0f)
             val cw2 = w2.coerceAtLeast(0f)
             val cw3 = w3.coerceAtLeast(0f)
             val sum = (cw0 + cw1 + cw2 + cw3).coerceAtLeast(1e-6f)
-            joints += j0; joints += j1; joints += j2; joints += j3
-            weights += cw0 / sum; weights += cw1 / sum; weights += cw2 / sum; weights += cw3 / sum
+            joints += j0
+            joints += j1
+            joints += j2
+            joints += j3
+            weights += cw0 / sum
+            weights += cw1 / sum
+            weights += cw2 / sum
+            weights += cw3 / sum
             return id
         }
 
-        fun vertex(x: Float, y: Float, z: Float, u: Float, v: Float, sw: SkinWeights): Int =
-            vertex(x, y, z, u, v, sw.j0, sw.w0, sw.j1, sw.w1, sw.j2, sw.w2, sw.j3, sw.w3)
+        fun vertex(x: Float, y: Float, z: Float, u: Float, v: Float, sw: SkinWeights): Int = vertex(x, y, z, u, v, sw.j0, sw.w0, sw.j1, sw.w1, sw.j2, sw.w2, sw.j3, sw.w3)
 
         fun tri(a: Int, b: Int, c: Int) {
-            idx += a; idx += b; idx += c
+            idx += a
+            idx += b
+            idx += c
         }
 
         fun quad(a: Int, b: Int, c: Int, d: Int) {
@@ -124,13 +145,20 @@ object AvatarBodyMesh {
     }
 
     private data class Ring(
-        val cx: Float, val cy: Float, val cz: Float,
-        val rx: Float, val ry: Float,
+        val cx: Float,
+        val cy: Float,
+        val cz: Float,
+        val rx: Float,
+        val ry: Float,
         val v: Float,
-        val j0: Int, val w0: Float,
-        val j1: Int = 0, val w1: Float = 0f,
-        val j2: Int = 0, val w2: Float = 0f,
-        val j3: Int = 0, val w3: Float = 0f,
+        val j0: Int,
+        val w0: Float,
+        val j1: Int = 0,
+        val w1: Float = 0f,
+        val j2: Int = 0,
+        val w2: Float = 0f,
+        val j3: Int = 0,
+        val w3: Float = 0f,
     ) {
         fun defaultWeights(): SkinWeights = SkinWeights(j0, w0, j1, w1, j2, w2, j3, w3)
     }
@@ -257,9 +285,13 @@ object AvatarBodyMesh {
         )
         // SL Head UV template: front face (+X, theta = 0) centered at u = 0.5; sides wrap toward 0 and 1.
         loftZ(
-            b, rings, segs = 20, capBottom = false, capTop = true,
+            b,
+            rings,
+            segs = 20,
+            capBottom = false,
+            capTop = true,
             uvMap = { theta, v ->
-                val u = 0.5f - (theta / (2.0 * PI).toFloat())
+                val u = 0.5f + (theta / (2.0 * PI).toFloat())
                 u to v
             },
             radialDeform = { rIdx, theta, rx, ry ->
@@ -278,6 +310,7 @@ object AvatarBodyMesh {
                     } else {
                         ring.defaultWeights()
                     }
+
                     3 -> if (front > 0.50f) {
                         SkinWeights(head, 0.30f, headVol, 0.20f, faceChin, 0.30f, faceJaw, 0.20f)
                     } else if (front > 0.10f) {
@@ -285,6 +318,7 @@ object AvatarBodyMesh {
                     } else {
                         ring.defaultWeights()
                     }
+
                     4 -> if (front > 0.60f) {
                         SkinWeights(head, 0.30f, headVol, 0.20f, faceLip, 0.35f, faceJaw, 0.15f)
                     } else if (front > 0.10f) {
@@ -292,6 +326,7 @@ object AvatarBodyMesh {
                     } else {
                         ring.defaultWeights()
                     }
+
                     5 -> if (front > 0.65f) {
                         SkinWeights(head, 0.30f, headVol, 0.20f, faceNose, 0.40f, skull, 0.10f)
                     } else if (front > 0.10f) {
@@ -299,11 +334,13 @@ object AvatarBodyMesh {
                     } else {
                         ring.defaultWeights()
                     }
+
                     6 -> if (front > 0.25f) {
                         SkinWeights(skull, 0.30f, headVol, 0.20f, faceForehead, 0.35f, head, 0.15f)
                     } else {
                         ring.defaultWeights()
                     }
+
                     else -> ring.defaultWeights()
                 }
             },
@@ -332,8 +369,12 @@ object AvatarBodyMesh {
         val leftPecVol = jIdx("LEFT_PEC")
         val rightPecVol = jIdx("RIGHT_PEC")
         val neckVol = jIdx("NECK")
-        val clavLVol = jIdx("L_CLAVICLE"); val upperArmLVol = jIdx("L_UPPER_ARM"); val lowerArmLVol = jIdx("L_LOWER_ARM")
-        val clavRVol = jIdx("R_CLAVICLE"); val upperArmRVol = jIdx("R_UPPER_ARM"); val lowerArmRVol = jIdx("R_LOWER_ARM")
+        val clavLVol = jIdx("L_CLAVICLE")
+        val upperArmLVol = jIdx("L_UPPER_ARM")
+        val lowerArmLVol = jIdx("L_LOWER_ARM")
+        val clavRVol = jIdx("R_CLAVICLE")
+        val upperArmRVol = jIdx("R_UPPER_ARM")
+        val lowerArmRVol = jIdx("R_LOWER_ARM")
 
         val torsoRings = listOf(
             // Waist-pelvis join -> waist -> lower ribcage -> chest -> upper chest -> shoulders -> neck collar
@@ -348,12 +389,16 @@ object AvatarBodyMesh {
         )
         // SL Upper Body UV template: front torso occupies left half (u 0.04..0.48), back occupies right half (u 0.52..0.96).
         loftZ(
-            b, torsoRings, segs = 20, capBottom = true, capTop = false,
+            b,
+            torsoRings,
+            segs = 20,
+            capBottom = true,
+            capTop = false,
             uvMap = { theta, v ->
                 val isFront = abs(theta) <= (PI * 0.5).toFloat()
                 val u = if (isFront) {
-                    val t = (theta / (PI * 0.5).toFloat()) * 0.5f + 0.5f // 0..1 across front
-                    0.06f + (1f - t) * 0.40f
+                    val t = (theta / (PI * 0.5).toFloat()) * 0.5f + 0.5f // 0..1 across front (viewer left -> right)
+                    0.06f + t * 0.40f
                 } else {
                     val backAng = if (theta > 0f) theta - (PI * 0.5).toFloat() else theta + (1.5 * PI).toFloat()
                     val t = (backAng / PI.toFloat()).coerceIn(0f, 1f)
@@ -373,30 +418,36 @@ object AvatarBodyMesh {
                         front <= -0.25f -> SkinWeights(pelvis, 0.35f, torso, 0.15f, lowerBackVol, 0.50f)
                         else -> SkinWeights(pelvis, 0.35f, torso, 0.15f, handle, 0.50f)
                     }
+
                     1 -> when {
                         front >= 0.25f -> SkinWeights(torso, 0.35f, bellyVol, 0.55f, pelvis, 0.10f)
                         front <= -0.25f -> SkinWeights(torso, 0.35f, lowerBackVol, 0.55f, pelvis, 0.10f)
                         else -> SkinWeights(torso, 0.35f, handle, 0.55f, pelvis, 0.10f)
                     }
+
                     2 -> when {
                         front >= 0.25f -> SkinWeights(torso, 0.30f, chest, 0.20f, bellyVol, 0.30f, chestVol, 0.20f)
                         front <= -0.25f -> SkinWeights(torso, 0.30f, chest, 0.20f, lowerBackVol, 0.30f, upperBackVol, 0.20f)
                         else -> SkinWeights(torso, 0.30f, chest, 0.20f, handle, 0.30f, chestVol, 0.20f)
                     }
+
                     3 -> when {
                         front >= 0.25f -> SkinWeights(chest, 0.25f, chestVol, 0.25f, pec, 0.50f)
                         front <= -0.25f -> SkinWeights(chest, 0.35f, upperBackVol, 0.50f, torso, 0.15f)
                         else -> ring.defaultWeights()
                     }
+
                     4 -> when {
                         front >= 0.20f -> SkinWeights(chest, 0.20f, chestVol, 0.25f, pec, 0.55f)
                         front <= -0.25f -> SkinWeights(chest, 0.35f, upperBackVol, 0.65f)
                         else -> ring.defaultWeights()
                     }
+
                     5 -> when {
                         front <= -0.25f -> SkinWeights(chest, 0.35f, upperBackVol, 0.45f, neck, 0.20f)
                         else -> SkinWeights(chest, 0.35f, chestVol, 0.35f, clav, 0.20f, neck, 0.10f)
                     }
+
                     else -> ring.defaultWeights()
                 }
             },
@@ -439,16 +490,28 @@ object AvatarBodyMesh {
         val pelvis = jIdx("mPelvis")
         val pelvisVol = jIdx("PELVIS")
         val buttVol = jIdx("BUTT")
-        val hipL = jIdx("mHipLeft"); val kneeL = jIdx("mKneeLeft"); val ankleL = jIdx("mAnkleLeft"); val footL = jIdx("mFootLeft"); val toeL = jIdx("mToeLeft")
-        val hipR = jIdx("mHipRight"); val kneeR = jIdx("mKneeRight"); val ankleR = jIdx("mAnkleRight"); val footR = jIdx("mFootRight"); val toeR = jIdx("mToeRight")
-        val upperLegLVol = jIdx("L_UPPER_LEG"); val lowerLegLVol = jIdx("L_LOWER_LEG"); val footLVol = jIdx("L_FOOT")
-        val upperLegRVol = jIdx("R_UPPER_LEG"); val lowerLegRVol = jIdx("R_LOWER_LEG"); val footRVol = jIdx("R_FOOT")
+        val hipL = jIdx("mHipLeft")
+        val kneeL = jIdx("mKneeLeft")
+        val ankleL = jIdx("mAnkleLeft")
+        val footL = jIdx("mFootLeft")
+        val toeL = jIdx("mToeLeft")
+        val hipR = jIdx("mHipRight")
+        val kneeR = jIdx("mKneeRight")
+        val ankleR = jIdx("mAnkleRight")
+        val footR = jIdx("mFootRight")
+        val toeR = jIdx("mToeRight")
+        val upperLegLVol = jIdx("L_UPPER_LEG")
+        val lowerLegLVol = jIdx("L_LOWER_LEG")
+        val footLVol = jIdx("L_FOOT")
+        val upperLegRVol = jIdx("R_UPPER_LEG")
+        val lowerLegRVol = jIdx("R_LOWER_LEG")
+        val footRVol = jIdx("R_FOOT")
 
         val uvLower: (Float, Float) -> Pair<Float, Float> = { theta, v ->
             val isFront = abs(theta) <= (PI * 0.5).toFloat()
             val u = if (isFront) {
                 val t = (theta / (PI * 0.5).toFloat()) * 0.5f + 0.5f
-                0.06f + (1f - t) * 0.40f
+                0.06f + t * 0.40f
             } else {
                 val backAng = if (theta > 0f) theta - (PI * 0.5).toFloat() else theta + (1.5 * PI).toFloat()
                 val t = (backAng / PI.toFloat()).coerceIn(0f, 1f)
@@ -464,7 +527,12 @@ object AvatarBodyMesh {
             Ring(0.004f, 0f, 0.035f, 0.114f, 0.156f, 0.92f, pelvis, 0.40f, pelvisVol, 0.60f),
         )
         loftZ(
-            b, hipRings, segs = 20, capBottom = true, capTop = true, uvMap = uvLower,
+            b,
+            hipRings,
+            segs = 20,
+            capBottom = true,
+            capTop = true,
+            uvMap = uvLower,
             weightOverride = { rIdx, theta, ring ->
                 val front = cos(theta)
                 if (front < -0.15f) {
@@ -482,8 +550,14 @@ object AvatarBodyMesh {
         // Left & right legs + feet
         fun addLeg(
             side: Float,
-            hip: Int, knee: Int, ankle: Int, foot: Int, toe: Int,
-            upperLegVol: Int, lowerLegVol: Int, footVol: Int,
+            hip: Int,
+            knee: Int,
+            ankle: Int,
+            foot: Int,
+            toe: Int,
+            upperLegVol: Int,
+            lowerLegVol: Int,
+            footVol: Int,
         ) {
             val hy = 0.108f * side
             val ky = 0.088f * side
@@ -516,7 +590,7 @@ object AvatarBodyMesh {
                     // Angle in Y-Z plane: (y = rx * cos, z = ry * sin); tangent x (+X) = (-sin, cos) -> outward!
                     val y = r.cy + r.rx * cos(theta)
                     val z = (r.cz + r.ry * sin(theta)).coerceAtLeast(-AvatarRig.SOLE_TO_PELVIS)
-                    val u = if (side > 0f) 0.10f + frac * 0.25f else 0.65f + frac * 0.25f
+                    val u = if (side > 0f) 0.35f - frac * 0.25f else 0.90f - frac * 0.25f
                     grid[rIdx][s] = b.vertex(r.cx, y, z, u, r.v, r.defaultWeights())
                 }
             }
@@ -553,28 +627,35 @@ object AvatarBodyMesh {
             val slices = 12
             val grid = Array(stacks + 1) { IntArray(slices + 1) }
             for (st in 0..stacks) {
-                val phi = (-PI * 0.5 + PI * st / stacks).toFloat() // -pi/2 (bottom) .. +pi/2 (top)
-                val cp = cos(phi); val sp = sin(phi)
+                // Parameterize poles along +X (front iris center) -> -X (back sclera) so azimuthal UV
+                // mapping is non-mirrored and monotonic across the entire eyeball without back-side fold-over.
+                val alpha = (PI * st / stacks).toFloat()
+                val ca = cos(alpha)
+                val sa = sin(alpha)
+                val uvRadius = (alpha / PI.toFloat()) * 0.46f
                 for (sl in 0..slices) {
-                    val theta = (-PI + 2.0 * PI * sl / slices).toFloat()
-                    val nx = cp * cos(theta)
-                    val ny = cp * sin(theta)
-                    val nz = sp
-                    // Forward-facing (+X) planar projection onto iris center (0.5, 0.5).
-                    val u = (0.5f - ny * 0.42f).coerceIn(0.02f, 0.98f)
-                    val v = (0.5f + nz * 0.42f).coerceIn(0.02f, 0.98f)
+                    val beta = (2.0 * PI * sl / slices).toFloat()
+                    val cb = cos(beta)
+                    val sb = sin(beta)
+                    val nx = ca
+                    val ny = sa * cb
+                    val nz = sa * sb
+                    val u = (0.5f + uvRadius * cb).coerceIn(0.02f, 0.98f)
+                    val v = (0.5f + uvRadius * sb).coerceIn(0.02f, 0.98f)
                     grid[st][sl] = b.vertex(
                         center.x + radius * nx,
                         center.y + radius * ny,
                         center.z + radius * nz,
-                        u, v,
-                        jointIdx, 1f,
+                        u,
+                        v,
+                        jointIdx,
+                        1f,
                     )
                 }
             }
             for (st in 0 until stacks) {
                 for (sl in 0 until slices) {
-                    b.quad(grid[st][sl], grid[st][sl + 1], grid[st + 1][sl + 1], grid[st + 1][sl])
+                    b.quad(grid[st][sl], grid[st + 1][sl], grid[st + 1][sl + 1], grid[st][sl + 1])
                 }
             }
         }

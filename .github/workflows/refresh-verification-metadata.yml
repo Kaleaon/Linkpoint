@@ -1,6 +1,8 @@
 name: Refresh Gradle Verification Metadata
 
 on:
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -12,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: refresh-verification-${{ inputs.pr_number || github.run_id }}
+  group: refresh-verification-${{ github.event.issue.number || inputs.pr_number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -20,6 +22,18 @@ jobs:
     name: Refresh Gradle Verification Metadata
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        (
+          github.event.comment.author_association == 'OWNER' ||
+          github.event.comment.author_association == 'MEMBER' ||
+          github.event.comment.author_association == 'COLLABORATOR'
+        ) &&
+        contains(github.event.comment.body, '/refresh-verification')
+      )
     permissions:
       contents: write
       pull-requests: write
@@ -28,11 +42,23 @@ jobs:
         id: validate
         env:
           GH_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           ACTOR: ${{ github.actor }}
           REPO: ${{ github.repository }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          EVENT_PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           set -euo pipefail
+
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            TRIMMED_COMMENT="$(printf '%s' "$COMMENT_BODY" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().strip())')"
+            if [ "$TRIMMED_COMMENT" != "/refresh-verification" ]; then
+              echo "Ignoring comment: trimmed body is not '/refresh-verification'."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
 
           # Verify the triggering actor has write/maintain/admin permission on this repository.
           ACTOR_PERM="$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo 'none')"
@@ -46,7 +72,11 @@ jobs:
               ;;
           esac
 
-          PR_NUMBER="$INPUT_PR_NUMBER"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PR_NUMBER="$INPUT_PR_NUMBER"
+          else
+            PR_NUMBER="$EVENT_PR_NUMBER"
+          fi
 
           if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
             echo "Invalid pull request number: '${PR_NUMBER}'." >&2
@@ -78,6 +108,7 @@ jobs:
           fi
 
           {
+            echo "should_run=true"
             echo "pr_number=${PR_NUMBER}"
             echo "head_ref=${HEAD_REF}"
             echo "head_sha=${HEAD_SHA}"
@@ -85,6 +116,7 @@ jobs:
           echo "Validated Dependabot Gradle PR #${PR_NUMBER} (${HEAD_REF} @ ${HEAD_SHA})."
 
       - name: Check out trusted default branch to stage diff summarizer
+        if: steps.validate.outputs.should_run == 'true'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: trusted-base
@@ -93,12 +125,14 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Stage trusted diff summarizer script
+        if: steps.validate.outputs.should_run == 'true'
         run: |
           cp trusted-base/tools/ci/summarize_verification_diff.py "$RUNNER_TEMP/summarize_verification_diff.py"
           chmod +x "$RUNNER_TEMP/summarize_verification_diff.py"
           rm -rf trusted-base
 
       - name: Check out Dependabot PR commit
+        if: steps.validate.outputs.should_run == 'true'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ steps.validate.outputs.head_sha }}
@@ -106,25 +140,74 @@ jobs:
           token: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
 
       - name: Set up JDK 21
+        if: steps.validate.outputs.should_run == 'true'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Android SDK 37
+        if: steps.validate.outputs.should_run == 'true'
         uses: ./.github/actions/setup-android-sdk
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        if: steps.validate.outputs.should_run == 'true'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-read-only: false
 
       - name: Refresh gradle/verification-metadata.xml across JVM and Android configurations
+        if: steps.validate.outputs.should_run == 'true'
         run: |
           set -euo pipefail
           cp gradle/verification-metadata.xml "$RUNNER_TEMP/verification-metadata.before.xml"
 
-          # Resolve JVM-only configurations (Spotless/ktlint, :core, :mockgrid) with offline key-server rules intact.
+          cleanup_refresh() {
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path("gradle/verification-metadata.xml")
+          text = path.read_text(encoding="utf-8")
+          if re.search(r'<key-servers\b[^>]*\benabled="true"', text):
+              text = re.sub(r'(<key-servers\b[^>]*\benabled=)"true"', r'\1"false"', text, count=1)
+          elif re.search(r'<key-servers\b(?![^>]*\benabled=)', text):
+              text = re.sub(r'(<key-servers\b)', r'\1 enabled="false"', text, count=1)
+          elif not re.search(r'<key-servers\b[^>]*\benabled="false"', text):
+              text, count = re.subn(
+                  r'([ \t]*</verify-signatures>\r?\n)',
+                  r'\1      <key-servers enabled="false"/>\n',
+                  text,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit('Failed to restore <key-servers enabled="false"/> in gradle/verification-metadata.xml')
+          path.write_text(text, encoding="utf-8")
+          PY
+            # Never commit the binary keyring cache.
+            rm -f gradle/verification-keyring.gpg
+          }
+          trap cleanup_refresh EXIT
+
+          # Temporarily enable key servers so Gradle can fetch and export new PGP keys into verification-keyring.keys.
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path("gradle/verification-metadata.xml")
+          text = path.read_text(encoding="utf-8")
+          text, count = re.subn(
+              r'(<key-servers\b[^>]*\benabled=)"false"',
+              r'\1"true"',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit('Expected <key-servers enabled="false"/> in gradle/verification-metadata.xml')
+          path.write_text(text, encoding="utf-8")
+          PY
+
+          # Resolve JVM-only configurations (Spotless/ktlint, :core, :mockgrid) and export fetched PGP keys.
           ./gradlew \
             spotlessCheck \
             -PspotlessRatchetFrom=HEAD \
@@ -132,6 +215,9 @@ jobs:
             :mockgrid:compileTestKotlin \
             -Plinkpoint.jvmOnly=true \
             --write-verification-metadata pgp,sha256 \
+            --export-keys \
+            --no-configuration-cache \
+            --build-cache \
             --no-daemon \
             --stacktrace
 
@@ -142,18 +228,22 @@ jobs:
             :app:checkDebugAarMetadata \
             :app:checkReleaseAarMetadata \
             :app:lintDebug \
+            :app:lintRelease \
             :app:assembleDebug \
             :app:assembleRelease \
             :app:assembleDebugAndroidTest \
             --write-verification-metadata pgp,sha256 \
+            --export-keys \
+            --build-cache \
             --no-daemon \
             --stacktrace
 
-          # Never commit the binary keyring cache.
-          rm -f gradle/verification-keyring.gpg
+          cleanup_refresh
+          trap - EXIT
 
       - name: Validate strict invariants and generate diff summary
         id: summary
+        if: steps.validate.outputs.should_run == 'true'
         run: |
           set -euo pipefail
           python3 "$RUNNER_TEMP/summarize_verification_diff.py" \
@@ -162,13 +252,14 @@ jobs:
             > "$RUNNER_TEMP/verification-summary.md"
           cat "$RUNNER_TEMP/verification-summary.md"
 
-          if git diff --quiet -- gradle/verification-metadata.xml gradle/verification-keyring.keys; then
+          if [ -z "$(git status --porcelain -- gradle/verification-metadata.xml gradle/verification-keyring.keys)" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Re-verify strict dependency verification
+        if: steps.validate.outputs.should_run == 'true'
         run: |
           set -euo pipefail
           ./gradlew \
@@ -194,6 +285,7 @@ jobs:
             :app:checkDebugAarMetadata \
             :app:checkReleaseAarMetadata \
             :app:lintDebug \
+            :app:lintRelease \
             :app:assembleDebug \
             :app:assembleRelease \
             :app:assembleDebugAndroidTest \
@@ -203,23 +295,22 @@ jobs:
             --stacktrace
 
       - name: Commit and push refreshed verification metadata
-        if: steps.summary.outputs.changed == 'true'
+        if: steps.validate.outputs.should_run == 'true' && steps.summary.outputs.changed == 'true'
         env:
           HEAD_REF: ${{ steps.validate.outputs.head_ref }}
-          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add gradle/verification-metadata.xml
-          if [ -f gradle/verification-keyring.keys ] && ! git diff --quiet -- gradle/verification-keyring.keys; then
-            git add gradle/verification-keyring.keys
+          git add -- gradle/verification-metadata.xml
+          if [ -f gradle/verification-keyring.keys ] && [ -n "$(git status --porcelain -- gradle/verification-keyring.keys)" ]; then
+            git add -- gradle/verification-keyring.keys
           fi
           git commit -m "chore(deps): refresh gradle/verification-metadata.xml"
-          git push "--force-with-lease=refs/heads/${HEAD_REF}:${HEAD_SHA}" origin "HEAD:refs/heads/${HEAD_REF}"
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
 
       - name: Post PR diff summary comment
-        if: always() && steps.validate.outputs.pr_number != ''
+        if: always() && steps.validate.outputs.should_run == 'true' && steps.validate.outputs.pr_number != ''
         env:
           GH_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
           REPO: ${{ github.repository }}

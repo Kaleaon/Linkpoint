@@ -29,10 +29,16 @@ object LlsdBinary {
         require(pos < data.size) { "Empty LLSD" }
         // Notation maps open with { followed by a quote; binary maps with { followed by a 4-byte count.
         val notation = data[pos].toInt() == '{'.code && pos + 1 < data.size && data[pos + 1].toInt().toChar() in "'\" \n\r\t}"
-        return if (notation) LlsdNotation(data, pos).parseTop() else {
+        return if (notation) {
+            LlsdNotation(data, pos).parseTop()
+        } else {
             val buf = ByteBuffer.wrap(data) // big-endian by default
             buf.position(pos)
-            val v = try { read(buf) } catch (e: java.nio.BufferUnderflowException) { throw IllegalArgumentException("Truncated LLSD", e) }
+            val v = try {
+                read(buf)
+            } catch (e: java.nio.BufferUnderflowException) {
+                throw IllegalArgumentException("Truncated LLSD", e)
+            }
             Parsed(v, buf.position())
         }
     }
@@ -41,14 +47,27 @@ object LlsdBinary {
         require(b.hasRemaining()) { "Truncated LLSD" }
         return when (val t = b.get().toInt().toChar()) {
             '!' -> null
+
             '1' -> true
+
             '0' -> false
+
             'i' -> b.int
+
             'r' -> b.double
-            'u' -> { val msb = b.long; val lsb = b.long; UUID(msb, lsb) }
+
+            'u' -> {
+                val msb = b.long
+                val lsb = b.long
+                UUID(msb, lsb)
+            }
+
             'b' -> bytes(b, b.int)
+
             's', 'l' -> String(bytes(b, b.int), Charsets.UTF_8)
+
             'd' -> LlsdDate(b.double.toString())
+
             '[' -> {
                 require(depth < MAX_DEPTH) { "LLSD nesting depth exceeds limit ($MAX_DEPTH)" }
                 val n = b.int
@@ -58,6 +77,7 @@ object LlsdBinary {
                 require(b.get().toInt().toChar() == ']') { "Missing ]" }
                 list
             }
+
             '{' -> {
                 require(depth < MAX_DEPTH) { "LLSD nesting depth exceeds limit ($MAX_DEPTH)" }
                 val n = b.int
@@ -71,6 +91,7 @@ object LlsdBinary {
                 require(b.get().toInt().toChar() == '}') { "Missing }" }
                 map
             }
+
             else -> throw IllegalArgumentException("Unknown LLSD type '$t'")
         }
     }
@@ -102,32 +123,69 @@ object LlsdBinary {
     private fun writeBinary(out: java.io.ByteArrayOutputStream, v: Any?) {
         when (v) {
             null -> out.write('!'.code)
+
             is Boolean -> out.write(if (v) '1'.code else '0'.code)
-            is Int -> { out.write('i'.code); writeIntBe(out, v) }
-            is Long -> { out.write('i'.code); writeIntBe(out, v.toInt()) }
-            is Float -> { out.write('r'.code); writeLongBe(out, java.lang.Double.doubleToRawLongBits(v.toDouble())) }
-            is Double -> { out.write('r'.code); writeLongBe(out, java.lang.Double.doubleToRawLongBits(v)) }
-            is UUID -> { out.write('u'.code); writeLongBe(out, v.mostSignificantBits); writeLongBe(out, v.leastSignificantBits) }
-            is ByteArray -> { out.write('b'.code); writeIntBe(out, v.size); out.write(v) }
+
+            is Int -> {
+                out.write('i'.code)
+                writeIntBe(out, v)
+            }
+
+            is Long -> {
+                out.write('i'.code)
+                writeIntBe(out, v.toInt())
+            }
+
+            is Float -> {
+                out.write('r'.code)
+                writeLongBe(out, java.lang.Double.doubleToRawLongBits(v.toDouble()))
+            }
+
+            is Double -> {
+                out.write('r'.code)
+                writeLongBe(out, java.lang.Double.doubleToRawLongBits(v))
+            }
+
+            is UUID -> {
+                out.write('u'.code)
+                writeLongBe(out, v.mostSignificantBits)
+                writeLongBe(out, v.leastSignificantBits)
+            }
+
+            is ByteArray -> {
+                out.write('b'.code)
+                writeIntBe(out, v.size)
+                out.write(v)
+            }
+
             is String -> {
                 val b = v.toByteArray(Charsets.UTF_8)
-                out.write('s'.code); writeIntBe(out, b.size); out.write(b)
+                out.write('s'.code)
+                writeIntBe(out, b.size)
+                out.write(b)
             }
+
             is Iterable<*> -> {
                 val items = v.toList()
-                out.write('['.code); writeIntBe(out, items.size)
+                out.write('['.code)
+                writeIntBe(out, items.size)
                 for (item in items) writeBinary(out, item)
                 out.write(']'.code)
             }
+
             is Map<*, *> -> {
-                out.write('{'.code); writeIntBe(out, v.size)
+                out.write('{'.code)
+                writeIntBe(out, v.size)
                 for ((k, elem) in v) {
                     val kb = k.toString().toByteArray(Charsets.UTF_8)
-                    out.write('k'.code); writeIntBe(out, kb.size); out.write(kb)
+                    out.write('k'.code)
+                    writeIntBe(out, kb.size)
+                    out.write(kb)
                     writeBinary(out, elem)
                 }
                 out.write('}'.code)
             }
+
             else -> throw IllegalArgumentException("Unsupported LLSD binary value: ${v::class.simpleName}")
         }
     }
@@ -135,68 +193,130 @@ object LlsdBinary {
 
 /** A small recursive-descent parser for LLSD notation (maps, arrays, scalars). */
 internal class LlsdNotation(private val d: ByteArray, private var p: Int) {
-    fun parseTop(): LlsdBinary.Parsed { val v = value(); return LlsdBinary.Parsed(v, p) }
+    fun parseTop(): LlsdBinary.Parsed {
+        val v = value()
+        return LlsdBinary.Parsed(v, p)
+    }
 
-    private fun ws() { while (p < d.size && d[p].toInt().toChar().isWhitespace()) p++ }
-    private fun peek(): Char { require(p < d.size) { "Truncated LLSD notation" }; return d[p].toInt().toChar() }
+    private fun ws() {
+        while (p < d.size && d[p].toInt().toChar().isWhitespace()) p++
+    }
+    private fun peek(): Char {
+        require(p < d.size) { "Truncated LLSD notation" }
+        return d[p].toInt().toChar()
+    }
 
     private fun value(depth: Int = 0): Any? {
         ws()
         return when (val c = peek()) {
-            '!' -> { p++; null }
+            '!' -> {
+                p++
+                null
+            }
+
             '{' -> {
                 require(depth < LlsdBinary.MAX_DEPTH) { "LLSD nesting depth exceeds limit (${LlsdBinary.MAX_DEPTH})" }
                 p++
                 val m = LinkedHashMap<String, Any?>()
                 ws()
                 while (peek() != '}') {
-                    val k = scalarString(); ws()
-                    require(peek() == ':') { "Expected ':' in notation map" }; p++
-                    m[k] = value(depth + 1); ws()
-                    if (peek() == ',') { p++; ws() }
+                    val k = scalarString()
+                    ws()
+                    require(peek() == ':') { "Expected ':' in notation map" }
+                    p++
+                    m[k] = value(depth + 1)
+                    ws()
+                    if (peek() == ',') {
+                        p++
+                        ws()
+                    }
                 }
                 p++
                 m
             }
+
             '[' -> {
                 require(depth < LlsdBinary.MAX_DEPTH) { "LLSD nesting depth exceeds limit (${LlsdBinary.MAX_DEPTH})" }
                 p++
                 val l = ArrayList<Any?>()
                 ws()
-                while (peek() != ']') { l += value(depth + 1); ws(); if (peek() == ',') { p++; ws() } }
+                while (peek() != ']') {
+                    l += value(depth + 1)
+                    ws()
+                    if (peek() == ',') {
+                        p++
+                        ws()
+                    }
+                }
                 p++
                 l
             }
+
             '\'', '"' -> scalarString()
-            'i' -> { p++; number().toLong().toInt() }
-            'r' -> { p++; number().toDouble() }
-            't', 'T' -> { word(); true }
-            'f', 'F' -> { word(); false }
-            '1' -> { p++; true }
-            '0' -> { p++; false }
+
+            'i' -> {
+                p++
+                number().toLong().toInt()
+            }
+
+            'r' -> {
+                p++
+                number().toDouble()
+            }
+
+            't', 'T' -> {
+                word()
+                true
+            }
+
+            'f', 'F' -> {
+                word()
+                false
+            }
+
+            '1' -> {
+                p++
+                true
+            }
+
+            '0' -> {
+                p++
+                false
+            }
+
             'u' -> {
                 p++
                 require(d.size - p >= 36) { "Truncated LLSD UUID" }
                 java.util.UUID.fromString(String(d, p, 36, Charsets.US_ASCII)).also { p += 36 }
             }
+
             'b' -> {
                 p++
                 if (peek() == '(') {
                     p++
                     val n = number().toInt()
-                    require(peek() == ')') { "Expected ')'" }; p++
-                    require(peek() == '"') { "Expected '\"'" }; p++
+                    require(peek() == ')') { "Expected ')'" }
+                    p++
+                    require(peek() == '"') { "Expected '\"'" }
+                    p++
                     require(n >= 0 && n <= d.size - p) { "Truncated binary" }
-                    val out = d.copyOfRange(p, p + n); p += n
-                    require(peek() == '"') { "Expected closing '\"'" }; p++
+                    val out = d.copyOfRange(p, p + n)
+                    p += n
+                    require(peek() == '"') { "Expected closing '\"'" }
+                    p++
                     out
-                } else throw IllegalArgumentException("Unsupported base-encoded binary in notation")
+                } else {
+                    throw IllegalArgumentException("Unsupported base-encoded binary in notation")
+                }
             }
+
             else -> throw IllegalArgumentException("Unexpected '$c' in LLSD notation")
         }
     }
 
-    private fun word() { while (p < d.size && d[p].toInt().toChar().isLetter()) p++ }
+    private fun word() {
+        while (p < d.size && d[p].toInt().toChar().isLetter()) p++
+    }
 
     private fun number(): String {
         val s = p
@@ -205,12 +325,23 @@ internal class LlsdNotation(private val d: ByteArray, private var p: Int) {
     }
 
     private fun scalarString(): String {
-        val q = peek(); p++
+        val q = peek()
+        p++
         val sb = StringBuilder()
         while (true) {
             val c = peek()
-            if (c == q) { p++; break }
-            if (c == '\\') { p++; sb.append(peek()); p++ } else { sb.append(c); p++ }
+            if (c == q) {
+                p++
+                break
+            }
+            if (c == '\\') {
+                p++
+                sb.append(peek())
+                p++
+            } else {
+                sb.append(c)
+                p++
+            }
         }
         return sb.toString()
     }

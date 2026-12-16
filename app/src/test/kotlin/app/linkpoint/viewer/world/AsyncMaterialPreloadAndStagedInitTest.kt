@@ -53,9 +53,9 @@ class AsyncMaterialPreloadAndStagedInitTest {
     """.trimIndent()
 
     @Test
-    fun `material catalog partitions 14 core and 4 optional materials without overlap`() {
+    fun `material catalog partitions 14 core and 5 optional materials without overlap`() {
         assertEquals(14, Materials.CORE_MATERIAL_NAMES.size)
-        assertEquals(4, Materials.OPTIONAL_MATERIAL_NAMES.size)
+        assertEquals(5, Materials.OPTIONAL_MATERIAL_NAMES.size)
         val overlap = Materials.CORE_MATERIAL_NAMES.intersect(Materials.OPTIONAL_MATERIAL_NAMES.toSet())
         assertTrue("Core and optional material lists must be disjoint: $overlap", overlap.isEmpty())
         assertTrue("Core materials must include prim_lit_blend", "prim_lit_blend" in Materials.CORE_MATERIAL_NAMES)
@@ -65,6 +65,7 @@ class AsyncMaterialPreloadAndStagedInitTest {
                 "aurora_sky",
                 "god_rays",
                 "weather_precip",
+                "probe_ggx_prefilter",
             ),
             Materials.OPTIONAL_MATERIAL_NAMES.toSet(),
         )
@@ -511,38 +512,107 @@ class AsyncMaterialPreloadAndStagedInitTest {
     }
 
     @Test
-    fun `variant warmup masks target active scene variants and add skinning only for skinned materials`() {
+    fun `variant warmup masks target active scene variants, unlit masks, skinning, and SSR`() {
         val expectedSceneMask =
             Material.UserVariantFilterBit.DIRECTIONAL_LIGHTING or
                 Material.UserVariantFilterBit.DYNAMIC_LIGHTING or
                 Material.UserVariantFilterBit.SHADOW_RECEIVER or
                 Material.UserVariantFilterBit.FOG
         val expectedSkinnedMask = expectedSceneMask or Material.UserVariantFilterBit.SKINNING
-        val unusedBits =
+        val expectedUnlitFogMask = Material.UserVariantFilterBit.FOG
+        val expectedUnlitSkinnedMask = Material.UserVariantFilterBit.FOG or Material.UserVariantFilterBit.SKINNING
+        val litOnlyBits =
+            Material.UserVariantFilterBit.DIRECTIONAL_LIGHTING or
+                Material.UserVariantFilterBit.DYNAMIC_LIGHTING or
+                Material.UserVariantFilterBit.SHADOW_RECEIVER or
+                Material.UserVariantFilterBit.SSR
+        val alwaysUnusedBits =
             Material.UserVariantFilterBit.VSM or
-                Material.UserVariantFilterBit.SSR or
                 Material.UserVariantFilterBit.STE or
                 Material.UserVariantFilterBit.MOTION_VECTORS
 
         assertEquals(
-            listOf("prim_lit", "prim_lit_mask", "prim_lit_blend", "terrain", "sky"),
+            listOf(
+                "prim_lit",
+                "prim_lit_mask",
+                "prim_lit_blend",
+                "prim",
+                "prim_blend",
+                "terrain",
+                "sky",
+                "water",
+                "clouds",
+                "prim_mirror",
+            ),
             MaterialVariantWarmupCoordinator.CORE_WARMUP_MATERIAL_NAMES,
         )
         assertEquals(expectedSceneMask, MaterialVariantWarmupCoordinator.SCENE_VARIANT_MASK)
         assertEquals(expectedSkinnedMask, MaterialVariantWarmupCoordinator.SKINNED_SCENE_VARIANT_MASK)
+        assertEquals(0, MaterialVariantWarmupCoordinator.UNLIT_BASE_VARIANT_MASK)
+        assertEquals(expectedUnlitFogMask, MaterialVariantWarmupCoordinator.UNLIT_FOG_VARIANT_MASK)
+        assertEquals(expectedUnlitSkinnedMask, MaterialVariantWarmupCoordinator.UNLIT_SKINNED_VARIANT_MASK)
 
-        for (primName in listOf("prim_lit", "prim_lit_mask", "prim_lit_blend", "prim", "prim_blend")) {
-            val mask = MaterialVariantWarmupCoordinator.variantMaskFor(primName)
-            assertEquals("Unified prim material $primName must include SKINNING", expectedSkinnedMask, mask)
-            assertEquals("Unified prim material $primName must not include unused variant bits", 0, mask and unusedBits)
+        for (litSkinnedName in listOf("prim_lit", "prim_lit_mask", "prim_lit_blend")) {
+            val maskNoSsr = MaterialVariantWarmupCoordinator.variantMaskFor(litSkinnedName, ssrEnabled = false)
+            assertEquals("Lit skinned material $litSkinnedName must include SKINNING", expectedSkinnedMask, maskNoSsr)
+            assertEquals("Lit skinned material $litSkinnedName must omit SSR when disabled", 0, maskNoSsr and Material.UserVariantFilterBit.SSR)
+            assertEquals("Lit skinned material $litSkinnedName must omit unused bits", 0, maskNoSsr and alwaysUnusedBits)
+
+            val maskSsr = MaterialVariantWarmupCoordinator.variantMaskFor(litSkinnedName, ssrEnabled = true)
+            assertEquals(
+                "Lit skinned material $litSkinnedName must add SSR when enabled",
+                expectedSkinnedMask or Material.UserVariantFilterBit.SSR,
+                maskSsr,
+            )
         }
 
-        for (nonSkinnedName in listOf("terrain", "sky", "beacon", "aurora_sky", "god_rays", "weather_precip")) {
-            val mask = MaterialVariantWarmupCoordinator.variantMaskFor(nonSkinnedName)
-            assertEquals("Non-skinned material $nonSkinnedName must use active scene variant mask", expectedSceneMask, mask)
-            assertEquals("Non-skinned material $nonSkinnedName must not include unused variant bits", 0, mask and unusedBits)
-            assertEquals("Non-skinned material $nonSkinnedName must not include SKINNING", 0, mask and Material.UserVariantFilterBit.SKINNING)
+        for (litStaticName in listOf("terrain", "prim_mirror")) {
+            val maskNoSsr = MaterialVariantWarmupCoordinator.variantMaskFor(litStaticName, ssrEnabled = false)
+            assertEquals("Lit static material $litStaticName must use active scene mask", expectedSceneMask, maskNoSsr)
+            assertEquals("Lit static material $litStaticName must not include SKINNING", 0, maskNoSsr and Material.UserVariantFilterBit.SKINNING)
+            assertEquals("Lit static material $litStaticName must omit unused bits", 0, maskNoSsr and alwaysUnusedBits)
+
+            val maskSsr = MaterialVariantWarmupCoordinator.variantMaskFor(litStaticName, ssrEnabled = true)
+            assertEquals(
+                "Lit static material $litStaticName must add SSR when enabled",
+                expectedSceneMask or Material.UserVariantFilterBit.SSR,
+                maskSsr,
+            )
         }
+
+        for (unlitSkinnedName in listOf("prim", "prim_blend")) {
+            val mask = MaterialVariantWarmupCoordinator.variantMaskFor(unlitSkinnedName, ssrEnabled = true)
+            assertEquals("Unlit skinned prim $unlitSkinnedName must warm FOG | SKINNING only", expectedUnlitSkinnedMask, mask)
+            assertEquals("Unlit skinned prim $unlitSkinnedName must omit lit/shadow/SSR bits", 0, mask and litOnlyBits)
+            assertEquals("Unlit skinned prim $unlitSkinnedName must omit unused bits", 0, mask and alwaysUnusedBits)
+        }
+
+        for (domeName in listOf("sky", "clouds", "stars", "aurora_sky", "god_rays", "water", "underwater", "probe_ggx_prefilter")) {
+            val mask = MaterialVariantWarmupCoordinator.variantMaskFor(domeName, ssrEnabled = true)
+            assertEquals("Unlit dome/self-scattering material $domeName must use base mask 0", 0, mask)
+        }
+
+        for (unlitWorldName in listOf("weather_precip", "beacon", "particle", "particle_add", "flat")) {
+            val mask = MaterialVariantWarmupCoordinator.variantMaskFor(unlitWorldName, ssrEnabled = true)
+            assertEquals("Unlit world material $unlitWorldName must warm FOG only", expectedUnlitFogMask, mask)
+            assertEquals("Unlit world material $unlitWorldName must omit lit/shadow/SSR bits", 0, mask and litOnlyBits)
+            assertEquals("Unlit world material $unlitWorldName must omit SKINNING", 0, mask and Material.UserVariantFilterBit.SKINNING)
+        }
+
+        assertEquals(
+            Material.UserVariantFilterBit.VSM or Material.UserVariantFilterBit.STE,
+            MobileMaterialCompiler.mapVariantFilterMask(listOf("vsm", "stereo")),
+        )
+        assertEquals(
+            Material.UserVariantFilterBit.SHADOW_RECEIVER or
+                Material.UserVariantFilterBit.SKINNING or
+                Material.UserVariantFilterBit.FOG or
+                Material.UserVariantFilterBit.VSM or
+                Material.UserVariantFilterBit.SSR or
+                Material.UserVariantFilterBit.STE,
+            MobileMaterialCompiler.mapVariantFilterMask(listOf("shadowReceiver", "skinning", "fog", "vsm", "ssr", "ste")),
+        )
+        assertEquals(0, MobileMaterialCompiler.mapVariantFilterMask(emptyList()))
     }
 
     @Test
@@ -730,5 +800,96 @@ class AsyncMaterialPreloadAndStagedInitTest {
             "WorldScreen must wire cancelPendingWarmups into StagedMaterialPreloader",
             worldScreenSrc.contains("cancelPendingWarmups = { (engine, _) ->"),
         )
+    }
+
+    @Test
+    fun `pruneStaleCache removes old Filament versions, inactive graphics APIs, and tmp files`() {
+        val cacheDir = Files.createTempDirectory("filamat_prune_test").toFile()
+        try {
+            val ver = MobileMaterialCompiler.FILAMENT_VERSION
+            val activeOpengl = File(cacheDir, "beacon_opengl_v${ver}_aaaa1111bbbb2222.filamat").apply {
+                writeBytes(ByteArray(128) { 1 })
+            }
+            val inactiveVulkan = File(cacheDir, "beacon_vulkan_v${ver}_cccc3333dddd4444.filamat").apply {
+                writeBytes(ByteArray(128) { 2 })
+            }
+            val oldVersion = File(cacheDir, "beacon_opengl_v1.50.0_eeee5555ffff6666.filamat").apply {
+                writeBytes(ByteArray(128) { 3 })
+            }
+            val legacyUntagged = File(cacheDir, "beacon_v${ver}_1111222233334444.filamat").apply {
+                writeBytes(ByteArray(128) { 4 })
+            }
+            val strayTmp = File(cacheDir, "beacon_opengl_v${ver}_aaaa1111bbbb2222.filamat.tmp").apply {
+                writeBytes(ByteArray(64) { 5 })
+            }
+
+            val deleted = MobileMaterialCompiler.pruneStaleCache(
+                cacheDir = cacheDir,
+                activeTargetApiName = "OPENGL",
+            )
+
+            assertEquals(4, deleted)
+            assertTrue("Active API + current Filament version binary must remain", activeOpengl.exists())
+            assertFalse("Inactive Vulkan binary must be pruned", inactiveVulkan.exists())
+            assertFalse("Older Filament version binary must be pruned", oldVersion.exists())
+            assertFalse("Legacy untagged binary must be pruned", legacyUntagged.exists())
+            assertFalse("Leftover .tmp file must be pruned", strayTmp.exists())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `writeCacheAtomically enforces LRU byte cap by file modification time`() {
+        val cacheDir = Files.createTempDirectory("filamat_lru_cap_test").toFile()
+        try {
+            val compiledA = ByteArray(100) { 1 }
+            val compiledB = ByteArray(100) { 2 }
+            val compiledC = ByteArray(100) { 3 }
+
+            val matA = MobileMaterialCompiler.prepareMaterialPayloadWithProvider(
+                name = "mat_a",
+                cacheDir = cacheDir,
+                readAssetBytes = { null },
+                readAssetText = { sampleMatSource("mat_a") },
+                compileSource = { compiledA },
+                maxCacheBytes = 220L,
+            )
+            val fileA = File(matA.cacheFilePath!!)
+            val _ = fileA.setLastModified(1_000_000L)
+
+            val matB = MobileMaterialCompiler.prepareMaterialPayloadWithProvider(
+                name = "mat_b",
+                cacheDir = cacheDir,
+                readAssetBytes = { null },
+                readAssetText = { sampleMatSource("mat_b") },
+                compileSource = { compiledB },
+                maxCacheBytes = 220L,
+            )
+            val fileB = File(matB.cacheFilePath!!)
+            val _ = fileB.setLastModified(2_000_000L)
+
+            assertTrue(fileA.exists())
+            assertTrue(fileB.exists())
+
+            // Writing mat_c pushes total to 300B > 220B; oldest mtime (mat_a) must be evicted.
+            val matC = MobileMaterialCompiler.prepareMaterialPayloadWithProvider(
+                name = "mat_c",
+                cacheDir = cacheDir,
+                readAssetBytes = { null },
+                readAssetText = { sampleMatSource("mat_c") },
+                compileSource = { compiledC },
+                maxCacheBytes = 220L,
+            )
+            val fileC = File(matC.cacheFilePath!!)
+
+            assertFalse("Oldest cached .filamat (mat_a) must be evicted by LRU byte cap", fileA.exists())
+            assertTrue("More recent cached .filamat (mat_b) must remain", fileB.exists())
+            assertTrue("Newly written .filamat (mat_c) must remain", fileC.exists())
+            val totalBytes = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+            assertTrue("filamat_cache total ($totalBytes B) must stay within 220 B cap", totalBytes <= 220L)
+        } finally {
+            cacheDir.deleteRecursively()
+        }
     }
 }

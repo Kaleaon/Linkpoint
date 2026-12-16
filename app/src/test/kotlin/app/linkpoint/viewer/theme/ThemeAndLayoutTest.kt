@@ -763,6 +763,163 @@ class ThemeAndLayoutTest {
         )
     }
 
+    @Test
+    fun all14CanonicalLayoutsMatchUpstreamV3InvariantsAndProfiles() {
+        data class ExpectedLayout(
+            val pack: LayoutPack,
+            val cornerSmall: Int,
+            val cornerMedium: Int,
+            val cornerLarge: Int,
+            val navr: Int,
+            val spacingUnit: Int,
+            val gap: Int,
+            val chips: Boolean,
+            val measure: Int?,
+            val cornerProfile: CornerProfile,
+            val densityProfile: DensityProfile,
+            val motionProfile: MotionProfile,
+        )
+
+        val expected = listOf(
+            ExpectedLayout(LayoutPacks.TERMINAL, 4, 4, 8, 4, 12, 9, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.PIP_BOY, 2, 2, 2, 2, 12, 10, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.SWISS, 0, 0, 0, 0, 16, 16, false, null, CornerProfile.SHARP, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.BRUTALIST, 0, 0, 0, 0, 8, 4, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.SKEUOMORPH, 10, 12, 18, 8, 12, 8, true, null, CornerProfile.ROUNDED, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.LCARS, 999, 22, 28, 999, 10, 6, true, null, CornerProfile.PILLED, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.METRO, 0, 0, 0, 0, 14, 2, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.FRUTIGER_AERO, 12, 16, 18, 12, 14, 11, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.RULE_RAIL, 0, 0, 0, 0, 11, 0, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.PRESS, 2, 3, 6, 2, 14, 0, false, 520, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.LIQUID_GLASS, 14, 18, 22, 14, 14, 12, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.M3_EXPRESSIVE, 12, 16, 24, 999, 14, 10, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.CYBERPUNK, 0, 0, 0, 0, 10, 4, true, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.WIN95, 0, 0, 0, 0, 12, 8, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+        )
+
+        assertEquals(14, expected.size)
+        assertEquals(14, CanonicalLayoutPacks.ALL.size)
+
+        val density = Density(1f)
+        val box = Size(100f, 40f)
+        for (spec in expected) {
+            val pack = spec.pack
+            assertEquals("${pack.key} cornerSmall", spec.cornerSmall.dp, pack.cornerSmall)
+            assertEquals("${pack.key} cornerMedium", spec.cornerMedium.dp, pack.cornerMedium)
+            assertEquals("${pack.key} cornerLarge", spec.cornerLarge.dp, pack.cornerLarge)
+            assertEquals("${pack.key} navr", spec.navr.dp, pack.navr)
+            assertEquals("${pack.key} spacingUnit", spec.spacingUnit.dp, pack.spacingUnit)
+            assertEquals("${pack.key} look.gap", spec.gap.dp, pack.look.gap)
+            assertEquals("${pack.key} look.chips", spec.chips, pack.look.chips)
+            assertEquals("${pack.key} look.measure", spec.measure?.dp, pack.look.measure)
+            assertEquals("${pack.key} cornerProfile", spec.cornerProfile, pack.cornerProfile)
+            assertEquals("${pack.key} densityProfile", spec.densityProfile, pack.densityProfile)
+            assertEquals("${pack.key} motionProfile", spec.motionProfile, pack.motionProfile)
+
+            val scheme = buildLinkpointColorScheme(Palettes.ALL.first(), pack)
+            val extra = buildLinkpointExtraColors(Palettes.ALL.first(), pack)
+            val resolved = LookResolver.resolve(pack, scheme, extra)
+            assertEquals("${pack.key} resolved spacingUnit", pack.spacingUnit, resolved.spacingUnit)
+            assertEquals("${pack.key} resolved chipsEnabled", pack.look.chips, resolved.chipsEnabled)
+            assertEquals("${pack.key} resolved recessedSurface", scheme.surfaceDim, resolved.recessedSurface)
+            assertEquals("${pack.key} resolved highlightedSurface", scheme.surfaceBright, resolved.highlightedSurface)
+            assertEquals("${pack.key} resolved cornerProfile", pack.cornerProfile, resolved.cornerProfile)
+            assertEquals("${pack.key} resolved densityProfile", pack.densityProfile, resolved.densityProfile)
+            assertEquals("${pack.key} resolved motionProfile", pack.motionProfile, resolved.motionProfile)
+        }
+
+        // LCARS and Material3 resolve 999dp pill nav indicators
+        val lcarsNav = LookResolver.navIndicatorShapeFor(LayoutPacks.LCARS) as RoundedCornerShape
+        assertEquals(0f, lcarsNav.topStart.toPx(box, density), 0.01f)
+        assertEquals(999f, lcarsNav.topEnd.toPx(box, density), 0.01f)
+        assertEquals(999f, lcarsNav.bottomEnd.toPx(box, density), 0.01f)
+        assertEquals(0f, lcarsNav.bottomStart.toPx(box, density), 0.01f)
+
+        val m3Nav = LookResolver.navIndicatorShapeFor(LayoutPacks.M3_EXPRESSIVE) as RoundedCornerShape
+        assertEquals(999f, m3Nav.topStart.toPx(box, density), 0.01f)
+        assertEquals(999f, m3Nav.topEnd.toPx(box, density), 0.01f)
+        assertEquals(999f, m3Nav.bottomEnd.toPx(box, density), 0.01f)
+        assertEquals(999f, m3Nav.bottomStart.toPx(box, density), 0.01f)
+
+        // retro_os (win95) enables filter chips
+        assertTrue("retro_os (win95) must enable look.chips", LayoutPacks.byKey("retro_os").look.chips)
+    }
+
+    @Test
+    fun all45CanonicalPalettesExposeValidEffectsMetadata() {
+        assertEquals(45, CanonicalPalettes.ALL.size)
+        var metallicCount = 0
+        var blurCount = 0
+        var gradientCount = 0
+        var overlayCount = 0
+        var shimmerCount = 0
+        for (palette in CanonicalPalettes.ALL) {
+            val effects = palette.effects
+            assertNotNull("Canonical palette '${palette.key}' missing effects", effects)
+            val shadows = effects!!.shadows
+            assertTrue("${palette.key} shadows.elevation >= 0", shadows.elevation >= 0f)
+            assertTrue("${palette.key} shadows.blur >= 0", shadows.blur >= 0f)
+            if (effects.metallic != null) {
+                metallicCount++
+                assertTrue("${palette.key} metallic intensity in [0, 1]", effects.metallic.intensity in 0f..1f)
+            }
+            if (effects.blur != null) {
+                blurCount++
+                assertTrue("${palette.key} blur radius >= 0", effects.blur.radius >= 0f)
+            }
+            if (effects.gradients != null) {
+                gradientCount++
+                assertTrue("${palette.key} gradients stops non-empty", effects.gradients.stops.isNotEmpty())
+            }
+            if (effects.overlays != null) {
+                overlayCount++
+                assertTrue("${palette.key} overlay opacity in [0, 1]", effects.overlays.opacity in 0f..1f)
+                assertTrue("${palette.key} overlay blendMode non-blank", effects.overlays.blendMode.isNotBlank())
+            }
+            if (effects.shimmer != null) {
+                shimmerCount++
+                assertTrue("${palette.key} shimmer intensity in [0, 1]", effects.shimmer.intensity in 0f..1f)
+            }
+        }
+        assertTrue("Expected metallic effects across canonical palettes", metallicCount >= 29)
+        assertTrue("Expected blur effects across canonical palettes", blurCount >= 3)
+        assertTrue("Expected gradient effects across canonical palettes", gradientCount >= 2)
+        assertTrue("Expected overlay effects across canonical palettes", overlayCount >= 3)
+        assertTrue("Expected shimmer effects across canonical palettes", shimmerCount >= 8)
+    }
+
+    @Test
+    fun all64PalettesPassStatusHueSeparationRules() {
+        assertEquals(64, Palettes.ALL.size)
+        // Verify HSL helper sanity against known primaries
+        assertEquals(0, ColorContrast.toHsl(Color.Red).h)
+        assertEquals(120, ColorContrast.toHsl(Color.Green).h)
+        assertEquals(240, ColorContrast.toHsl(Color.Blue).h)
+        assertEquals(20, ColorContrast.hueDistance(350, 10))
+        assertEquals(180, ColorContrast.hueDistance(0, 180))
+
+        for (palette in Palettes.ALL) {
+            val pri = Color(palette.c.getValue("pri"))
+            val ok = Color(palette.c.getValue("ok"))
+            val warn = Color(palette.c.getValue("warn"))
+            val err = Color(palette.c.getValue("err"))
+
+            assertTrue(
+                "Palette '${palette.key}' failed status-hue.error-distinct-from-primary " +
+                    "(hueDelta=${ColorContrast.hueDistance(ColorContrast.toHsl(err).h, ColorContrast.toHsl(pri).h)}deg, " +
+                    "contrast=${"%.2f".format(ColorContrast.contrastRatio(err, pri))}:1)",
+                ColorContrast.isStatusDistinctFromPrimary(error = err, primary = pri),
+            )
+            assertTrue(
+                "Palette '${palette.key}' failed status-hue.semantic-triad-distinct " +
+                    "(ok/err=${ColorContrast.hueDistance(ColorContrast.toHsl(ok).h, ColorContrast.toHsl(err).h)}deg, " +
+                    "warn/err=${ColorContrast.hueDistance(ColorContrast.toHsl(warn).h, ColorContrast.toHsl(err).h)}deg, " +
+                    "ok/warn=${ColorContrast.hueDistance(ColorContrast.toHsl(ok).h, ColorContrast.toHsl(warn).h)}deg)",
+                ColorContrast.isStatusTriadDistinct(ok = ok, warn = warn, error = err),
+            )
+        }
+    }
+
     private fun assertContrast(label: String, fg: Color, bg: Color, minRatio: Double) {
         val ratio = ColorContrast.contrastRatio(fg, bg)
         assertTrue(

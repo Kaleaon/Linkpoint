@@ -31,14 +31,38 @@ object EquirectangularStitcher {
         outWidth: Int,
         outHeight: Int,
     ): ByteArray {
-        require(faces.size == 6) { "Expected 6 cubemap faces, got ${faces.size}" }
-        require(faceSize > 0 && outWidth > 0 && outHeight > 0) { "Dimensions must be positive" }
-        val expectedBytes = faceSize * faceSize * 4
-        for (i in 0 until 6) {
-            require(faces[i].size >= expectedBytes) { "Cubemap face $i too small (${faces[i].size} < $expectedBytes)" }
-        }
-
+        validateInputs(faces, faceSize, outWidth, outHeight)
         val out = ByteArray(outWidth * outHeight * 4)
+        stitchRowsArgb(faces, faceSize, outWidth, outHeight) { y, rowArgb ->
+            var dst = y * outWidth * 4
+            for (x in 0 until outWidth) {
+                val argb = rowArgb[x]
+                out[dst++] = ((argb ushr 16) and 0xFF).toByte()
+                out[dst++] = ((argb ushr 8) and 0xFF).toByte()
+                out[dst++] = (argb and 0xFF).toByte()
+                out[dst++] = ((argb ushr 24) and 0xFF).toByte()
+            }
+        }
+        return out
+    }
+
+    /**
+     * Stream 6 square RGBA cubemap faces of size `faceSize × faceSize` into equirectangular ARGB
+     * scanlines, reusing a single `IntArray(outWidth)` row buffer and invoking [onRowArgb] once
+     * per row `y in 0 until outHeight`.
+     *
+     * Callers on Android can copy each scanline directly into a destination `Bitmap` via
+     * `Bitmap.setPixels` without allocating full-frame intermediate RGBA or ARGB arrays.
+     */
+    fun stitchRowsArgb(
+        faces: List<ByteArray>,
+        faceSize: Int,
+        outWidth: Int,
+        outHeight: Int,
+        onRowArgb: (y: Int, rowArgb: IntArray) -> Unit,
+    ) {
+        validateInputs(faces, faceSize, outWidth, outHeight)
+        val rowArgb = IntArray(outWidth)
         val twoPi = (2.0 * PI).toFloat()
         val piF = PI.toFloat()
 
@@ -68,42 +92,66 @@ object EquirectangularStitcher {
                 if (ax >= ay && ax >= az) {
                     ma = ax
                     if (dx > 0f) {
-                        faceIdx = FACE_POS_X; sc = -dy; tc = -dz
+                        faceIdx = FACE_POS_X
+                        sc = -dy
+                        tc = -dz
                     } else {
-                        faceIdx = FACE_NEG_X; sc = dy; tc = -dz
+                        faceIdx = FACE_NEG_X
+                        sc = dy
+                        tc = -dz
                     }
                 } else if (ay >= ax && ay >= az) {
                     ma = ay
                     if (dy > 0f) {
-                        faceIdx = FACE_POS_Y; sc = dx; tc = -dz
+                        faceIdx = FACE_POS_Y
+                        sc = dx
+                        tc = -dz
                     } else {
-                        faceIdx = FACE_NEG_Y; sc = -dx; tc = -dz
+                        faceIdx = FACE_NEG_Y
+                        sc = -dx
+                        tc = -dz
                     }
                 } else {
                     ma = az
                     if (dz > 0f) {
-                        faceIdx = FACE_POS_Z; sc = -dy; tc = dx
+                        faceIdx = FACE_POS_Z
+                        sc = -dy
+                        tc = dx
                     } else {
-                        faceIdx = FACE_NEG_Z; sc = -dy; tc = -dx
+                        faceIdx = FACE_NEG_Z
+                        sc = -dy
+                        tc = -dx
                     }
                 }
 
                 val fu = ((sc / ma + 1f) * 0.5f).coerceIn(0f, 1f)
                 val fv = ((tc / ma + 1f) * 0.5f).coerceIn(0f, 1f)
-                sampleBilinear(faces[faceIdx], faceSize, fu, fv, out, (y * outWidth + x) * 4)
+                rowArgb[x] = sampleBilinearArgb(faces[faceIdx], faceSize, fu, fv)
             }
+            onRowArgb(y, rowArgb)
         }
-        return out
     }
 
-    private fun sampleBilinear(
+    private fun validateInputs(
+        faces: List<ByteArray>,
+        faceSize: Int,
+        outWidth: Int,
+        outHeight: Int,
+    ) {
+        require(faces.size == 6) { "Expected 6 cubemap faces, got ${faces.size}" }
+        require(faceSize > 0 && outWidth > 0 && outHeight > 0) { "Dimensions must be positive" }
+        val expectedBytes = faceSize * faceSize * 4
+        for (i in 0 until 6) {
+            require(faces[i].size >= expectedBytes) { "Cubemap face $i too small (${faces[i].size} < $expectedBytes)" }
+        }
+    }
+
+    private fun sampleBilinearArgb(
         face: ByteArray,
         size: Int,
         u: Float,
         v: Float,
-        dst: ByteArray,
-        dstOffset: Int,
-    ) {
+    ): Int {
         val fx = u * (size - 1)
         val fy = v * (size - 1)
         val x0 = fx.toInt().coerceIn(0, size - 1)
@@ -123,22 +171,37 @@ object EquirectangularStitcher {
         val w01 = (1f - wx) * wy
         val w11 = wx * wy
 
-        for (c in 0 until 4) {
-            val v00 = face[i00 + c].toInt() and 0xFF
-            val v10 = face[i10 + c].toInt() and 0xFF
-            val v01 = face[i01 + c].toInt() and 0xFF
-            val v11 = face[i11 + c].toInt() and 0xFF
-            val blended = (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11 + 0.5f).toInt().coerceIn(0, 255)
-            dst[dstOffset + c] = blended.toByte()
-        }
+        val r = blendChannel(face, i00, i10, i01, i11, 0, w00, w10, w01, w11)
+        val g = blendChannel(face, i00, i10, i01, i11, 1, w00, w10, w01, w11)
+        val b = blendChannel(face, i00, i10, i01, i11, 2, w00, w10, w01, w11)
+        val a = blendChannel(face, i00, i10, i01, i11, 3, w00, w10, w01, w11)
+        return (a shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun blendChannel(
+        face: ByteArray,
+        i00: Int,
+        i10: Int,
+        i01: Int,
+        i11: Int,
+        channelOffset: Int,
+        w00: Float,
+        w10: Float,
+        w01: Float,
+        w11: Float,
+    ): Int {
+        val v00 = face[i00 + channelOffset].toInt() and 0xFF
+        val v10 = face[i10 + channelOffset].toInt() and 0xFF
+        val v01 = face[i01 + channelOffset].toInt() and 0xFF
+        val v11 = face[i11 + channelOffset].toInt() and 0xFF
+        return (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11 + 0.5f).toInt().coerceIn(0, 255)
     }
 
     /**
      * Build standard Google Photo Sphere (`GPano`) XMP XML packet so Google Photos, Flickr,
      * and VR viewers recognize the exported JPEG as an interactive 360° panorama.
      */
-    fun buildGpanoXmp(width: Int, height: Int, headingDegrees: Float = 0f): String =
-        """<x:xmpmeta xmlns:x="adobe:ns:meta/">
+    fun buildGpanoXmp(width: Int, height: Int, headingDegrees: Float = 0f): String = """<x:xmpmeta xmlns:x="adobe:ns:meta/">
   <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
     <rdf:Description rdf:about="" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/">
       <GPano:ProjectionType>equirectangular</GPano:ProjectionType>

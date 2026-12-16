@@ -15,14 +15,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checkroom
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +37,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -48,6 +57,7 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedClickableSurface
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 
@@ -65,9 +75,11 @@ fun QuickRoutinesSection(
 ) {
     val status by host.quickRoutineStatus.collectAsState()
     val killSwitchEngaged by host.mcpKillSwitchEngaged.collectAsState()
+    val allRoutines by host.allRoutines.collectAsState()
     val cs = MaterialTheme.colorScheme
     val running = status as? QuickRoutineStatus.Running
     val isAnyRunning = running != null
+    var showStudio by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -75,8 +87,38 @@ fun QuickRoutinesSection(
             .testTag("quick_routines_section"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (showSectionTitle) {
-            ThemedSectionTitle(stringResource(R.string.quick_routines_section_title))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            if (showSectionTitle) {
+                ThemedSectionTitle(
+                    title = stringResource(R.string.quick_routines_section_title),
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            ThemedButton(
+                onClick = { showStudio = true },
+                variant = ThemedButtonVariant.TEXT,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("quick_routines_manage_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Tune,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = stringResource(R.string.automation_studio_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
 
         Row(
@@ -86,7 +128,7 @@ fun QuickRoutinesSection(
                 .testTag("quick_routines_carousel"),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            for (routine in BuiltInRoutines.ALL) {
+            for (routine in allRoutines) {
                 val isThisRunning = running?.routineId == routine.id
                 QuickRoutineCard(
                     routine = routine,
@@ -326,6 +368,13 @@ fun QuickRoutinesSection(
             }
         }
     }
+
+    if (showStudio) {
+        RoutinesAndRulesDialog(
+            host = host,
+            onDismiss = { showStudio = false },
+        )
+    }
 }
 
 @Composable
@@ -353,7 +402,7 @@ private fun QuickRoutineCard(
         pluralStringResource(R.plurals.quick_routines_step_count, routine.steps.size, routine.steps.size)
     }
 
-    Surface(
+    ThemedClickableSurface(
         onClick = onClick,
         enabled = enabled,
         shape = MaterialTheme.shapes.medium,
@@ -394,10 +443,16 @@ private fun QuickRoutineCard(
     }
 }
 
-private fun QuickRoutineIcon.toMaterialIcon(): ImageVector = when (this) {
+internal fun QuickRoutineIcon.toMaterialIcon(): ImageVector = when (this) {
     QuickRoutineIcon.PHOTO_CAMERA -> Icons.Filled.PhotoCamera
     QuickRoutineIcon.MUSIC_NOTE -> Icons.Filled.MusicNote
     QuickRoutineIcon.BATTERY_SAVER -> Icons.Filled.BatterySaver
     QuickRoutineIcon.DARK_MODE -> Icons.Filled.DarkMode
     QuickRoutineIcon.SHIELD -> Icons.Filled.Shield
+    QuickRoutineIcon.CHECKROOM -> Icons.Filled.Checkroom
+    QuickRoutineIcon.ACCESSIBILITY -> Icons.Filled.AccessibilityNew
+    QuickRoutineIcon.WB_SUNNY -> Icons.Filled.WbSunny
+    QuickRoutineIcon.PLACE -> Icons.Filled.Place
+    QuickRoutineIcon.TUNE -> Icons.Filled.Tune
+    QuickRoutineIcon.AUTO_AWESOME -> Icons.Filled.AutoAwesome
 }

@@ -251,6 +251,38 @@ object DynamicCubemap {
         return 31 - Integer.numberOfLeadingZeros(size) + 1
     }
 
+    /** Edge length in texels of mip [level] for a cubemap of base edge [baseSize] (minimum 1). */
+    fun mipSizeForLevel(baseSize: Int = BASE_SIZE, level: Int): Int {
+        require(baseSize >= 1 && baseSize and (baseSize - 1) == 0) { "cubemap size must be a power of two >= 1, got $baseSize" }
+        require(level >= 0) { "mip level must be non-negative, got $level" }
+        return (baseSize shr level).coerceAtLeast(1)
+    }
+
+    /**
+     * Perceptual roughness mapped to cubemap mip [level] in a [levels]-level GGX prefiltered
+     * cubemap (`level / (levels - 1)` clamped to `[0, 1]`, matching Filament's IBL mip convention).
+     */
+    fun ggxPerceptualRoughnessForLevel(level: Int, levels: Int = levelsFor(BASE_SIZE)): Float {
+        require(levels >= 1) { "levels must be >= 1, got $levels" }
+        require(level in 0 until levels) { "mip level $level out of range 0..${levels - 1}" }
+        if (levels == 1) return 0f
+        return (level.toDouble() / (levels - 1).toDouble()).toFloat()
+    }
+
+    /** GGX roughness parameter `alpha = perceptualRoughness^2` for cubemap mip [level]. */
+    fun ggxAlphaForLevel(level: Int, levels: Int = levelsFor(BASE_SIZE)): Float {
+        val perceptualRoughness = ggxPerceptualRoughnessForLevel(level, levels)
+        return perceptualRoughness * perceptualRoughness
+    }
+
+    /** Deterministic Hammersley importance-sample count for GGX prefilter mip [level]. */
+    fun ggxSampleCountForLevel(level: Int): Int = when {
+        level <= 0 -> 1
+        level <= 1 -> 16
+        level <= 3 -> 32
+        else -> 64
+    }
+
     /**
      * Reusable worker-local scratch buffers for [generate], eliminating per-rebuild float-array
      * allocations for the output mip pyramid and temporary box-filtered pyramid.
@@ -337,7 +369,7 @@ object DynamicCubemap {
         val omegaP = 4.0 * PI / (6.0 * size.toDouble() * size.toDouble())
         val maxMip = (levels - 1).toDouble()
         for (level in 1 until levels) {
-            val perceptualRoughness = level.toDouble() / maxMip
+            val perceptualRoughness = ggxPerceptualRoughnessForLevel(level, levels).toDouble()
             val a = perceptualRoughness * perceptualRoughness
             val a2 = a * a
             val sampleCount = ggxSampleCountForLevel(level)
@@ -944,12 +976,6 @@ object DynamicCubemap {
                 }
             }
         }
-    }
-
-    private fun ggxSampleCountForLevel(level: Int): Int = when {
-        level <= 1 -> 16
-        level <= 3 -> 32
-        else -> 64
     }
 
     /** Van der Corput base-2 radical inverse for deterministic Hammersley sampling. */

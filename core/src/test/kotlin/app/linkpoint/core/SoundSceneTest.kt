@@ -529,4 +529,64 @@ class SoundSceneTest {
         assertEquals(-5f, turnedSpatial.relativeRight, 1e-3f)
         assertEquals(2f, turnedSpatial.relativeUp, 1e-3f)
     }
+
+    @Test fun pauseStopsActiveChannelsSuppressesFetchesAndShotsAndResumeRestoresLoops() {
+        assets.ready += a
+        assets.ready += b
+        emitter(1, 102f, 100f, loop(a))
+        put(ObjectSpec(2, position = Vec3(103f, 100f, 30f)))
+        val attachedObjId = fullId(2)
+        sounds.onEvent(SoundEvent.Attached(b, attachedObjId, 0.8f, SoundFlags.LOOP))
+        sounds.onEvent(SoundEvent.GainChange(attachedObjId, 0.4f))
+        sounds.tick(here, world)
+        assertEquals(2, sounds.activeChannels)
+        assertEquals(2, sounds.activeSources.size)
+
+        backend.clear()
+        assets.requested.clear()
+
+        // Pause: stops all active channels, clears shots and activeSources.
+        sounds.pause()
+        assertEquals(0, sounds.activeChannels)
+        assertTrue(sounds.activeSources.isEmpty())
+        assertEquals(0, sounds.pendingShotCount)
+        assertEquals(2, backend.stops().size)
+
+        // While paused, Trigger, Attached, and Preload must emit zero assets.request() calls
+        // and leave shots empty, while preserving attached & gainChange metadata.
+        val uncachedTrigger = UUID.randomUUID()
+        val uncachedAttached = UUID.randomUUID()
+        val uncachedPreload = UUID.randomUUID()
+        put(ObjectSpec(3, position = Vec3(104f, 100f, 30f)))
+        val attachedWhilePausedObjId = fullId(3)
+
+        sounds.onEvent(SoundEvent.Trigger(uncachedTrigger, UUID.randomUUID(), UUID.randomUUID(), Vec3(101f, 100f, 30f), 1f))
+        sounds.onEvent(SoundEvent.Attached(uncachedAttached, attachedWhilePausedObjId, 0.9f, SoundFlags.LOOP))
+        sounds.onEvent(SoundEvent.GainChange(attachedWhilePausedObjId, 0.5f))
+        sounds.onEvent(SoundEvent.Preload(listOf(uncachedPreload)))
+
+        assertTrue("paused scene must emit zero SoundFetcher.request() calls", assets.requested.isEmpty())
+        assertEquals("paused scene must keep shots empty", 0, sounds.pendingShotCount)
+
+        // A stray tick while paused must also not play or request anything.
+        backend.clear()
+        sounds.tick(here, world)
+        assertTrue(backend.plays().isEmpty())
+        assertTrue(assets.requested.isEmpty())
+
+        // Resume: looping object sound and previously attached sound restore on the first foreground tick,
+        // and the newly attached sound from while paused is requested/played without playing dropped triggers.
+        assets.ready += uncachedAttached
+        backend.clear()
+        sounds.resume()
+        sounds.tick(here, world)
+
+        val resumedIds = backend.plays().map { it.soundId }.toSet()
+        assertEquals(setOf(a, b, uncachedAttached), resumedIds)
+        assertEquals(3, sounds.activeChannels)
+        assertEquals(3, sounds.activeSources.size)
+        assertFalse("dropped trigger must not play on resume", uncachedTrigger in resumedIds)
+        assertFalse("dropped trigger must not be requested on resume", uncachedTrigger in assets.requested)
+        assertFalse("dropped preload must not be requested on resume", uncachedPreload in assets.requested)
+    }
 }

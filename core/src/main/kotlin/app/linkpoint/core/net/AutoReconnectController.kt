@@ -55,6 +55,7 @@ class AutoReconnectController(
     private val _state = MutableStateFlow<AutoReconnectState>(AutoReconnectState.Idle)
     val state: StateFlow<AutoReconnectState> = _state.asStateFlow()
 
+    private val wakeGeneration = MutableStateFlow(0L)
     private val lock = Any()
     private var job: Job? = null
 
@@ -102,8 +103,9 @@ class AutoReconnectController(
                         val backoffMs = computeBackoffMs(attempt)
                         if (backoffMs > 0L) {
                             val startGen = networkMonitor.networkGeneration.value
+                            val startWakeGen = wakeGeneration.value
                             _state.value = AutoReconnectState.Scheduled(attempt, maxAttempts, backoffMs)
-                            awaitDelayOrNetworkChange(backoffMs, startGen)
+                            awaitDelayOrNetworkChange(backoffMs, startGen, startWakeGen)
                             if (!shouldContinue()) {
                                 _state.value = AutoReconnectState.Idle
                                 return@launch
@@ -157,21 +159,38 @@ class AutoReconnectController(
         }
     }
 
-    private suspend fun awaitDelayOrNetworkChange(delayMs: Long, startGen: Long) {
+    /**
+     * Wakes any currently scheduled backoff delay immediately (e.g. when Android exits Doze
+     * or opens a maintenance window while a reconnect backoff was suspended during deep sleep).
+     */
+    fun wakeScheduledBackoff() {
+        synchronized(lock) {
+            wakeGeneration.value += 1L
+        }
+    }
+
+    private suspend fun awaitDelayOrNetworkChange(delayMs: Long, startGen: Long, startWakeGen: Long) {
         val delayJob = scope.launch { delay(delayMs) }
         val netJob = scope.launch {
             combine(networkMonitor.networkGeneration, networkMonitor.isOnline) { gen, online ->
                 gen > startGen && online
             }.first { it }
         }
+        val wakeJob = scope.launch {
+            combine(wakeGeneration, networkMonitor.isOnline) { gen, online ->
+                gen > startWakeGen && online
+            }.first { it }
+        }
         try {
             select<Unit> {
                 delayJob.onJoin {}
                 netJob.onJoin {}
+                wakeJob.onJoin {}
             }
         } finally {
             delayJob.cancel()
             netJob.cancel()
+            wakeJob.cancel()
         }
     }
 }

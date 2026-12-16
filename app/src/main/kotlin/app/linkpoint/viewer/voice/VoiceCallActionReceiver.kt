@@ -24,6 +24,9 @@ class VoiceCallActionReceiver : BroadcastReceiver() {
             onToggleMute = { host?.toggleVoiceMute() },
             onHangUp = { host?.hangUpVoiceCall() },
             onDismissIncomingNotification = { VoiceCallNotifications.dismissIncomingCall(context) },
+            onToggleSpeaker = {
+                val _ = host?.toggleVoiceSpeakerphone()
+            },
         )
         val _ = dispatcher.dispatch(action, callId)
     }

@@ -6,10 +6,10 @@ import app.linkpoint.core.scene.ProjectorCandidate
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.selectBoundProjector
-import java.util.UUID
-import kotlin.math.PI
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
+import kotlin.math.PI
 
 /**
  * The bound-projector selection (design §6, E-3 material pass; session 246):
@@ -42,8 +42,7 @@ class ProjectorSelectTest {
 
     private fun image(texture: UUID) = LightImageParams(texture, (PI / 2).toFloat(), 2f, 0.25f)
 
-    private fun candidate(localId: Long, isSpot: Boolean, texture: UUID?) =
-        ProjectorCandidate(spec(localId, isSpot, texture), image(texture ?: UUID(0, 0)), Quat.IDENTITY, Vec3(2f, 4f, 6f))
+    private fun candidate(localId: Long, isSpot: Boolean, texture: UUID?) = ProjectorCandidate(spec(localId, isSpot, texture), image(texture ?: UUID(0, 0)), Quat.IDENTITY, Vec3(2f, 4f, 6f))
 
     @Test fun `first resident textured spot wins`() {
         val out = selectBoundProjector(

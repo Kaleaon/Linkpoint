@@ -234,6 +234,7 @@ class HeadTrackedSpatialAudioTest {
         val startedVoices = CopyOnWriteArrayList<Pair<Int, UUID>>()
         val updatedSpatials = CopyOnWriteArrayList<Pair<Int, ChannelSpatialState>>()
         val stoppedVoices = CopyOnWriteArrayList<Int>()
+        val trimMemoryCalls = CopyOnWriteArrayList<Boolean>()
 
         @Volatile var stopAllCalled = false
 
@@ -277,6 +278,10 @@ class HeadTrackedSpatialAudioTest {
         }
 
         override fun clearCache() = Unit
+
+        override fun trimMemory(aggressive: Boolean) {
+            trimMemoryCalls += aggressive
+        }
 
         override fun release() = Unit
     }

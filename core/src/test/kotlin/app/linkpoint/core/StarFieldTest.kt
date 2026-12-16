@@ -77,10 +77,12 @@ class StarFieldTest {
             }
             val edge = star.quadEdge / StarField.DOME_RADIUS
             val b0 = i * 6 * 3
-            val up = sqrt((0 until 3).sumOf { k ->
-                val d = (quads.positions[b0 + 3 + k] - quads.positions[b0 + k]).toDouble()
-                d * d
-            })
+            val up = sqrt(
+                (0 until 3).sumOf { k ->
+                    val d = (quads.positions[b0 + 3 + k] - quads.positions[b0 + k]).toDouble()
+                    d * d
+                },
+            )
             assertEquals(edge, up, 1e-5)
         }
     }
@@ -92,10 +94,12 @@ class StarFieldTest {
         val star = StarField.Star(doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(1.0, 1.0, 1.0), 20.0)
         val quads = StarField.buildQuads(listOf(star))
         val b0 = 0
-        val up = sqrt((0 until 3).sumOf { k ->
-            val d = (quads.positions[b0 + 3 + k] - quads.positions[b0 + k]).toDouble()
-            d * d
-        })
+        val up = sqrt(
+            (0 until 3).sumOf { k ->
+                val d = (quads.positions[b0 + 3 + k] - quads.positions[b0 + k]).toDouble()
+                d * d
+            },
+        )
         assertEquals(20.0 / StarField.DOME_RADIUS, up, 1e-5)
         assertTrue("zenith quad collapsed", up > 0.0)
     }

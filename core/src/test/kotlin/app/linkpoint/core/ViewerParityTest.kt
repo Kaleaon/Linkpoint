@@ -825,6 +825,45 @@ class ViewerParityTest {
     }
 
     @Test
+    fun avatarComplexityUsesDecodedTriangleCountsToEnforceLowPresetCap() {
+        val avId = UUID.randomUUID()
+        val avatar = SimObject(localId = 1L, fullId = avId, pcode = PCode.AVATAR)
+        val meshAttachment = SimObject(
+            localId = 101L,
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            sculpt = SculptInfo(UUID.randomUUID(), type = 5), // MESH
+        )
+
+        // With the 1,800-triangle fallback, a single mesh attachment stays well below Low's 50,000 cap.
+        val fallbackReport = AvatarComplexity.evaluate(
+            avatar = avatar,
+            bodyAttachments = listOf(meshAttachment),
+            maxComplexity = 50_000,
+        )
+        assertFalse("Fallback 1,800 estimate should not trip 50,000 cap", fallbackReport.isJellyDoll)
+
+        // Once decoded with 25,000 triangles, ARC exceeds 50,000 and triggers JellyDoll.
+        val decodedReport = AvatarComplexity.evaluate(
+            avatar = avatar,
+            bodyAttachments = listOf(meshAttachment),
+            triangleLookup = { 25_000 },
+            maxComplexity = 50_000,
+        )
+        assertTrue("Decoded 25,000-tri mesh must exceed Low preset 50,000 cap", decodedReport.score > 50_000)
+        assertTrue("Heavy decoded mesh must trigger JellyDoll on Low preset", decodedReport.isJellyDoll)
+
+        val selfExempt = AvatarComplexity.evaluate(
+            avatar = avatar,
+            bodyAttachments = listOf(meshAttachment),
+            triangleLookup = { 25_000 },
+            maxComplexity = 50_000,
+            isSelf = true,
+        )
+        assertFalse("Self avatar must never JellyDoll even with heavy decoded mesh", selfExempt.isJellyDoll)
+    }
+
+    @Test
     fun areaSearchFiltersByTextScriptedAndDistance() {
         val scene = SceneStore()
         val lamp = SimObject(

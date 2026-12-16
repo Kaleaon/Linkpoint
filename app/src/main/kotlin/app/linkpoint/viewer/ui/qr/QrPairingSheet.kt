@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -45,7 +48,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
@@ -57,6 +59,9 @@ import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedSwitch
+import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
+import app.linkpoint.viewer.ui.components.linkpointFocusable
+import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 
 /** ISO/IEC 18004 high-contrast QR quiet zone and dark module colors, invariant across Ktheme palettes. */
 private val QrQuietZoneBackground = Color(0xFFFFFFFF)
@@ -101,6 +106,14 @@ fun QrPairingSheet(
     val panelShape = look.panelShape
     var showSecretsWarningDialog by remember { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    val secretsSwitchFocusRequester = remember { FocusRequester() }
+    val warningFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(showSecretsWarningDialog) {
+        if (showSecretsWarningDialog) {
+            val _ = runCatching { warningFocusRequester.requestFocus() }
+        }
+    }
 
     val qrMatrix = remember(qrPayload) { qrPayload?.let(QrCodeCodec::encodeQrMatrix) }
     val qrCd = stringResource(R.string.qr_code_content_description, title)
@@ -144,7 +157,11 @@ fun QrPairingSheet(
                         text = stringResource(R.string.qr_encode_error),
                         style = MaterialTheme.typography.bodySmall,
                         color = QrModuleForeground,
-                        modifier = Modifier.padding(16.dp),
+                        modifier =
+                        Modifier
+                            .padding(16.dp)
+                            .linkpointPoliteStatus()
+                            .testTag("qr_encode_error"),
                     )
                 }
             }
@@ -158,6 +175,7 @@ fun QrPairingSheet(
                     modifier =
                     Modifier
                         .fillMaxWidth()
+                        .linkpointPoliteStatus(mergeDescendants = true)
                         .testTag("qr_secure_notice"),
                 ) {
                     Row(
@@ -209,6 +227,7 @@ fun QrPairingSheet(
                         checked = includeSecretsChecked,
                         modifier =
                         Modifier
+                            .focusRequester(secretsSwitchFocusRequester)
                             .semantics { contentDescription = includeSecretsTitle }
                             .testTag("qr_include_secrets_switch"),
                         onCheckedChange = { checked ->
@@ -230,6 +249,9 @@ fun QrPairingSheet(
                         modifier =
                         Modifier
                             .fillMaxWidth()
+                            .focusRequester(warningFocusRequester)
+                            .linkpointFocusable(shape = panelShape)
+                            .linkpointAssertiveAlert()
                             .testTag("qr_secrets_warning_card"),
                     ) {
                         Column(
@@ -251,7 +273,10 @@ fun QrPairingSheet(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             ) {
                                 ThemedButton(
-                                    onClick = { showSecretsWarningDialog = false },
+                                    onClick = {
+                                        showSecretsWarningDialog = false
+                                        val _ = runCatching { secretsSwitchFocusRequester.requestFocus() }
+                                    },
                                     variant = ThemedButtonVariant.TEXT,
                                     modifier =
                                     Modifier
@@ -264,6 +289,7 @@ fun QrPairingSheet(
                                     onClick = {
                                         showSecretsWarningDialog = false
                                         onIncludeSecretsChange(true)
+                                        val _ = runCatching { secretsSwitchFocusRequester.requestFocus() }
                                     },
                                     modifier =
                                     Modifier
@@ -291,19 +317,21 @@ fun QrPairingSheet(
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        for (row in summaryRows) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                        summaryRows.forEachIndexed { index, row ->
+                            Column(
+                                modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .semantics(mergeDescendants = true) {}
+                                    .testTag("qr_summary_row_$index"),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
                                     text = row.label,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = cs.onSurfaceVariant,
-                                    modifier = Modifier.padding(end = 12.dp),
                                 )
                                 Text(
                                     text = row.value,
@@ -312,8 +340,6 @@ fun QrPairingSheet(
                                         fontFamily = FontFamily.Monospace,
                                     ),
                                     color = cs.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -337,6 +363,7 @@ fun QrPairingSheet(
                     Modifier
                         .weight(1f)
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .then(if (copiedFeedback) Modifier.linkpointPoliteStatus() else Modifier)
                         .testTag("qr_sheet_copy_button"),
                 ) {
                     Text(

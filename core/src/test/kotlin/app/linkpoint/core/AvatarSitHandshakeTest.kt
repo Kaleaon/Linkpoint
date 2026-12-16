@@ -14,6 +14,7 @@ import app.linkpoint.core.net.PacketCodec
 import app.linkpoint.core.net.PacketFlags
 import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.AvatarAnimations
 import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.PCode
@@ -220,15 +221,18 @@ class AvatarSitHandshakeTest {
                 val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
                 session.connect(login)
                 val _ = session.scene.awaitObject(40L)
-                val startPos = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
-                val farTarget = Vec3(startPos.x + 12f, startPos.y, startPos.z)
+                val benchObj = session.scene.awaitObject(1L)
+                val (benchWorldPos, benchWorldRot) = session.scene.worldTransform(benchObj)!!
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+                val localOffset = Vec3(0.25f, -0.5f, 0.55f)
+                val expectedWorldTarget = benchWorldPos + benchWorldRot.rotate(localOffset)
                 val benchId = UUID(0x1234, 1L)
 
                 grid.sitResponseProvider = { id, _ ->
                     Incoming.AvatarSitResponse(
                         targetId = id,
                         autoPilot = true,
-                        sitPosition = farTarget,
+                        sitPosition = localOffset,
                         sitRotation = Quat.IDENTITY,
                         cameraEyeOffset = Vec3.ZERO,
                         cameraAtOffset = Vec3.ZERO,
@@ -238,11 +242,14 @@ class AvatarSitHandshakeTest {
 
                 // 1. AutoPilot sit starts walking without immediately sending AgentSit.
                 assertTrue(session.sitOn(benchId))
-                val _ = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot active") { state ->
+                val walking = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot active") { state ->
                     (state as? AutoPilotState.WalkingTo)?.takeIf {
-                        kotlin.math.abs(it.targetX - farTarget.x) < 0.1f
+                        kotlin.math.abs(it.targetX - expectedWorldTarget.x) < 1e-3f
                     }
                 }
+                assertEquals(expectedWorldTarget.x, walking.targetX, 1e-3f)
+                assertEquals(expectedWorldTarget.y, walking.targetY, 1e-3f)
+                assertEquals(expectedWorldTarget.z, walking.targetZ!!, 1e-3f)
                 delay(120)
                 assertEquals("AgentSit must wait for autopilot arrival", 0, grid.agentSitCount.get())
 
@@ -253,13 +260,16 @@ class AvatarSitHandshakeTest {
                 assertEquals("Cancelled walk-to-sit must not send AgentSit", 0, grid.agentSitCount.get())
                 session.setMovement(forward = 0, strafe = 0)
 
-                // 3. Request again with a target already within stop distance -> arrives and confirms AgentSit.
-                val nearTarget = Vec3(startPos.x + 0.5f, startPos.y, startPos.z)
+                // 3. Request again with the agent already within stop distance -> arrives and confirms AgentSit.
+                val nearAgentPos = Vec3(expectedWorldTarget.x - 0.5f, expectedWorldTarget.y, expectedWorldTarget.z)
+                val ownAvatar = session.scene.get(40L)!!
+                session.scene.putForTest(ownAvatar.copy(position = nearAgentPos))
+                session.setAgentPositionForTest(nearAgentPos)
                 grid.sitResponseProvider = { id, _ ->
                     Incoming.AvatarSitResponse(
                         targetId = id,
                         autoPilot = true,
-                        sitPosition = nearTarget,
+                        sitPosition = localOffset,
                         sitRotation = Quat.IDENTITY,
                         cameraEyeOffset = Vec3.ZERO,
                         cameraAtOffset = Vec3.ZERO,
@@ -307,10 +317,12 @@ class AvatarSitHandshakeTest {
                 grid.awaitCondition(what = "retransmitted STAND_UP succeeds after packet loss") {
                     it.standUpCount.get() >= 1 && it.standUpPacketsSeen.get() >= 3
                 }
-                val _ = session.scene.awaitSceneValue(what = "avatar unparented and loop returns to idle 1000ms") {
+                val _ = session.scene.awaitSceneValue(what = "avatar unparented") {
                     val me = it.get(40L)
-                    if (me != null && me.parentId == 0L && session.agentUpdateDelayMs() == 1_000L) true else null
+                    if (me != null && me.parentId == 0L) true else null
                 }
+                val _ = session.standUpLatchActive.awaitState(what = "stand-up latch cleared") { !it }
+                assertEquals(1_000L, session.agentUpdateDelayMs())
                 assertFalse(session.isSeated.value)
 
                 session.logout()
@@ -591,13 +603,15 @@ class AvatarSitHandshakeTest {
                     scene.get(40L)?.takeIf { it.parentId != 0L }
                 }
 
-                val startPos = session.agentPosition.value!!
-                val farTarget = Vec3(startPos.x + 12f, startPos.y, startPos.z)
+                val distantObj = session.scene.awaitObject(2L)
+                val (distantWorldPos, distantWorldRot) = session.scene.worldTransform(distantObj)!!
+                val localOffset = Vec3(0.5f, -0.25f, 0.55f)
+                val expectedWorldTarget = distantWorldPos + distantWorldRot.rotate(localOffset)
                 grid.sitResponseProvider = { id, _ ->
                     Incoming.AvatarSitResponse(
                         targetId = id,
                         autoPilot = true,
-                        sitPosition = farTarget,
+                        sitPosition = localOffset,
                         sitRotation = Quat.IDENTITY,
                         cameraEyeOffset = Vec3.ZERO,
                         cameraAtOffset = Vec3.ZERO,
@@ -610,17 +624,21 @@ class AvatarSitHandshakeTest {
                 val _ = session.scene.awaitSceneValue(what = "own avatar parentId == 0") { scene ->
                     scene.get(40L)?.takeIf { it.parentId == 0L }
                 }
-                val _ = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot active") {
-                    (it as? AutoPilotState.WalkingTo)?.takeIf { walking ->
-                        kotlin.math.abs(walking.targetX - farTarget.x) < 0.1f
+                val walking = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot active") {
+                    (it as? AutoPilotState.WalkingTo)?.takeIf { state ->
+                        kotlin.math.abs(state.targetX - expectedWorldTarget.x) < 1e-3f &&
+                            kotlin.math.abs(state.targetY - expectedWorldTarget.y) < 1e-3f
                     }
                 }
+                assertEquals(expectedWorldTarget.x, walking.targetX, 1e-3f)
+                assertEquals(expectedWorldTarget.y, walking.targetY, 1e-3f)
+                assertEquals(expectedWorldTarget.z, walking.targetZ!!, 1e-3f)
                 delay(120)
                 assertEquals("AgentSit must wait until walk-to-sit arrival", 1, grid.agentSitCount.get())
                 assertFalse("Avatar must remain standing while walking to distant seat", session.isSeated.value)
 
                 // Arrive at target and confirm AgentSit.
-                session.setAgentPositionForTest(farTarget)
+                session.setAgentPositionForTest(expectedWorldTarget)
                 session.stepAutoPilot()
                 grid.awaitCondition(what = "AgentSit sent upon arrival at distant seat") { grid.agentSitCount.get() == 2 }
                 val _ = session.isSeated.awaitState(what = "seated at distant seat") { it }
@@ -664,8 +682,10 @@ class AvatarSitHandshakeTest {
                     scene.get(40L)?.takeIf { it.parentId != 0L }
                 }
 
-                val startPos = session.agentPosition.value!!
-                val farTarget = Vec3(startPos.x + 12f, startPos.y, startPos.z)
+                val distantObj = session.scene.awaitObject(2L)
+                val (distantWorldPos, distantWorldRot) = session.scene.worldTransform(distantObj)!!
+                val localOffset = Vec3(0.2f, 0.3f, 0.55f)
+                val expectedWorldTarget = distantWorldPos + distantWorldRot.rotate(localOffset)
 
                 // 1. If RLVa @unsit=n activates before AvatarSitResponse(autoPilot = true) arrives,
                 // onAvatarSitResponse must reject without standing up or starting Auto-Pilot.
@@ -676,7 +696,7 @@ class AvatarSitHandshakeTest {
                     Incoming.AvatarSitResponse(
                         targetId = id,
                         autoPilot = true,
-                        sitPosition = farTarget,
+                        sitPosition = localOffset,
                         sitRotation = Quat.IDENTITY,
                         cameraEyeOffset = Vec3.ZERO,
                         cameraAtOffset = Vec3.ZERO,
@@ -702,7 +722,7 @@ class AvatarSitHandshakeTest {
                     Incoming.AvatarSitResponse(
                         targetId = id,
                         autoPilot = true,
-                        sitPosition = farTarget,
+                        sitPosition = localOffset,
                         sitRotation = Quat.IDENTITY,
                         cameraEyeOffset = Vec3.ZERO,
                         cameraAtOffset = Vec3.ZERO,
@@ -710,9 +730,12 @@ class AvatarSitHandshakeTest {
                     )
                 }
                 assertTrue(session.sitOn(distantId))
-                val _ = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot starts") {
+                val walking = session.autoPilot.awaitStateValue(what = "walk-to-sit autopilot starts") {
                     it as? AutoPilotState.WalkingTo
                 }
+                assertEquals(expectedWorldTarget.x, walking.targetX, 1e-3f)
+                assertEquals(expectedWorldTarget.y, walking.targetY, 1e-3f)
+                assertEquals(expectedWorldTarget.z, walking.targetZ!!, 1e-3f)
 
                 monoClock.addAndGet(3_500L)
                 val _ = session.isSeated.awaitState(what = "stand-up timeout restores seated state") { it }
@@ -720,6 +743,410 @@ class AvatarSitHandshakeTest {
                     it == AutoPilotState.Idle
                 }
                 assertEquals("Timed-out walk-to-sit must not confirm AgentSit", 1, grid.agentSitCount.get())
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun groundSitToObjectSitPreservesCameraOffsetsAndForcedMouselookAcrossDelayedParenting() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Ground Sit Cam", "pw", deviceId = "ground-sit-cam"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val selfAgentId = UUID.fromString(login.agentId)
+                val _ = session.scene.awaitObject(40L)
+
+                // Start in an active ground-sit state.
+                assertTrue(session.sitOnGround())
+                val _ = session.scene.awaitSceneValue(what = "ground-sit animation in scene") { scene ->
+                    val anims = scene.avatarAppearance(selfAgentId)?.animations.orEmpty()
+                    if (AvatarAnimations.isGroundSitting(anims)) true else null
+                }
+                assertTrue(session.isSeated.value)
+                assertTrue(session.isGroundSitting.value)
+
+                // Sit on an object with custom camera offsets + forced mouselook while parenting is delayed.
+                val benchId = UUID(0x1234, 1L)
+                val eyeOffset = Vec3(-3.25f, 0.5f, 1.75f)
+                val atOffset = Vec3(0.25f, -0.1f, 0.9f)
+                grid.deferAgentSitParenting = true
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = false,
+                        sitPosition = Vec3(0f, 0f, 0.55f),
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = eyeOffset,
+                        cameraAtOffset = atOffset,
+                        forceMouselook = true,
+                    )
+                }
+
+                assertTrue(session.sitOn(benchId))
+                grid.awaitCondition(what = "AgentSit sent from ground sit") { it.agentSitCount.get() == 1 }
+                val _ = session.sitCamera.awaitState(what = "sitCamera applied on confirmSit") { it != null }
+
+                // Re-deliver ground-sit animation while still unparented; followOwnAvatar must preserve sitCamera.
+                grid.sendAvatarAnimations(listOf(AvatarAnimations.SIT_GROUND_IDS.first()))
+                session.followOwnAvatar()
+                val pendingCam = session.sitCamera.value
+                assertNotNull("sitCamera must not be cleared by ground-sit animation before parenting", pendingCam)
+                assertEquals(eyeOffset, pendingCam!!.cameraEyeOffset)
+                assertEquals(atOffset, pendingCam.cameraAtOffset)
+                assertTrue(pendingCam.forceMouselook)
+                assertFalse(session.isGroundSitting.value)
+
+                // Deliver delayed parenting update and verify CameraRig receives the preserved offsets and mouselook.
+                grid.sendAvatarParentUpdate(1L)
+                grid.groundSeated = false
+                grid.sendAvatarAnimations(emptyList())
+                val _ = session.scene.awaitSceneValue(what = "delayed parenting applied") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId == 1L }
+                }
+                session.followOwnAvatar()
+
+                val confirmedCam = session.sitCamera.value
+                assertNotNull("sitCamera must stay populated after delayed parenting completes", confirmedCam)
+                assertEquals(eyeOffset, confirmedCam!!.cameraEyeOffset)
+                assertEquals(atOffset, confirmedCam.cameraAtOffset)
+                assertTrue(confirmedCam.forceMouselook)
+                assertTrue(session.isSeated.value)
+                assertFalse(session.isGroundSitting.value)
+
+                val rig = CameraRig()
+                rig.applySitCamera(confirmedCam.cameraEyeOffset, confirmedCam.cameraAtOffset, confirmedCam.forceMouselook)
+                assertEquals(CameraMode.MOUSELOOK, rig.mode)
+                rig.applySitCamera(confirmedCam.cameraEyeOffset, confirmedCam.cameraAtOffset, forceMouselook = false)
+                val pose = rig.resolveMono(Vec3(100f, 100f, 25f))
+                assertEquals(Vec3(96.75f, 100.5f, 26.75f), pose.eye)
+                assertEquals(Vec3(100.25f, 99.9f, 25.9f), pose.center)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun concurrentAutoPilotSitResponseWithinStopDistanceDoesNotDeadlockWithStandAndGroundSit() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Lock Race", "pw", deviceId = "sit-lock-race"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val benchObj = session.scene.awaitObject(1L)
+                val (benchWorldPos, benchWorldRot) = session.scene.worldTransform(benchObj)!!
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+                val localOffset = Vec3(0f, 0f, 0.55f)
+                val expectedWorldTarget = benchWorldPos + benchWorldRot.rotate(localOffset)
+                val nearAgentPos = Vec3(expectedWorldTarget.x - 0.5f, expectedWorldTarget.y, expectedWorldTarget.z)
+                val ownAvatar = session.scene.get(40L)!!
+                session.scene.putForTest(ownAvatar.copy(position = nearAgentPos))
+                session.setAgentPositionForTest(nearAgentPos)
+                val benchId = UUID(0x1234, 1L)
+                val responsesIssued = java.util.concurrent.atomic.AtomicInteger(0)
+
+                grid.sitResponseProvider = { id, _ ->
+                    responsesIssued.incrementAndGet()
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = true,
+                        sitPosition = localOffset,
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                val startLatch = java.util.concurrent.CountDownLatch(1)
+                val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+                val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                val contenderIterations = java.util.concurrent.atomic.AtomicInteger(0)
+
+                val contender = kotlin.concurrent.thread(name = "sit-lock-contender") {
+                    try {
+                        startLatch.await()
+                        while (!stop.get()) {
+                            val _ = session.standUp()
+                            val _ = session.sitOnGround()
+                            contenderIterations.incrementAndGet()
+                        }
+                    } catch (t: Throwable) {
+                        val _ = failure.compareAndSet(null, t)
+                    }
+                }
+
+                val driver = kotlin.concurrent.thread(name = "sit-lock-driver") {
+                    try {
+                        startLatch.await()
+                        repeat(150) {
+                            val _ = session.sitOn(benchId)
+                            Thread.yield()
+                        }
+                    } catch (t: Throwable) {
+                        val _ = failure.compareAndSet(null, t)
+                    }
+                }
+
+                try {
+                    startLatch.countDown()
+                    driver.join(10_000L)
+                    assertFalse("Driver thread timed out (possible autoPilotLock/sitStateLock deadlock)", driver.isAlive)
+                    grid.awaitCondition(timeoutMs = 5_000L, what = "autoPilot sit responses processed") {
+                        responsesIssued.get() > 0 && contenderIterations.get() > 0
+                    }
+                } finally {
+                    stop.set(true)
+                    contender.join(10_000L)
+                }
+
+                assertFalse("Contender thread timed out (possible autoPilotLock/sitStateLock deadlock)", contender.isAlive)
+                assertNull("Unexpected exception during concurrent sit/stand stress: ${failure.get()}", failure.get())
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun autoPilotSitTransformsNonZeroLocalOffsetOnRotatedTargetPrim() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Rotated", "pw", deviceId = "sit-rotated"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+
+                // Prim at (150, 140, 25) rotated +90 deg around Z: local +X -> world +Y, local +Y -> world -X.
+                val targetId = UUID(0x1234, 9001L)
+                val rotatedTarget = SimObject(
+                    localId = 9001L,
+                    fullId = targetId,
+                    pcode = PCode.PRIM,
+                    position = Vec3(150f, 140f, 25f),
+                    rotation = Quat.aroundZ((PI / 2.0).toFloat()),
+                    scale = Vec3(2f, 1f, 1f),
+                )
+                session.scene.putForTest(rotatedTarget)
+
+                val localOffset = Vec3(1.5f, -0.5f, 0.55f)
+                // rotZ(+90)(1.5, -0.5, 0.55) = (0.5, 1.5, 0.55) -> world (150.5, 141.5, 25.55)
+                val expectedWorld = Vec3(150.5f, 141.5f, 25.55f)
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = true,
+                        sitPosition = localOffset,
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                assertTrue(session.sitOn(targetId))
+                val walking = session.autoPilot.awaitStateValue(what = "rotated prim walk-to-sit autopilot active") {
+                    it as? AutoPilotState.WalkingTo
+                }
+                assertEquals(expectedWorld.x, walking.targetX, 1e-3f)
+                assertEquals(expectedWorld.y, walking.targetY, 1e-3f)
+                assertEquals(expectedWorld.z, walking.targetZ!!, 1e-3f)
+                delay(100)
+                assertEquals("AgentSit must wait for autopilot arrival", 0, grid.agentSitCount.get())
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun autoPilotSitTransformsLocalOffsetOnLinkedChildPrim() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Child", "pw", deviceId = "sit-child"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+
+                // Root at (160, 150, 24) yawed +90 deg around Z.
+                val rootPrim = SimObject(
+                    localId = 9010L,
+                    fullId = UUID(0x1234, 9010L),
+                    pcode = PCode.PRIM,
+                    position = Vec3(160f, 150f, 24f),
+                    rotation = Quat.aroundZ((PI / 2.0).toFloat()),
+                    scale = Vec3(2f, 2f, 1f),
+                )
+                // Child at local (2, 0, 1) yawed another +90 deg around Z -> world pos (160, 152, 25), world rot +180 deg.
+                val childId = UUID(0x1234, 9011L)
+                val childPrim = SimObject(
+                    localId = 9011L,
+                    fullId = childId,
+                    parentId = rootPrim.localId,
+                    pcode = PCode.PRIM,
+                    position = Vec3(2f, 0f, 1f),
+                    rotation = Quat.aroundZ((PI / 2.0).toFloat()),
+                    scale = Vec3(1f, 1f, 1f),
+                )
+                session.scene.putForTest(rootPrim)
+                session.scene.putForTest(childPrim)
+
+                val localOffset = Vec3(1.0f, -0.5f, 0.55f)
+                // rotZ(+180)(1.0, -0.5, 0.55) = (-1.0, 0.5, 0.55) -> world (159.0, 152.5, 25.55)
+                val expectedWorld = Vec3(159.0f, 152.5f, 25.55f)
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = true,
+                        sitPosition = localOffset,
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                assertTrue(session.sitOn(childId))
+                val walking = session.autoPilot.awaitStateValue(what = "child prim walk-to-sit autopilot active") {
+                    it as? AutoPilotState.WalkingTo
+                }
+                assertEquals(expectedWorld.x, walking.targetX, 1e-3f)
+                assertEquals(expectedWorld.y, walking.targetY, 1e-3f)
+                assertEquals(expectedWorld.z, walking.targetZ!!, 1e-3f)
+                delay(100)
+                assertEquals("AgentSit must wait for autopilot arrival", 0, grid.agentSitCount.get())
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun autoPilotSitWithZeroLocalOffsetTargetsObjectWorldOrigin() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Zero", "pw", deviceId = "sit-zero"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+
+                val targetId = UUID(0x1234, 9020L)
+                val target = SimObject(
+                    localId = 9020L,
+                    fullId = targetId,
+                    pcode = PCode.PRIM,
+                    position = Vec3(145f, 138f, 26f),
+                    rotation = Quat.aroundZ((PI / 3.0).toFloat()),
+                    scale = Vec3(1f, 1f, 1f),
+                )
+                session.scene.putForTest(target)
+
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = true,
+                        sitPosition = Vec3.ZERO,
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                assertTrue(session.sitOn(targetId))
+                val walking = session.autoPilot.awaitStateValue(what = "zero-offset walk-to-sit autopilot active") {
+                    it as? AutoPilotState.WalkingTo
+                }
+                assertEquals(145f, walking.targetX, 1e-3f)
+                assertEquals(138f, walking.targetY, 1e-3f)
+                assertEquals(26f, walking.targetZ!!, 1e-3f)
+                delay(100)
+                assertEquals("AgentSit must wait for autopilot arrival", 0, grid.agentSitCount.get())
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun autoPilotSitWithTargetAbsentFromSceneStoreFallsThroughToConfirmSit() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Missing", "pw", deviceId = "sit-missing"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val _ = session.agentPosition.awaitStateValue(what = "agent position initialized") { it }
+
+                val missingTargetId = UUID.randomUUID()
+                assertNull(session.scene.findByFullId(missingTargetId))
+
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = true,
+                        sitPosition = Vec3(0f, 0f, 0.55f),
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                assertTrue(session.sitOn(missingTargetId))
+                grid.awaitCondition(what = "AgentSit sent immediately when target is absent from SceneStore") {
+                    it.agentSitCount.get() == 1
+                }
+                assertEquals(AutoPilotState.Idle, session.autoPilot.value)
 
                 session.logout()
             } finally {

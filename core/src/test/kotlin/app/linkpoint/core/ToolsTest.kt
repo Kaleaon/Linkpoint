@@ -2,9 +2,9 @@ package app.linkpoint.core
 
 import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.tools.*
-import java.time.Instant
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.Instant
 
 class ToolsTest {
     @Test fun icsHasRequiredFieldsAndCrlf() {
@@ -25,9 +25,11 @@ class ToolsTest {
 
     @Test fun mapTilesAreCentredAndClipped() {
         val t = MapTiles.around(1, 1, 1)
-        assertEquals(9, t.size); assertTrue(t.single { it.center }.let { it.x == 1 && it.y == 1 })
+        assertEquals(9, t.size)
+        assertTrue(t.single { it.center }.let { it.x == 1 && it.y == 1 })
         assertEquals(4, MapTiles.around(0, 0, 1).size)
-        assertEquals("Moderate", MapTiles.ratingName(21)); assertEquals("Unknown", MapTiles.ratingName(null))
+        assertEquals("Moderate", MapTiles.ratingName(21))
+        assertEquals("Unknown", MapTiles.ratingName(null))
     }
 
     @Test fun linksAreValidated() {
@@ -42,7 +44,9 @@ class ToolsTest {
     @Test fun storedContactsAreSanitised() {
         val c = Contact("id1", " Ann ", "n", listOf(ContactLink(LinkService.WEB, "x", "javascript:1"), ContactLink(LinkService.WEB, "ok", "https://a.b")), 1, 2)
         val out = Contacts.decode(Contacts.encode(listOf(c, c.copy(id = " "), c.copy(id = "id1"))))
-        assertEquals(1, out.size); assertEquals("Ann", out[0].name); assertEquals(1, out[0].links.size)
+        assertEquals(1, out.size)
+        assertEquals("Ann", out[0].name)
+        assertEquals(1, out[0].links.size)
         assertTrue(Contacts.decode("not json").isEmpty())
     }
 

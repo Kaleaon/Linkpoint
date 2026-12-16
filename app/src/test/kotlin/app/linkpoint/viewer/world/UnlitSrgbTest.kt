@@ -93,4 +93,33 @@ class UnlitSrgbTest {
             )
         }
     }
+
+    @Test
+    fun unlitWorldMaterialsApplyCameraExposureOnLinearOutputWhileKeepingHudUnaffected() {
+        val prim = mat("prim.mat")
+        assertTrue(
+            "prim.mat must scale linear world output by getExposure() and leave HUD linearToSrgb unaffected",
+            prim.contains("materialParams.uOutputLinear > 0.5 ? finalColor * getExposure() : linearToSrgb(finalColor)"),
+        )
+
+        val primBlend = mat("prim_blend.mat")
+        assertTrue(
+            "prim_blend.mat must scale linear world output by getExposure() only when uOutputLinear > 0.5",
+            primBlend.contains("if (materialParams.uOutputLinear > 0.5) outColor *= getExposure();"),
+        )
+
+        val sky = mat("sky.mat")
+        assertTrue(
+            "sky.mat must scale linear sky radiance by getExposure()",
+            sky.contains("material.baseColor.rgb *= getExposure();"),
+        )
+
+        val water = mat("water.mat")
+        assertTrue(
+            "water.mat must read getExposure(), un-expose refraction samples before fog mix, and apply cameraExposure once",
+            water.contains("float cameraExposure = getExposure();") &&
+                water.contains("sampled /= max(cameraExposure, 1e-4);") &&
+                water.contains("color *= cameraExposure;"),
+        )
+    }
 }

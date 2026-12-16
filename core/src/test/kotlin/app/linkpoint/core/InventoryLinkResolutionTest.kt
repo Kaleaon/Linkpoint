@@ -16,8 +16,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
 
@@ -100,6 +102,51 @@ class InventoryLinkResolutionTest {
         )
         assertEquals(49, state.effectiveAssetType(unloadedMeshLink))
         assertNull(state.resolveWearableType(unloadedMeshLink))
+    }
+
+    @Test
+    fun isUnresolvedAmbiguousWearableLinkIdentifiesOnlyUnloadedZeroFlagWearableLinks() {
+        val state = sampleState()
+        val unloadedZeroFlagLink = InventoryItem(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000010"),
+            parentId = outfitId,
+            name = "Unloaded Zero-Flag Wearable Link",
+            assetType = 24,
+            invType = 18,
+            description = "",
+            assetId = UUID.fromString("90000000-0000-4000-8000-000000000010"),
+            flags = 0,
+        )
+        assertTrue(state.isUnresolvedAmbiguousWearableLink(unloadedZeroFlagLink))
+        assertTrue(state.isUnresolvedAmbiguousWearableLink(unloadedZeroFlagLink.copy(flags = 0x100)))
+
+        val unloadedSkinLink = unloadedZeroFlagLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000011"),
+            flags = WearableType.SKIN.code,
+        )
+        assertFalse(state.isUnresolvedAmbiguousWearableLink(unloadedSkinLink))
+
+        val unloadedMeshLink = unloadedZeroFlagLink.copy(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000012"),
+            invType = 22,
+            flags = 0,
+        )
+        assertFalse(state.isUnresolvedAmbiguousWearableLink(unloadedMeshLink))
+
+        val directShape = InventoryItem(
+            id = unloadedZeroFlagLink.assetId!!,
+            parentId = objectsId,
+            name = "Direct Shape",
+            assetType = 13,
+            invType = 18,
+            description = "",
+            assetId = UUID.fromString("91000000-0000-4000-8000-000000000010"),
+            flags = 0,
+        )
+        assertFalse(state.isUnresolvedAmbiguousWearableLink(directShape))
+
+        val loadedState = state.copy(items = mapOf(objectsId to listOf(directShape)))
+        assertFalse(loadedState.isUnresolvedAmbiguousWearableLink(unloadedZeroFlagLink))
     }
 
     @Test

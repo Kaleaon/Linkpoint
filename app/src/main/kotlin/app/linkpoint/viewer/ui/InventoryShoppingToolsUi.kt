@@ -43,6 +43,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.toClipEntry
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -55,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.image.TextureData
+import app.linkpoint.core.inventory.NotecardEmbeddedItem
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.UnpackProgressState
@@ -68,6 +70,7 @@ import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointFocusable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
@@ -81,7 +84,38 @@ import java.util.UUID
 /** Mode for [NotecardEditorDialog]: creating a brand-new notecard or editing an existing one. */
 sealed interface NotecardEditMode {
     data class Create(val folderId: UUID) : NotecardEditMode
-    data class Edit(val item: InventoryItem, val initialText: String) : NotecardEditMode
+    data class Edit(
+        val item: InventoryItem,
+        val initialText: String,
+        val embeddedItemsBlock: ByteArray? = null,
+        val embeddedItemCount: Int = 0,
+        val embeddedItems: List<NotecardEmbeddedItem> = emptyList(),
+    ) : NotecardEditMode {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Edit) return false
+            if (item != other.item) return false
+            if (initialText != other.initialText) return false
+            if (embeddedItemCount != other.embeddedItemCount) return false
+            if (embeddedItems != other.embeddedItems) return false
+            if (embeddedItemsBlock != null) {
+                if (other.embeddedItemsBlock == null) return false
+                if (!embeddedItemsBlock.contentEquals(other.embeddedItemsBlock)) return false
+            } else if (other.embeddedItemsBlock != null) {
+                return false
+            }
+            return true
+        }
+
+        override fun hashCode(): Int {
+            var result = item.hashCode()
+            result = 31 * result + initialText.hashCode()
+            result = 31 * result + (embeddedItemsBlock?.contentHashCode() ?: 0)
+            result = 31 * result + embeddedItemCount
+            result = 31 * result + embeddedItems.hashCode()
+            return result
+        }
+    }
 }
 
 internal enum class NotecardEditorDismissAction {
@@ -551,7 +585,7 @@ fun InventoryTexturePreviewDialog(
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { applyPan(TexturePreviewAccessibility.PAN_STEP, 0f) },
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -559,7 +593,7 @@ fun InventoryTexturePreviewDialog(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Pan left")
                         }
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { applyPan(0f, TexturePreviewAccessibility.PAN_STEP) },
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -567,7 +601,7 @@ fun InventoryTexturePreviewDialog(
                         ) {
                             Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Pan up")
                         }
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { applyPan(0f, -TexturePreviewAccessibility.PAN_STEP) },
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -575,7 +609,7 @@ fun InventoryTexturePreviewDialog(
                         ) {
                             Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Pan down")
                         }
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { applyPan(-TexturePreviewAccessibility.PAN_STEP, 0f) },
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -583,7 +617,7 @@ fun InventoryTexturePreviewDialog(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Pan right")
                         }
-                        IconButton(
+                        ThemedIconButton(
                             onClick = resetView,
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -716,7 +750,11 @@ fun NotecardEditorDialog(
                                 }
 
                                 is NotecardEditMode.Edit -> {
-                                    host.session.saveNotecardText(mode.item, body)
+                                    host.session.saveNotecardText(
+                                        item = mode.item,
+                                        plainText = body,
+                                        embeddedItemsBlock = mode.embeddedItemsBlock,
+                                    )
                                     onSaved(body)
                                 }
                             }
@@ -774,6 +812,32 @@ fun NotecardEditorDialog(
                         .fillMaxWidth()
                         .worldTextInputFocus(host.worldInput)
                         .testTag("notecard_editor_title_input"),
+                )
+            }
+            if (mode is NotecardEditMode.Edit && (mode.embeddedItemCount > 0 || mode.embeddedItems.isNotEmpty())) {
+                val preservedCount = maxOf(mode.embeddedItemCount, mode.embeddedItems.size)
+                val preservedNames = mode.embeddedItems
+                    .map { it.name.trim() }
+                    .filter { it.isNotEmpty() }
+                val noticeText = if (preservedNames.isNotEmpty()) {
+                    pluralStringResource(
+                        R.plurals.notecard_editor_preserved_items_named,
+                        preservedCount,
+                        preservedCount,
+                        preservedNames.joinToString(", "),
+                    )
+                } else {
+                    pluralStringResource(
+                        R.plurals.notecard_editor_preserved_items_count,
+                        preservedCount,
+                        preservedCount,
+                    )
+                }
+                Text(
+                    text = noticeText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.testTag("notecard_editor_embedded_items_notice"),
                 )
             }
             ThemedTextField(
@@ -965,7 +1029,7 @@ fun InventoryUnpackStatusBanner(
                 }
             }
             if (state !is UnpackProgressState.Working) {
-                IconButton(
+                ThemedIconButton(
                     onClick = host::dismissUnpackProgress,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()

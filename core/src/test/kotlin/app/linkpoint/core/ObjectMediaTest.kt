@@ -12,13 +12,13 @@ import app.linkpoint.core.scene.ObjectMedia
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 class ObjectMediaTest {
     private val updateId = UUID.fromString("11111111-2222-3333-4444-555555555555")
@@ -137,11 +137,13 @@ class ObjectMediaTest {
     }
 
     private fun spec(mediaVersion: String = version1) = ObjectSpec(
-        77, fullId = UUID(5, 77), position = Vec3(10f, 20f, 30f), mediaVersion = mediaVersion,
+        77,
+        fullId = UUID(5, 77),
+        position = Vec3(10f, 20f, 30f),
+        mediaVersion = mediaVersion,
     )
 
-    private fun fullObj(spec: ObjectSpec) =
-        (ObjectDecoder.decode(Msg.ObjectUpdate, ObjectPackets.full(spec)).single() as ObjectChange.Full).obj
+    private fun fullObj(spec: ObjectSpec) = (ObjectDecoder.decode(Msg.ObjectUpdate, ObjectPackets.full(spec)).single() as ObjectChange.Full).obj
 
     @Test fun fullAndCompressedUpdatesCarryTheMediaVersion() {
         val s = spec()
@@ -255,8 +257,7 @@ class ObjectMediaTest {
         assertTrue(store.drainKilledFullIds().isEmpty())
     }
 
-    private fun objectUpdatePacket(spec: ObjectSpec) =
-        app.linkpoint.core.net.Received(Msg.ObjectUpdate, ObjectPackets.full(spec))
+    private fun objectUpdatePacket(spec: ObjectSpec) = app.linkpoint.core.net.Received(Msg.ObjectUpdate, ObjectPackets.full(spec))
 
     // The session-level fetch (ViewerSession.fetchObjectMedia) is not unit-tested
     // here: it needs a live cap HTTP endpoint, which the sandbox cannot provide

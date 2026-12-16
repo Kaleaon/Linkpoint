@@ -315,4 +315,46 @@ class J2kDecoderTest {
             err.message?.contains("length indicator overflow", ignoreCase = true) == true,
         )
     }
+
+    @Test
+    fun pluggableNativeDecoderRoutesAndFallsBackCleanly() {
+        val cs = File(dir, "rev5.j2k").readBytes()
+        val expected = J2kDecoder.decode(cs, discardLevels = 0)
+        val previous = J2kDecoder.currentNativeDecoder()
+        try {
+            // 1. Installed native backend short-circuits pure-Kotlin decoding.
+            var nativeCalls = 0
+            val sentinel = app.linkpoint.core.image.J2kImage(2, 2, 3, ByteArray(12) { 42 })
+            J2kDecoder.installNativeDecoder { _, discard, maxPixels ->
+                nativeCalls++
+                assertEquals(1, discard)
+                assertEquals(123_456L, maxPixels)
+                sentinel
+            }
+            val routed = J2kDecoder.decode(cs, discardLevels = 1, maxSourcePixels = 123_456L)
+            assertSame(sentinel, routed)
+            assertEquals(1, nativeCalls)
+
+            // 2. Returning null falls back transparently to pure Kotlin.
+            J2kDecoder.installNativeDecoder { _, _, _ -> null }
+            val fallbackNull = J2kDecoder.decode(cs, discardLevels = 0)
+            assertEquals(expected.width, fallbackNull.width)
+            assertEquals(expected.height, fallbackNull.height)
+            assertArrayEquals(expected.data, fallbackNull.data)
+
+            // 3. Unexpected non-J2kException runtime failure falls back to pure Kotlin.
+            J2kDecoder.installNativeDecoder { _, _, _ -> throw UnsatisfiedLinkError("simulated missing .so") }
+            val fallbackErr = J2kDecoder.decode(cs, discardLevels = 0)
+            assertArrayEquals(expected.data, fallbackErr.data)
+
+            // 4. J2kException (e.g. maxSourcePixels exceeded) propagates immediately without fallback.
+            J2kDecoder.installNativeDecoder { _, _, _ -> throw J2kException("Image is too large") }
+            val err = assertThrows(J2kException::class.java) {
+                val _ = J2kDecoder.decode(cs, discardLevels = 0, maxSourcePixels = 16L)
+            }
+            assertTrue(err.message?.contains("too large", ignoreCase = true) == true)
+        } finally {
+            J2kDecoder.installNativeDecoder(previous)
+        }
+    }
 }

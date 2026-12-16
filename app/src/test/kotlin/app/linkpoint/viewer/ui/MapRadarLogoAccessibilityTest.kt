@@ -523,19 +523,33 @@ class MapRadarLogoAccessibilityTest {
     fun testRadarCanvasCoordinateMappingAndAvatarDotHitTesting() {
         val w = 256f
         val h = 256f
-        val pos = RadarAccessibility.regionCoordsToCanvasOffset(64f, 192f, w, h)
-        assertEquals(64f, pos.x, 0.01f)
-        assertEquals(64f, pos.y, 0.01f) // North (+Y) maps toward top (smaller canvas Y)
+        val selfX = 128f
+        val selfY = 128f
 
-        val (rx, ry) = RadarAccessibility.canvasOffsetToRegionCoords(pos.x, pos.y, w, h)
-        assertEquals(64f, rx, 0.01f)
-        assertEquals(192f, ry, 0.01f)
+        // Self is always centered at (w/2, h/2)
+        val selfPos = RadarAccessibility.polarCoordsToCanvasOffset(selfX, selfY, selfX, selfY, w, h)
+        assertEquals(128f, selfPos.x, 0.01f)
+        assertEquals(128f, selfPos.y, 0.01f)
 
-        val a1 = NearbyAvatar(UUID(0L, 10L), "Near Dot", x = 64, y = 192, z = 25, distance = 10.0)
+        // North (+Y) target maps above center (smaller canvas Y) at sqrt-scaled radius
+        val northPos = RadarAccessibility.polarCoordsToCanvasOffset(selfX, selfY + 20f, selfX, selfY, w, h)
+        assertEquals(128f, northPos.x, 0.01f)
+        assertTrue(northPos.y < 128f)
+        val chatRingPx = RadarAccessibility.polarRingRadiusPx(RadarAccessibility.SAY_RANGE_METERS, w, h)
+        assertEquals(128f - chatRingPx, northPos.y, 0.05f)
+
+        // Round-trip inverse polar mapping back to region coordinates
+        val (rx, ry) = RadarAccessibility.polarCanvasOffsetToRegionCoords(northPos.x, northPos.y, selfX, selfY, w, h)
+        assertEquals(selfX, rx, 0.1f)
+        assertEquals(selfY + 20f, ry, 0.1f)
+
+        val a1 = NearbyAvatar(UUID(0L, 10L), "Near Dot", x = 128, y = 148, z = 25, distance = 20.0)
         val a2 = NearbyAvatar(UUID(0L, 11L), "Far Dot", x = 200, y = 40, z = 25, distance = 80.0)
         val hit = RadarAccessibility.hitTestAvatarOnCanvas(
-            tapX = 68f,
-            tapY = 66f,
+            tapX = northPos.x + 2f,
+            tapY = northPos.y - 2f,
+            selfX = selfX,
+            selfY = selfY,
             canvasWidth = w,
             canvasHeight = h,
             nearby = listOf(a1, a2),
@@ -546,6 +560,8 @@ class MapRadarLogoAccessibilityTest {
         val miss = RadarAccessibility.hitTestAvatarOnCanvas(
             tapX = 128f,
             tapY = 128f,
+            selfX = selfX,
+            selfY = selfY,
             canvasWidth = w,
             canvasHeight = h,
             nearby = listOf(a1, a2),

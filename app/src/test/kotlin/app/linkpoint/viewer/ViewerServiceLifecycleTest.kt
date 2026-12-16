@@ -1,5 +1,6 @@
 package app.linkpoint.viewer
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.Service
 import android.content.Context
@@ -7,13 +8,19 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.ServiceCompat
+import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.net.AutoReconnectState
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -41,6 +48,7 @@ class ViewerServiceLifecycleTest {
         var fakeSdkInt: Int = Build.VERSION_CODES.VANILLA_ICE_CREAM,
         var fakeHasMicPerm: Boolean = true,
         var fakeHasLiveHost: Boolean = false,
+        var fakeHostEffectiveState: ConnectionState? = null,
     ) : ViewerService() {
         val events = mutableListOf<String>()
         val startedForegroundTypes = mutableListOf<Int>()
@@ -53,6 +61,10 @@ class ViewerServiceLifecycleTest {
         var hostLogoutCount = 0
         var onHostLogout: (() -> Unit)? = null
         var releaseLocksCount = 0
+        var releaseMediaSessionCount = 0
+        var cancelMediaNotificationCount = 0
+        var mediaPlayPauseCount = 0
+        var mediaStopCount = 0
         var offlinePresenceCount = 0
         var scheduledFallbackDelayMs: Long? = null
         var scheduledFallbackAction: Runnable? = null
@@ -110,6 +122,26 @@ class ViewerServiceLifecycleTest {
             events += "releaseLocks"
         }
 
+        override fun releaseMediaSession() {
+            releaseMediaSessionCount++
+            events += "releaseMediaSession"
+        }
+
+        override fun cancelMediaNotification() {
+            cancelMediaNotificationCount++
+            events += "cancelMediaNotification"
+        }
+
+        override fun invokeMediaPlayPause() {
+            mediaPlayPauseCount++
+            events += "mediaPlayPause"
+        }
+
+        override fun invokeMediaStop() {
+            mediaStopCount++
+            events += "mediaStop"
+        }
+
         override fun publishOfflinePresence() {
             offlinePresenceCount++
             events += "publishOffline"
@@ -134,6 +166,8 @@ class ViewerServiceLifecycleTest {
         override fun syncWifiLock() {
             syncWifiLockCount++
         }
+
+        override fun resolveHostEffectiveConnectionState(): ConnectionState? = fakeHostEffectiveState
     }
 
     @Before
@@ -197,14 +231,24 @@ class ViewerServiceLifecycleTest {
     }
 
     @Test
-    fun `computeForegroundServiceType uses remoteMessaging on API 34+ and 0 on API 26-33`() {
+    fun `computeForegroundServiceType uses remoteMessaging on API 34+ and 0 base on API 29-33`() {
         assertEquals(
             0,
             ViewerService.computeForegroundServiceType(
-                sdkInt = Build.VERSION_CODES.O,
+                sdkInt = Build.VERSION_CODES.Q,
                 voiceActive = false,
                 hasMicPerm = true,
                 mediaActive = false,
+                foregroundEligible = true,
+            ),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            ViewerService.computeForegroundServiceType(
+                sdkInt = Build.VERSION_CODES.Q,
+                voiceActive = false,
+                hasMicPerm = true,
+                mediaActive = true,
                 foregroundEligible = true,
             ),
         )
@@ -625,6 +669,433 @@ class ViewerServiceLifecycleTest {
     }
 
     @Test
+    fun `resolveForegroundServiceConnectionState maps DISCONNECTED to CONNECTING during active login`() {
+        val resolvedWhileWorking = resolveForegroundServiceConnectionState(
+            connectionState = ConnectionState.DISCONNECTED,
+            loginInProgress = true,
+        )
+        assertEquals(ConnectionState.CONNECTING, resolvedWhileWorking)
+        assertEquals(
+            ConnectionState.DISCONNECTED,
+            resolveForegroundServiceConnectionState(
+                connectionState = ConnectionState.DISCONNECTED,
+                loginInProgress = false,
+            ),
+        )
+        for (otherState in listOf(
+            ConnectionState.CONNECTING,
+            ConnectionState.RECONNECTING,
+            ConnectionState.CONNECTED,
+            ConnectionState.LOGGING_OUT,
+        )) {
+            assertEquals(
+                otherState,
+                resolveForegroundServiceConnectionState(otherState, loginInProgress = true),
+            )
+            assertEquals(
+                otherState,
+                resolveForegroundServiceConnectionState(otherState, loginInProgress = false),
+            )
+        }
+
+        val notificationInfo = ConnectionNotificationInfo(
+            connectionState = resolvedWhileWorking,
+            gridName = "Second Life",
+        )
+        assertEquals("Linkpoint · Connecting to Second Life", notificationInfo.formatTitle())
+        assertEquals("Connecting to grid…", notificationInfo.formatContentText())
+    }
+
+    @Test
+    fun `resolveForegroundServiceConnectionState maps DISCONNECTED to RECONNECTING during active auto-reconnect`() {
+        for (activeReconnect in listOf(
+            AutoReconnectState.WaitingForNetwork(attempt = 1, maxAttempts = 10),
+            AutoReconnectState.Scheduled(attempt = 2, maxAttempts = 10, delayMs = 4_000L),
+            AutoReconnectState.Attempting(attempt = 2, maxAttempts = 10),
+        )) {
+            assertEquals(
+                "Expected RECONNECTING for $activeReconnect when loginInProgress=false",
+                ConnectionState.RECONNECTING,
+                resolveForegroundServiceConnectionState(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    loginInProgress = false,
+                    autoReconnectState = activeReconnect,
+                ),
+            )
+            // When both active auto-reconnect and loginInProgress are true (Attempting + LoginUi.Working),
+            // RECONNECTING takes precedence so the notification title remains reconnecting.
+            assertEquals(
+                "Expected RECONNECTING for $activeReconnect when loginInProgress=true",
+                ConnectionState.RECONNECTING,
+                resolveForegroundServiceConnectionState(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    loginInProgress = true,
+                    autoReconnectState = activeReconnect,
+                ),
+            )
+        }
+
+        val resolvedDuringBackoff = resolveForegroundServiceConnectionState(
+            connectionState = ConnectionState.DISCONNECTED,
+            loginInProgress = false,
+            autoReconnectActive = true,
+        )
+        assertEquals(ConnectionState.RECONNECTING, resolvedDuringBackoff)
+
+        val resolvedDuringAttempt = resolveForegroundServiceConnectionState(
+            connectionState = ConnectionState.DISCONNECTED,
+            loginInProgress = true,
+            autoReconnectActive = true,
+        )
+        assertEquals(ConnectionState.RECONNECTING, resolvedDuringAttempt)
+
+        for (inactiveReconnect in listOf(
+            AutoReconnectState.Idle,
+            AutoReconnectState.Exhausted(attempts = 10),
+        )) {
+            assertEquals(
+                "Expected DISCONNECTED for $inactiveReconnect when loginInProgress=false",
+                ConnectionState.DISCONNECTED,
+                resolveForegroundServiceConnectionState(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    loginInProgress = false,
+                    autoReconnectState = inactiveReconnect,
+                ),
+            )
+            assertEquals(
+                "Expected CONNECTING for $inactiveReconnect when loginInProgress=true",
+                ConnectionState.CONNECTING,
+                resolveForegroundServiceConnectionState(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    loginInProgress = true,
+                    autoReconnectState = inactiveReconnect,
+                ),
+            )
+        }
+
+        // LOGGING_OUT must never be remapped to RECONNECTING.
+        assertEquals(
+            ConnectionState.LOGGING_OUT,
+            resolveForegroundServiceConnectionState(
+                connectionState = ConnectionState.LOGGING_OUT,
+                loginInProgress = true,
+                autoReconnectActive = true,
+            ),
+        )
+
+        val notificationInfo = ConnectionNotificationInfo(
+            connectionState = resolvedDuringBackoff,
+            gridName = "Second Life",
+            statusOverride = "Waiting for network…",
+        )
+        assertEquals("Linkpoint · Reconnecting (Second Life)", notificationInfo.formatTitle())
+        assertEquals("Waiting for network…", notificationInfo.formatContentText())
+    }
+
+    @Test
+    fun `reconcileForegroundServiceOnForegroundReturn recovers service when autoReconnectActive is true`() {
+        val startOrder = mutableListOf<String>()
+        assertTrue(
+            reconcileForegroundServiceOnForegroundReturn(
+                connectionState = ConnectionState.DISCONNECTED,
+                serviceRunning = false,
+                loginInProgress = false,
+                autoReconnectActive = true,
+                onStartService = { status -> startOrder += "start:$status" },
+                onSync = { status -> startOrder += "sync:$status" },
+            ),
+        )
+        assertEquals(listOf("start:Reconnecting…", "sync:Reconnecting…"), startOrder)
+
+        val runningOrder = mutableListOf<String>()
+        assertTrue(
+            reconcileForegroundServiceOnForegroundReturn(
+                connectionState = ConnectionState.DISCONNECTED,
+                serviceRunning = true,
+                loginInProgress = true,
+                autoReconnectActive = true,
+                onStartService = { status -> runningOrder += "start:$status" },
+                onSync = { status -> runningOrder += "sync:$status" },
+            ),
+        )
+        assertEquals(listOf("sync:Reconnecting…"), runningOrder)
+    }
+
+    @Test
+    fun `reconcileForegroundServiceOnForegroundReturn recovers service when loginInProgress is true`() {
+        val startOrder = mutableListOf<String>()
+        assertTrue(
+            reconcileForegroundServiceOnForegroundReturn(
+                connectionState = ConnectionState.DISCONNECTED,
+                serviceRunning = false,
+                loginInProgress = true,
+                onStartService = { status -> startOrder += "start:$status" },
+                onSync = { status -> startOrder += "sync:$status" },
+            ),
+        )
+        assertEquals(listOf("start:Connecting…", "sync:Connecting…"), startOrder)
+
+        val runningOrder = mutableListOf<String>()
+        assertTrue(
+            reconcileForegroundServiceOnForegroundReturn(
+                connectionState = ConnectionState.DISCONNECTED,
+                serviceRunning = true,
+                loginInProgress = true,
+                onStartService = { status -> runningOrder += "start:$status" },
+                onSync = { status -> runningOrder += "sync:$status" },
+            ),
+        )
+        assertEquals(listOf("sync:Connecting…"), runningOrder)
+
+        assertFalse(
+            reconcileForegroundServiceOnForegroundReturn(
+                connectionState = ConnectionState.DISCONNECTED,
+                serviceRunning = false,
+                loginInProgress = false,
+                onStartService = { error("Idle disconnected state must not start service") },
+                onSync = { error("Idle disconnected state must not sync") },
+            ),
+        )
+    }
+
+    @Test
+    fun `reconcileForegroundServiceOnForegroundReturn restarts service during active auto-reconnect and stays idle when inactive`() {
+        for ((reconnectState, expectedStatus) in listOf(
+            AutoReconnectState.WaitingForNetwork(attempt = 1, maxAttempts = 10) to "Waiting for network…",
+            AutoReconnectState.Scheduled(attempt = 2, maxAttempts = 10, delayMs = 4_000L) to "Reconnecting (2/10)…",
+            AutoReconnectState.Attempting(attempt = 3, maxAttempts = 10) to "Reconnecting (3/10)…",
+        )) {
+            val startOrder = mutableListOf<String>()
+            assertTrue(
+                "Expected reconcile=true for stopped service during $reconnectState",
+                reconcileForegroundServiceOnForegroundReturn(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    serviceRunning = false,
+                    loginInProgress = false,
+                    autoReconnectState = reconnectState,
+                    onStartService = { status -> startOrder += "start:$status" },
+                    onSync = { status -> startOrder += "sync:$status" },
+                ),
+            )
+            assertEquals(
+                listOf("start:$expectedStatus", "sync:$expectedStatus"),
+                startOrder,
+            )
+
+            val runningOrder = mutableListOf<String>()
+            assertTrue(
+                "Expected reconcile=true for running service during $reconnectState",
+                reconcileForegroundServiceOnForegroundReturn(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    serviceRunning = true,
+                    loginInProgress = false,
+                    autoReconnectState = reconnectState,
+                    onStartService = { status -> runningOrder += "start:$status" },
+                    onSync = { status -> runningOrder += "sync:$status" },
+                ),
+            )
+            assertEquals(listOf("sync:$expectedStatus"), runningOrder)
+        }
+
+        for (inactiveReconnect in listOf(
+            AutoReconnectState.Idle,
+            AutoReconnectState.Exhausted(attempts = 10),
+        )) {
+            assertFalse(
+                "Expected reconcile=false for $inactiveReconnect",
+                reconcileForegroundServiceOnForegroundReturn(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    serviceRunning = false,
+                    loginInProgress = false,
+                    autoReconnectState = inactiveReconnect,
+                    onStartService = { error("Inactive reconnect state $inactiveReconnect must not start service") },
+                    onSync = { error("Inactive reconnect state $inactiveReconnect must not sync") },
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `shouldSyncForegroundServiceAtLoginStart gates foreground start vs background auto-reconnect`() {
+        assertTrue(shouldSyncForegroundServiceAtLoginStart(appInForeground = true, serviceRunning = false))
+        assertTrue(shouldSyncForegroundServiceAtLoginStart(appInForeground = true, serviceRunning = true))
+        assertTrue(shouldSyncForegroundServiceAtLoginStart(appInForeground = false, serviceRunning = true))
+        assertFalse(shouldSyncForegroundServiceAtLoginStart(appInForeground = false, serviceRunning = false))
+    }
+
+    @Test
+    fun `shouldStartLocalGridForegroundService gates foreground start vs background reconnect`() {
+        assertTrue(shouldStartLocalGridForegroundService(appInForeground = true, serviceRunning = false))
+        assertTrue(shouldStartLocalGridForegroundService(appInForeground = true, serviceRunning = true))
+        assertTrue(shouldStartLocalGridForegroundService(appInForeground = false, serviceRunning = true))
+        assertFalse(shouldStartLocalGridForegroundService(appInForeground = false, serviceRunning = false))
+    }
+
+    @Test
+    fun `startLocalGridForegroundService skips background start when stopped and preserves localGridEnabled`() {
+        var enabledPref = true
+        var shareableSetCount = 0
+        var startServiceCount = 0
+        val statuses = mutableListOf<LocalGridStatus>()
+
+        startLocalGridForegroundService(
+            appInForeground = false,
+            serviceRunning = false,
+            currentStatus = LocalGridStatus.Stopped,
+            currentLocalGridEnabled = enabledPref,
+            setLocalGridEnabled = { enabledPref = it },
+            setLocalGridShareable = { shareableSetCount++ },
+            updateStatus = { statuses += it },
+            startForegroundService = { startServiceCount++ },
+        )
+
+        assertTrue("Background denial must keep localGridEnabled intact", enabledPref)
+        assertEquals(0, shareableSetCount)
+        assertEquals(0, startServiceCount)
+        assertEquals(listOf(LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE)), statuses)
+    }
+
+    @Test
+    fun `startLocalGridForegroundService allows background update when already running and clears pref on non-background error`() {
+        var enabledPref = true
+        var startServiceCount = 0
+        val statuses = mutableListOf<LocalGridStatus>()
+        val hosting = LocalGridStatus.Hosting("http://127.0.0.1:9000/login", shareable = false, inviteCode = null)
+
+        startLocalGridForegroundService(
+            appInForeground = false,
+            serviceRunning = true,
+            currentStatus = hosting,
+            currentLocalGridEnabled = enabledPref,
+            setLocalGridEnabled = { enabledPref = it },
+            setLocalGridShareable = {},
+            updateStatus = { statuses += it },
+            startForegroundService = { startServiceCount++ },
+        )
+
+        assertTrue(enabledPref)
+        assertEquals(1, startServiceCount)
+        assertTrue("Already hosting service must not regress to Starting", statuses.isEmpty())
+
+        startLocalGridForegroundService(
+            appInForeground = true,
+            serviceRunning = false,
+            currentStatus = LocalGridStatus.Stopped,
+            currentLocalGridEnabled = true,
+            setLocalGridEnabled = { enabledPref = it },
+            setLocalGridShareable = {},
+            updateStatus = { statuses += it },
+            startForegroundService = { throw SecurityException("denied") },
+        )
+
+        assertFalse("Non-background start failure should clear localGridEnabled", enabledPref)
+        assertEquals(
+            listOf(LocalGridStatus.Starting, LocalGridStatus.Failed("denied")),
+            statuses,
+        )
+    }
+
+    @Test
+    fun `shouldStopForegroundServiceOnLoginAbort stops service unless reconnecting, active, or superseded`() {
+        assertTrue(
+            shouldStopForegroundServiceOnLoginAbort(
+                connectionState = ConnectionState.DISCONNECTED,
+                autoReconnectActive = false,
+                replacedByNewerLogin = false,
+            ),
+        )
+        assertFalse(
+            shouldStopForegroundServiceOnLoginAbort(
+                connectionState = ConnectionState.DISCONNECTED,
+                autoReconnectActive = true,
+                replacedByNewerLogin = false,
+            ),
+        )
+        assertFalse(
+            shouldStopForegroundServiceOnLoginAbort(
+                connectionState = ConnectionState.DISCONNECTED,
+                autoReconnectActive = false,
+                replacedByNewerLogin = true,
+            ),
+        )
+        for (activeState in listOf(
+            ConnectionState.CONNECTING,
+            ConnectionState.RECONNECTING,
+            ConnectionState.CONNECTED,
+            ConnectionState.LOGGING_OUT,
+        )) {
+            assertFalse(
+                shouldStopForegroundServiceOnLoginAbort(
+                    connectionState = activeState,
+                    autoReconnectActive = false,
+                    replacedByNewerLogin = false,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `ViewerHost starts ViewerService eagerly at login on Main immediate and cleans up on cancel and logout`() {
+        val hostSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt").readText()
+
+        val loginFn = hostSrc.substringAfter("fun login(").substringBefore("fun cancelLogin()")
+        val loginPreamble = loginFn.substringBefore("loginJob = scope.launch")
+        assertTrue(
+            "ViewerHost.login() must gate eager ViewerService sync with shouldSyncForegroundServiceAtLoginStart()",
+            loginPreamble.contains("shouldSyncForegroundServiceAtLoginStart("),
+        )
+        assertTrue(
+            "ViewerHost.login() must call syncForegroundService() before launching loginJob",
+            loginPreamble.contains("syncForegroundService()"),
+        )
+
+        val cancelCatch = loginFn
+            .substringAfter("catch (e: kotlinx.coroutines.CancellationException)")
+            .substringBefore("catch (e: LoginFailure)")
+        assertTrue(
+            "CancellationException branch in ViewerHost.login() must check shouldStopForegroundServiceOnLoginAbort()",
+            cancelCatch.contains("shouldStopForegroundServiceOnLoginAbort("),
+        )
+        assertTrue(
+            "CancellationException branch in ViewerHost.login() must call stopSessionForegroundService()",
+            cancelCatch.contains("stopSessionForegroundService()"),
+        )
+
+        val syncFn = hostSrc
+            .substringAfter("private fun syncForegroundService(")
+            .substringBefore("private fun stopSessionForegroundService()")
+        assertTrue(
+            "syncForegroundService() must resolve connecting state during LoginUi.Working",
+            syncFn.contains("resolveForegroundServiceConnectionState("),
+        )
+        assertTrue(
+            "syncForegroundService() must dispatch startForegroundService on Dispatchers.Main.immediate",
+            syncFn.contains("scope.launch(Dispatchers.Main.immediate)") &&
+                syncFn.contains("app.startForegroundService(intent)"),
+        )
+
+        val voiceSyncFn = hostSrc
+            .substringAfter("private fun syncVoiceAndMediaForegroundService(")
+            .substringBefore("private fun activeGridLabel()")
+        assertTrue(
+            "syncVoiceAndMediaForegroundService() must pass loginInProgress to reconcileForegroundServiceOnForegroundReturn()",
+            voiceSyncFn.contains("loginInProgress = loginUi.value is LoginUi.Working"),
+        )
+
+        val logoutFn = hostSrc
+            .substringAfter("fun logout()")
+            .substringBefore("fun openPaymentModal(")
+        assertTrue(
+            "ViewerHost.logout() must cancel any in-flight loginJob",
+            logoutFn.contains("loginJob?.cancel()"),
+        )
+        assertTrue(
+            "ViewerHost.logout() must reset loginUi.value = LoginUi.Idle",
+            logoutFn.contains("loginUi.value = LoginUi.Idle"),
+        )
+    }
+
+    @Test
     fun `microphone promotion SecurityException falls back to remoteMessaging without crashing`() {
         val service = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM, fakeHasMicPerm = true)
         service.startForegroundThrower = { fgsType ->
@@ -956,6 +1427,139 @@ class ViewerServiceLifecycleTest {
     }
 
     @Test
+    fun `updateNotification syncs Wi-Fi lock after updating lastConnectionState and keeps session active while RECONNECTING`() {
+        val service = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM)
+        val startIntent = FakeIntent(
+            booleans = mapOf(ViewerService.EXTRA_ACTIVE_SESSION to true),
+            strings = mapOf(
+                ViewerService.EXTRA_STATE to ConnectionState.CONNECTED.name,
+                ViewerService.EXTRA_GRID_NAME to "Second Life",
+                ViewerService.EXTRA_STATUS to "Connected",
+            ),
+        )
+        service.onStartCommand(startIntent, 0, 90)
+        assertEquals(1, service.syncWifiLockCount)
+        assertTrue(service.isSessionActive())
+
+        val waitingUpdated = ViewerService.updateNotification(
+            context = service,
+            statusText = "Waiting for network…",
+            connectionState = ConnectionState.RECONNECTING,
+            gridName = "Second Life",
+        )
+        assertTrue(waitingUpdated)
+        assertEquals(ConnectionState.RECONNECTING, service.lastConnectionState)
+        assertTrue("RECONNECTING must keep ViewerService.isSessionActive() true", service.isSessionActive())
+        assertEquals(2, service.syncWifiLockCount)
+        val title = ConnectionNotificationInfo(
+            connectionState = service.lastConnectionState,
+            gridName = service.lastGridName,
+            statusOverride = service.lastStatusText,
+        ).formatTitle()
+        assertEquals("Linkpoint · Reconnecting (Second Life)", title)
+
+        val disconnectedUpdated = ViewerService.updateNotification(
+            context = service,
+            connectionState = ConnectionState.DISCONNECTED,
+        )
+        assertTrue(disconnectedUpdated)
+        assertEquals(ConnectionState.DISCONNECTED, service.lastConnectionState)
+        assertFalse("DISCONNECTED must mark ViewerService.isSessionActive() false", service.isSessionActive())
+        assertEquals(3, service.syncWifiLockCount)
+    }
+
+    @Test
+    fun `ACTION_TOGGLE_MASTER_MUTE and onStartCommand fallback preserve resolved RECONNECTING state`() {
+        val service = FakeViewerService(
+            fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM,
+            fakeHasLiveHost = true,
+            fakeHostEffectiveState = ConnectionState.RECONNECTING,
+        )
+        service.onStartCommand(
+            FakeIntent(
+                booleans = mapOf(ViewerService.EXTRA_ACTIVE_SESSION to true),
+                strings = mapOf(
+                    ViewerService.EXTRA_STATE to ConnectionState.RECONNECTING.name,
+                    ViewerService.EXTRA_GRID_NAME to "Second Life",
+                    ViewerService.EXTRA_STATUS to "Reconnecting (2/10)…",
+                ),
+            ),
+            0,
+            91,
+        )
+        assertEquals(ConnectionState.RECONNECTING, service.lastConnectionState)
+        assertTrue(service.isSessionActive())
+
+        // Toggling master mute while host reports RECONNECTING preserves RECONNECTING.
+        val muteRes1 = service.onStartCommand(
+            FakeIntent(fakeAction = ViewerService.ACTION_TOGGLE_MASTER_MUTE),
+            0,
+            92,
+        )
+        assertEquals(Service.START_NOT_STICKY, muteRes1)
+        assertEquals(ConnectionState.RECONNECTING, service.lastConnectionState)
+        assertTrue(service.isSessionActive())
+        assertTrue(service.lastMasterMuted)
+
+        // Even if host transiently reports raw DISCONNECTED, ACTION_TOGGLE_MASTER_MUTE preserves RECONNECTING.
+        service.fakeHostEffectiveState = ConnectionState.DISCONNECTED
+        val muteRes2 = service.onStartCommand(
+            FakeIntent(fakeAction = ViewerService.ACTION_TOGGLE_MASTER_MUTE),
+            0,
+            93,
+        )
+        assertEquals(Service.START_NOT_STICKY, muteRes2)
+        assertEquals(ConnectionState.RECONNECTING, service.lastConnectionState)
+        assertTrue(service.isSessionActive())
+        assertFalse(service.lastMasterMuted)
+
+        // onStartCommand without EXTRA_STATE falls back to resolved host state or preserves running state.
+        service.fakeHostEffectiveState = ConnectionState.RECONNECTING
+        service.onStartCommand(
+            FakeIntent(
+                booleans = mapOf(ViewerService.EXTRA_ACTIVE_SESSION to true),
+                strings = mapOf(ViewerService.EXTRA_STATUS to "Reconnecting (3/10)…"),
+            ),
+            0,
+            94,
+        )
+        assertEquals(ConnectionState.RECONNECTING, service.lastConnectionState)
+
+        service.fakeHostEffectiveState = ConnectionState.DISCONNECTED
+        service.onStartCommand(
+            FakeIntent(
+                booleans = mapOf(ViewerService.EXTRA_ACTIVE_SESSION to true),
+                strings = mapOf(ViewerService.EXTRA_STATUS to "Reconnecting (4/10)…"),
+            ),
+            0,
+            95,
+        )
+        assertEquals(ConnectionState.RECONNECTING, service.lastConnectionState)
+
+        // Pure helper unit assertions.
+        assertEquals(
+            ConnectionState.RECONNECTING,
+            resolveActionToggleMuteConnectionState(ConnectionState.DISCONNECTED, ConnectionState.RECONNECTING),
+        )
+        assertEquals(
+            ConnectionState.CONNECTED,
+            resolveActionToggleMuteConnectionState(ConnectionState.CONNECTED, ConnectionState.RECONNECTING),
+        )
+        assertEquals(
+            ConnectionState.RECONNECTING,
+            resolveServiceStartConnectionState(null, ConnectionState.RECONNECTING, ConnectionState.CONNECTED),
+        )
+        assertEquals(
+            ConnectionState.RECONNECTING,
+            resolveServiceStartConnectionState(null, ConnectionState.DISCONNECTED, ConnectionState.RECONNECTING),
+        )
+        assertEquals(
+            ConnectionState.CONNECTING,
+            resolveServiceStartConnectionState(ConnectionState.CONNECTING.name, ConnectionState.DISCONNECTED, ConnectionState.CONNECTED),
+        )
+    }
+
+    @Test
     fun `in-place updateNotification explicitly clears stale statusText, nowPlaying, and voiceCallLabel`() {
         val service = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM)
         val startIntent = FakeIntent(
@@ -1034,9 +1638,166 @@ class ViewerServiceLifecycleTest {
         )
     }
 
+    @Test
+    fun `onDestroy and ACTION_DISCONNECT release MediaSession and cancel media notification`() {
+        val service = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM, fakeHasLiveHost = true)
+        val _ = service.onStartCommand(
+            FakeIntent(
+                booleans = mapOf(
+                    ViewerService.EXTRA_ACTIVE_SESSION to true,
+                    ViewerService.EXTRA_MEDIA_ACTIVE to true,
+                    ViewerService.EXTRA_FOREGROUND_ELIGIBLE to true,
+                ),
+                strings = mapOf(ViewerService.EXTRA_STATUS to "Connected"),
+            ),
+            0,
+            70,
+        )
+        assertEquals(0, service.releaseMediaSessionCount)
+        assertEquals(0, service.cancelMediaNotificationCount)
+
+        // ACTION_DISCONNECT immediately dismisses the media card and releases the MediaSession.
+        val disconnectResult = service.onStartCommand(
+            FakeIntent(fakeAction = ViewerService.ACTION_DISCONNECT),
+            0,
+            71,
+        )
+        assertEquals(Service.START_NOT_STICKY, disconnectResult)
+        assertEquals(1, service.releaseMediaSessionCount)
+        assertEquals(1, service.cancelMediaNotificationCount)
+
+        // onDestroy always releases MediaSession and cancels media notification as a final guardrail.
+        service.onDestroy()
+        assertEquals(2, service.releaseMediaSessionCount)
+        assertEquals(2, service.cancelMediaNotificationCount)
+    }
+
+    @Test
+    fun `ACTION_MEDIA_PLAY_PAUSE and ACTION_MEDIA_STOP dispatch when active and stop safely when cold`() {
+        val activeService = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM, fakeHasLiveHost = true)
+        val _ = activeService.onStartCommand(
+            FakeIntent(
+                booleans = mapOf(
+                    ViewerService.EXTRA_ACTIVE_SESSION to true,
+                    ViewerService.EXTRA_FOREGROUND_ELIGIBLE to true,
+                ),
+                strings = mapOf(ViewerService.EXTRA_STATUS to "Connected"),
+            ),
+            0,
+            80,
+        )
+
+        val playPauseRes = activeService.onStartCommand(
+            FakeIntent(fakeAction = ViewerService.ACTION_MEDIA_PLAY_PAUSE),
+            0,
+            81,
+        )
+        assertEquals(Service.START_NOT_STICKY, playPauseRes)
+        assertEquals(1, activeService.mediaPlayPauseCount)
+        assertTrue(activeService.stopSelfStartIds.isEmpty())
+
+        val stopRes = activeService.onStartCommand(
+            FakeIntent(fakeAction = ViewerService.ACTION_MEDIA_STOP),
+            0,
+            82,
+        )
+        assertEquals(Service.START_NOT_STICKY, stopRes)
+        assertEquals(1, activeService.mediaStopCount)
+        assertEquals(1, activeService.cancelMediaNotificationCount)
+        assertTrue("Stopping parcel audio must leave ViewerService running", activeService.stopSelfStartIds.isEmpty())
+
+        // Cold-start without active session or host must call startForeground before stopSelf.
+        ViewerService.isRunning = false
+        ViewerService.activeInstance = null
+        val coldService = FakeViewerService(fakeHasLiveHost = false)
+        val coldRes = coldService.onStartCommand(
+            FakeIntent(fakeAction = ViewerService.ACTION_MEDIA_PLAY_PAUSE),
+            0,
+            83,
+        )
+        assertEquals(Service.START_NOT_STICKY, coldRes)
+        assertEquals(0, coldService.mediaPlayPauseCount)
+        assertEquals(listOf(83), coldService.stopSelfStartIds)
+        assertTrue(
+            "Cold media action must call startForeground before stopSelf",
+            coldService.events.indexOf("startForeground:${ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING}") <
+                coldService.events.indexOf("stopSelf:83"),
+        )
+    }
+
     private fun resolveAppFile(relativePath: String): File {
         val direct = File(relativePath)
         if (direct.exists()) return direct
         return File("app/$relativePath")
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class, qualifiers = "fr")
+class ViewerServiceDisconnectingNotificationRobolectricTest {
+
+    @Test
+    fun `createSessionNotification renders localized disconnecting status instead of English sentinel`() {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val expectedLocalized = context.getString(R.string.service_status_disconnecting)
+        assertNotEquals(ViewerService.DISCONNECTING_STATUS, expectedLocalized)
+
+        val notification = ViewerService.createSessionNotification(
+            context = context,
+            statusText = ViewerService.DISCONNECTING_STATUS,
+            voiceActive = false,
+            mediaActive = false,
+            nowPlaying = null,
+            connectionState = ConnectionState.LOGGING_OUT,
+        )
+
+        val contentText = notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        assertEquals(expectedLocalized, contentText)
+    }
+
+    @Test
+    fun `startLocalGridForegroundService catches ForegroundServiceStartNotAllowedException without clearing pref`() {
+        var enabledPref = true
+        val statuses = mutableListOf<LocalGridStatus>()
+        val rawPlatformMessage = "startForegroundService() not allowed due to mAllowStartForeground false"
+
+        startLocalGridForegroundService(
+            appInForeground = true,
+            serviceRunning = false,
+            currentStatus = LocalGridStatus.Stopped,
+            currentLocalGridEnabled = enabledPref,
+            setLocalGridEnabled = { enabledPref = it },
+            setLocalGridShareable = {},
+            updateStatus = { statuses += it },
+            startForegroundService = { throw ForegroundServiceStartNotAllowedException(rawPlatformMessage) },
+        )
+
+        assertTrue("ForegroundServiceStartNotAllowedException must preserve localGridEnabled=true", enabledPref)
+        assertEquals(
+            listOf(LocalGridStatus.Starting, LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE)),
+            statuses,
+        )
+
+        var originallyDisabledPref = false
+        val statusesWhenDisabled = mutableListOf<LocalGridStatus>()
+        startLocalGridForegroundService(
+            appInForeground = true,
+            serviceRunning = false,
+            currentStatus = LocalGridStatus.Stopped,
+            currentLocalGridEnabled = originallyDisabledPref,
+            setLocalGridEnabled = { originallyDisabledPref = it },
+            setLocalGridShareable = {},
+            updateStatus = { statusesWhenDisabled += it },
+            startForegroundService = { throw ForegroundServiceStartNotAllowedException(rawPlatformMessage) },
+        )
+
+        assertFalse(
+            "ForegroundServiceStartNotAllowedException must preserve localGridEnabled=false",
+            originallyDisabledPref,
+        )
+        assertEquals(
+            listOf(LocalGridStatus.Starting, LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE)),
+            statusesWhenDisabled,
+        )
     }
 }

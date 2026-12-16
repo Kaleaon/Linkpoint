@@ -3,14 +3,36 @@ package app.linkpoint.core.inventory
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryItemPropertiesUpdate
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import java.io.IOException
 import java.util.EnumSet
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Thrown by [InventoryRepository.deleteItemsWithVersions] / [InventoryRepository.deleteItems] when
+ * one or more items in a batch succeeded (or returned updated category versions) before another
+ * item failed with a non-fallback error.
+ */
+class PartialBatchDeleteException(
+    val partialResult: AisMutationResult<List<Boolean>>,
+    val firstError: Throwable,
+    val failedIndices: Set<Int> = emptySet(),
+) : Exception(firstError.message ?: "Partial batch delete failure", firstError)
+
+/**
+ * Thrown by [InventoryRepository.createLinksWithVersions] / [InventoryRepository.createLinks] when
+ * earlier chunks created links (or returned updated category versions) before a later chunk failed
+ * with a non-fallback error.
+ */
+class PartialBatchCreateLinksException(
+    val partialResult: AisMutationResult<List<String?>>,
+    val firstError: Throwable,
+    val failedIndices: Set<Int> = emptySet(),
+) : Exception(firstError.message ?: "Partial batch link creation failure", firstError)
 
 class InventoryRepository(
     private val aisClient: AisOperations?,
@@ -46,6 +68,7 @@ class InventoryRepository(
     private enum class AisErrorKind {
         RESOURCE_ERROR,
         UNSUPPORTED_OPERATION,
+        CAPABILITY_GONE,
         SERVICE_FAULT,
         PROPAGATE,
     }
@@ -145,7 +168,8 @@ class InventoryRepository(
         itemId: String,
         targetFolderId: String,
         newName: String = "",
-    ): String? = udpDataSource.copyItem(itemId, targetFolderId, newName).also {
+        oldAgentId: UUID? = null,
+    ): String? = udpDataSource.copyItem(itemId, targetFolderId, newName, oldAgentId).also {
         onUdpFolderMutated?.invoke(targetFolderId)
     }
 
@@ -162,13 +186,18 @@ class InventoryRepository(
     suspend fun updateItemProperties(
         updatedItem: InventoryItem,
         update: InventoryItemPropertiesUpdate,
-    ): String = withFallback(
+    ): String = updateItemPropertiesWithVersions(updatedItem, update).value
+
+    suspend fun updateItemPropertiesWithVersions(
+        updatedItem: InventoryItem,
+        update: InventoryItemPropertiesUpdate,
+    ): AisMutationResult<String> = withFallback(
         operation = AisOperation.UPDATE_ITEM_PROPERTIES,
-        aisCall = { it.updateItemProperties(updatedItem.id.toString(), update) },
+        aisCall = { it.updateItemPropertiesWithVersions(updatedItem.id.toString(), update) },
         udpCall = {
-            udpDataSource.updateItemProperties(updatedItem).also {
-                onUdpFolderMutated?.invoke(updatedItem.parentId.toString())
-            }
+            val id = udpDataSource.updateItemProperties(updatedItem)
+            onUdpFolderMutated?.invoke(updatedItem.parentId.toString())
+            AisMutationResult(value = id, categoryVersions = emptyMap(), usedAis = false)
         },
     )
 
@@ -220,23 +249,30 @@ class InventoryRepository(
         }
 
         if (startIndex < itemIds.size) {
-            val remainingOutcomes = coroutineScope {
-                val semaphore = Semaphore(concurrency)
-                (startIndex until itemIds.size).map { idx ->
-                    async {
-                        semaphore.withPermit {
+            val nextIndex = AtomicInteger(startIndex)
+            val workerCount = minOf(concurrency, itemIds.size - startIndex)
+            coroutineScope {
+                repeat(workerCount) {
+                    launch {
+                        while (true) {
+                            ensureActive()
+                            val idx = nextIndex.getAndIncrement()
+                            if (idx >= itemIds.size) break
                             val permit = tryAcquireAisPermit(AisOperation.DELETE_ITEM)
-                            if (permit == null) {
+                            outcomes[idx] = if (permit == null) {
                                 DeleteItemOutcome.FallbackToUdp
                             } else {
-                                executeSingleAisDelete(permit.ais, itemIds[idx], isProbe = permit.isProbe, aisDelete = aisDelete)
+                                executeSingleAisDelete(
+                                    permit.ais,
+                                    itemIds[idx],
+                                    isProbe = permit.isProbe,
+                                    aisDelete = aisDelete,
+                                )
                             }
+                            yield()
                         }
                     }
-                }.awaitAll()
-            }
-            for (offset in remainingOutcomes.indices) {
-                outcomes[startIndex + offset] = remainingOutcomes[offset]
+                }
             }
         }
 
@@ -244,6 +280,7 @@ class InventoryRepository(
         val finalValues = BooleanArray(itemIds.size)
         var allUsedAis = true
         var firstPropagatedError: Throwable? = null
+        val failedIndices = LinkedHashSet<Int>()
 
         for (idx in itemIds.indices) {
             when (val outcome = outcomes[idx] ?: DeleteItemOutcome.FallbackToUdp) {
@@ -257,22 +294,45 @@ class InventoryRepository(
 
                 DeleteItemOutcome.FallbackToUdp -> {
                     allUsedAis = false
-                    val deleted = udpDataSource.deleteItem(itemIds[idx])
-                    if (deleted && parentFolderId != null) {
-                        onUdpFolderMutated?.invoke(parentFolderId)
+                    try {
+                        val deleted = udpDataSource.deleteItem(itemIds[idx])
+                        if (deleted && parentFolderId != null) {
+                            onUdpFolderMutated?.invoke(parentFolderId)
+                        }
+                        finalValues[idx] = deleted
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (firstPropagatedError == null) {
+                            firstPropagatedError = e
+                        }
+                        failedIndices += idx
                     }
-                    finalValues[idx] = deleted
                 }
 
                 is DeleteItemOutcome.PropagateError -> {
                     if (firstPropagatedError == null) {
                         firstPropagatedError = outcome.error
                     }
+                    failedIndices += idx
                 }
             }
         }
 
-        firstPropagatedError?.let { throw it }
+        firstPropagatedError?.let { error ->
+            if (finalValues.any { it } || mergedVersions.isNotEmpty()) {
+                throw PartialBatchDeleteException(
+                    partialResult = AisMutationResult(
+                        value = finalValues.toList(),
+                        categoryVersions = mergedVersions,
+                        usedAis = allUsedAis,
+                    ),
+                    firstError = error,
+                    failedIndices = failedIndices,
+                )
+            }
+            throw error
+        }
 
         return AisMutationResult(
             value = finalValues.toList(),
@@ -345,7 +405,13 @@ class InventoryRepository(
         for (chunk in chunks) {
             if (fallbackRemainingToUdp) {
                 usedUdp = true
-                createLinkChunkOverUdp(folderId, chunk, createdIds)
+                try {
+                    createLinkChunkOverUdp(folderId, chunk, createdIds)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    throwCreateLinksError(e, createdIds, mergedVersions, usedUdp = true, totalSize = links.size)
+                }
                 continue
             }
 
@@ -353,7 +419,13 @@ class InventoryRepository(
             if (permit == null) {
                 usedUdp = true
                 fallbackRemainingToUdp = true
-                createLinkChunkOverUdp(folderId, chunk, createdIds)
+                try {
+                    createLinkChunkOverUdp(folderId, chunk, createdIds)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    throwCreateLinksError(e, createdIds, mergedVersions, usedUdp = true, totalSize = links.size)
+                }
                 continue
             }
 
@@ -371,24 +443,49 @@ class InventoryRepository(
                         recordOperationUnsupported(AisOperation.CREATE_LINK, permit.isProbe)
                         usedUdp = true
                         fallbackRemainingToUdp = true
-                        createLinkChunkOverUdp(folderId, chunk, createdIds)
+                        try {
+                            createLinkChunkOverUdp(folderId, chunk, createdIds)
+                        } catch (udpErr: CancellationException) {
+                            throw udpErr
+                        } catch (udpErr: Throwable) {
+                            throwCreateLinksError(udpErr, createdIds, mergedVersions, usedUdp = true, totalSize = links.size)
+                        }
+                    }
+
+                    AisErrorKind.CAPABILITY_GONE -> {
+                        recordCapabilityGone(permit.isProbe)
+                        usedUdp = true
+                        fallbackRemainingToUdp = true
+                        try {
+                            createLinkChunkOverUdp(folderId, chunk, createdIds)
+                        } catch (udpErr: CancellationException) {
+                            throw udpErr
+                        } catch (udpErr: Throwable) {
+                            throwCreateLinksError(udpErr, createdIds, mergedVersions, usedUdp = true, totalSize = links.size)
+                        }
                     }
 
                     AisErrorKind.SERVICE_FAULT -> {
                         recordServiceFault(permit.isProbe)
                         usedUdp = true
                         fallbackRemainingToUdp = true
-                        createLinkChunkOverUdp(folderId, chunk, createdIds)
+                        try {
+                            createLinkChunkOverUdp(folderId, chunk, createdIds)
+                        } catch (udpErr: CancellationException) {
+                            throw udpErr
+                        } catch (udpErr: Throwable) {
+                            throwCreateLinksError(udpErr, createdIds, mergedVersions, usedUdp = true, totalSize = links.size)
+                        }
                     }
 
                     AisErrorKind.RESOURCE_ERROR -> {
                         recordReachableNonFault(permit.isProbe)
-                        throw e
+                        throwCreateLinksError(e, createdIds, mergedVersions, usedUdp = usedUdp, totalSize = links.size)
                     }
 
                     AisErrorKind.PROPAGATE -> {
                         recordPropagatedError(e, permit.isProbe)
-                        throw e
+                        throwCreateLinksError(e, createdIds, mergedVersions, usedUdp = usedUdp, totalSize = links.size)
                     }
                 }
             }
@@ -455,6 +552,11 @@ class InventoryRepository(
                 DeleteItemOutcome.FallbackToUdp
             }
 
+            AisErrorKind.CAPABILITY_GONE -> {
+                recordCapabilityGone(isProbe)
+                DeleteItemOutcome.FallbackToUdp
+            }
+
             AisErrorKind.SERVICE_FAULT -> {
                 recordServiceFault(isProbe)
                 DeleteItemOutcome.FallbackToUdp
@@ -511,13 +613,36 @@ class InventoryRepository(
         }
     }
 
+    private fun throwCreateLinksError(
+        error: Throwable,
+        createdIds: List<String?>,
+        mergedVersions: Map<String, Int>,
+        usedUdp: Boolean,
+        totalSize: Int,
+    ): Nothing {
+        if (createdIds.isNotEmpty() || mergedVersions.isNotEmpty()) {
+            val failedIndices = (createdIds.size until totalSize).toSet()
+            throw PartialBatchCreateLinksException(
+                partialResult = AisMutationResult(
+                    value = createdIds.toList(),
+                    categoryVersions = LinkedHashMap(mergedVersions),
+                    usedAis = !usedUdp,
+                ),
+                firstError = error,
+                failedIndices = failedIndices,
+            )
+        }
+        throw error
+    }
+
     private fun classifyError(error: Throwable): AisErrorKind = when (error) {
         is AisCapabilityUnavailableException -> AisErrorKind.UNSUPPORTED_OPERATION
 
         is AisHttpException -> when (error.statusCode) {
             400, 404 -> AisErrorKind.RESOURCE_ERROR
             405, 501, 415 -> AisErrorKind.UNSUPPORTED_OPERATION
-            in 500..599 -> AisErrorKind.SERVICE_FAULT
+            410 -> AisErrorKind.CAPABILITY_GONE
+            408, 429, in 500..599 -> AisErrorKind.SERVICE_FAULT
             else -> AisErrorKind.PROPAGATE
         }
 
@@ -594,6 +719,17 @@ class InventoryRepository(
         }
     }
 
+    private fun recordCapabilityGone(isProbe: Boolean) {
+        synchronized(breakerLock) {
+            breakerState = BreakerState.OPEN
+            openedAtMs = clockMs()
+            consecutiveServiceFaults = failureThreshold
+            if (isProbe || probeInFlight) {
+                probeInFlight = false
+            }
+        }
+    }
+
     private fun recordServiceFault(isProbe: Boolean) {
         synchronized(breakerLock) {
             if (isProbe) {
@@ -641,6 +777,11 @@ class InventoryRepository(
 
                 AisErrorKind.UNSUPPORTED_OPERATION -> {
                     recordOperationUnsupported(operation, permit.isProbe)
+                    udpCall()
+                }
+
+                AisErrorKind.CAPABILITY_GONE -> {
+                    recordCapabilityGone(permit.isProbe)
                     udpCall()
                 }
 

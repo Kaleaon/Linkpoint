@@ -42,6 +42,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1B2A2D,
             surfaceContainerHighest = 0xFF223539,
             surfaceBright = 0xFF2A3F44,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "pipboy_green",
@@ -80,6 +99,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF0E4524,
             surfaceContainerHighest = 0xFF12522C,
             surfaceBright = 0xFF1A6B3C,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "pipboy_amber",
@@ -118,6 +156,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF472C0A,
             surfaceContainerHighest = 0xFF54350C,
             surfaceBright = 0xFF6B4A14,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "vaporwave",
@@ -156,6 +213,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF382065,
             surfaceContainerHighest = 0xFF422876,
             surfaceBright = 0xFF54388F,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "retro_os",
@@ -194,6 +270,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFC9CCCF,
             surfaceContainerHighest = 0xFFBCBFC2,
             surfaceBright = 0xFFE8E6E2,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "cassette",
@@ -232,6 +327,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFD8CDB4,
             surfaceContainerHighest = 0xFFCFC2A2,
             surfaceBright = 0xFFF5EFE0,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "bauhaus",
@@ -270,6 +384,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFE0D8C2,
             surfaceContainerHighest = 0xFFD6CCB2,
             surfaceBright = 0xFFFFFDF6,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "midcentury",
@@ -308,6 +441,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFDFD2B2,
             surfaceContainerHighest = 0xFFD6C8A2,
             surfaceBright = 0xFFFBF7EC,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "vaulttec",
@@ -346,6 +498,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1B427C,
             surfaceContainerHighest = 0xFF214E8F,
             surfaceBright = 0xFF2E5FA3,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "lcars",
@@ -384,6 +555,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF34224E,
             surfaceContainerHighest = 0xFF3D1F5C,
             surfaceBright = 0xFF4A2B6B,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.BRONZE,
+                    gradient = MetallicGradient(
+                        base = 0xFFCD7F32,
+                        highlight = 0xFFD99952,
+                        shadow = 0xFF6B4423,
+                        shimmer = 0xFFF0D9C0,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "lcars_blue",
@@ -422,6 +612,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF281E3D,
             surfaceContainerHighest = 0xFF32264C,
             surfaceBright = 0xFF3D305C,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "metro",
@@ -460,6 +658,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1F3D61,
             surfaceContainerHighest = 0xFF2A486C,
             surfaceBright = 0xFF1F1F1F,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "metro_zune",
@@ -498,6 +715,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF242424,
             surfaceContainerHighest = 0xFF3E3E3E,
             surfaceBright = 0xFF484848,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "metro_magenta",
@@ -536,6 +761,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF282828,
             surfaceContainerHighest = 0xFF333333,
             surfaceBright = 0xFF3E3E3E,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "aero",
@@ -574,6 +807,50 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFE0F1FD,
             surfaceContainerHighest = 0xFFDDF1FF,
             surfaceBright = 0xFFF7FCFF,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 1.0f,
+                    blur = 2.0f,
+                    color = 0x11000000,
+                ),
+                blur = BlurEffect(
+                    enabled = true,
+                    radius = 12.0f,
+                ),
+                gradients = GradientEffect(
+                    enabled = true,
+                    angle = 135.0f,
+                    stops = listOf(
+                        GradientStop(offset = 0.0f, color = 0xFFEAF7FF),
+                        GradientStop(offset = 0.58f, color = 0xFFDAF0FF),
+                        GradientStop(offset = 1.0f, color = 0xFFBEEBFF),
+                    ),
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.SILVER,
+                    gradient = MetallicGradient(
+                        base = 0xFFC0C0C0,
+                        highlight = 0xFFE8E8E8,
+                        shadow = 0xFF808080,
+                        shimmer = 0xFFFFFFFF,
+                    ),
+                    intensity = 0.0f,
+                ),
+                overlays = OverlayEffect(
+                    enabled = true,
+                    color = 0xFFA9DFFF,
+                    opacity = 0.22f,
+                    blendMode = "screen",
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 4.0f,
+                    intensity = 0.32f,
+                    angle = 120.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "navy",
@@ -612,6 +889,31 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF2A3655,
             surfaceContainerHighest = 0xFF333E5D,
             surfaceBright = 0xFF3D4766,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 4.0f,
+                    blur = 8.0f,
+                    color = 0x66000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.GOLD_ROYAL_BLUE,
+                    gradient = MetallicGradient(
+                        base = 0xFFD4AF37,
+                        highlight = 0xFFFFD700,
+                        shadow = 0xFF0A1630,
+                        shimmer = 0xFFFFF8DC,
+                    ),
+                    intensity = 0.8f,
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 3.0f,
+                    intensity = 0.6f,
+                    angle = 135.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "paper",
@@ -650,6 +952,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFEBEAE4,
             surfaceContainerHighest = 0xFFE5E4DE,
             surfaceBright = 0xFFFAF9F6,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 1.0f,
+                    blur = 2.0f,
+                    color = 0x11000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "deco",
@@ -688,6 +998,31 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF232124,
             surfaceContainerHighest = 0xFF2C2A2D,
             surfaceBright = 0xFF353336,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 6.0f,
+                    blur = 14.0f,
+                    color = 0x88000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.GOLD,
+                    gradient = MetallicGradient(
+                        base = 0xFFD4AF37,
+                        highlight = 0xFFFFD700,
+                        shadow = 0xFFB8860B,
+                        shimmer = 0xFFFFF8DC,
+                    ),
+                    intensity = 0.86f,
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 3.0f,
+                    intensity = 0.4f,
+                    angle = 90.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "noir",
@@ -726,6 +1061,31 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1C2130,
             surfaceContainerHighest = 0xFF23293B,
             surfaceBright = 0xFF2B3246,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 5.0f,
+                    blur = 10.0f,
+                    color = 0x77000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.COPPER,
+                    gradient = MetallicGradient(
+                        base = 0xFFB87333,
+                        highlight = 0xFFD49A63,
+                        shadow = 0xFF6D421E,
+                        shimmer = 0xFFF2D8C2,
+                    ),
+                    intensity = 0.8f,
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 5.0f,
+                    intensity = 0.22f,
+                    angle = 125.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "emerald",
@@ -764,6 +1124,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF2A6554,
             surfaceContainerHighest = 0xFF336E5D,
             surfaceBright = 0xFF3E7867,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.SILVER,
+                    gradient = MetallicGradient(
+                        base = 0xFFD4D4D4,
+                        highlight = 0xFFF5F5F5,
+                        shadow = 0xFF505050,
+                        shimmer = 0xFFE5E4E2,
+                    ),
+                    intensity = 0.7f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "amber",
@@ -802,6 +1181,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF253447,
             surfaceContainerHighest = 0xFF2E3E53,
             surfaceBright = 0xFF38495F,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.GOLD,
+                    gradient = MetallicGradient(
+                        base = 0xFFD4AF37,
+                        highlight = 0xFFFFD700,
+                        shadow = 0xFF856D34,
+                        shimmer = 0xFFFFF8DC,
+                    ),
+                    intensity = 0.75f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "crimson",
@@ -840,6 +1238,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF2D2D2D,
             surfaceContainerHighest = 0xFF383838,
             surfaceBright = 0xFF424242,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 5.0f,
+                    blur = 10.0f,
+                    color = 0x77000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.COPPER,
+                    gradient = MetallicGradient(
+                        base = 0xFFB87333,
+                        highlight = 0xFFE8B4A0,
+                        shadow = 0xFF6B3410,
+                        shimmer = 0xFFF2D2B0,
+                    ),
+                    intensity = 0.8f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "nouveau",
@@ -878,6 +1295,20 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFEFE6DA,
             surfaceContainerHighest = 0xFFE7D8C7,
             surfaceBright = 0xFFFFF8EE,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 2.0f,
+                    blur = 6.0f,
+                    color = 0x263A281A,
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 6.0f,
+                    intensity = 0.18f,
+                    angle = 115.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "aurora",
@@ -916,6 +1347,35 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1D2B4A,
             surfaceContainerHighest = 0xFF253557,
             surfaceBright = 0xFF2E3F64,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                blur = BlurEffect(
+                    enabled = true,
+                    radius = 14.0f,
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.0f,
+                ),
+                overlays = OverlayEffect(
+                    enabled = true,
+                    color = 0xFF8CCBFF,
+                    opacity = 0.18f,
+                    blendMode = "screen",
+                ),
+            ),
         ),
         PaletteDef(
             key = "burgundy",
@@ -954,6 +1414,31 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF5C2A3D,
             surfaceContainerHighest = 0xFF6B344A,
             surfaceBright = 0xFF7B3F57,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.ROSE_GOLD,
+                    gradient = MetallicGradient(
+                        base = 0xFFCB979E,
+                        highlight = 0xFFE5BE8A,
+                        shadow = 0xFF7D4A52,
+                        shimmer = 0xFFF5D5D8,
+                    ),
+                    intensity = 0.8f,
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 4.0f,
+                    intensity = 0.6f,
+                    angle = 120.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "calm",
@@ -992,6 +1477,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFEDF4F9,
             surfaceContainerHighest = 0xFFE5EEF4,
             surfaceBright = 0xFFFFFFFF,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 1.0f,
+                    blur = 2.0f,
+                    color = 0x11000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "charcoal",
@@ -1030,6 +1523,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF3D3D3D,
             surfaceContainerHighest = 0xFF484848,
             surfaceBright = 0xFF525252,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 2.0f,
+                    blur = 4.0f,
+                    color = 0x44000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.GOLD,
+                    gradient = MetallicGradient(
+                        base = 0xFFD4AF37,
+                        highlight = 0xFFFFD700,
+                        shadow = 0xFF856D34,
+                        shimmer = 0xFFFFF8DC,
+                    ),
+                    intensity = 0.65f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "deep",
@@ -1068,6 +1580,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF3D2A5C,
             surfaceContainerHighest = 0xFF48346B,
             surfaceBright = 0xFF543F7A,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 4.0f,
+                    blur = 8.0f,
+                    color = 0x66000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.PLATINUM,
+                    gradient = MetallicGradient(
+                        base = 0xFFE5E4E2,
+                        highlight = 0xFFF5F5F5,
+                        shadow = 0xFF9E9E9E,
+                        shimmer = 0xFFFFFFFF,
+                    ),
+                    intensity = 0.8f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "forest",
@@ -1106,6 +1637,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF2A4D2A,
             surfaceContainerHighest = 0xFF345C34,
             surfaceBright = 0xFF3E6B3E,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 4.0f,
+                    blur = 8.0f,
+                    color = 0x66000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.COPPER,
+                    gradient = MetallicGradient(
+                        base = 0xFFDBAA7C,
+                        highlight = 0xFFE8B4A0,
+                        shadow = 0xFF6B3410,
+                        shimmer = 0xFFF2D2B0,
+                    ),
+                    intensity = 0.8f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "rose",
@@ -1144,6 +1694,31 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF5D3F4B,
             surfaceContainerHighest = 0xFF6B4C58,
             surfaceBright = 0xFF795965,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 2.0f,
+                    blur = 4.0f,
+                    color = 0x44000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.ROSE_GOLD,
+                    gradient = MetallicGradient(
+                        base = 0xFFB76E79,
+                        highlight = 0xFFE5BE8A,
+                        shadow = 0xFF7D4A52,
+                        shimmer = 0xFFF5D5D8,
+                    ),
+                    intensity = 0.75f,
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 4.0f,
+                    intensity = 0.5f,
+                    angle = 120.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "royalb",
@@ -1182,6 +1757,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF3D1F5C,
             surfaceContainerHighest = 0xFF4A286B,
             surfaceBright = 0xFF58327A,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 4.0f,
+                    blur = 8.0f,
+                    color = 0x66000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.BRONZE,
+                    gradient = MetallicGradient(
+                        base = 0xFFCF853B,
+                        highlight = 0xFFD99952,
+                        shadow = 0xFF6B4423,
+                        shimmer = 0xFFF0D9C0,
+                    ),
+                    intensity = 0.8f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "royals",
@@ -1220,6 +1814,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF3D2F5C,
             surfaceContainerHighest = 0xFF493B6B,
             surfaceBright = 0xFF56467A,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.SILVER,
+                    gradient = MetallicGradient(
+                        base = 0xFFC0C0C0,
+                        highlight = 0xFFF5F5F5,
+                        shadow = 0xFF505050,
+                        shimmer = 0xFFE5E4E2,
+                    ),
+                    intensity = 0.75f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "slatec",
@@ -1258,6 +1871,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF3D4854,
             surfaceContainerHighest = 0xFF475462,
             surfaceBright = 0xFF526070,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.7f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "slateg",
@@ -1296,6 +1928,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF3D4854,
             surfaceContainerHighest = 0xFF475462,
             surfaceBright = 0xFF526070,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.7f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "solarpunk",
@@ -1334,6 +1985,50 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFEBF6EE,
             surfaceContainerHighest = 0xFFE2F2E8,
             surfaceBright = 0xFFFBFFFC,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 1.0f,
+                    blur = 2.0f,
+                    color = 0x11000000,
+                ),
+                blur = BlurEffect(
+                    enabled = true,
+                    radius = 12.0f,
+                ),
+                gradients = GradientEffect(
+                    enabled = true,
+                    angle = 135.0f,
+                    stops = listOf(
+                        GradientStop(offset = 0.0f, color = 0xFFEAF7FF),
+                        GradientStop(offset = 0.58f, color = 0xFFDAF0FF),
+                        GradientStop(offset = 1.0f, color = 0xFFBEEBFF),
+                    ),
+                ),
+                metallic = MetallicEffect(
+                    enabled = false,
+                    variant = MetallicVariant.SILVER,
+                    gradient = MetallicGradient(
+                        base = 0xFFC0C0C0,
+                        highlight = 0xFFE8E8E8,
+                        shadow = 0xFF808080,
+                        shimmer = 0xFFFFFFFF,
+                    ),
+                    intensity = 0.0f,
+                ),
+                overlays = OverlayEffect(
+                    enabled = true,
+                    color = 0xFFA9DFFF,
+                    opacity = 0.22f,
+                    blendMode = "screen",
+                ),
+                shimmer = ShimmerEffect(
+                    enabled = true,
+                    speed = 4.0f,
+                    intensity = 0.32f,
+                    angle = 120.0f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "cobalt",
@@ -1372,6 +2067,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1F2937,
             surfaceContainerHighest = 0xFF1F2937,
             surfaceBright = 0xFF1F2937,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.TITANIUM,
+                    gradient = MetallicGradient(
+                        base = 0xFF878681,
+                        highlight = 0xFFBDBBB8,
+                        shadow = 0xFF4A4A48,
+                        shimmer = 0xFFD0CFCC,
+                    ),
+                    intensity = 0.7f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "gold",
@@ -1410,6 +2124,25 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1F293D,
             surfaceContainerHighest = 0xFF1F293D,
             surfaceBright = 0xFF1F293D,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+                metallic = MetallicEffect(
+                    enabled = true,
+                    variant = MetallicVariant.GOLD,
+                    gradient = MetallicGradient(
+                        base = 0xFFD4AF37,
+                        highlight = 0xFFFFD700,
+                        shadow = 0xFF856D34,
+                        shimmer = 0xFFFFF8DC,
+                    ),
+                    intensity = 0.8f,
+                ),
+            ),
         ),
         PaletteDef(
             key = "lcars_tng",
@@ -1448,6 +2181,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1F1F3D,
             surfaceContainerHighest = 0xFF1F1F3D,
             surfaceBright = 0xFF1F1F3D,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "metro_cyan",
@@ -1486,6 +2227,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF272E35,
             surfaceContainerHighest = 0xFF272E35,
             surfaceBright = 0xFF272E35,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = false,
+                    elevation = 0.0f,
+                    blur = 0.0f,
+                    color = 0x00000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "stargate_atlantis",
@@ -1524,6 +2273,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1A4068,
             surfaceContainerHighest = 0xFF1A4068,
             surfaceBright = 0xFF1A4068,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "stargate_sg1",
@@ -1562,6 +2319,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF143A52,
             surfaceContainerHighest = 0xFF143A52,
             surfaceBright = 0xFF143A52,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "material_design",
@@ -1600,6 +2365,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFE7E0EC,
             surfaceContainerHighest = 0xFFE7E0EC,
             surfaceBright = 0xFFFEF7FF,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "material_design_dark",
@@ -1638,6 +2411,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF49454F,
             surfaceContainerHighest = 0xFF49454F,
             surfaceBright = 0xFF49454F,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "liquid_glass",
@@ -1676,6 +2457,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFFF2F2F7,
             surfaceContainerHighest = 0xFFF2F2F7,
             surfaceBright = 0xFFFFFFFF,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+            ),
         ),
         PaletteDef(
             key = "liquid_glass_dark",
@@ -1714,6 +2503,14 @@ object CanonicalPalettes {
             surfaceContainerHigh = 0xFF1C1C1E,
             surfaceContainerHighest = 0xFF1C1C1E,
             surfaceBright = 0xFF1C1C1E,
+            effects = PaletteEffects(
+                shadows = ShadowEffect(
+                    enabled = true,
+                    elevation = 3.0f,
+                    blur = 6.0f,
+                    color = 0x55000000,
+                ),
+            ),
         ),
     )
 

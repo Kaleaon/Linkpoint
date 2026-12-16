@@ -636,4 +636,133 @@ class SessionTest {
         intruder.close()
         scope.cancel()
     }
+
+    private data class SeededResetWaiters(
+        val payPriceWait: CompletableDeferred<ObjectPayPrice>,
+        val picksWait: CompletableDeferred<List<AvatarPickSummary>>,
+        val cachedTextureWait: CompletableDeferred<Incoming.AgentCachedTextureResponse>,
+    )
+
+    private fun seedSharedSessionState(session: ViewerSession): SeededResetWaiters {
+        val payPriceWait = CompletableDeferred<ObjectPayPrice>()
+        val picksWait = CompletableDeferred<List<AvatarPickSummary>>()
+        val cachedTextureWait = CompletableDeferred<Incoming.AgentCachedTextureResponse>()
+
+        val mapPut = MutableMap::class.java.getMethod("put", Any::class.java, Any::class.java)
+
+        fun field(name: String) = ViewerSession::class.java.getDeclaredField(name).apply { isAccessible = true }
+
+        @Suppress("UNCHECKED_CAST")
+        val _ = (field("groupNames").get(session) as SynchronizedLruMap<UUID, String>).put(UUID.randomUUID(), "Stale Group")
+        session.attachmentStateReconciler.recordAttach(
+            itemIds = setOf(UUID.randomUUID()),
+            attachmentPt = 1,
+        )
+        val _ = mapPut.invoke(field("payPriceWaits").get(session), UUID.randomUUID(), payPriceWait)
+        val _ = mapPut.invoke(field("picksWaits").get(session), UUID.randomUUID(), picksWait)
+        val _ = mapPut.invoke(field("cachedTextureWaits").get(session), 7, cachedTextureWait)
+
+        (field("wearableSerial").get(session) as java.util.concurrent.atomic.AtomicLong).set(42L)
+        (field("cachedTextureSerial").get(session) as java.util.concurrent.atomic.AtomicInteger).set(9)
+        (field("eventQueuePollCount").get(session) as java.util.concurrent.atomic.AtomicLong).set(15L)
+        field("eventQueueRecoveryAttempts").setInt(session, 3)
+        field("lastEventQueueUrl").set(session, "https://sim.example/eq")
+        field("currentSeedCapability").set(session, "https://sim.example/seed")
+        field("seedCapabilityConsumed").setBoolean(session, true)
+        field("teleportRetriesLeft").setInt(session, 2)
+
+        val stageField = field("teleportProtocolStage")
+        val nonIdleStage = stageField.type.enumConstants!!.first { (it as Enum<*>).name != "IDLE" }
+        stageField.set(session, nonIdleStage)
+
+        return SeededResetWaiters(
+            payPriceWait = payPriceWait,
+            picksWait = picksWait,
+            cachedTextureWait = cachedTextureWait,
+        )
+    }
+
+    private fun assertSharedSessionStateReset(session: ViewerSession, waiters: SeededResetWaiters) {
+        fun field(name: String) = ViewerSession::class.java.getDeclaredField(name).apply { isAccessible = true }
+
+        assertTrue("payPriceWait should be cancelled", waiters.payPriceWait.isCancelled)
+        assertTrue("picksWait should be cancelled", waiters.picksWait.isCancelled)
+        assertTrue("cachedTextureWait should be cancelled", waiters.cachedTextureWait.isCancelled)
+
+        assertEquals(0, (field("groupNames").get(session) as SynchronizedLruMap<*, *>).size)
+        assertTrue(session.attachmentStateReconciler.snapshotAttachedItemIds().isEmpty())
+        assertTrue(session.wornAttachmentIds.value.isEmpty())
+        assertTrue((field("payPriceWaits").get(session) as Map<*, *>).isEmpty())
+        assertTrue((field("picksWaits").get(session) as Map<*, *>).isEmpty())
+        assertTrue((field("cachedTextureWaits").get(session) as Map<*, *>).isEmpty())
+
+        assertEquals(1L, (field("wearableSerial").get(session) as java.util.concurrent.atomic.AtomicLong).get())
+        assertEquals(1, (field("cachedTextureSerial").get(session) as java.util.concurrent.atomic.AtomicInteger).get())
+        assertEquals(0L, (field("eventQueuePollCount").get(session) as java.util.concurrent.atomic.AtomicLong).get())
+        assertEquals(0, field("eventQueueRecoveryAttempts").getInt(session))
+        assertEquals("", field("lastEventQueueUrl").get(session))
+        assertEquals("", field("currentSeedCapability").get(session))
+        assertFalse(field("seedCapabilityConsumed").getBoolean(session))
+        assertEquals(0, field("teleportRetriesLeft").getInt(session))
+        assertEquals("IDLE", (field("teleportProtocolStage").get(session) as Enum<*>).name)
+    }
+
+    @Test fun connectResetsSharedMapsWaitersAndCounters() = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
+            val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val seeded = seedSharedSessionState(session)
+
+            session.connect(login(sim))
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+            assertSharedSessionStateReset(session, seeded)
+
+            session.logout()
+            assertEquals(ConnectionState.DISCONNECTED, session.state.value)
+            scope.cancel()
+        }
+    }
+
+    @Test fun failedConnectResetsSharedStateIdempotently() = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
+            val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val seeded = seedSharedSessionState(session)
+
+            val failure = runCatching {
+                session.connect(login(sim).copy(agentId = "not-a-valid-uuid"))
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException on malformed agentId", failure is IllegalArgumentException)
+            assertEquals(ConnectionState.DISCONNECTED, session.state.value)
+            assertSharedSessionStateReset(session, seeded)
+
+            // Verify the session remains cleanly usable after failed connect() + teardown().
+            session.connect(login(sim))
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+            session.logout()
+            assertEquals(ConnectionState.DISCONNECTED, session.state.value)
+            scope.cancel()
+        }
+    }
+
+    @Test fun logoutResetsSharedMapsWaitersAndCounters() = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
+            val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+
+            session.connect(login(sim))
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+            val seeded = seedSharedSessionState(session)
+            session.logout()
+
+            assertEquals(ConnectionState.DISCONNECTED, session.state.value)
+            assertSharedSessionStateReset(session, seeded)
+            assertTrue(session.wornAttachmentIds.value.isEmpty())
+            scope.cancel()
+        }
+    }
 }

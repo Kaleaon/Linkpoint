@@ -3,7 +3,6 @@ package app.linkpoint.viewer.diagnostics
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import app.linkpoint.core.diagnostics.BugReport
@@ -20,15 +19,6 @@ sealed class BugReportSaveResult {
         val locationLabel: String,
     ) : BugReportSaveResult()
 
-    /**
-     * Returned on Android 8–9 (API 26–28) where scoped [MediaStore.Downloads] is unavailable so
-     * the UI can launch the zero-permission system document picker (`CreateDocument`).
-     */
-    data class NeedsDocumentPicker(
-        val suggestedFileName: String,
-        val content: String,
-    ) : BugReportSaveResult()
-
     data class Failed(
         val reason: String,
     ) : BugReportSaveResult()
@@ -36,8 +26,7 @@ sealed class BugReportSaveResult {
 
 /**
  * Zero-permission exporter that saves sanitized Markdown bug reports to the device's public
- * `Downloads/Linkpoint` directory via [MediaStore.Downloads] on Android 10+ (API 29+) and
- * falls back to Storage Access Framework (`CreateDocument`) on Android 8–9 (API 26–28).
+ * `Downloads/Linkpoint` directory via [MediaStore.Downloads].
  */
 object BugReportExporter {
     private val fileTimestampFmt: DateTimeFormatter =
@@ -96,9 +85,8 @@ object BugReportExporter {
     }
 
     /**
-     * Writes sanitized [markdown] to `Downloads/Linkpoint/<fileName>` on Android 10+ (API 29+)
-     * with zero runtime storage permissions. On API 26–28, returns [BugReportSaveResult.NeedsDocumentPicker]
-     * so the caller can invoke the zero-permission system document creation picker.
+     * Writes sanitized [markdown] to `Downloads/Linkpoint/<fileName>` via [MediaStore.Downloads]
+     * with zero runtime storage permissions.
      */
     fun saveMarkdownToDownloads(
         ctx: Context,
@@ -107,12 +95,6 @@ object BugReportExporter {
     ): BugReportSaveResult {
         val safeName = sanitizeFileName(fileName, "md")
         val cleanContent = BugReportSanitizer.sanitize(markdown)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return BugReportSaveResult.NeedsDocumentPicker(
-                suggestedFileName = safeName,
-                content = cleanContent,
-            )
-        }
 
         val resolver = ctx.contentResolver
         val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER"
@@ -170,9 +152,6 @@ object BugReportExporter {
         mimeType: String = "image/jpeg",
     ): BugReportSaveResult {
         val safeName = sanitizeFileName(fileName, "jpg")
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return BugReportSaveResult.Failed("Binary Downloads export requires Android 10+; use Share to export image.")
-        }
         val resolver = ctx.contentResolver
         val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOADS_SUBFOLDER"
         val values = ContentValues().apply {
@@ -203,29 +182,6 @@ object BugReportExporter {
         } catch (t: Throwable) {
             insertedUri?.let { uri -> val _ = runCatching { resolver.delete(uri, null, null) } }
             BugReportSaveResult.Failed(t.message ?: t::class.simpleName ?: "Unknown error saving snapshot to Downloads")
-        }
-    }
-
-    /** Writes sanitized [content] to a user-selected Storage Access Framework document [uri]. */
-    fun writeToDocumentUri(
-        ctx: Context,
-        uri: Uri,
-        content: String,
-        suggestedName: String = "linkpoint-bug-report.md",
-    ): BugReportSaveResult {
-        val safeName = sanitizeFileName(suggestedName, "md")
-        val cleanContent = BugReportSanitizer.sanitize(content)
-        return try {
-            ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(cleanContent.toByteArray(Charsets.UTF_8))
-                out.flush()
-            } ?: return BugReportSaveResult.Failed("Could not open selected file for writing.")
-            BugReportSaveResult.Saved(
-                fileName = safeName,
-                locationLabel = "Selected folder ($safeName)",
-            )
-        } catch (t: Throwable) {
-            BugReportSaveResult.Failed(t.message ?: t::class.simpleName ?: "Failed writing bug report")
         }
     }
 }

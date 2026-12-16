@@ -1,6 +1,7 @@
 package app.linkpoint.core.scene
 
 import kotlin.math.abs
+import kotlin.math.atan
 import kotlin.math.tan
 
 /**
@@ -85,22 +86,72 @@ class FrustumCuller private constructor(
 
             val halfTan = tan(Math.toRadians((pose.fovYDegrees * 0.5).coerceIn(5.0, 85.0))).toFloat()
             val safeAspect = aspect.coerceAtLeast(0.2f)
+            return buildFromBasis(
+                origin = pose.eye,
+                fwd = fwd,
+                right = right,
+                up = up,
+                halfTan = halfTan,
+                aspect = safeAspect,
+                near = near,
+                far = far,
+            )
+        }
+
+        /**
+         * Construct the 6 frustum planes for a [SpotProjector] matching `ProjectorShadowPass`
+         * (`origin`, `axis`, `up`, `tanHalfFov`, `aspect`, `near`, and `far` clamped to `size`).
+         */
+        fun fromSpotProjector(projector: SpotProjector): FrustumCuller {
+            val fwd = projector.axis.normalized(1e-6f, Vec3(1f, 0f, 0f))
+            val right = fwd.cross(projector.up).normalized(1e-6f, Vec3(1f, 0f, 0f))
+            val up = right.cross(fwd).normalized(1e-6f, Vec3(1f, 0f, 0f))
+
+            val fovYDeg = Math.toDegrees(2.0 * atan(projector.tanHalfFov.toDouble().coerceAtLeast(1e-4)))
+                .coerceIn(1.0, 179.0)
+            val halfTan = tan(Math.toRadians(fovYDeg * 0.5)).toFloat()
+            val safeAspect = projector.aspect.coerceIn(0.05f, 20f)
+            val safeNear = projector.near.coerceAtLeast(1e-3f)
+            val boundedFar = if (projector.size > 0f) minOf(projector.far, safeNear + projector.size) else projector.far
+            val safeFar = maxOf(boundedFar, safeNear + 0.1f)
+            return buildFromBasis(
+                origin = projector.origin,
+                fwd = fwd,
+                right = right,
+                up = up,
+                halfTan = halfTan,
+                aspect = safeAspect,
+                near = safeNear,
+                far = safeFar,
+            )
+        }
+
+        private fun buildFromBasis(
+            origin: Vec3,
+            fwd: Vec3,
+            right: Vec3,
+            up: Vec3,
+            halfTan: Float,
+            aspect: Float,
+            near: Float,
+            far: Float,
+        ): FrustumCuller {
             val halfV = far * halfTan
-            val halfH = halfV * safeAspect
+            val halfH = halfV * aspect
             val nearHalfV = near * halfTan
-            val nearHalfH = nearHalfV * safeAspect
+            val nearHalfH = nearHalfV * aspect
             val frontFar = fwd * far
 
-            val nearCenter = pose.eye + fwd * near
-            val farCenter = pose.eye + frontFar
+            val nearCenter = origin + fwd * near
+            val farCenter = origin + frontFar
 
             val data = FloatArray(24)
             writePlane(data, 0, nearCenter, fwd)
             writePlane(data, 4, farCenter, Vec3(-fwd.x, -fwd.y, -fwd.z))
-            writePlane(data, 8, pose.eye, (frontFar - right * halfH).cross(up).normalized(1e-6f, Vec3(1f, 0f, 0f)))
-            writePlane(data, 12, pose.eye, up.cross(frontFar + right * halfH).normalized(1e-6f, Vec3(1f, 0f, 0f)))
-            writePlane(data, 16, pose.eye, (frontFar + up * halfV).cross(right).normalized(1e-6f, Vec3(1f, 0f, 0f)))
-            writePlane(data, 20, pose.eye, right.cross(frontFar - up * halfV).normalized(1e-6f, Vec3(1f, 0f, 0f)))
+            writePlane(data, 8, origin, (frontFar - right * halfH).cross(up).normalized(1e-6f, Vec3(1f, 0f, 0f)))
+            writePlane(data, 12, origin, up.cross(frontFar + right * halfH).normalized(1e-6f, Vec3(1f, 0f, 0f)))
+            writePlane(data, 16, origin, (frontFar + up * halfV).cross(right).normalized(1e-6f, Vec3(1f, 0f, 0f)))
+            writePlane(data, 20, origin, right.cross(frontFar - up * halfV).normalized(1e-6f, Vec3(1f, 0f, 0f)))
 
             val absRx = abs(right.x)
             val absRy = abs(right.y)

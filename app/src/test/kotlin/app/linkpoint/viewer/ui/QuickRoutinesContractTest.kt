@@ -80,7 +80,9 @@ class QuickRoutinesContractTest {
 
     @Test
     fun viewerHostExposesLocalExecutionAndWiresKillSwitchToRoutineRunner() {
-        val host = readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt")
+        val host = readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt") +
+            "\n" + readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHostMcpController.kt")
+        val mcpController = readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHostMcpController.kt")
 
         assertTrue(
             "ViewerHost must expose executeLocalMcpTool delegating to mcpPolicy.authorizeAndExecuteTool",
@@ -88,7 +90,7 @@ class QuickRoutinesContractTest {
                 host.contains("mcpPolicy.authorizeAndExecuteTool(") &&
                 host.contains("QuickRoutineRunner.DEFAULT_CLIENT_NAME"),
         )
-        val killSwitchFn = host
+        val killSwitchFn = mcpController
             .substringAfter("fun triggerMcpKillSwitch(")
             .substringBefore("suspend fun executeLocalMcpTool(")
         assertTrue(

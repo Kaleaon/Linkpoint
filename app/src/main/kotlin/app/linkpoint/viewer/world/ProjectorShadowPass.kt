@@ -16,75 +16,150 @@ import kotlin.math.atan
 import kotlin.math.max
 
 /**
- * Pure-Kotlin dirty-state tracker for [ProjectorShadowPass] in [WorldRenderer].
+ * Pure-Kotlin ping-pong target manager for [ProjectorShadowPass].
  *
- * The projector depth map depends only on the bound [SpotProjector] pose/frustum and scene
- * geometry — never on the viewer camera pose. Stationary frames and pure camera-orbit frames
- * therefore skip both `ProjectorShadowPass.render` and the unbind/rebind uniform broadcasts.
+ * Allocates two `DEPTH24` textures and two `RenderTarget` handles on first use, probing a
+ * depth-only `RenderTarget` first and falling back once to a single shared `R8` color attachment
+ * if the backend rejects a color-less target. Each shadow redraw renders into the inactive back
+ * target while lit materials continue sampling the front depth texture, eliminating read/write
+ * feedback loops without unbinding `uProjShadowMap` before rendering.
  */
-internal class ProjectorShadowDirtyTracker {
-    var isDirty: Boolean = true
-        private set
-    private var lastBoundProjector: SpotProjector? = null
-    private var lastShadowEnabled: Boolean = false
+internal class ProjectorShadowPingPong<D : Any, C : Any, RT : Any> {
+    internal data class WriteSlot<D : Any, RT : Any>(
+        val index: Int,
+        val depthTexture: D,
+        val renderTarget: RT,
+    )
 
-    /** Mark the cached projector depth map stale after any scene geometry mutation. */
-    fun markGeometryDirty() {
-        isDirty = true
-    }
+    private var depth0: D? = null
+    private var depth1: D? = null
+    private var target0: RT? = null
+    private var target1: RT? = null
+    private var sharedFallbackColor: C? = null
+    private var frontIndex: Int = -1
+
+    /** True once both ping-pong depth textures and render targets are allocated. */
+    val isAllocated: Boolean
+        get() = target0 != null && target1 != null
+
+    /** Currently sampleable front depth texture, or null before the first committed write. */
+    val frontDepthTexture: D?
+        get() = when (frontIndex) {
+            0 -> depth0
+            1 -> depth1
+            else -> null
+        }
+
+    /** Shared fallback color texture (`R8`), or null when depth-only render targets succeeded. */
+    val fallbackColorTexture: C?
+        get() = sharedFallbackColor
+
+    /** True if the backend rejected depth-only render targets and fell back to `R8`. */
+    val usesColorFallback: Boolean
+        get() = sharedFallbackColor != null
 
     /**
-     * Reconcile the current frame's bound projector and shadow-enable gate (called from
-     * `WorldRenderer.syncLights`). Marks dirty when the bound projector changes or when
-     * projector shadows transition from disabled to enabled.
+     * Lazily allocate the ping-pong `DEPTH24` textures and `RenderTarget`s.
+     * Returns true if new targets were allocated during this call, or false if already allocated.
      */
-    fun onProjectorStateUpdated(
-        boundProjector: SpotProjector?,
-        shadowEnabled: Boolean,
-    ) {
-        if (boundProjector != lastBoundProjector) {
-            isDirty = true
-            lastBoundProjector = boundProjector
-        }
-        if (shadowEnabled && !lastShadowEnabled) {
-            isDirty = true
-        }
-        lastShadowEnabled = shadowEnabled
-    }
-
-    /**
-     * Return true iff `WorldRenderer.doFrame` must unbind `uProjShadowMap`, re-render the
-     * 512x512 depth target, and rebind the updated depth texture this frame.
-     */
-    fun shouldRenderThisFrame(
-        shadowEnabled: Boolean,
-        boundProjector: SpotProjector?,
-        hasDepthTexture: Boolean,
+    inline fun ensureAllocated(
+        createDepthTexture: () -> D,
+        createFallbackColorTexture: () -> C,
+        buildDepthOnlyTarget: (D) -> RT,
+        buildColorDepthTarget: (C, D) -> RT,
+        destroyDepthTexture: (D) -> Unit,
+        destroyColorTexture: (C) -> Unit,
+        destroyRenderTarget: (RT) -> Unit,
     ): Boolean {
-        if (!shadowEnabled || boundProjector == null) {
-            isDirty = true
-            return false
+        if (isAllocated) return false
+        val d0 = createDepthTexture()
+        val d1 = try {
+            createDepthTexture()
+        } catch (t: Throwable) {
+            destroyDepthTexture(d0)
+            throw t
         }
-        if (!hasDepthTexture) {
-            isDirty = true
+        val depthOnlySuccess = runCatching {
+            val rt0 = buildDepthOnlyTarget(d0)
+            val rt1 = try {
+                buildDepthOnlyTarget(d1)
+            } catch (t: Throwable) {
+                destroyRenderTarget(rt0)
+                throw t
+            }
+            depth0 = d0
+            depth1 = d1
+            target0 = rt0
+            target1 = rt1
+            sharedFallbackColor = null
+            frontIndex = -1
         }
-        return isDirty
+        if (depthOnlySuccess.isSuccess) return true
+
+        val fallbackColor = try {
+            createFallbackColorTexture()
+        } catch (t: Throwable) {
+            destroyDepthTexture(d1)
+            destroyDepthTexture(d0)
+            throw t
+        }
+        var rt0: RT? = null
+        try {
+            rt0 = buildColorDepthTarget(fallbackColor, d0)
+            val rt1 = buildColorDepthTarget(fallbackColor, d1)
+            depth0 = d0
+            depth1 = d1
+            target0 = rt0
+            target1 = rt1
+            sharedFallbackColor = fallbackColor
+            frontIndex = -1
+            return true
+        } catch (t: Throwable) {
+            rt0?.let(destroyRenderTarget)
+            destroyColorTexture(fallbackColor)
+            destroyDepthTexture(d1)
+            destroyDepthTexture(d0)
+            throw t
+        }
     }
 
-    /** Clear the dirty flag after `ProjectorShadowPass.render` and shadow rebind succeed. */
-    fun markRendered() {
-        isDirty = false
+    /**
+     * Return the inactive back slot to render into. Guarantees the returned slot's depth texture
+     * is never the currently sampleable [frontDepthTexture].
+     */
+    fun acquireWriteSlot(): WriteSlot<D, RT> {
+        check(isAllocated) { "Ping-pong shadow targets must be allocated before acquiring a write slot" }
+        val writeIndex = if (frontIndex == 0) 1 else 0
+        val depth = checkNotNull(if (writeIndex == 0) depth0 else depth1)
+        val target = checkNotNull(if (writeIndex == 0) target0 else target1)
+        return WriteSlot(index = writeIndex, depthTexture = depth, renderTarget = target)
     }
 
-    /** Mark dirty when shadows are disabled or no projector is bound so re-enabling refreshes depth. */
-    fun markShadowDisabled() {
-        isDirty = true
+    /** Promote [slot] to the active front depth texture after the shadow pass finishes rendering. */
+    fun commitWriteSlot(slot: WriteSlot<D, RT>) {
+        check(isAllocated && (slot.index == 0 || slot.index == 1)) {
+            "Invalid ping-pong slot index ${slot.index}"
+        }
+        frontIndex = slot.index
     }
 
-    fun reset() {
-        isDirty = true
-        lastBoundProjector = null
-        lastShadowEnabled = false
+    /** Destroy both render targets, both depth textures, and any shared fallback color texture. */
+    inline fun destroy(
+        destroyRenderTarget: (RT) -> Unit,
+        destroyDepthTexture: (D) -> Unit,
+        destroyColorTexture: (C) -> Unit,
+    ) {
+        target0?.let(destroyRenderTarget)
+        target0 = null
+        target1?.let(destroyRenderTarget)
+        target1 = null
+        depth0?.let(destroyDepthTexture)
+        depth0 = null
+        depth1?.let(destroyDepthTexture)
+        depth1 = null
+        sharedFallbackColor?.let(destroyColorTexture)
+        sharedFallbackColor = null
+        frontIndex = -1
     }
 }
 
@@ -95,7 +170,7 @@ internal class ProjectorShadowDirtyTracker {
  * so Filament does not double-count diffuse illumination alongside the material-side
  * `postLighting` term in `prim_lit.mat`, `prim_lit_mask.mat`, and `prim_lit_blend.mat`.
  * Because a suppressed light has no Filament shadow map, this pass renders the scene's
- * depth from the projector's frustum into a lightweight offscreen `DEPTH24` target when
+ * depth from the projector's frustum into double-buffered offscreen `DEPTH24` targets when
  * `effectiveSpotShadowDetail >= 2` (and Battery Saver / GPU load step-down are inactive).
  *
  * Targets are lazily allocated on first [render] so zero VRAM is consumed when shadows are
@@ -104,28 +179,28 @@ internal class ProjectorShadowDirtyTracker {
 class ProjectorShadowPass(
     private val engine: Engine,
     scene: Scene,
+    private val textureDestroyer: FilamentTextureDestroyer? = null,
 ) {
     private val cameraEntity: Int = EntityManager.get().create()
     private val camera: Camera = engine.createCamera(cameraEntity)
     private val view: View = engine.createView()
-    private var depthTextureBacking: Texture? = null
-    private var colorTextureBacking: Texture? = null
-    private var renderTarget: RenderTarget? = null
+    private val pingPong = ProjectorShadowPingPong<Texture, Texture, RenderTarget>()
     private val projMatrixBuf = DoubleArray(16)
     private val viewMatrixBuf = DoubleArray(16)
     private val lightSpaceMatrixBuf = FloatArray(16)
 
-    /** Sampleable 512x512 reversed-Z depth texture, or null before the first [render]. */
-    val depthTexture: Texture? get() = depthTextureBacking
+    /** Sampleable 512x512 reversed-Z front depth texture, or null before the first [render]. */
+    val depthTexture: Texture? get() = pingPong.frontDepthTexture
 
-    /** True once the offscreen 512x512 depth target has been allocated. */
-    val isReady: Boolean get() = renderTarget != null
+    /** True once the offscreen 512x512 ping-pong depth targets have been allocated. */
+    val isReady: Boolean get() = pingPong.isAllocated
 
     init {
         view.scene = scene
         view.camera = camera
-        // Exclude translucent water so water surfaces do not cast opaque projector shadows.
+        // Exclude translucent water and non-shadow-casting effects/blend prims from the shadow pass.
         view.setLayerEnabled(WaterRenderLayers.WATER_LAYER, false)
+        view.setLayerEnabled(WaterRenderLayers.NON_CASTER_LAYER, false)
         view.isPostProcessingEnabled = false
         view.isShadowingEnabled = false
         view.isScreenSpaceRefractionEnabled = false
@@ -134,43 +209,60 @@ class ProjectorShadowPass(
     }
 
     private fun ensureTarget() {
-        if (renderTarget != null) return
-        val depth = Texture.Builder()
-            .width(SHADOW_MAP_SIZE)
-            .height(SHADOW_MAP_SIZE)
-            .levels(1)
-            .sampler(Texture.Sampler.SAMPLER_2D)
-            .format(Texture.InternalFormat.DEPTH24)
-            .usage(Texture.Usage.DEPTH_ATTACHMENT or Texture.Usage.SAMPLEABLE)
-            .build(engine)
-        val color = Texture.Builder()
-            .width(SHADOW_MAP_SIZE)
-            .height(SHADOW_MAP_SIZE)
-            .levels(1)
-            .sampler(Texture.Sampler.SAMPLER_2D)
-            .format(Texture.InternalFormat.RGBA8)
-            .usage(Texture.Usage.COLOR_ATTACHMENT)
-            .build(engine)
-        val target = RenderTarget.Builder()
-            .texture(RenderTarget.AttachmentPoint.COLOR0, color)
-            .texture(RenderTarget.AttachmentPoint.DEPTH, depth)
-            .build(engine)
-        view.renderTarget = target
-        view.viewport = Viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)
-        depthTextureBacking = depth
-        colorTextureBacking = color
-        renderTarget = target
+        val allocated = pingPong.ensureAllocated(
+            createDepthTexture = {
+                Texture.Builder()
+                    .width(SHADOW_MAP_SIZE)
+                    .height(SHADOW_MAP_SIZE)
+                    .levels(1)
+                    .sampler(Texture.Sampler.SAMPLER_2D)
+                    .format(Texture.InternalFormat.DEPTH24)
+                    .usage(Texture.Usage.DEPTH_ATTACHMENT or Texture.Usage.SAMPLEABLE)
+                    .build(engine)
+            },
+            createFallbackColorTexture = {
+                Texture.Builder()
+                    .width(SHADOW_MAP_SIZE)
+                    .height(SHADOW_MAP_SIZE)
+                    .levels(1)
+                    .sampler(Texture.Sampler.SAMPLER_2D)
+                    .format(Texture.InternalFormat.R8)
+                    .usage(Texture.Usage.COLOR_ATTACHMENT)
+                    .build(engine)
+            },
+            buildDepthOnlyTarget = { depth ->
+                RenderTarget.Builder()
+                    .texture(RenderTarget.AttachmentPoint.DEPTH, depth)
+                    .build(engine)
+            },
+            buildColorDepthTarget = { color, depth ->
+                RenderTarget.Builder()
+                    .texture(RenderTarget.AttachmentPoint.COLOR0, color)
+                    .texture(RenderTarget.AttachmentPoint.DEPTH, depth)
+                    .build(engine)
+            },
+            destroyDepthTexture = { engine.destroyTexture(it) },
+            destroyColorTexture = { engine.destroyTexture(it) },
+            destroyRenderTarget = { engine.destroyRenderTarget(it) },
+        )
+        if (allocated) {
+            view.viewport = Viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)
+        }
     }
 
     /**
-     * Render the scene depth from [projector]'s frustum into the 512x512 depth target and
-     * return the column-major reversed-Z light-space (`projection * view`) matrix.
+     * Render the scene depth from [projector]'s frustum into the inactive back 512x512 depth
+     * target, swap it to [depthTexture], and return the column-major reversed-Z light-space
+     * (`projection * view`) matrix.
      *
-     * Must be invoked between `Renderer.beginFrame` and `Renderer.endFrame` while no lit
-     * material instance currently has [depthTexture] bound as `uProjShadowMap`.
+     * Must be invoked between `Renderer.beginFrame` and `Renderer.endFrame`. Because the back
+     * target is never the currently bound [depthTexture], lit materials may remain bound to the
+     * previous front depth texture during rendering without a read/write feedback loop.
      */
     fun render(renderer: Renderer, projector: SpotProjector): FloatArray {
         ensureTarget()
+        val writeSlot = pingPong.acquireWriteSlot()
+        view.renderTarget = writeSlot.renderTarget
         val eye = projector.origin
         val center = eye + projector.axis
         val up = projector.up
@@ -193,22 +285,41 @@ class ProjectorShadowPass(
             Camera.Fov.VERTICAL,
         )
         renderer.render(view)
+        pingPong.commitWriteSlot(writeSlot)
         val proj = camera.getProjectionMatrix(projMatrixBuf)
         val viewMat = camera.getViewMatrix(viewMatrixBuf)
         return multiplyMatrices4x4(proj, viewMat, lightSpaceMatrixBuf)
     }
 
     /**
-     * Destroy the render target, textures, view, and camera. Call AFTER [Materials.destroy]
-     * so no live `MaterialInstance` still references [depthTexture].
+     * Release both ping-pong render targets, both depth textures, and any fallback `R8` texture
+     * while keeping [view] and [camera] alive so a subsequent [render] can lazily reallocate them.
+     * Callers MUST unbind `uProjShadowMap` via [Materials.bindProjectorShadowMap] `(null, null)`
+     * before calling this method so no live `MaterialInstance` samples a retired texture.
+     */
+    fun releaseTargets() {
+        view.renderTarget = null
+        val destroyTexture: (Texture) -> Unit = { tex ->
+            if (textureDestroyer != null) {
+                textureDestroyer.enqueue(tex)
+            } else {
+                engine.destroyTexture(tex)
+            }
+        }
+        pingPong.destroy(
+            destroyRenderTarget = { engine.destroyRenderTarget(it) },
+            destroyDepthTexture = destroyTexture,
+            destroyColorTexture = destroyTexture,
+        )
+    }
+
+    /**
+     * Destroy both ping-pong render targets, both depth textures, any fallback `R8` texture,
+     * the view, and the camera. Call AFTER [Materials.destroy] so no live `MaterialInstance`
+     * still references either depth texture.
      */
     fun destroy() {
-        renderTarget?.let { engine.destroyRenderTarget(it) }
-        renderTarget = null
-        depthTextureBacking?.let { engine.destroyTexture(it) }
-        depthTextureBacking = null
-        colorTextureBacking?.let { engine.destroyTexture(it) }
-        colorTextureBacking = null
+        releaseTargets()
         engine.destroyView(view)
         engine.destroyCameraComponent(cameraEntity)
         EntityManager.get().destroy(cameraEntity)

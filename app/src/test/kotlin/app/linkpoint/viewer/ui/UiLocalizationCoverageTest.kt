@@ -1,12 +1,18 @@
 package app.linkpoint.viewer.ui
 
 import app.linkpoint.viewer.locale.AppLanguages
+import app.linkpoint.viewer.theme.CustomThemeCodec
+import app.linkpoint.viewer.theme.EditableThemeToken
+import app.linkpoint.viewer.theme.ThemeContrastPair
+import app.linkpoint.viewer.theme.ThemeContrastWarning
+import app.linkpoint.viewer.theme.ThemeValidationError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
 import java.io.File
+import java.nio.file.Files
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -260,12 +266,45 @@ class UiLocalizationCoverageTest {
             "RenderBackendProbe must not embed raw English Filament init failure sentences",
             probeSrc.contains("Filament could not initialize on this GPU"),
         )
+
+        // CustomTheme model layer uses @StringRes IDs and typed ThemeValidationError without Context.
+        assertTrue(
+            "EditableThemeToken must expose non-zero @StringRes labelRes",
+            CustomThemeCodec.EDITABLE_THEME_TOKENS.isNotEmpty() &&
+                CustomThemeCodec.EDITABLE_THEME_TOKENS.all { it.labelRes != 0 },
+        )
+        assertTrue(
+            "ThemeContrastPair must expose non-zero @StringRes labelRes",
+            CustomThemeCodec.CUSTOM_THEME_CONTRAST_PAIRS.isNotEmpty() &&
+                CustomThemeCodec.CUSTOM_THEME_CONTRAST_PAIRS.all { it.labelRes != 0 },
+        )
+        assertEquals(
+            Int::class.java,
+            EditableThemeToken::class.java.getDeclaredField("labelRes").type,
+        )
+        assertEquals(
+            Int::class.java,
+            ThemeContrastPair::class.java.getDeclaredField("labelRes").type,
+        )
+        assertEquals(
+            Int::class.java,
+            ThemeContrastWarning::class.java.getDeclaredField("labelRes").type,
+        )
+        val validationErrors = CustomThemeCodec.validateThemeJson("").errors
+        assertEquals(listOf(ThemeValidationError.EmptyInput), validationErrors)
+        val validationErrorVariants = ThemeValidationError::class.java.declaredClasses
+            .filter { ThemeValidationError::class.java.isAssignableFrom(it) }
+        assertTrue(
+            "ThemeValidationError must be an interface declaring all 9 error variants",
+            ThemeValidationError::class.java.isInterface && validationErrorVariants.size == 9,
+        )
     }
 
     @Test
     fun coreSurfacesUseStringResourcesAndDebugEnablesPseudoLocales() {
+        val navModelSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/NavigationModel.kt").readText()
         val rootSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/Root.kt").readText()
-        assertTrue("Root Tab enum must expose @StringRes labelRes", rootSrc.contains("val labelRes: Int"))
+        assertTrue("NavDestination enum must expose @StringRes labelRes", navModelSrc.contains("val labelRes: Int"))
         assertTrue("Root must resolve strings via stringResource", rootSrc.contains("stringResource("))
 
         val graphicsSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/GraphicsSettingsSection.kt").readText()
@@ -282,6 +321,7 @@ class UiLocalizationCoverageTest {
         )
 
         for (surfacePath in listOf(
+            "src/main/kotlin/app/linkpoint/viewer/ui/CustomThemeStudioSection.kt",
             "src/main/kotlin/app/linkpoint/viewer/ui/InfoScreens.kt",
             "src/main/kotlin/app/linkpoint/viewer/ui/GridSplashPanel.kt",
             "src/main/kotlin/app/linkpoint/viewer/ui/ObjectBuySheet.kt",
@@ -359,7 +399,7 @@ class UiLocalizationCoverageTest {
             }
         }
 
-        val maxAllowed = 488
+        val maxAllowed = 479
         assertTrue(
             "Hardcoded English literals in wrapper composables, contentDescription, and showSnackbar " +
                 "exceeded ratchet ceiling of $maxAllowed (found $totalHardcoded; breakdown=$breakdown). " +
@@ -368,17 +408,33 @@ class UiLocalizationCoverageTest {
         )
     }
 
+    internal fun discoverBaseStringCatalogs(valuesDir: File): List<String> {
+        val discovered = valuesDir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("strings") && it.name.endsWith(".xml") }
+            ?.map { it.name }
+            ?.sorted()
+            .orEmpty()
+        assertTrue("Expected strings.xml under ${valuesDir.path}", "strings.xml" in discovered)
+        return discovered
+    }
+
+    internal fun findOutOfOrderKeys(entries: List<Pair<String, String>>): List<String> {
+        val violations = mutableListOf<String>()
+        for (i in 1 until entries.size) {
+            val (prevName, prevTag) = entries[i - 1]
+            val (currName, currTag) = entries[i]
+            val cmp = compareValuesBy(currName to currTag, prevName to prevTag, { it.first }, { it.second })
+            if (cmp < 0) {
+                violations += "$currTag:$currName after $prevTag:$prevName"
+            }
+        }
+        return violations
+    }
+
     @Test
     fun domainStringResourcesAreValidPositionalAndCompletePlurals() {
         val valuesDir = resolveAppFile("src/main/res/values")
-        val domainFiles = listOf(
-            "strings_shell.xml",
-            "strings_world.xml",
-            "strings_settings.xml",
-            "strings_social.xml",
-            "strings_commerce.xml",
-        )
-        val allXmlFiles = listOf("strings.xml") + domainFiles
+        val allXmlFiles = discoverBaseStringCatalogs(valuesDir)
 
         val factory = DocumentBuilderFactory.newInstance()
         val seenKeys = mutableMapOf<String, String>()
@@ -392,10 +448,12 @@ class UiLocalizationCoverageTest {
             assertTrue("Expected string resource file: ${xmlFile.path}", xmlFile.isFile)
             val doc = factory.newDocumentBuilder().parse(xmlFile)
             val children = doc.documentElement.childNodes
+            val orderedEntries = mutableListOf<Pair<String, String>>()
             for (i in 0 until children.length) {
                 val node = children.item(i) as? Element ?: continue
                 val name = node.getAttribute("name")
                 assertTrue("Resource in $fileName must have a name", name.isNotBlank())
+                orderedEntries += name to node.tagName
                 val keyId = "${node.tagName}:$name"
                 val prev = seenKeys.put(keyId, fileName)
                 assertTrue("Duplicate resource $keyId in $prev and $fileName", prev == null)
@@ -430,6 +488,12 @@ class UiLocalizationCoverageTest {
                     }
                 }
             }
+            val outOfOrder = findOutOfOrderKeys(orderedEntries)
+            assertTrue(
+                "Keys in values/$fileName are not alphabetically sorted (${outOfOrder.take(5)}). " +
+                    "Run: python3 tools/ci/sort_string_catalogs.py --fix",
+                outOfOrder.isEmpty(),
+            )
         }
 
         assertTrue("Expected >= 400 extracted strings across domain XML files (found $totalStrings)", totalStrings >= 400)
@@ -492,6 +556,178 @@ class UiLocalizationCoverageTest {
         return violations
     }
 
+    private val requiredProtocolSchemes = listOf(
+        "secondlife://",
+        "hop://",
+        "wss://",
+        "https://",
+        "http://",
+        "sl://",
+        "mailto:",
+    )
+
+    private val targetScriptRegexByLocale = mapOf(
+        "values-ar" to Regex("""[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]"""),
+        "values-ja" to Regex("""[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]"""),
+        "values-ko" to Regex("""[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]"""),
+        "values-ru" to Regex("""[\u0400-\u04FF]"""),
+        "values-zh-rCN" to Regex("""[\u4E00-\u9FFF]"""),
+    )
+
+    private val formatPlaceholderStripRegex = Regex(
+        """%(?:\d+\$)?(?:[-+# 0,(]*(?:\d+)?(?:\.\d+)?)?[sdfoxegacSDX]|%%""",
+    )
+    private val hallucinatedSymbolRegex = Regex("""[♥ღ❤]""")
+    private val asteriskOnlyRegex = Regex("""^[\s*]+$""")
+    private val parenEchoRegex = Regex("""([A-Za-z]{3,})\s*\(\s*\1\s*\)""", RegexOption.IGNORE_CASE)
+    private val repeatedWordRegex = Regex("""(?<![\p{L}\p{N}_])([\p{L}\p{N}_]{2,})(?:[\s・.,،\-]+\1){2,}(?![\p{L}\p{N}_])""")
+    private val repeatedNonLatinChunkRegex = Regex("""([\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]{2,8})(?:[\s・.,،]*\1){2,}""")
+    private val repeatedSeparatedCharRegex = Regex(
+        """(?<![\p{L}\p{N}_])([^\s\d.,:;!?()\[\]{}\-/\\])(?:[\s・.]+\1){2,}(?![\p{L}\p{N}_])""",
+    )
+    private val japaneseWholeDupRegex = Regex("""^([\u3040-\u30FF\u4E00-\u9FFF]{2,10})[\s・]*\1(?:[\s・]*\1)*$""")
+    private val baseAsciiLetterRegex = Regex("""[A-Za-z]""")
+    private val baseAsciiWordRegex = Regex("""[A-Za-z]{2,}""")
+    private val anyUnicodeLetterRegex = Regex("""\p{L}""")
+    private val time12HourRegex = Regex("""\b\d{1,2}:\d{2}\s*(?:AM|PM)\b""", RegexOption.IGNORE_CASE)
+    private val time24HourRegex = Regex("""\b\d{1,2}:\d{2}\b""")
+    private val xmlNameAttrRegex = Regex("""\bname\s*=\s*"([^"]+)"""")
+
+    internal fun findRawXmlEntityViolations(
+        localeDirName: String,
+        fileName: String,
+        rawXml: String,
+    ): List<String> {
+        val violations = mutableListOf<String>()
+        rawXml.lineSequence().forEachIndexed { idx, line ->
+            if ("&amp;amp;" in line) {
+                val key = xmlNameAttrRegex.find(line)?.groupValues?.get(1) ?: "line:${idx + 1}"
+                violations += "$localeDirName/$fileName:$key [double_escaped_entity] (\"${line.trim()}\")"
+            }
+        }
+        return violations
+    }
+
+    private fun hasRepetitionLoop(text: String, localeDirName: String): Boolean {
+        if (repeatedWordRegex.find(text) != null) return true
+        if (repeatedNonLatinChunkRegex.find(text) != null) return true
+        if (repeatedSeparatedCharRegex.find(text) != null) return true
+        if (localeDirName == "values-ja" && japaneseWholeDupRegex.matches(text.trim())) return true
+        return false
+    }
+
+    private fun isValidTime12To24Conversion(baseText: String, localizedText: String): Boolean = time12HourRegex.find(baseText) != null && time24HourRegex.find(localizedText) != null
+
+    private fun checkSemanticQualityForEntry(
+        localeDirName: String,
+        fileName: String,
+        resourceLabel: String,
+        allowlistKeys: List<String>,
+        baseText: String,
+        localizedText: String,
+        allowed: Set<String>,
+        violations: MutableList<String>,
+    ) {
+        val isAllowlisted = allowlistKeys.any { it in allowed }
+
+        // 1. SentencePiece unknown token (U+2047 ⁇)
+        if ("\u2047" in localizedText && "\u2047" !in baseText) {
+            violations += "$localeDirName/$fileName:$resourceLabel [u2047_unk] (\"$localizedText\")"
+        }
+
+        // 2. NMT repetition loops, hallucinated symbols, asterisk-only garbage, parenthesized echo loops
+        if (hallucinatedSymbolRegex.find(localizedText) != null && hallucinatedSymbolRegex.find(baseText) == null) {
+            violations += "$localeDirName/$fileName:$resourceLabel [symbol_hallucination] (\"$localizedText\")"
+        }
+        if (asteriskOnlyRegex.matches(localizedText) && !asteriskOnlyRegex.matches(baseText)) {
+            violations += "$localeDirName/$fileName:$resourceLabel [asterisk_only] (\"$localizedText\")"
+        }
+        if (parenEchoRegex.find(localizedText) != null && parenEchoRegex.find(baseText) == null) {
+            violations += "$localeDirName/$fileName:$resourceLabel [paren_echo] (\"$localizedText\")"
+        }
+        if (hasRepetitionLoop(localizedText, localeDirName) && !hasRepetitionLoop(baseText, localeDirName)) {
+            violations += "$localeDirName/$fileName:$resourceLabel [repetition_loop] (\"$localizedText\")"
+        }
+
+        // 3. Exact lowercase protocol scheme preservation
+        for (scheme in requiredProtocolSchemes) {
+            if (scheme in baseText && scheme !in localizedText) {
+                violations += "$localeDirName/$fileName:$resourceLabel [uri_scheme:$scheme] (\"$localizedText\")"
+            }
+        }
+
+        // 4. Ampersand-to-escaped-quote substitution (\" replacing base &)
+        if ("&" in baseText && "&" !in localizedText && "\\\"" in localizedText && "\\\"" !in baseText) {
+            violations += "$localeDirName/$fileName:$resourceLabel [amp_to_quote] (\"$localizedText\")"
+        }
+
+        val isTimeConversion = isValidTime12To24Conversion(baseText, localizedText)
+        val baseWithoutPlaceholders = formatPlaceholderStripRegex.replace(baseText, "")
+        val locWithoutPlaceholders = formatPlaceholderStripRegex.replace(localizedText, "")
+
+        // 5. Target-script presence in non-Latin locales
+        val scriptRegex = targetScriptRegexByLocale[localeDirName]
+        if (scriptRegex != null &&
+            !isAllowlisted &&
+            !isTimeConversion &&
+            baseAsciiLetterRegex.find(baseWithoutPlaceholders) != null &&
+            scriptRegex.find(localizedText) == null
+        ) {
+            violations += "$localeDirName/$fileName:$resourceLabel [missing_target_script] (\"$localizedText\")"
+        }
+
+        // 6. Placeholder-only translation when base English contains non-placeholder prose words
+        if (!isAllowlisted &&
+            !isTimeConversion &&
+            baseAsciiWordRegex.find(baseWithoutPlaceholders) != null &&
+            anyUnicodeLetterRegex.find(locWithoutPlaceholders) == null
+        ) {
+            violations += "$localeDirName/$fileName:$resourceLabel [placeholder_only] (\"$localizedText\")"
+        }
+    }
+
+    internal fun findSemanticQualityViolations(
+        localeDirName: String,
+        fileName: String,
+        localizedStrings: Map<String, String>,
+        localizedPlurals: Map<String, Map<String, String>>,
+        baseStrings: Map<String, String>,
+        basePlurals: Map<String, String>,
+        allowlist: Map<String, Set<String>>,
+    ): List<String> {
+        val allowed = (allowlist["global"].orEmpty()) + (allowlist[localeDirName].orEmpty())
+        val violations = mutableListOf<String>()
+        for ((name, text) in localizedStrings) {
+            val baseText = baseStrings[name] ?: continue
+            checkSemanticQualityForEntry(
+                localeDirName = localeDirName,
+                fileName = fileName,
+                resourceLabel = "string:$name",
+                allowlistKeys = listOf("string:$name"),
+                baseText = baseText,
+                localizedText = text,
+                allowed = allowed,
+                violations = violations,
+            )
+        }
+        for ((name, items) in localizedPlurals) {
+            val baseOther = basePlurals[name] ?: continue
+            for ((quantity, text) in items) {
+                checkSemanticQualityForEntry(
+                    localeDirName = localeDirName,
+                    fileName = fileName,
+                    resourceLabel = "plurals:$name[$quantity]",
+                    allowlistKeys = listOf("plurals:$name", "plurals:$name[$quantity]"),
+                    baseText = baseOther,
+                    localizedText = text,
+                    allowed = allowed,
+                    violations = violations,
+                )
+            }
+        }
+        return violations
+    }
+
     @Test
     fun tier1LocalePacksHaveFullKeyPluralAndPlaceholderParity() {
         val gradleFile = resolveAppFile("build.gradle.kts")
@@ -510,14 +746,19 @@ class UiLocalizationCoverageTest {
             resourcesProps.readLines().any { it.trim() == "unqualifiedResLocale=en" },
         )
 
-        val xmlFiles = listOf(
-            "strings.xml",
-            "strings_shell.xml",
-            "strings_world.xml",
-            "strings_social.xml",
-            "strings_settings.xml",
-            "strings_commerce.xml",
-        )
+        val baseDir = File(resDir, "values")
+        val xmlFiles = discoverBaseStringCatalogs(baseDir)
+        assertTier1CatalogParity(resDir, xmlFiles)
+    }
+
+    @Test
+    fun settingsCatalogHasFullTier1ParityAndSemanticQuality() {
+        val resDir = resolveAppFile("src/main/res")
+        assertTier1CatalogParity(resDir, listOf("strings_settings.xml"))
+    }
+
+    private fun assertTier1CatalogParity(resDir: File, xmlFiles: List<String>) {
+        val baseDir = File(resDir, "values")
 
         val tier1Locales = linkedMapOf(
             "values-es" to setOf("one", "many", "other"),
@@ -578,7 +819,6 @@ class UiLocalizationCoverageTest {
         }
 
         val factory = DocumentBuilderFactory.newInstance()
-        val baseDir = File(resDir, "values")
 
         data class BaseStringEntry(
             val translatable: Boolean,
@@ -589,6 +829,7 @@ class UiLocalizationCoverageTest {
 
         data class BasePluralEntry(
             val itemTexts: Set<String>,
+            val otherText: String,
             val placeholders: Map<Int, String>,
         )
 
@@ -621,17 +862,20 @@ class UiLocalizationCoverageTest {
                     "plurals" -> {
                         val items = node.getElementsByTagName("item")
                         var otherPlaceholders = emptyMap<Int, String>()
+                        var otherText = ""
                         val itemTexts = mutableSetOf<String>()
                         for (j in 0 until items.length) {
                             val item = items.item(j) as Element
                             val itemText = item.textContent ?: ""
                             itemTexts += itemText.trim()
                             if (item.getAttribute("quantity") == "other") {
+                                otherText = itemText
                                 otherPlaceholders = extractPlaceholders(itemText)
                             }
                         }
                         plurals[name] = BasePluralEntry(
                             itemTexts = itemTexts,
+                            otherText = otherText,
                             placeholders = otherPlaceholders,
                         )
                     }
@@ -642,6 +886,7 @@ class UiLocalizationCoverageTest {
         }
 
         val passthroughViolations = mutableListOf<String>()
+        val semanticViolations = mutableListOf<String>()
 
         for ((localeDirName, expectedQuantities) in tier1Locales) {
             val localeDir = File(resDir, localeDirName)
@@ -658,11 +903,13 @@ class UiLocalizationCoverageTest {
                 val nonTranslatableStrings = baseStrings.filterValues { !it.translatable }.keys
                 val foundStrings = mutableMapOf<String, String>()
                 val foundPlurals = mutableMapOf<String, Map<String, String>>()
+                val orderedEntries = mutableListOf<Pair<String, String>>()
 
                 val children = doc.documentElement.childNodes
                 for (i in 0 until children.length) {
                     val node = children.item(i) as? Element ?: continue
                     val name = node.getAttribute("name")
+                    orderedEntries += name to node.tagName
                     when (node.tagName) {
                         "string" -> {
                             assertFalse(
@@ -741,6 +988,13 @@ class UiLocalizationCoverageTest {
                     }
                 }
 
+                val outOfOrder = findOutOfOrderKeys(orderedEntries)
+                assertTrue(
+                    "Keys in $localeDirName/$fileName are not alphabetically sorted (${outOfOrder.take(5)}). " +
+                        "Run: python3 tools/ci/sort_string_catalogs.py --fix",
+                    outOfOrder.isEmpty(),
+                )
+
                 val missingStrings = expectedTranslatableStrings - foundStrings.keys
                 assertTrue(
                     "Missing strings in $localeDirName/$fileName (${missingStrings.size}): ${missingStrings.take(10)}",
@@ -761,6 +1015,22 @@ class UiLocalizationCoverageTest {
                     basePlurals = basePlurals.mapValues { it.value.itemTexts },
                     allowlist = passthroughAllowlist,
                 )
+
+                val rawXml = Files.readString(localeFile.toPath())
+                semanticViolations += findRawXmlEntityViolations(
+                    localeDirName = localeDirName,
+                    fileName = fileName,
+                    rawXml = rawXml,
+                )
+                semanticViolations += findSemanticQualityViolations(
+                    localeDirName = localeDirName,
+                    fileName = fileName,
+                    localizedStrings = foundStrings,
+                    localizedPlurals = foundPlurals,
+                    baseStrings = baseStrings.mapValues { it.value.text },
+                    basePlurals = basePlurals.mapValues { it.value.otherText },
+                    allowlist = passthroughAllowlist,
+                )
             }
         }
 
@@ -768,6 +1038,11 @@ class UiLocalizationCoverageTest {
             "Found ${passthroughViolations.size} untranslated English passthrough string(s)/plural(s) " +
                 "not in ${allowlistFile.name}: ${passthroughViolations.take(20)}",
             passthroughViolations.isEmpty(),
+        )
+        assertTrue(
+            "Found ${semanticViolations.size} localization semantic quality violation(s): " +
+                "${semanticViolations.take(20)}",
+            semanticViolations.isEmpty(),
         )
     }
 
@@ -810,6 +1085,199 @@ class UiLocalizationCoverageTest {
             ),
             violations,
         )
+    }
+
+    @Test
+    fun semanticQualityValidatorsRejectAllCorruptionClasses() {
+        val rawXml = """
+            <resources>
+                <string name="bad_entity">Conexión &amp;amp; fondo</string>
+                <string name="good_entity">Conexión &amp; fondo</string>
+            </resources>
+        """.trimIndent()
+        val entityViolations = findRawXmlEntityViolations("values-es", "strings_settings.xml", rawXml)
+        assertEquals(1, entityViolations.size)
+        assertTrue("[double_escaped_entity]" in entityViolations.first())
+        assertTrue("bad_entity" in entityViolations.first())
+
+        val esViolations = findSemanticQualityViolations(
+            localeDirName = "values-es",
+            fileName = "strings_settings.xml",
+            localizedStrings = mapOf(
+                "amp_quote" to "Conexión \\\" Antecedentes \\\"",
+                "downgraded_wss" to "URL cifrada (ws://)",
+                "placeholder_only" to "(%1\$s)",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "amp_quote" to "Connection & Background",
+                "downgraded_wss" to "Encrypted URL (wss://)",
+                "placeholder_only" to "Allowed (%1\$s)",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = emptyMap(),
+        )
+        assertTrue(esViolations.any { "[amp_to_quote]" in it && "amp_quote" in it })
+        assertTrue(esViolations.any { "[uri_scheme:wss://]" in it && "downgraded_wss" in it })
+        assertTrue(esViolations.any { "[placeholder_only]" in it && "placeholder_only" in it })
+
+        val deCaseViolations = findSemanticQualityViolations(
+            localeDirName = "values-de",
+            fileName = "strings_shell.xml",
+            localizedStrings = mapOf(
+                "scheme_case" to "Tippen Sie auf Secondlife:// oder Hop://",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "scheme_case" to "Tap secondlife:// or hop://",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = emptyMap(),
+        )
+        assertTrue(deCaseViolations.any { "[uri_scheme:secondlife://]" in it })
+        assertTrue(deCaseViolations.any { "[uri_scheme:hop://]" in it })
+
+        val koViolations = findSemanticQualityViolations(
+            localeDirName = "values-ko",
+            fileName = "strings.xml",
+            localizedStrings = mapOf(
+                "unk_token" to "중간 ⁇",
+                "hearts" to "ღ♥ღ❤️❤️❤️❤️ღ♥ღ",
+                "asterisks" to "* * *",
+                "word_loop" to "배터리 보호기가 활성화된 동안 일시적으로 일시적으로 일시적으로 중지됩니다.",
+                "char_loop" to "의 의 의",
+                "missing_script" to "Rebaking …",
+                "mangled_wss" to "TLS (https:// 또는 wsss://)",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "unk_token" to "Med",
+                "hearts" to "Animations",
+                "asterisks" to "Connection",
+                "word_loop" to "Paused while Battery Saver is enabled.",
+                "char_loop" to "Owner",
+                "missing_script" to "Rebaking…",
+                "mangled_wss" to "TLS (https:// or wss://)",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = emptyMap(),
+        )
+        assertTrue(koViolations.any { "[u2047_unk]" in it && "unk_token" in it })
+        assertTrue(koViolations.any { "[symbol_hallucination]" in it && "hearts" in it })
+        assertTrue(koViolations.any { "[asterisk_only]" in it && "asterisks" in it })
+        assertTrue(koViolations.any { "[repetition_loop]" in it && "word_loop" in it })
+        assertTrue(koViolations.any { "[repetition_loop]" in it && "char_loop" in it })
+        assertTrue(koViolations.any { "[missing_target_script]" in it && "missing_script" in it })
+        assertTrue(koViolations.any { "[uri_scheme:wss://]" in it && "mangled_wss" in it })
+
+        val jaViolations = findSemanticQualityViolations(
+            localeDirName = "values-ja",
+            fileName = "strings_world.xml",
+            localizedStrings = mapOf(
+                "paren_echo" to "COPY(COPY) COPY(COPY)",
+                "chunk_loop" to "カムカムカム",
+                "sep_char_loop" to "ノ ン ン ン",
+                "whole_dup" to "すべて すべて",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "paren_echo" to "COPY",
+                "chunk_loop" to "Cam",
+                "sep_char_loop" to "N",
+                "whole_dup" to "All",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = emptyMap(),
+        )
+        assertTrue(jaViolations.any { "[paren_echo]" in it && "paren_echo" in it })
+        assertTrue(jaViolations.any { "[repetition_loop]" in it && "chunk_loop" in it })
+        assertTrue(jaViolations.any { "[repetition_loop]" in it && "sep_char_loop" in it })
+        assertTrue(jaViolations.any { "[repetition_loop]" in it && "whole_dup" in it })
+
+        val zhViolations = findSemanticQualityViolations(
+            localeDirName = "values-zh-rCN",
+            fileName = "strings_settings.xml",
+            localizedStrings = mapOf(
+                "filament_loop" to "物理基底为PBR材料，相接相接相接相接",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "filament_loop" to "Physically based PBR materials",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = emptyMap(),
+        )
+        assertTrue(zhViolations.any { "[repetition_loop]" in it && "filament_loop" in it })
+    }
+
+    @Test
+    fun semanticQualityValidatorsAllowValidArabicMorphologyAnd24HourTimeFormats() {
+        val arViolations = findSemanticQualityViolations(
+            localeDirName = "values-ar",
+            fileName = "strings_settings.xml",
+            localizedStrings = mapOf(
+                "wearable_morphology" to "تحويم الشكل القابل للارتداء",
+                "time_24h" to "14:30",
+                "valid_schemes" to "اضغط على secondlife:// أو hop:// مع wss:// و https://",
+                "allowlisted_token" to "L$ %1\$s",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "wearable_morphology" to "Wearable shape hover",
+                "time_24h" to "2:30 PM",
+                "valid_schemes" to "Tap secondlife:// or hop:// with wss:// and https://",
+                "allowlisted_token" to "L$ %1\$s",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = mapOf("global" to setOf("string:allowlisted_token")),
+        )
+        assertEquals(emptyList<String>(), arViolations)
+
+        val jaTimeViolations = findSemanticQualityViolations(
+            localeDirName = "values-ja",
+            fileName = "strings.xml",
+            localizedStrings = mapOf(
+                "quoted_only" to "「%1\$s」",
+                "time_24h" to "09:15",
+            ),
+            localizedPlurals = emptyMap(),
+            baseStrings = mapOf(
+                "quoted_only" to "“%1\$s”",
+                "time_24h" to "9:15 AM",
+            ),
+            basePlurals = emptyMap(),
+            allowlist = emptyMap(),
+        )
+        assertEquals(emptyList<String>(), jaTimeViolations)
+    }
+
+    @Test
+    fun canonicalKeyOrderAndDynamicCatalogDiscoveryWork() {
+        val sorted = listOf(
+            "a_first" to "string",
+            "m_items" to "plurals",
+            "z_last" to "string",
+        )
+        assertTrue(findOutOfOrderKeys(sorted).isEmpty())
+
+        val unsorted = listOf(
+            "z_last" to "string",
+            "a_first" to "string",
+        )
+        assertEquals(listOf("string:a_first after string:z_last"), findOutOfOrderKeys(unsorted))
+
+        val tmpDir = kotlin.io.path.createTempDirectory("linkpoint-l10n-discovery").toFile()
+        try {
+            File(tmpDir, "strings.xml").writeText("<resources/>")
+            File(tmpDir, "strings_example.xml").writeText("<resources/>")
+            File(tmpDir, "colors.xml").writeText("<resources/>")
+            assertEquals(
+                listOf("strings.xml", "strings_example.xml"),
+                discoverBaseStringCatalogs(tmpDir),
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test

@@ -14,8 +14,8 @@ import java.net.UnknownHostException
 class EndpointBlockedException(message: String) : IOException(message)
 
 /**
- * Controls which IP address ranges network transports ([UrlConnectionHttp], `OkHttpViewerHttp`,
- * [Circuit], [Caps], and `ViewerSession`) may contact.
+ * Controls which IP address ranges network transports (`OkHttpViewerHttp`, [Circuit], [Caps],
+ * and `ViewerSession`) may contact.
  *
  * Defaults to [PUBLIC_ONLY], which blocks loopback, RFC 1918 private, link-local, CGNAT,
  * unique-local IPv6, multicast, unspecified, reserved, and IPv4-mapped IPv6 targets.
@@ -59,6 +59,10 @@ class EndpointPolicy private constructor(
             val literalAddress = parseIpLiteralOrNull(cleanHost)
             if (literalAddress != null) {
                 validateAddress(literalAddress, cleanHost)
+            } else if (':' in cleanHost) {
+                throw EndpointBlockedException(
+                    "Blocked malformed IPv6 literal $cleanHost under public-only policy",
+                )
             }
         }
     }
@@ -230,8 +234,7 @@ class EndpointPolicy private constructor(
             val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
             val host = uri.host?.trim()?.removeSurrounding("[", "]") ?: return false
             if (isLoopbackHost(host)) return true
-            if (!isIpLiteral(host)) return false
-            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            val addr = parseIpLiteralOrNull(host) ?: return false
             return isDisallowedPublicAddress(addr)
         }
 
@@ -290,6 +293,9 @@ class EndpointPolicy private constructor(
          * - Unspecified / "this network": `0.0.0.0/8`, `::`
          * - Reserved / broadcast: `240.0.0.0/4`
          * - IPv4-mapped IPv6: `::ffff:0:0/96`
+         * - Local-use NAT64 (RFC 8215): `64:ff9b:1::/48`
+         * - Embedded non-public IPv4 in IPv4-translated (`::ffff:0:0:0/96`),
+         *   IPv4-compatible (`::/96`), or NAT64 well-known (`64:ff9b::/96`) IPv6 prefixes
          */
         fun isDisallowedPublicAddress(address: InetAddress): Boolean {
             if (address.isAnyLocalAddress ||
@@ -302,13 +308,13 @@ class EndpointPolicy private constructor(
             }
             val bytes = address.address
             return when {
-                address is Inet4Address || bytes.size == 4 -> isDisallowedIpv4(bytes)
-                address is Inet6Address || bytes.size == 16 -> isDisallowedIpv6(bytes)
+                address is Inet4Address || bytes.size == 4 -> isDisallowedIpv4Bytes(bytes)
+                address is Inet6Address || bytes.size == 16 -> isDisallowedIpv6Bytes(bytes)
                 else -> true
             }
         }
 
-        private fun isDisallowedIpv4(b: ByteArray): Boolean {
+        internal fun isDisallowedIpv4Bytes(b: ByteArray): Boolean {
             if (b.size != 4) return true
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
@@ -344,32 +350,55 @@ class EndpointPolicy private constructor(
             }
         }
 
-        private fun isDisallowedIpv6(b: ByteArray): Boolean {
+        internal fun isDisallowedIpv6Bytes(
+            b: ByteArray,
+            blockAllIpv4Mapped: Boolean = true,
+        ): Boolean {
             if (b.size != 16) return true
             // Unspecified :: (all 0) or loopback ::1
-            var allZeroPrefix = true
-            for (i in 0 until 15) {
-                if (b[i].toInt() != 0) {
-                    allZeroPrefix = false
-                    break
-                }
+            if (isZeroRange(b, 0, 15) && (b[15].toInt() == 0 || b[15].toInt() == 1)) {
+                return true
             }
-            if (allZeroPrefix && (b[15].toInt() == 0 || b[15].toInt() == 1)) return true
 
             // IPv4-mapped IPv6 ::ffff:0:0/96
-            var ipv4Mapped = true
-            for (i in 0 until 10) {
-                if (b[i].toInt() != 0) {
-                    ipv4Mapped = false
-                    break
-                }
+            if (isIpv4MappedPrefix(b)) {
+                return blockAllIpv4Mapped || isDisallowedIpv4Bytes(b.copyOfRange(12, 16))
             }
-            if (ipv4Mapped && (b[10].toInt() and 0xFF) == 0xFF && (b[11].toInt() and 0xFF) == 0xFF) {
-                return true
+
+            // IPv4-translated IPv6 ::ffff:0:0:0/96 (RFC 2765)
+            if (isZeroRange(b, 0, 8) &&
+                (b[8].toInt() and 0xFF) == 0xFF &&
+                (b[9].toInt() and 0xFF) == 0xFF &&
+                b[10].toInt() == 0 &&
+                b[11].toInt() == 0
+            ) {
+                return isDisallowedIpv4Bytes(b.copyOfRange(12, 16))
+            }
+
+            // IPv4-compatible IPv6 ::/96 (deprecated RFC 4291)
+            if (isZeroRange(b, 0, 12)) {
+                return isDisallowedIpv4Bytes(b.copyOfRange(12, 16))
             }
 
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+
+            // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                b[4].toInt() == 0x00 && (b[5].toInt() and 0xFF) == 0x01
+            ) {
+                return true
+            }
+
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                isZeroRange(b, 4, 12)
+            ) {
+                return isDisallowedIpv4Bytes(b.copyOfRange(12, 16))
+            }
+
             return when {
                 (b0 and 0xFE) == 0xFC -> true
 
@@ -387,11 +416,22 @@ class EndpointPolicy private constructor(
             }
         }
 
+        private fun isZeroRange(bytes: ByteArray, start: Int, endExclusive: Int): Boolean {
+            for (i in start until endExclusive) {
+                if (bytes[i].toInt() != 0) return false
+            }
+            return true
+        }
+
+        private fun isIpv4MappedPrefix(bytes: ByteArray): Boolean = bytes.size == 16 &&
+            isZeroRange(bytes, 0, 10) &&
+            (bytes[10].toInt() and 0xFF) == 0xFF &&
+            (bytes[11].toInt() and 0xFF) == 0xFF
+
         internal fun isIpv4MappedIpv6Literal(host: String): Boolean {
-            val h = host.trim().lowercase().removeSurrounding("[", "]")
-            return h.startsWith("::ffff:") ||
-                h.startsWith("0:0:0:0:0:ffff:") ||
-                h.startsWith("0000:0000:0000:0000:0000:ffff:")
+            val h = host.trim().removeSurrounding("[", "]")
+            val bytes = parseIpv6LiteralBytes(h) ?: return false
+            return isIpv4MappedPrefix(bytes)
         }
 
         internal fun isIpLiteral(host: String): Boolean {
@@ -405,12 +445,9 @@ class EndpointPolicy private constructor(
         private fun parseIpLiteralOrNull(cleanHost: String): InetAddress? {
             if (cleanHost.isEmpty()) return null
             if (':' in cleanHost) {
-                // Only parse strict IPv6 literal characters to guarantee zero DNS lookups.
-                val validIpv6Chars = cleanHost.all { ch ->
-                    ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
-                }
-                if (!validIpv6Chars) return null
-                return runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
+                // Parse IPv6 literal bytes directly to guarantee zero DNS lookups.
+                val bytes = parseIpv6LiteralBytes(cleanHost) ?: return null
+                return runCatching { InetAddress.getByAddress(cleanHost, bytes) }.getOrNull()
             }
             val parts = cleanHost.split('.')
             if (parts.size != 4) return null
@@ -424,5 +461,77 @@ class EndpointPolicy private constructor(
             }
             return runCatching { InetAddress.getByAddress(cleanHost, bytes) }.getOrNull()
         }
+
+        internal fun parseIpv6LiteralBytes(input: String): ByteArray? {
+            if (input.isEmpty() || ':' !in input || '%' in input) return null
+            val doubleColonIdx = input.indexOf("::")
+            if (doubleColonIdx >= 0 && input.indexOf("::", doubleColonIdx + 2) >= 0) {
+                return null
+            }
+
+            val leftPart = if (doubleColonIdx >= 0) input.substring(0, doubleColonIdx) else input
+            val rightPart = if (doubleColonIdx >= 0) input.substring(doubleColonIdx + 2) else ""
+
+            if (leftPart.startsWith(":") || leftPart.endsWith(":")) return null
+            if (rightPart.startsWith(":") || rightPart.endsWith(":")) return null
+
+            val leftTokens = if (leftPart.isEmpty()) emptyList() else leftPart.split(':')
+            val rightTokens = if (rightPart.isEmpty()) emptyList() else rightPart.split(':')
+
+            val leftWords = parseIpv6Tokens(leftTokens, allowTrailingIpv4 = doubleColonIdx < 0) ?: return null
+            val rightWords = parseIpv6Tokens(rightTokens, allowTrailingIpv4 = doubleColonIdx >= 0) ?: return null
+
+            val totalWords = leftWords.size + rightWords.size
+            if (doubleColonIdx < 0) {
+                if (totalWords != 8) return null
+            } else {
+                if (totalWords >= 8) return null
+            }
+
+            val out = ByteArray(16)
+            var pos = 0
+            for (w in leftWords) {
+                out[pos++] = ((w ushr 8) and 0xFF).toByte()
+                out[pos++] = (w and 0xFF).toByte()
+            }
+            val missingWords = 8 - totalWords
+            pos += missingWords * 2
+            for (w in rightWords) {
+                out[pos++] = ((w ushr 8) and 0xFF).toByte()
+                out[pos++] = (w and 0xFF).toByte()
+            }
+            return out
+        }
+
+        private fun parseIpv6Tokens(tokens: List<String>, allowTrailingIpv4: Boolean): List<Int>? {
+            val words = ArrayList<Int>(tokens.size + 1)
+            for (i in tokens.indices) {
+                val token = tokens[i]
+                if (token.isEmpty()) return null
+                if (token.contains('.')) {
+                    if (!allowTrailingIpv4 || i != tokens.lastIndex) return null
+                    val parts = token.split('.')
+                    if (parts.size != 4) return null
+                    val octets = IntArray(4)
+                    for (j in 0 until 4) {
+                        val p = parts[j]
+                        if (p.isEmpty() || !p.all(Char::isDigit)) return null
+                        if (p.length > 1 && p.startsWith('0')) return null
+                        val octet = p.toIntOrNull() ?: return null
+                        if (octet !in 0..255) return null
+                        octets[j] = octet
+                    }
+                    words.add((octets[0] shl 8) or octets[1])
+                    words.add((octets[2] shl 8) or octets[3])
+                } else {
+                    if (token.length > 4 || !token.all(::isHexDigit)) return null
+                    val value = token.toIntOrNull(16) ?: return null
+                    words.add(value)
+                }
+            }
+            return words
+        }
+
+        private fun isHexDigit(ch: Char): Boolean = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
     }
 }

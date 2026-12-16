@@ -13,11 +13,16 @@ import app.linkpoint.viewer.data.RecentTeleportCodec
 import app.linkpoint.viewer.world.MobileMaterialCompiler
 import app.linkpoint.viewer.world.RenderBackendProbe
 import app.linkpoint.viewer.world.SavedGraphicsPresetCodec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeoutException
 
 enum class McpTestStatus { PASS, FAIL, SKIP }
 
@@ -46,17 +51,22 @@ data class McpTestSuiteReport(
         put("failedCount", failedCount)
         put("skippedCount", skippedCount)
         put("durationMs", durationMs)
-        put("results", buildJsonArray {
-            for (r in results) {
-                add(buildJsonObject {
-                    put("suite", r.suite)
-                    put("name", r.name)
-                    put("status", r.status.name)
-                    put("durationMs", r.durationMs)
-                    put("details", r.details)
-                })
-            }
-        })
+        put(
+            "results",
+            buildJsonArray {
+                for (r in results) {
+                    add(
+                        buildJsonObject {
+                            put("suite", r.suite)
+                            put("name", r.name)
+                            put("status", r.status.name)
+                            put("durationMs", r.durationMs)
+                            put("details", r.details)
+                        },
+                    )
+                }
+            },
+        )
     }
 }
 
@@ -66,6 +76,28 @@ data class McpTestSuiteReport(
  * teleport history, and optional network probes cleanly inside the running Linkpoint process.
  */
 object McpAppTestRunner {
+
+    internal fun formatFailureDetails(t: Throwable): String {
+        val label = when (t) {
+            is CancellationException -> "CancellationException"
+            is IllegalArgumentException -> "IllegalArgumentException"
+            is IllegalStateException -> "IllegalStateException"
+            is SecurityException -> "SecurityException"
+            is UnsupportedOperationException -> "UnsupportedOperationException"
+            is IndexOutOfBoundsException -> "IndexOutOfBoundsException"
+            is NoSuchElementException -> "NoSuchElementException"
+            is NullPointerException -> "NullPointerException"
+            is TimeoutException -> "TimeoutException"
+            is SocketTimeoutException -> "SocketTimeoutException"
+            is UnknownHostException -> "UnknownHostException"
+            is IOException -> "IOException"
+            is AssertionError -> "AssertionError"
+            is OutOfMemoryError -> "OutOfMemoryError"
+            else -> "Exception"
+        }
+        val message = t.message?.takeIf { it.isNotBlank() } ?: "unexpected failure"
+        return "$label: $message"
+    }
 
     suspend fun run(
         host: ViewerHost,
@@ -82,7 +114,7 @@ object McpAppTestRunner {
             val (st, msg) = try {
                 block()
             } catch (t: Throwable) {
-                McpTestStatus.FAIL to "${t::class.simpleName}: ${t.message ?: "unexpected failure"}"
+                McpTestStatus.FAIL to formatFailureDetails(t)
             }
             cases += McpTestCaseResult(
                 suite = suiteName,
@@ -97,6 +129,7 @@ object McpAppTestRunner {
 
         if (runAll || suiteKey == "security") {
             runCase("security", "bearer_token_entropy") {
+                host.ensureMcpTokensLoaded()
                 val token = host.mcpBearerToken.value
                 if (token.length >= 22) {
                     McpTestStatus.PASS to "256-bit Bearer token present (${token.length} URL-safe chars)"
@@ -262,7 +295,7 @@ object McpAppTestRunner {
                     if (region != null && x.isFinite() && y.isFinite() && x in 0f..256f && y in 0f..256f) {
                         McpTestStatus.PASS to "Region='${region.name}' pos=(${x.toInt()},${y.toInt()}), scene=${host.session.scene.snapshot().size}, meshes=${meshSummary.totalAssetsScanned} (${meshSummary.flaggedCount} flagged)"
                     } else {
-                        McpTestStatus.FAIL to "Invalid connected region/avatar bounds: region=${region?.name}, pos=(${x},${y})"
+                        McpTestStatus.FAIL to "Invalid connected region/avatar bounds: region=${region?.name}, pos=($x,$y)"
                     }
                 }
             }
@@ -277,7 +310,7 @@ object McpAppTestRunner {
                 if (recoveryErr != null) {
                     McpTestStatus.FAIL to "Active error recovery incident: [${recoveryErr.code}] ${recoveryErr.message}"
                 } else {
-                    McpTestStatus.PASS to "Online=$online, MCP=${mcpSt::class.simpleName}, Relay=${relaySt.statusText}"
+                    McpTestStatus.PASS to "Online=$online, MCP=${mcpSt.wireName}, Relay=${relaySt.statusText}"
                 }
             }
             if (includeNetworkProbe) {

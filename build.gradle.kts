@@ -35,7 +35,10 @@ spotless {
                 .map(String::trim)
                 .filter(String::isNotEmpty)
                 .orElse("origin/main")
-        ratchetFrom(spotlessRatchetFrom.get())
+                .get()
+        if (!spotlessRatchetFrom.equals("none", ignoreCase = true)) {
+            ratchetFrom(spotlessRatchetFrom)
+        }
     }
     kotlin {
         target("**/*.kt")

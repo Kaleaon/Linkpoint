@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.ui
 
 import android.content.ClipData
-import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -55,7 +53,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -83,7 +80,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryItemPropertiesUpdate
 import app.linkpoint.core.model.NearbyAvatar
 import app.linkpoint.core.model.RegionInfo
 import app.linkpoint.core.model.TrackedFriendLocation
@@ -92,10 +92,12 @@ import app.linkpoint.core.net.MapItemInfo
 import app.linkpoint.core.net.MapItemType
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldBeacon
+import app.linkpoint.core.tools.LandmarkAssetParser
 import app.linkpoint.core.tools.MapTiles
 import app.linkpoint.core.tools.PairingPayload
 import app.linkpoint.core.tools.PairingPayloadCodec
 import app.linkpoint.core.tools.ResolvedLandmark
+import app.linkpoint.core.tools.SlurlDestination
 import app.linkpoint.core.tools.SlurlParser
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
@@ -103,16 +105,20 @@ import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.SkeletonCardList
 import app.linkpoint.viewer.ui.components.SkeletonDetail
 import app.linkpoint.viewer.ui.components.StateBlockKind
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedClickableSurface
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
-import app.linkpoint.viewer.ui.components.ThemedSwitch
+import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointFieldError
@@ -127,7 +133,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -309,21 +317,36 @@ internal object MapScreenAccessibility {
     }
 
     /**
+     * Parse and clamp a user-entered coordinate override string using [locale], returning `null`
+     * if [raw] is blank or cannot be parsed as a finite decimal number.
+     */
+    fun parseCoordinateOverrideOrNull(
+        raw: String,
+        isZ: Boolean,
+        locale: Locale = Locale.getDefault(),
+    ): Float? {
+        val minVal = if (isZ) MIN_OVERRIDE_Z else MIN_OVERRIDE_XY
+        val maxVal = if (isZ) MAX_OVERRIDE_Z else MAX_OVERRIDE_XY
+        val parsed = LocaleFormatters.parseDecimalFloat(raw, locale) ?: return null
+        return parsed.coerceIn(minVal, maxVal)
+    }
+
+    /**
      * Parse and clamp a user-entered coordinate override string.
      *
      * Valid finite numbers are clamped to `0..255` for X/Y and `0..4096` for Z. Empty or invalid
      * inputs fall back to [fallback] clamped to the same range.
      */
-    fun parseCoordinateOverride(raw: String, fallback: Float, isZ: Boolean): Float {
+    fun parseCoordinateOverride(
+        raw: String,
+        fallback: Float,
+        isZ: Boolean,
+        locale: Locale = Locale.getDefault(),
+    ): Float {
         val minVal = if (isZ) MIN_OVERRIDE_Z else MIN_OVERRIDE_XY
         val maxVal = if (isZ) MAX_OVERRIDE_Z else MAX_OVERRIDE_XY
         val safeFallback = if (fallback.isFinite()) fallback.coerceIn(minVal, maxVal) else minVal
-        val parsed = raw.trim().toFloatOrNull()
-        return if (parsed != null && parsed.isFinite()) {
-            parsed.coerceIn(minVal, maxVal)
-        } else {
-            safeFallback
-        }
+        return parseCoordinateOverrideOrNull(raw, isZ = isZ, locale = locale) ?: safeFallback
     }
 
     /**
@@ -485,6 +508,9 @@ internal data class WorldMapViewport(
     }
 }
 
+/** Stable per-region cache key for procedural terrain tiles in [MapTileBitmapLruCache]. */
+internal fun localTerrainTileCacheKey(gridX: Int, gridY: Int): String = "$gridX,$gridY"
+
 /** Bounded LRU cache for procedural or decoded map tile bitmaps. */
 internal class MapTileBitmapLruCache<V>(val maxEntries: Int = 64) {
     private val map = object : LinkedHashMap<String, V>(maxEntries + 1, 0.75f, true) {
@@ -543,17 +569,10 @@ fun MapScreen(host: ViewerHost) {
     val inventoryState by host.session.inventory.collectAsState()
     val activeBeacon by host.activeBeacon.collectAsState()
     val trackedFriend by host.session.trackedFriendLocation.collectAsState()
-    val terrainVersion by host.session.terrainVersion.collectAsState()
     val scope = rememberCoroutineScope()
     val snack = remember { SnackbarHostState() }
     val clipboard = LocalClipboard.current
     var destination by rememberSaveable { mutableStateOf("") }
-    val pendingMapDest by host.pendingMapDestination.collectAsState()
-    LaunchedEffect(pendingMapDest) {
-        val target = pendingMapDest ?: return@LaunchedEffect
-        destination = target.toCoordinatePath()
-        host.consumePendingMapDestination()
-    }
     val r = region
     if (r == null || r.handle == 0L) {
         LinkpointStateBlock(
@@ -585,7 +604,15 @@ fun MapScreen(host: ViewerHost) {
     val activeMapSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_MAP] ?: "world"
     val isMiniMap = activeMapSubView == "mini"
     val activeGridCacheKey by host.activeGridCacheKey.collectAsState()
-    val tileBitmapCache = remember(activeGridCacheKey) { MapTileBitmapLruCache<ImageBitmap>(maxEntries = 64) }
+    val tierDefaults = remember(host.deviceTier) { DeviceTierDefaults.forTier(host.deviceTier) }
+    val tileBitmapCache = remember(activeGridCacheKey, tierDefaults.worldMapTileBitmapCacheEntries) {
+        MapTileBitmapLruCache<ImageBitmap>(maxEntries = tierDefaults.worldMapTileBitmapCacheEntries)
+    }
+    LaunchedEffect(host, tileBitmapCache) {
+        host.mapTileCacheTrimSignal.drop(1).collect {
+            tileBitmapCache.clear()
+        }
+    }
 
     var viewport by remember(r.handle) {
         mutableStateOf(
@@ -620,6 +647,16 @@ fun MapScreen(host: ViewerHost) {
     var showBookmarkDialog by remember { mutableStateOf(false) }
     var bookmarkNameInput by rememberSaveable { mutableStateOf("") }
     var bookmarkPinToFavorites by rememberSaveable { mutableStateOf(true) }
+    var landmarkQrToShare by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var landmarkToEdit by remember { mutableStateOf<Pair<InventoryItem, InventoryItem>?>(null) }
+    var landmarkToDelete by remember { mutableStateOf<Pair<InventoryItem, InventoryItem>?>(null) }
+    var isMutatingLandmark by remember { mutableStateOf(false) }
+    val landmarkUpdatedMsg = stringResource(R.string.world_places_landmark_updated)
+    val landmarkUpdateFailedMsg = stringResource(R.string.world_places_landmark_update_failed)
+    val landmarkDeletedMsg = stringResource(R.string.world_places_landmark_deleted)
+    val landmarkDeleteFailedMsg = stringResource(R.string.world_places_landmark_delete_failed)
+    val landmarkUnresolvedMsg = stringResource(R.string.world_places_landmark_unresolved)
+    val landmarkReadOnlyMsg = stringResource(R.string.world_places_landmark_readonly)
 
     val tileSpan = MapTiles.tileSpan(worldZoomLevel)
     val effectiveViewport = remember(viewport, tileSpan) {
@@ -683,20 +720,45 @@ fun MapScreen(host: ViewerHost) {
         ).toString()
     }
 
-    val selectSearchResult: (MapBlockInfo) -> Unit = { block ->
-        val target = MapScreenAccessibility.searchResultToTarget(block)
+    fun selectSearchResult(
+        block: MapBlockInfo,
+        preserveDestination: SlurlDestination? = null,
+    ) {
+        val baseTarget = MapScreenAccessibility.searchResultToTarget(block)
         viewport = MapScreenAccessibility.centerViewportOnBlock(viewport, block)
-        selectedTarget = target
-        val landingZ = MapScreenAccessibility.resolveLandingAltitude(
-            isSameRegion = block.x == r.gridX && block.y == r.gridY,
-            agentZ = host.session.agentPosition.value?.z,
-            targetWaterHeight = block.waterHeight,
-        )
-        syncSelectedCoords(target.localX, target.localY, landingZ)
-        destination = "${block.name}/${target.localX.toInt()}/${target.localY.toInt()}/${landingZ.toInt()}"
+        if (preserveDestination != null) {
+            val targetX = preserveDestination.x.toFloat().coerceIn(
+                MapScreenAccessibility.MIN_OVERRIDE_XY,
+                MapScreenAccessibility.MAX_OVERRIDE_XY,
+            )
+            val targetY = preserveDestination.y.toFloat().coerceIn(
+                MapScreenAccessibility.MIN_OVERRIDE_XY,
+                MapScreenAccessibility.MAX_OVERRIDE_XY,
+            )
+            val targetZ = preserveDestination.z.toFloat().coerceIn(
+                MapScreenAccessibility.MIN_OVERRIDE_Z,
+                MapScreenAccessibility.MAX_OVERRIDE_Z,
+            )
+            selectedTarget = baseTarget.copy(localX = targetX, localY = targetY)
+            syncSelectedCoords(targetX, targetY, targetZ)
+            destination = preserveDestination.toCoordinatePath()
+        } else {
+            selectedTarget = baseTarget
+            val landingZ = MapScreenAccessibility.resolveLandingAltitude(
+                isSameRegion = block.x == r.gridX && block.y == r.gridY,
+                agentZ = host.session.agentPosition.value?.z,
+                targetWaterHeight = block.waterHeight,
+            )
+            syncSelectedCoords(baseTarget.localX, baseTarget.localY, landingZ)
+            destination = "${block.name}/${baseTarget.localX.toInt()}/${baseTarget.localY.toInt()}/${landingZ.toInt()}"
+        }
     }
 
-    val triggerRegionSearch: (String, Boolean) -> Unit = { rawQuery, autoSelectFirst ->
+    fun triggerRegionSearch(
+        rawQuery: String,
+        autoSelectFirst: Boolean,
+        preserveDestination: SlurlDestination? = null,
+    ) {
         val query = rawQuery.trim()
         if (query.isEmpty()) {
             searchResults = emptyList()
@@ -720,7 +782,10 @@ fun MapScreen(host: ViewerHost) {
                     if (dispatched) {
                         searchResults = found
                         if (autoSelectFirst && found.isNotEmpty()) {
-                            selectSearchResult(found.first())
+                            val chosen = preserveDestination?.let { dest ->
+                                found.firstOrNull { it.name.equals(dest.region, ignoreCase = true) }
+                            } ?: found.first()
+                            selectSearchResult(chosen, preserveDestination)
                         }
                     } else {
                         searchResults = emptyList()
@@ -734,6 +799,17 @@ fun MapScreen(host: ViewerHost) {
                     isSearching = false
                 }
             }
+        }
+    }
+
+    val pendingMapDest by host.pendingMapDestination.collectAsState()
+    LaunchedEffect(pendingMapDest) {
+        val target = pendingMapDest ?: return@LaunchedEffect
+        destination = target.toCoordinatePath()
+        syncSelectedCoords(target.x.toFloat(), target.y.toFloat(), target.z.toFloat())
+        host.consumePendingMapDestination()
+        if (target.region.isNotBlank()) {
+            triggerRegionSearch(target.region, true, preserveDestination = target)
         }
     }
 
@@ -779,19 +855,19 @@ fun MapScreen(host: ViewerHost) {
     LaunchedEffect(inspectedRegionHandle) {
         val _ = host.session.requestRegionMapItems(inspectedRegionHandle)
     }
-    val localTerrainTile = remember(r.handle, terrainVersion, r.waterHeight, mapServerUrl) {
-        if (mapServerUrl == null && host.session.heightmap.patchCount > 0) {
-            val cacheKey = "${r.gridX},${r.gridY}:v$terrainVersion"
-            tileBitmapCache.get(cacheKey) ?: run {
-                val size = 128
-                val pixels = MapTiles.renderTerrainTileArgb(
-                    heights = host.session.heightmap.heights,
-                    waterHeight = r.waterHeight ?: 20f,
-                    size = size,
-                )
-                Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
-                    .asImageBitmap()
-                    .also { tileBitmapCache.put(cacheKey, it) }
+    val sharedTerrainTile: ImageBitmap? = if (mapServerUrl == null) {
+        host.terrainTileBitmap.collectAsState().value
+    } else {
+        null
+    }
+    val localTerrainTile = remember(r.gridX, r.gridY, mapServerUrl, sharedTerrainTile) {
+        if (mapServerUrl == null) {
+            val cacheKey = localTerrainTileCacheKey(r.gridX, r.gridY)
+            if (sharedTerrainTile != null) {
+                tileBitmapCache.put(cacheKey, sharedTerrainTile)
+                sharedTerrainTile
+            } else {
+                tileBitmapCache.get(cacheKey)
             }
         } else {
             null
@@ -920,6 +996,7 @@ fun MapScreen(host: ViewerHost) {
                 worldZoomLevel = worldZoomLevel,
                 tileSpan = tileSpan,
                 displayTileSizePx = viewport.tileSizePx,
+                maxHalfSpan = tierDefaults.worldMapRenderHalfSpan,
             )
 
             // 2. Live avatar radar dots, remote MapItem markers, YOU reticle, tracked friend beacon, and YOU badge
@@ -993,7 +1070,7 @@ fun MapScreen(host: ViewerHost) {
                     canvasSize.width.toFloat().coerceAtLeast(1f),
                     canvasSize.height.toFloat().coerceAtLeast(1f),
                 )
-                Surface(
+                ThemedClickableSurface(
                     onClick = {
                         val blk = mapBlocks[lmGridX to lmGridY]
                         val regionName = lm.regionName?.takeIf { it.isNotBlank() }
@@ -1116,7 +1193,7 @@ fun MapScreen(host: ViewerHost) {
                             bounded = false,
                         )
                     } else {
-                        IconButton(
+                        ThemedIconButton(
                             onClick = {
                                 val _ = host.session.requestMapBlocksForViewport(
                                     minX = visibleBounds.minX,
@@ -1153,7 +1230,7 @@ fun MapScreen(host: ViewerHost) {
                 tonalElevation = 4.dp,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { applyWorldZoom(1.25f) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1162,7 +1239,7 @@ fun MapScreen(host: ViewerHost) {
                         Icon(Icons.Filled.Add, contentDescription = "Zoom in")
                     }
                     HorizontalDivider(modifier = Modifier.width(36.dp), color = cs.outlineVariant)
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { applyWorldZoom(0.8f) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1171,7 +1248,7 @@ fun MapScreen(host: ViewerHost) {
                         Icon(Icons.Filled.Remove, contentDescription = "Zoom out")
                     }
                     HorizontalDivider(modifier = Modifier.width(36.dp), color = cs.outlineVariant)
-                    IconButton(
+                    ThemedIconButton(
                         onClick = {
                             worldZoomLevel = 1
                             viewport = WorldMapViewport(
@@ -1200,7 +1277,7 @@ fun MapScreen(host: ViewerHost) {
                 border = BorderStroke(1.dp, cs.outlineVariant),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { viewport = viewport.panByRegions(-tileSpan.toFloat(), 0f) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1208,7 +1285,7 @@ fun MapScreen(host: ViewerHost) {
                     ) {
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Pan west")
                     }
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { viewport = viewport.panByRegions(0f, tileSpan.toFloat()) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1216,7 +1293,7 @@ fun MapScreen(host: ViewerHost) {
                     ) {
                         Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Pan north")
                     }
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { viewport = viewport.panByRegions(0f, -tileSpan.toFloat()) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1224,7 +1301,7 @@ fun MapScreen(host: ViewerHost) {
                     ) {
                         Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Pan south")
                     }
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { viewport = viewport.panByRegions(tileSpan.toFloat(), 0f) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1429,7 +1506,7 @@ fun MapScreen(host: ViewerHost) {
                                             color = if (isUnavailable) cs.onErrorContainer else cs.onSurfaceVariant,
                                         )
                                     }
-                                    IconButton(
+                                    ThemedIconButton(
                                         onClick = { host.session.clearTrackedFriendLocation() },
                                         modifier = Modifier
                                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -1581,7 +1658,7 @@ fun MapScreen(host: ViewerHost) {
                             ),
                             singleLine = true,
                             trailingIcon = {
-                                IconButton(
+                                ThemedIconButton(
                                     onClick = {
                                         val slurlToCopy = destination.trim().ifBlank {
                                             val pos = host.session.agentPosition.value
@@ -1645,36 +1722,24 @@ fun MapScreen(host: ViewerHost) {
                     }
 
                     if (showSlurlQrSheet) {
-                        val pos = host.session.agentPosition.value
                         val qrRegion = parsedDestination?.region ?: sel?.regionName ?: (r.name?.takeIf { it.isNotBlank() } ?: "Region")
                         val qrX = parsedDestination?.x ?: resolvedX.toInt()
                         val qrY = parsedDestination?.y ?: resolvedY.toInt()
-                        val qrZ = parsedDestination?.z ?: (pos?.z?.toInt() ?: resolvedZ.toInt())
                         val qrGridHost = parsedDestination?.gridHost
-                        val canonicalSlurl = PairingPayloadCodec.encodeSlurl(
-                            regionName = qrRegion,
-                            x = qrX,
-                            y = qrY,
-                            z = qrZ,
-                            gridHost = qrGridHost,
-                        )
-                        QrPairingSheet(
-                            title = stringResource(R.string.qr_sheet_title_slurl),
-                            qrPayload = canonicalSlurl,
-                            summaryRows = listOfNotNull(
-                                QrSummaryRow(stringResource(R.string.qr_summary_destination), "$qrRegion ($qrX, $qrY, $qrZ)"),
-                                canonicalSlurl?.let { QrSummaryRow(stringResource(R.string.qr_summary_slurl), it) },
-                            ),
-                            isSensitive = false,
-                            copyActionLabel = stringResource(R.string.qr_copy_slurl),
-                            onCopyClick = {
-                                canonicalSlurl?.let { slurl ->
-                                    scope.launch {
-                                        clipboard.setClipEntry(
-                                            ClipData.newPlainText("SLurl", slurl).toClipEntry(),
-                                        )
-                                        snack.showSnackbar("Copied SLurl: $slurl")
-                                    }
+                        MapSlurlQrSheet(
+                            agentPositionFlow = host.session.agentPosition,
+                            qrRegion = qrRegion,
+                            qrX = qrX,
+                            qrY = qrY,
+                            parsedZ = parsedDestination?.z,
+                            fallbackZ = resolvedZ.toInt(),
+                            qrGridHost = qrGridHost,
+                            onCopySlurl = { slurl ->
+                                scope.launch {
+                                    clipboard.setClipEntry(
+                                        ClipData.newPlainText("SLurl", slurl).toClipEntry(),
+                                    )
+                                    snack.showSnackbar("Copied SLurl: $slurl")
                                 }
                             },
                             onDismiss = { showSlurlQrSheet = false },
@@ -1792,6 +1857,31 @@ fun MapScreen(host: ViewerHost) {
                             val nz = MapScreenAccessibility.parseCoordinateOverride(rawZ, defaultSelectedZ, isZ = true)
                             destination = "${sel.regionName}/${nx.toInt()}/${ny.toInt()}/${nz.toInt()}"
                         }
+                        val invalidCoordError = stringResource(R.string.world_map_invalid_coordinate_error)
+                        val coordXError =
+                            if (coordXInput.isNotBlank() &&
+                                MapScreenAccessibility.parseCoordinateOverrideOrNull(coordXInput, isZ = false) == null
+                            ) {
+                                invalidCoordError
+                            } else {
+                                null
+                            }
+                        val coordYError =
+                            if (coordYInput.isNotBlank() &&
+                                MapScreenAccessibility.parseCoordinateOverrideOrNull(coordYInput, isZ = false) == null
+                            ) {
+                                invalidCoordError
+                            } else {
+                                null
+                            }
+                        val coordZError =
+                            if (coordZInput.isNotBlank() &&
+                                MapScreenAccessibility.parseCoordinateOverrideOrNull(coordZInput, isZ = true) == null
+                            ) {
+                                invalidCoordError
+                            } else {
+                                null
+                            }
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1807,9 +1897,11 @@ fun MapScreen(host: ViewerHost) {
                                         updateDestinationFromOverrides(next, coordYInput, coordZInput)
                                     },
                                     label = { Text(stringResource(R.string.world_map_coord_x)) },
+                                    isError = coordXError != null,
+                                    errorMessage = coordXError,
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Number,
+                                        keyboardType = KeyboardType.Decimal,
                                         imeAction = ImeAction.Next,
                                     ),
                                     modifier = Modifier
@@ -1824,9 +1916,11 @@ fun MapScreen(host: ViewerHost) {
                                         updateDestinationFromOverrides(coordXInput, next, coordZInput)
                                     },
                                     label = { Text(stringResource(R.string.world_map_coord_y)) },
+                                    isError = coordYError != null,
+                                    errorMessage = coordYError,
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Number,
+                                        keyboardType = KeyboardType.Decimal,
                                         imeAction = ImeAction.Next,
                                     ),
                                     modifier = Modifier
@@ -1841,9 +1935,11 @@ fun MapScreen(host: ViewerHost) {
                                         updateDestinationFromOverrides(coordXInput, coordYInput, next)
                                     },
                                     label = { Text(stringResource(R.string.world_map_coord_z)) },
+                                    isError = coordZError != null,
+                                    errorMessage = coordZError,
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Number,
+                                        keyboardType = KeyboardType.Decimal,
                                         imeAction = ImeAction.Done,
                                     ),
                                     modifier = Modifier
@@ -2100,6 +2196,81 @@ fun MapScreen(host: ViewerHost) {
                                 host.session.loadPlacesFolders()
                                 host.session.resolveLandmarksForMap(forceRefresh = true)
                             },
+                            canMutateLandmark = { lm: ResolvedLandmark ->
+                                val item = inventoryState.findItem(lm.itemId)
+                                isConnected && !isMutatingLandmark && item != null &&
+                                    PlacesUiLogic.canMutateLandmark(item, inventoryState)
+                            },
+                            onShareSlurl = { lm: ResolvedLandmark ->
+                                val invItem = inventoryState.findItem(lm.itemId)
+                                val blockRegion = if (lm.gridX != null && lm.gridY != null) {
+                                    mapBlocks[lm.gridX to lm.gridY]?.name?.takeIf { it.isNotBlank() }
+                                } else {
+                                    null
+                                }
+                                val enriched = if (lm.regionName.isNullOrBlank() && blockRegion != null) {
+                                    lm.copy(regionName = blockRegion)
+                                } else {
+                                    lm
+                                }
+                                val immediate = PlacesUiLogic.formatLandmarkSlurl(enriched, fallbackItem = null)
+                                if (immediate != null) {
+                                    landmarkQrToShare = immediate
+                                } else {
+                                    scope.launch {
+                                        val assetData = lm.assetId?.let { id ->
+                                            try {
+                                                host.session.fetchLandmarkAsset(id)
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {
+                                                null
+                                            }
+                                        }
+                                        val assetRegion = assetData?.let { data ->
+                                            val fromBlock = if (data.gridX != null && data.gridY != null) {
+                                                mapBlocks[data.gridX to data.gridY]?.name?.takeIf { it.isNotBlank() }
+                                            } else {
+                                                null
+                                            }
+                                            fromBlock
+                                                ?: r.takeIf { it.handle == data.regionHandle }?.name?.takeIf { it.isNotBlank() }
+                                                ?: LandmarkAssetParser.parseLocationHint(lm.name, lm.description)?.regionName
+                                        }
+                                        val resolvedPair = if (assetData != null && assetRegion != null) {
+                                            val sx = assetData.localX.toInt()
+                                            val sy = assetData.localY.toInt()
+                                            val sz = assetData.localZ.toInt()
+                                            PairingPayloadCodec.encodeSlurl(assetRegion, sx, sy, sz)?.let { slurl ->
+                                                "$assetRegion ($sx, $sy, $sz)" to slurl
+                                            }
+                                        } else {
+                                            PlacesUiLogic.formatLandmarkSlurl(enriched, fallbackItem = invItem)
+                                        }
+                                        if (resolvedPair != null) {
+                                            landmarkQrToShare = resolvedPair
+                                        } else {
+                                            snack.showSnackbar(landmarkUnresolvedMsg)
+                                        }
+                                    }
+                                }
+                            },
+                            onEditLandmark = { lm: ResolvedLandmark ->
+                                val item = inventoryState.findItem(lm.itemId)
+                                if (item == null || !PlacesUiLogic.canMutateLandmark(item, inventoryState)) {
+                                    scope.launch { snack.showSnackbar(landmarkReadOnlyMsg) }
+                                } else {
+                                    landmarkToEdit = item to PlacesUiLogic.resolveEditableLandmarkTarget(item, inventoryState)
+                                }
+                            },
+                            onDeleteLandmark = { lm: ResolvedLandmark ->
+                                val item = inventoryState.findItem(lm.itemId)
+                                if (item == null || !PlacesUiLogic.canMutateLandmark(item, inventoryState)) {
+                                    scope.launch { snack.showSnackbar(landmarkReadOnlyMsg) }
+                                } else {
+                                    landmarkToDelete = item to PlacesUiLogic.resolveEditableLandmarkTarget(item, inventoryState)
+                                }
+                            },
                         )
                     }
 
@@ -2296,6 +2467,125 @@ fun MapScreen(host: ViewerHost) {
         }
     }
 
+    landmarkToEdit?.let { (displayItem, targetItem) ->
+        EditLandmarkDialog(
+            initialName = targetItem.name,
+            initialDescription = targetItem.description,
+            enabled = isConnected && !isMutatingLandmark,
+            nameInputModifier = Modifier.worldTextInputFocus(host.worldInput),
+            descriptionInputModifier = Modifier.worldTextInputFocus(host.worldInput),
+            onDismiss = { landmarkToEdit = null },
+            onSave = { newName, newDescription ->
+                val cleanName = PlacesUiLogic.sanitizeLandmarkName(newName)
+                val cleanDesc = PlacesUiLogic.sanitizeLandmarkDescription(newDescription)
+                if (cleanName.isEmpty()) return@EditLandmarkDialog
+                val _ = runConnectedSessionAction(
+                    session = host.session,
+                    disconnectedMessage = disconnectedMsg,
+                    onDisconnected = { msg -> scope.launch { snack.showSnackbar(msg) } },
+                ) {
+                    isMutatingLandmark = true
+                    landmarkToEdit = null
+                    scope.launch {
+                        try {
+                            if (cleanDesc == targetItem.description) {
+                                host.session.renameInventoryItemAsync(targetItem.id, cleanName)
+                            } else {
+                                val _ = host.session.updateInventoryItemPropertiesAsync(
+                                    itemId = targetItem.id,
+                                    update = InventoryItemPropertiesUpdate(
+                                        name = cleanName,
+                                        description = cleanDesc,
+                                    ),
+                                )
+                            }
+                            if (displayItem.id != targetItem.id && cleanName != displayItem.name) {
+                                try {
+                                    host.session.renameInventoryItemAsync(displayItem.id, cleanName)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    // Link rename is best-effort after target update succeeds.
+                                }
+                            }
+                            snack.showSnackbar(landmarkUpdatedMsg)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            snack.showSnackbar(e.message?.takeIf { it.isNotBlank() } ?: landmarkUpdateFailedMsg)
+                        } finally {
+                            isMutatingLandmark = false
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    landmarkToDelete?.let { (displayItem, targetItem) ->
+        ConfirmDestructiveDialog(
+            title = stringResource(R.string.world_places_delete_landmark_title),
+            message = stringResource(R.string.world_places_delete_landmark_message, targetItem.name),
+            confirmLabel = stringResource(R.string.world_places_action_delete),
+            confirmTestTag = "map_delete_landmark_confirm",
+            dismissTestTag = "map_delete_landmark_dismiss",
+            onDismiss = { landmarkToDelete = null },
+            onConfirm = {
+                val _ = runConnectedSessionAction(
+                    session = host.session,
+                    disconnectedMessage = disconnectedMsg,
+                    onDisconnected = { msg -> scope.launch { snack.showSnackbar(msg) } },
+                ) {
+                    isMutatingLandmark = true
+                    landmarkToDelete = null
+                    scope.launch {
+                        try {
+                            host.session.trashInventoryItemAsync(targetItem.id)
+                            if (displayItem.id != targetItem.id) {
+                                try {
+                                    host.session.unpinLandmarkFromFavorites(displayItem.id)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    // Best-effort cleanup of the Favorites link after trashing target.
+                                }
+                            }
+                            snack.showSnackbar(landmarkDeletedMsg)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            snack.showSnackbar(e.message?.takeIf { it.isNotBlank() } ?: landmarkDeleteFailedMsg)
+                        } finally {
+                            isMutatingLandmark = false
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    landmarkQrToShare?.let { (displayLabel, slurl) ->
+        QrPairingSheet(
+            title = stringResource(R.string.qr_sheet_title_slurl),
+            qrPayload = slurl,
+            summaryRows = listOf(
+                QrSummaryRow(stringResource(R.string.qr_summary_destination), displayLabel),
+                QrSummaryRow(stringResource(R.string.qr_summary_slurl), slurl),
+            ),
+            isSensitive = false,
+            copyActionLabel = stringResource(R.string.qr_copy_slurl),
+            onCopyClick = {
+                scope.launch {
+                    clipboard.setClipEntry(
+                        ClipData.newPlainText("SLurl", slurl).toClipEntry(),
+                    )
+                    snack.showSnackbar("Copied SLurl: $slurl")
+                }
+            },
+            onDismiss = { landmarkQrToShare = null },
+        )
+    }
+
     if (showBookmarkDialog) {
         ThemedDialog(
             title = stringResource(R.string.world_map_bookmark_dialog_title),
@@ -2357,28 +2647,12 @@ fun MapScreen(host: ViewerHost) {
                     .worldTextInputFocus(host.worldInput)
                     .testTag("map_bookmark_name_input"),
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .toggleable(
-                        value = bookmarkPinToFavorites,
-                        role = Role.Switch,
-                        onValueChange = { bookmarkPinToFavorites = it },
-                    )
-                    .testTag("map_bookmark_pin_switch"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = stringResource(R.string.world_map_bookmark_pin_to_favorites),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                ThemedSwitch(
-                    checked = bookmarkPinToFavorites,
-                    onCheckedChange = null,
-                )
-            }
+            ThemedSwitchRow(
+                title = stringResource(R.string.world_map_bookmark_pin_to_favorites),
+                checked = bookmarkPinToFavorites,
+                onCheckedChange = { bookmarkPinToFavorites = it },
+                modifier = Modifier.testTag("map_bookmark_pin_switch"),
+            )
         }
     }
 
@@ -2472,6 +2746,7 @@ internal fun WorldMapTileLayer(
     worldZoomLevel: Int = 1,
     tileSpan: Int = 1,
     displayTileSizePx: Float = viewport.tileSizePx,
+    maxHalfSpan: Int = WorldMapViewport.MAX_RENDER_HALF_SPAN,
     onComposed: (() -> Unit)? = null,
     tileSlot: (@Composable (WorldMapTileSpec) -> Unit)? = null,
 ) {
@@ -2479,9 +2754,10 @@ internal fun WorldMapTileLayer(
     val cw = canvasSize.width.toFloat().coerceAtLeast(1f)
     val ch = canvasSize.height.toFloat().coerceAtLeast(1f)
     val safeTileSpan = tileSpan.coerceAtLeast(1)
-    val renderBounds = remember(viewport, cw, ch, safeTileSpan) {
+    val safeMaxHalfSpan = maxHalfSpan.coerceAtLeast(1)
+    val renderBounds = remember(viewport, cw, ch, safeTileSpan, safeMaxHalfSpan) {
         val visible = viewport.visibleGridBounds(widthPx = cw, heightPx = ch, paddingTiles = safeTileSpan)
-        viewport.renderGridBounds(visible, maxHalfSpan = WorldMapViewport.MAX_RENDER_HALF_SPAN * safeTileSpan)
+        viewport.renderGridBounds(visible, maxHalfSpan = safeMaxHalfSpan * safeTileSpan)
     }
     val alignedStartX = (renderBounds.minX / safeTileSpan) * safeTileSpan
     val alignedEndX = (renderBounds.maxX / safeTileSpan) * safeTileSpan
@@ -3244,6 +3520,45 @@ private fun WorldMapSimInfoSection(
         onCopySlurl = { onCopySlurl(simInfoSnapshot) },
         onRefreshInfo = { onRefreshInfo(simInfoSnapshot) },
         onSelectMapItem = { item -> onSelectMapItem(simInfoSnapshot, item) },
+    )
+}
+
+@Composable
+private fun MapSlurlQrSheet(
+    agentPositionFlow: StateFlow<Vec3?>,
+    qrRegion: String,
+    qrX: Int,
+    qrY: Int,
+    parsedZ: Int?,
+    fallbackZ: Int,
+    qrGridHost: String?,
+    onCopySlurl: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onScanQrClick: () -> Unit,
+) {
+    val agentPos by agentPositionFlow.collectAsState()
+    val qrZ = parsedZ ?: (agentPos?.z?.toInt() ?: fallbackZ)
+    val canonicalSlurl = PairingPayloadCodec.encodeSlurl(
+        regionName = qrRegion,
+        x = qrX,
+        y = qrY,
+        z = qrZ,
+        gridHost = qrGridHost,
+    )
+    QrPairingSheet(
+        title = stringResource(R.string.qr_sheet_title_slurl),
+        qrPayload = canonicalSlurl,
+        summaryRows = listOfNotNull(
+            QrSummaryRow(stringResource(R.string.qr_summary_destination), "$qrRegion ($qrX, $qrY, $qrZ)"),
+            canonicalSlurl?.let { QrSummaryRow(stringResource(R.string.qr_summary_slurl), it) },
+        ),
+        isSensitive = false,
+        copyActionLabel = stringResource(R.string.qr_copy_slurl),
+        onCopyClick = {
+            canonicalSlurl?.let(onCopySlurl)
+        },
+        onDismiss = onDismiss,
+        onScanQrClick = onScanQrClick,
     )
 }
 

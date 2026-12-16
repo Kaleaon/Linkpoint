@@ -1,5 +1,12 @@
 package app.linkpoint.viewer.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -21,8 +28,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,6 +44,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -45,13 +56,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.data.SafDocumentWriter
 import app.linkpoint.viewer.theme.*
+import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.HapticEffect
+import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
+import app.linkpoint.viewer.ui.components.LinkpointUiAudio
 import app.linkpoint.viewer.ui.components.MacAquaTrafficLights
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedRadioRow
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
@@ -63,8 +80,13 @@ import app.linkpoint.viewer.ui.components.bevel3DFrame
 import app.linkpoint.viewer.ui.components.frutigerAeroGloss
 import app.linkpoint.viewer.ui.components.rememberHapticPerformer
 import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
+import app.linkpoint.viewer.ui.components.showUndoSnackbar
 import app.linkpoint.viewer.ui.components.themedLiquidGlass
 import app.linkpoint.viewer.ui.crystal.LinkpointCrystal
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 private val PRESET_GROUP_ORDER = listOf(
     PaletteFamily.TERMINAL_NEON,
@@ -73,10 +95,40 @@ private val PRESET_GROUP_ORDER = listOf(
     PaletteFamily.DAYLIGHT,
 )
 
+private enum class ThemeStudioTab(
+    @param:StringRes val labelRes: Int,
+    val icon: ImageVector,
+    val tag: String,
+) {
+    CUSTOMIZE(R.string.theme_studio_tab_customize, Icons.Filled.Tune, "appearance_tab_customize"),
+    PALETTES(R.string.theme_studio_tab_palettes, Icons.Filled.Palette, "appearance_tab_palettes"),
+    LAYOUTS(R.string.theme_studio_tab_layouts, Icons.Filled.GridView, "appearance_tab_layouts"),
+}
+
+internal fun isCustomThemeDraftDirty(
+    draftTheme: CustomTheme,
+    persistedTheme: CustomTheme?,
+    activePalette: PaletteDef,
+): Boolean {
+    val fallbackColors = CustomThemeCodec.fallbackColorsForPalette(activePalette)
+    val baseline = persistedTheme
+        ?: CustomThemeCodec.themeFromPalette(activePalette, name = activePalette.name)
+    if (draftTheme.name != baseline.name) return true
+    for (token in CustomThemeCodec.EDITABLE_THEME_TOKENS) {
+        val draftHex = CustomThemeCodec.normalizeHexColor(
+            draftTheme.colors[token.key] ?: fallbackColors[token.key] ?: "#FFFFFF",
+        )
+        val baseHex = CustomThemeCodec.normalizeHexColor(
+            baseline.colors[token.key] ?: fallbackColors[token.key] ?: "#FFFFFF",
+        )
+        if (draftHex != baseHex) return true
+    }
+    return false
+}
+
 /**
- * Reusable Layout Pack + Colour Pack switcher rendered inside a [ModalBottomSheet],
- * accessible from both the Login screen and the main viewer header so users can
- * test any layout pack × colour pack live in place.
+ * Reusable three-tab Theme Studio (`Customize`, `Palettes`, `Layouts`) rendered inside a
+ * [ModalBottomSheet], accessible from both the Login screen and Settings / viewer header.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,86 +137,707 @@ fun AppearanceBottomSheet(
     onDismiss: () -> Unit,
 ) {
     val paletteKey by host.palette.collectAsState()
+    val savedCustomTheme by host.customTheme.collectAsState()
     val activeLayout by host.activeLayoutPack.collectAsState()
     val layoutKey = activeLayout.key
     val crtEffectsEnabled by host.crtEffectsEnabled.collectAsState()
     val glassEffectsEnabled by host.glassEffectsEnabled.collectAsState()
+    val uiEffects by host.uiEffectsState.collectAsState()
+    val largeTypeEnabled by host.largeTypeEnabled.collectAsState()
     var family by remember { mutableStateOf(PaletteFamily.ALL) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var activeTab by rememberSaveable { mutableStateOf(ThemeStudioTab.CUSTOMIZE) }
     val activePalette = Palettes.byKey(paletteKey)
+    val fallbackColors = remember(activePalette.key) {
+        CustomThemeCodec.fallbackColorsForPalette(activePalette)
+    }
+    var persistedRevision by remember { mutableIntStateOf(0) }
+    val persistedCustomTheme = remember(savedCustomTheme, paletteKey, persistedRevision) {
+        CustomThemeCodec.parsePersistedOrNull(host.prefs.customThemeJson)
+    }
+    var draftTheme by remember(activePalette.key) {
+        mutableStateOf(
+            savedCustomTheme ?: CustomThemeCodec.themeFromPalette(activePalette, name = activePalette.name),
+        )
+    }
+    LaunchedEffect(savedCustomTheme, activePalette.key) {
+        val external = savedCustomTheme
+        if (external != null && external != draftTheme) {
+            draftTheme = external
+        } else if (external == null && draftTheme.active) {
+            draftTheme = CustomThemeCodec.themeFromPalette(activePalette, name = activePalette.name)
+        }
+    }
+
+    val isDirty = remember(draftTheme, persistedCustomTheme, activePalette.key) {
+        isCustomThemeDraftDirty(
+            draftTheme = draftTheme,
+            persistedTheme = persistedCustomTheme,
+            activePalette = activePalette,
+        )
+    }
+    val latestIsDirty by rememberUpdatedState(isDirty)
+
+    var showUnsavedChangesDialog by remember { mutableStateOf(false) }
+    var showResetConfirmDialog by remember { mutableStateOf(false) }
+    var editingToken by remember { mutableStateOf<EditableThemeToken?>(null) }
+    var editingTokenPreEditDraft by remember { mutableStateOf<CustomTheme?>(null) }
+    var editingTokenPreEditLiveTheme by remember { mutableStateOf<CustomTheme?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var validationErrors by remember { mutableStateOf<List<ThemeValidationError>>(emptyList()) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val performUiAudio = rememberUiAudioPerformer()
+    val performHaptic = rememberHapticPerformer()
+
+    val requestDismiss: () -> Unit = {
+        if (latestIsDirty) {
+            showUnsavedChangesDialog = true
+        } else {
+            performUiAudio(UiInteractionSound.DRAWER_CLOSE)
+            onDismiss()
+        }
+    }
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { targetValue ->
+            if (targetValue == SheetValue.Hidden && latestIsDirty) {
+                showUnsavedChangesDialog = true
+                false
+            } else {
+                true
+            }
+        },
+    )
+
+    fun applyPaletteSelection(
+        nextPaletteKey: String,
+        nextLayoutKey: String? = null,
+    ) {
+        val prevPaletteKey = host.palette.value
+        val prevLayoutKey = host.layout.value
+        val prevSavedTheme = CustomThemeCodec.parsePersistedOrNull(host.prefs.customThemeJson)
+        val prevLiveTheme = host.customTheme.value
+        val prevDraftTheme = draftTheme
+        val hadCustomTheme = prevSavedTheme != null || prevLiveTheme != null
+        val nextPaletteName = Palettes.byKey(nextPaletteKey).name
+
+        if (nextLayoutKey != null) {
+            host.setLayout(nextLayoutKey)
+        }
+        host.setPalette(nextPaletteKey)
+        persistedRevision++
+
+        if (hadCustomTheme) {
+            scope.launch {
+                val _ = showUndoSnackbar(
+                    hostState = snackbarHostState,
+                    message = context.getString(R.string.theme_studio_palette_switched_snackbar, nextPaletteName),
+                    undoLabel = context.getString(R.string.theme_studio_action_undo),
+                ) {
+                    if (nextLayoutKey != null) {
+                        host.setLayout(prevLayoutKey)
+                    }
+                    host.setPalette(prevPaletteKey)
+                    if (prevSavedTheme != null) {
+                        host.saveCustomTheme(prevSavedTheme)
+                    }
+                    if (prevLiveTheme != null && prevLiveTheme != prevSavedTheme) {
+                        host.setCustomThemePreview(prevLiveTheme)
+                        draftTheme = prevDraftTheme
+                    } else if (prevSavedTheme != null) {
+                        draftTheme = prevSavedTheme
+                    }
+                    persistedRevision++
+                }
+            }
+        }
+    }
+
+    val contrastWarnings = remember(draftTheme.colors, fallbackColors) {
+        CustomThemeCodec.auditCustomThemeContrast(draftTheme.colors, fallbackColors)
+    }
+
+    val exportDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri: Uri? ->
+        val json = pendingExportJson
+        pendingExportJson = null
+        if (uri != null && json != null) {
+            scope.launch {
+                val writeOutcome = withContext(Dispatchers.IO) {
+                    writeThemeTextToUri(context, uri, json)
+                }
+                writeOutcome.fold(
+                    onSuccess = {
+                        errorMessage = null
+                        validationErrors = emptyList()
+                        statusMessage = context.getString(R.string.theme_studio_status_exported)
+                    },
+                    onFailure = { err ->
+                        statusMessage = null
+                        validationErrors = emptyList()
+                        errorMessage = context.getString(
+                            R.string.theme_studio_error_export_failed,
+                            err.message ?: err::class.simpleName.orEmpty(),
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    val importDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val readOutcome = withContext(Dispatchers.IO) {
+                    readThemeTextFromUri(context, uri, maxBytes = CustomThemeCodec.MAX_THEME_FILE_SIZE)
+                }
+                readOutcome.fold(
+                    onSuccess = { raw ->
+                        val validation = host.importCustomThemeJson(raw)
+                        if (validation.valid && validation.theme != null) {
+                            draftTheme = validation.theme
+                            persistedRevision++
+                            errorMessage = null
+                            validationErrors = emptyList()
+                            statusMessage = context.getString(R.string.theme_studio_status_imported, validation.theme.name)
+                        } else {
+                            statusMessage = null
+                            errorMessage = null
+                            validationErrors = validation.errors
+                        }
+                    },
+                    onFailure = { err ->
+                        statusMessage = null
+                        validationErrors = emptyList()
+                        errorMessage = context.getString(
+                            R.string.theme_studio_error_file_import,
+                            err.message ?: context.getString(R.string.theme_studio_error_unable_read_file),
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    val subtitlePaletteName = savedCustomTheme?.name ?: activePalette.name
+    val sheetTitle = SettingsThemeStyle.formatTitle(stringResource(R.string.theme_studio_sheet_title), activeLayout)
+    val resolvedErrorMessage = errorMessage ?: validationErrors
+        .takeIf { it.isNotEmpty() }
+        ?.map { it.formatLocalized() }
+        ?.joinToString("; ")
 
     ThemedBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = requestDismiss,
         sheetState = sheetState,
-        paneTitleText = SettingsThemeStyle.formatTitle("Theme, Layout & Preset Groups", activeLayout),
+        paneTitleText = sheetTitle,
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 640.dp)
                 .navigationBarsPadding()
-                .fillMaxHeight(0.84f),
+                .fillMaxHeight(0.88f),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LinkpointCrystal(
+            Column(modifier = Modifier.fillMaxSize()) {
+                val sheetPad = activeLayout.spacingUnit.coerceIn(10.dp, 18.dp)
+                val sheetGap = activeLayout.look.gap.coerceIn(8.dp, 14.dp)
+                Row(
                     modifier = Modifier
-                        .size(40.dp)
-                        .testTag("appearance_sheet_crystal"),
-                    animated = true,
-                    contentDescription = null,
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = SettingsThemeStyle.formatTitle("Theme, Layout & Preset Groups", activeLayout),
-                        style = MaterialTheme.typography.titleMedium,
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceBright.copy(alpha = 0.35f))
+                        .padding(horizontal = sheetPad, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LinkpointCrystal(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("appearance_sheet_crystal"),
+                        animated = true,
+                        contentDescription = null,
                     )
-                    Text(
-                        text = "${activeLayout.name} · ${activePalette.name} · ${activePalette.family().label}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = sheetTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "${activeLayout.name} · $subtitlePaletteName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    ThemedIconButton(
+                        onClick = {
+                            requestDismiss()
+                        },
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("appearance_sheet_close"),
+                        playInteractionSound = false,
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.theme_studio_close_sheet_cd),
+                        )
+                    }
                 }
-                IconButton(
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = sheetPad)
+                        .selectableGroup(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for (tab in ThemeStudioTab.entries) {
+                        val selected = activeTab == tab
+                        val tabColor = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.Tab,
+                                    onClick = {
+                                        performHaptic(HapticEffect.CHIP_TAP)
+                                        if (!selected) {
+                                            performUiAudio(UiInteractionSound.TAB_SWITCH)
+                                        }
+                                        activeTab = tab
+                                    },
+                                )
+                                .testTag(tab.tag),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = null,
+                                    tint = tabColor,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = stringResource(tab.labelRes),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = tabColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .background(
+                                        if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    ),
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                when (activeTab) {
+                    ThemeStudioTab.CUSTOMIZE -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentPadding = PaddingValues(sheetPad),
+                            verticalArrangement = Arrangement.spacedBy(sheetGap),
+                        ) {
+                            item(key = "custom_theme_studio_body") {
+                                CustomThemeStudioTabContent(
+                                    draftTheme = draftTheme,
+                                    fallbackColors = fallbackColors,
+                                    contrastWarnings = contrastWarnings,
+                                    errorMessage = resolvedErrorMessage,
+                                    statusMessage = statusMessage,
+                                    onDismissError = {
+                                        errorMessage = null
+                                        validationErrors = emptyList()
+                                    },
+                                    onRenameTheme = { nextName ->
+                                        val updated = draftTheme.copy(
+                                            active = true,
+                                            name = nextName.take(CustomThemeCodec.MAX_THEME_NAME_LENGTH),
+                                        )
+                                        draftTheme = updated
+                                        statusMessage = null
+                                        host.setCustomThemePreview(updated)
+                                    },
+                                    onSelectToken = { token ->
+                                        editingTokenPreEditDraft = draftTheme
+                                        editingTokenPreEditLiveTheme = host.customTheme.value
+                                        editingToken = token
+                                    },
+                                )
+                            }
+                        }
+                        CustomThemeStudioFooter(
+                            onSave = {
+                                val toSave = draftTheme.copy(
+                                    version = CustomThemeCodec.SCHEMA_VERSION,
+                                    active = true,
+                                    name = CustomThemeCodec.normalizeThemeName(draftTheme.name),
+                                )
+                                draftTheme = toSave
+                                host.saveCustomTheme(toSave)
+                                persistedRevision++
+                                errorMessage = null
+                                validationErrors = emptyList()
+                                statusMessage = context.getString(R.string.theme_studio_status_saved)
+                            },
+                            onShareLink = {
+                                val link = CustomThemeCodec.encodeShareLink(
+                                    draftTheme.copy(
+                                        version = CustomThemeCodec.SCHEMA_VERSION,
+                                        active = true,
+                                    ),
+                                )
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(
+                                    ClipData.newPlainText(
+                                        context.getString(R.string.theme_studio_clipboard_label),
+                                        link,
+                                    ),
+                                )
+                                errorMessage = null
+                                validationErrors = emptyList()
+                                statusMessage = context.getString(R.string.theme_studio_status_share_copied)
+                            },
+                            onExportJson = {
+                                val toExport = draftTheme.copy(
+                                    version = CustomThemeCodec.SCHEMA_VERSION,
+                                    active = true,
+                                )
+                                pendingExportJson = CustomThemeCodec.toJsonString(toExport, pretty = true)
+                                exportDocLauncher.launch(CustomThemeCodec.exportFileName(toExport))
+                            },
+                            onImportJson = {
+                                errorMessage = null
+                                validationErrors = emptyList()
+                                importDocLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            },
+                            onReset = {
+                                val hasThemeToReset = persistedCustomTheme != null || isDirty || savedCustomTheme != null
+                                if (hasThemeToReset) {
+                                    showResetConfirmDialog = true
+                                } else {
+                                    host.resetCustomTheme()
+                                    persistedRevision++
+                                    draftTheme = CustomThemeCodec.themeFromPalette(activePalette, name = activePalette.name)
+                                    errorMessage = null
+                                    validationErrors = emptyList()
+                                    statusMessage = context.getString(R.string.theme_studio_status_reset, activePalette.name)
+                                }
+                            },
+                        )
+                    }
+
+                    ThemeStudioTab.PALETTES -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .testTag("appearance_palettes_list"),
+                            contentPadding = PaddingValues(sheetPad),
+                            verticalArrangement = Arrangement.spacedBy(sheetGap),
+                        ) {
+                            item(key = "palettes_live_preview") {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    LiveDesignPreviewCard(
+                                        activeLayout = activeLayout,
+                                        activePalette = activePalette,
+                                        crtEffectsEnabled = crtEffectsEnabled && !uiEffects.crtPausedByPowerPolicy,
+                                        glassEffectsEnabled = glassEffectsEnabled && !uiEffects.glassPausedByPowerPolicy,
+                                        crtPausedByPowerPolicy = uiEffects.crtPausedByPowerPolicy,
+                                        glassPausedByPowerPolicy = uiEffects.glassPausedByPowerPolicy,
+                                        largeTypeEnabled = largeTypeEnabled,
+                                    )
+                                    FeaturedDesignCombosStrip(
+                                        currentLayoutKey = layoutKey,
+                                        currentPaletteKey = paletteKey,
+                                        onSelectCombo = { combo ->
+                                            applyPaletteSelection(
+                                                nextPaletteKey = combo.paletteKey,
+                                                nextLayoutKey = combo.layoutKey,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            item(key = "section_colour_packs") {
+                                AppearanceColourPackSection(
+                                    currentPaletteKey = paletteKey,
+                                    selectedFamily = family,
+                                    onSelectFamily = { family = it },
+                                    onSelectPalette = { nextKey ->
+                                        applyPaletteSelection(nextPaletteKey = nextKey)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    ThemeStudioTab.LAYOUTS -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentPadding = PaddingValues(sheetPad),
+                            verticalArrangement = Arrangement.spacedBy(sheetGap),
+                        ) {
+                            item(key = "layouts_live_preview") {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    LiveDesignPreviewCard(
+                                        activeLayout = activeLayout,
+                                        activePalette = activePalette,
+                                        crtEffectsEnabled = crtEffectsEnabled && !uiEffects.crtPausedByPowerPolicy,
+                                        glassEffectsEnabled = glassEffectsEnabled && !uiEffects.glassPausedByPowerPolicy,
+                                        crtPausedByPowerPolicy = uiEffects.crtPausedByPowerPolicy,
+                                        glassPausedByPowerPolicy = uiEffects.glassPausedByPowerPolicy,
+                                        largeTypeEnabled = largeTypeEnabled,
+                                    )
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        ThemedSwitchRow(
+                                            title = stringResource(R.string.settings_large_type_title),
+                                            summary = stringResource(
+                                                if (largeTypeEnabled) {
+                                                    R.string.settings_large_type_summary_on
+                                                } else {
+                                                    R.string.settings_large_type_summary_off
+                                                },
+                                            ),
+                                            checked = largeTypeEnabled,
+                                            onCheckedChange = {
+                                                performHaptic(HapticEffect.CHIP_TAP)
+                                                host.setLargeTypeEnabled(it)
+                                            },
+                                            modifier = Modifier
+                                                .padding(horizontal = 8.dp)
+                                                .testTag("appearance_large_type_switch"),
+                                        )
+                                    }
+                                }
+                            }
+                            item(key = "section_layout_packs") {
+                                AppearanceLayoutPackSection(
+                                    currentLayoutKey = layoutKey,
+                                    crtEffectsEnabled = crtEffectsEnabled,
+                                    glassEffectsEnabled = glassEffectsEnabled,
+                                    crtPausedByPowerPolicy = uiEffects.crtPausedByPowerPolicy,
+                                    glassPausedByPowerPolicy = uiEffects.glassPausedByPowerPolicy,
+                                    onSelectLayout = host::setLayout,
+                                    onToggleCrtEffects = host::setCrtEffectsEnabled,
+                                    onToggleGlassEffects = host::setGlassEffectsEnabled,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            LinkpointSnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .testTag("appearance_sheet_snackbar_host"),
+            )
+        }
+    }
+
+    if (showUnsavedChangesDialog) {
+        ThemedDialog(
+            title = stringResource(R.string.theme_studio_unsaved_title),
+            onDismissRequest = { showUnsavedChangesDialog = false },
+            dismissButton = {
+                ThemedButton(
+                    onClick = { showUnsavedChangesDialog = false },
+                    variant = ThemedButtonVariant.TEXT,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("theme_studio_unsaved_keep_editing"),
+                ) {
+                    Text(stringResource(R.string.theme_studio_unsaved_keep_editing))
+                }
+                ThemedButton(
                     onClick = {
+                        showUnsavedChangesDialog = false
+                        host.discardCustomThemePreview()
+                        persistedRevision++
                         performUiAudio(UiInteractionSound.DRAWER_CLOSE)
                         onDismiss()
                     },
+                    variant = ThemedButtonVariant.OUTLINED,
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("appearance_sheet_close"),
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("theme_studio_unsaved_discard"),
                 ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Close appearance sheet")
+                    Text(stringResource(R.string.theme_studio_unsaved_discard))
                 }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                appearanceSettingsItems(
-                    currentLayoutKey = layoutKey,
-                    currentPaletteKey = paletteKey,
-                    crtEffectsEnabled = crtEffectsEnabled,
-                    glassEffectsEnabled = glassEffectsEnabled,
-                    selectedFamily = family,
-                    onSelectFamily = { family = it },
-                    onSelectLayout = host::setLayout,
-                    onSelectPalette = host::setPalette,
-                    onToggleCrtEffects = host::setCrtEffectsEnabled,
-                    onToggleGlassEffects = host::setGlassEffectsEnabled,
-                )
-            }
+            },
+            confirmButton = {
+                ThemedButton(
+                    onClick = {
+                        val toSave = draftTheme.copy(
+                            version = CustomThemeCodec.SCHEMA_VERSION,
+                            active = true,
+                            name = CustomThemeCodec.normalizeThemeName(draftTheme.name),
+                        )
+                        draftTheme = toSave
+                        host.saveCustomTheme(toSave)
+                        persistedRevision++
+                        showUnsavedChangesDialog = false
+                        performUiAudio(UiInteractionSound.DRAWER_CLOSE)
+                        onDismiss()
+                    },
+                    variant = ThemedButtonVariant.PRIMARY,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("theme_studio_unsaved_save"),
+                ) {
+                    Text(stringResource(R.string.theme_studio_unsaved_save))
+                }
+            },
+        ) {
+            Text(
+                text = stringResource(R.string.theme_studio_unsaved_message),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
+    }
+
+    if (showResetConfirmDialog) {
+        ConfirmDestructiveDialog(
+            title = stringResource(R.string.theme_studio_reset_confirm_title),
+            message = stringResource(R.string.theme_studio_reset_confirm_message, activePalette.name),
+            confirmLabel = stringResource(R.string.theme_studio_action_reset),
+            dismissLabel = stringResource(R.string.theme_studio_color_picker_cancel),
+            confirmTestTag = "theme_studio_reset_confirm",
+            dismissTestTag = "theme_studio_reset_cancel",
+            onConfirm = {
+                val prevSavedTheme = CustomThemeCodec.parsePersistedOrNull(host.prefs.customThemeJson)
+                val prevLiveTheme = host.customTheme.value
+                val prevDraftTheme = draftTheme
+                val resetStatus = context.getString(R.string.theme_studio_status_reset, activePalette.name)
+                showResetConfirmDialog = false
+                host.resetCustomTheme()
+                persistedRevision++
+                draftTheme = CustomThemeCodec.themeFromPalette(activePalette, name = activePalette.name)
+                errorMessage = null
+                validationErrors = emptyList()
+                statusMessage = resetStatus
+                scope.launch {
+                    val _ = showUndoSnackbar(
+                        hostState = snackbarHostState,
+                        message = resetStatus,
+                        undoLabel = context.getString(R.string.theme_studio_action_undo),
+                    ) {
+                        if (prevSavedTheme != null) {
+                            host.saveCustomTheme(prevSavedTheme)
+                        }
+                        if (prevLiveTheme != null && prevLiveTheme != prevSavedTheme) {
+                            host.setCustomThemePreview(prevLiveTheme)
+                        }
+                        draftTheme = prevDraftTheme
+                        statusMessage = null
+                        persistedRevision++
+                    }
+                }
+            },
+            onDismiss = { showResetConfirmDialog = false },
+        )
+    }
+
+    val tokenBeingEdited = editingToken
+    if (tokenBeingEdited != null) {
+        val currentHex = draftTheme.colors[tokenBeingEdited.key]
+            ?: fallbackColors[tokenBeingEdited.key]
+            ?: draftTheme.colors["ink"]
+            ?: "#FFFFFF"
+        TokenColorPickerDialog(
+            token = tokenBeingEdited,
+            initialHex = currentHex,
+            onColorChange = { nextHex ->
+                val updatedColors = LinkedHashMap(draftTheme.colors).apply {
+                    put(tokenBeingEdited.key, CustomThemeCodec.normalizeHexColor(nextHex))
+                }
+                val updated = draftTheme.copy(
+                    version = CustomThemeCodec.SCHEMA_VERSION,
+                    active = true,
+                    colors = updatedColors,
+                )
+                draftTheme = updated
+                statusMessage = null
+                host.setCustomThemePreview(updated)
+            },
+            onCancel = {
+                val preEditDraft = editingTokenPreEditDraft
+                val preEditLive = editingTokenPreEditLiveTheme
+                if (preEditDraft != null) {
+                    draftTheme = preEditDraft
+                }
+                host.setCustomThemePreview(preEditLive)
+                editingToken = null
+                editingTokenPreEditDraft = null
+                editingTokenPreEditLiveTheme = null
+            },
+            onDismiss = {
+                editingToken = null
+                editingTokenPreEditDraft = null
+                editingTokenPreEditLiveTheme = null
+            },
+        )
+    }
+}
+
+private fun writeThemeTextToUri(context: Context, uri: Uri, text: String): Result<Unit> = SafDocumentWriter.writeText(
+    context = context,
+    uri = uri,
+    content = text,
+    openErrorMessage = context.getString(R.string.theme_studio_error_unable_open_dest),
+)
+
+private fun readThemeTextFromUri(context: Context, uri: Uri, maxBytes: Int): Result<String> = runCatching {
+    val input = context.contentResolver.openInputStream(uri)
+        ?: error(context.getString(R.string.theme_studio_error_unable_open_selected))
+    input.use { stream ->
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        val limit = maxBytes + 1
+        while (true) {
+            val read = stream.read(buffer)
+            if (read <= 0) break
+            val remaining = limit - out.size()
+            if (remaining <= 0) break
+            out.write(buffer, 0, minOf(read, remaining))
+        }
+        out.toByteArray().toString(Charsets.UTF_8)
     }
 }
 
@@ -180,6 +853,10 @@ internal fun AppearanceStudioLauncherCard(
     crtEffectsEnabled: Boolean,
     onOpenStudio: () -> Unit,
     modifier: Modifier = Modifier,
+    collapsible: Boolean = false,
+    expanded: Boolean = true,
+    onToggleExpanded: (() -> Unit)? = null,
+    collapseToggleTestTag: String? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
@@ -192,9 +869,13 @@ internal fun AppearanceStudioLauncherCard(
     val crtLabel = if (crtEffectsEnabled) "CRT On" else "CRT Off"
 
     ThemedToolPanel(
-        title = "Theme & Layout Studio",
+        title = stringResource(R.string.settings_appearance_panel_title),
         subtitle = "${activeLayout.name} · ${activePalette.name} ($modeLabel) · $crtLabel",
         accentColor = panelAccent,
+        collapsible = collapsible,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        collapseToggleTestTag = collapseToggleTestTag,
         modifier = modifier.testTag("settings_appearance_launcher_card"),
     ) {
         Row(
@@ -262,17 +943,52 @@ fun LazyListScope.appearanceSettingsItems(
     onToggleCrtEffects: ((Boolean) -> Unit)? = null,
     glassEffectsEnabled: Boolean = true,
     onToggleGlassEffects: ((Boolean) -> Unit)? = null,
+    crtPausedByPowerPolicy: Boolean = false,
+    glassPausedByPowerPolicy: Boolean = false,
+    largeTypeEnabled: Boolean = false,
+    onToggleLargeType: ((Boolean) -> Unit)? = null,
 ) {
     item(key = "live_design_preview") {
         val activeLayout = LayoutPacks.byKey(currentLayoutKey)
         val activePalette = Palettes.byKey(currentPaletteKey)
+        val performHaptic = rememberHapticPerformer()
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             LiveDesignPreviewCard(
                 activeLayout = activeLayout,
                 activePalette = activePalette,
-                crtEffectsEnabled = crtEffectsEnabled,
-                glassEffectsEnabled = glassEffectsEnabled,
+                crtEffectsEnabled = crtEffectsEnabled && !crtPausedByPowerPolicy,
+                glassEffectsEnabled = glassEffectsEnabled && !glassPausedByPowerPolicy,
+                crtPausedByPowerPolicy = crtPausedByPowerPolicy,
+                glassPausedByPowerPolicy = glassPausedByPowerPolicy,
+                largeTypeEnabled = largeTypeEnabled,
             )
+            if (onToggleLargeType != null) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ThemedSwitchRow(
+                        title = stringResource(R.string.settings_large_type_title),
+                        summary = stringResource(
+                            if (largeTypeEnabled) {
+                                R.string.settings_large_type_summary_on
+                            } else {
+                                R.string.settings_large_type_summary_off
+                            },
+                        ),
+                        checked = largeTypeEnabled,
+                        onCheckedChange = {
+                            performHaptic(HapticEffect.CHIP_TAP)
+                            onToggleLargeType(it)
+                        },
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .testTag("appearance_large_type_switch"),
+                    )
+                }
+            }
             FeaturedDesignCombosStrip(
                 currentLayoutKey = currentLayoutKey,
                 currentPaletteKey = currentPaletteKey,
@@ -289,6 +1005,8 @@ fun LazyListScope.appearanceSettingsItems(
             currentLayoutKey = currentLayoutKey,
             crtEffectsEnabled = crtEffectsEnabled,
             glassEffectsEnabled = glassEffectsEnabled,
+            crtPausedByPowerPolicy = crtPausedByPowerPolicy,
+            glassPausedByPowerPolicy = glassPausedByPowerPolicy,
             onSelectLayout = onSelectLayout,
             onToggleCrtEffects = onToggleCrtEffects,
             onToggleGlassEffects = onToggleGlassEffects,
@@ -312,71 +1030,24 @@ fun LazyListScope.appearanceSettingsItems(
     }
 }
 
-/**
- * Inline (non-sheet) appearance settings panel for the Settings screen:
- * same preview/combos/layout/colour sections as [appearanceSettingsItems],
- * composed in a plain Column so it can sit inside a LazyColumn item.
- */
-@Composable
-fun AppearanceSettingsPanel(
-    currentLayoutKey: String,
-    currentPaletteKey: String,
-    selectedFamily: PaletteFamily,
-    onSelectFamily: (PaletteFamily) -> Unit,
-    onSelectLayout: (String) -> Unit,
-    onSelectPalette: (String) -> Unit,
-    crtEffectsEnabled: Boolean = true,
-    onToggleCrtEffects: ((Boolean) -> Unit)? = null,
-    glassEffectsEnabled: Boolean = true,
-    onToggleGlassEffects: ((Boolean) -> Unit)? = null,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        LiveDesignPreviewCard(
-            activeLayout = LayoutPacks.byKey(currentLayoutKey),
-            activePalette = Palettes.byKey(currentPaletteKey),
-            crtEffectsEnabled = crtEffectsEnabled,
-            glassEffectsEnabled = glassEffectsEnabled,
-        )
-        FeaturedDesignCombosStrip(
-            currentLayoutKey = currentLayoutKey,
-            currentPaletteKey = currentPaletteKey,
-            onSelectCombo = { combo ->
-                onSelectLayout(combo.layoutKey)
-                onSelectPalette(combo.paletteKey)
-            },
-        )
-        AppearanceLayoutPackSection(
-            currentLayoutKey = currentLayoutKey,
-            crtEffectsEnabled = crtEffectsEnabled,
-            glassEffectsEnabled = glassEffectsEnabled,
-            onSelectLayout = onSelectLayout,
-            onToggleCrtEffects = onToggleCrtEffects,
-            onToggleGlassEffects = onToggleGlassEffects,
-        )
-        HorizontalDivider(
-            modifier = Modifier.padding(vertical = 4.dp),
-            color = MaterialTheme.colorScheme.outlineVariant,
-        )
-        AppearanceColourPackSection(
-            currentPaletteKey = currentPaletteKey,
-            selectedFamily = selectedFamily,
-            onSelectFamily = onSelectFamily,
-            onSelectPalette = onSelectPalette,
-        )
-    }
-}
-
 /** Live visual card showing the currently selected Layout Pack × Palette and optional CRT overlay. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LiveDesignPreviewCard(
     activeLayout: LayoutPack,
     activePalette: PaletteDef,
     crtEffectsEnabled: Boolean,
     glassEffectsEnabled: Boolean,
+    crtPausedByPowerPolicy: Boolean = false,
+    glassPausedByPowerPolicy: Boolean = false,
+    largeTypeEnabled: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val look = LocalLinkpointLook.current
+    val previewTypography = remember(activeLayout.key, largeTypeEnabled) {
+        LayoutPacks.typographyFor(activeLayout, largeTypeEnabled)
+    }
     val chrome = activeLayout.navChrome
     val previewLook = remember(activeLayout, cs, lp, look) {
         if (look.layoutKey == activeLayout.key) look else LookResolver.resolve(activeLayout, cs, lp)
@@ -407,7 +1078,7 @@ private fun LiveDesignPreviewCard(
         PreviewCardChrome.FRUTIGER_AERO_GLOSS ->
             Modifier
                 .fillMaxWidth()
-                .frutigerAeroGloss(cornerRadius = 12.dp, tint = cs.surfaceContainerHigh)
+                .frutigerAeroGloss(cornerRadius = activeLayout.cornerMedium, tint = cs.surfaceContainerHigh)
 
         PreviewCardChrome.SWISS_HAIRLINE,
         PreviewCardChrome.BRUTALIST_FRAME,
@@ -448,99 +1119,220 @@ private fun LiveDesignPreviewCard(
         0.dp
     }
 
-    Surface(
-        shape = previewShape,
-        color = cardColor,
-        border = cardBorder,
-        tonalElevation = cardElevation,
-        modifier = cardModifier.testTag("appearance_live_preview_card"),
+    MaterialTheme(
+        colorScheme = cs,
+        shapes = MaterialTheme.shapes,
+        typography = previewTypography,
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            if (chrome == NavChrome.PSP_XMB) {
-                XmbSilkWaveBackdrop(modifier = Modifier.matchParentSize())
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Surface(
+                shape = previewShape,
+                color = cardColor,
+                border = cardBorder,
+                tonalElevation = cardElevation,
+                modifier = cardModifier.testTag("appearance_live_preview_card"),
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    if (chrome == NavChrome.PSP_XMB) {
+                        XmbSilkWaveBackdrop(modifier = Modifier.matchParentSize())
+                    }
+                    val previewPad = activeLayout.spacingUnit.coerceIn(10.dp, 16.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(previewPad),
+                        verticalArrangement = Arrangement.spacedBy(activeLayout.look.gap.coerceIn(6.dp, 12.dp)),
+                    ) {
+                        Surface(
+                            shape = previewLook.cardShape,
+                            color = cs.surfaceBright.copy(alpha = 0.85f),
+                            border = BorderStroke(0.75.dp, cs.outlineVariant.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = previewPad, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                LayoutWireframePreview(
+                                    chrome = chrome,
+                                    selected = true,
+                                    modifier = Modifier.size(width = 72.dp, height = 48.dp),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (chrome == NavChrome.MAC_AQUA) {
+                                            MacAquaTrafficLights()
+                                        }
+                                        Text(
+                                            text = SettingsThemeStyle.formatTitle(
+                                                if (isPipBoy) "[ ${activeLayout.name} · ${activePalette.name} ]" else "${activeLayout.name} · ${activePalette.name}",
+                                                activeLayout,
+                                            ),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = cs.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    Text(
+                                        text = activeLayout.subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (chrome == NavChrome.WINAMP_CLASSIC) {
+                                        WinampEqVisualizer(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(14.dp),
+                                            bars = 12,
+                                        )
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        SettingsAccentBadge(text = activePalette.family().label, accent = cs.secondary)
+                                        if (LayoutPacks.isCanonical(activeLayout.key)) {
+                                            SettingsAccentBadge(text = "Canonical", accent = cs.primary)
+                                        }
+                                        if (largeTypeEnabled) {
+                                            SettingsAccentBadge(
+                                                text = stringResource(R.string.settings_large_type_badge_on),
+                                                accent = cs.primary,
+                                            )
+                                        }
+                                        when {
+                                            isPipBoy -> SettingsAccentBadge(
+                                                text = when {
+                                                    crtPausedByPowerPolicy -> "CRT PAUSED"
+                                                    crtEffectsEnabled -> "CRT ON"
+                                                    else -> "CRT OFF"
+                                                },
+                                                accent = when {
+                                                    crtPausedByPowerPolicy -> lp.warn
+                                                    crtEffectsEnabled -> lp.ok
+                                                    else -> cs.onSurfaceVariant
+                                                },
+                                            )
+
+                                            supportsGlass -> SettingsAccentBadge(
+                                                text = when {
+                                                    glassPausedByPowerPolicy -> "GLASS PAUSED"
+                                                    glassEffectsEnabled -> "GLASS ON"
+                                                    else -> "GLASS OFF"
+                                                },
+                                                accent = when {
+                                                    glassPausedByPowerPolicy -> lp.warn
+                                                    glassEffectsEnabled -> lp.info
+                                                    else -> cs.onSurfaceVariant
+                                                },
+                                            )
+
+                                            else -> SettingsAccentBadge(
+                                                text = if (activePalette.light) "Daylight" else "Dark",
+                                                accent = lp.info,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (activeLayout.look.chips) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("appearance_preview_chips"),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val previewChips = listOf("Nearby", "Friends", "Groups")
+                                previewChips.forEachIndexed { idx, chipLabel ->
+                                    val isSelectedChip = idx == 0
+                                    Surface(
+                                        shape = previewLook.chipShape,
+                                        color = if (isSelectedChip) {
+                                            previewLook.chipActiveContainer
+                                        } else {
+                                            previewLook.chipInactiveContainer
+                                        },
+                                        border = BorderStroke(
+                                            width = previewLook.controlBorderWidth,
+                                            color = if (isSelectedChip) {
+                                                previewLook.chipActiveContainer
+                                            } else {
+                                                previewLook.chipBorderColor
+                                            },
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = SettingsThemeStyle.formatTitle(chipLabel, activeLayout),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (isSelectedChip) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (isSelectedChip) {
+                                                previewLook.chipActiveContent
+                                            } else {
+                                                previewLook.chipInactiveContent
+                                            },
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (isPipBoy && crtEffectsEnabled) {
+                        CrtScanlineOverlay(
+                            enabled = true,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    }
+                }
             }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(12.dp),
+                    .padding(horizontal = 4.dp)
+                    .testTag("appearance_v3_profile_summary"),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                LayoutWireframePreview(
-                    chrome = chrome,
-                    selected = true,
-                    modifier = Modifier.size(width = 72.dp, height = 48.dp),
+                Text(
+                    text = "Corners: ${activeLayout.cornerProfile.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
                 )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (chrome == NavChrome.MAC_AQUA) {
-                            MacAquaTrafficLights()
-                        }
-                        Text(
-                            text = SettingsThemeStyle.formatTitle(
-                                if (isPipBoy) "[ ${activeLayout.name} · ${activePalette.name} ]" else "${activeLayout.name} · ${activePalette.name}",
-                                activeLayout,
-                            ),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Text(
-                        text = activeLayout.subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = cs.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (chrome == NavChrome.WINAMP_CLASSIC) {
-                        WinampEqVisualizer(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(14.dp),
-                            bars = 12,
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SettingsAccentBadge(text = activePalette.family().label, accent = cs.secondary)
-                        if (LayoutPacks.isCanonical(activeLayout.key)) {
-                            SettingsAccentBadge(text = "Canonical", accent = cs.primary)
-                        }
-                        when {
-                            isPipBoy -> SettingsAccentBadge(
-                                text = if (crtEffectsEnabled) "CRT ON" else "CRT OFF",
-                                accent = if (crtEffectsEnabled) lp.ok else cs.onSurfaceVariant,
-                            )
-
-                            supportsGlass -> SettingsAccentBadge(
-                                text = if (glassEffectsEnabled) "GLASS ON" else "GLASS OFF",
-                                accent = if (glassEffectsEnabled) lp.info else cs.onSurfaceVariant,
-                            )
-
-                            else -> SettingsAccentBadge(
-                                text = if (activePalette.light) "Daylight" else "Dark",
-                                accent = lp.info,
-                            )
-                        }
-                    }
-                }
-            }
-            if (isPipBoy && crtEffectsEnabled) {
-                CrtScanlineOverlay(
-                    enabled = true,
-                    modifier = Modifier.matchParentSize(),
+                Text(
+                    text = "·",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.outlineVariant,
+                )
+                Text(
+                    text = "Density: ${activeLayout.densityProfile.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
+                )
+                Text(
+                    text = "·",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.outlineVariant,
+                )
+                Text(
+                    text = "Motion: ${activeLayout.motionProfile.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
                 )
             }
         }
@@ -559,7 +1351,7 @@ private fun FeaturedDesignCombosStrip(
     val performHaptic = rememberHapticPerformer()
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ThemedSectionTitle("Featured Design Combos")
+        ThemedSectionTitle(stringResource(R.string.settings_appearance_featured_combos_title))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -625,14 +1417,17 @@ private fun AppearanceLayoutPackSection(
     onSelectLayout: (String) -> Unit,
     onToggleCrtEffects: ((Boolean) -> Unit)? = null,
     onToggleGlassEffects: ((Boolean) -> Unit)? = null,
+    crtPausedByPowerPolicy: Boolean = false,
+    glassPausedByPowerPolicy: Boolean = false,
 ) {
     val performHaptic = rememberHapticPerformer()
+    val performUiAudio = rememberUiAudioPerformer()
     val activeChrome = LayoutPacks.byKey(currentLayoutKey).navChrome
     val isPipBoy = activeChrome == NavChrome.PIP_BOY
     val supportsGlass = activeChrome.supportsGlassEffects()
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        ThemedSectionTitle("Layout Pack (${LayoutPacks.ALL.size})")
+        ThemedSectionTitle(stringResource(R.string.settings_appearance_layout_pack_title, LayoutPacks.ALL.size))
         Text(
             text = stringResource(R.string.settings_appearance_picker_structural_geometry_framing_typography_a, Palettes.ALL.size),
             style = MaterialTheme.typography.labelSmall,
@@ -650,18 +1445,30 @@ private fun AppearanceLayoutPackSection(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    ThemedSwitchRow(
-                        title = "CRT scanlines & phosphor vignette",
-                        summary = "Subtle retro CRT texture over Pip-Boy chrome",
-                        checked = crtEffectsEnabled,
-                        onCheckedChange = {
-                            performHaptic(HapticEffect.CHIP_TAP)
-                            onToggleCrtEffects(it)
-                        },
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp)
-                            .testTag("appearance_crt_scanlines_switch"),
-                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.settings_appearance_crt_title),
+                            summary = stringResource(R.string.settings_appearance_crt_summary),
+                            checked = crtEffectsEnabled,
+                            onCheckedChange = {
+                                performHaptic(HapticEffect.CHIP_TAP)
+                                onToggleCrtEffects(it)
+                            },
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp)
+                                .testTag("appearance_crt_scanlines_switch"),
+                        )
+                        if (crtPausedByPowerPolicy) {
+                            Text(
+                                text = stringResource(R.string.settings_appearance_effects_paused_note),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                                    .testTag("appearance_crt_paused_note"),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -677,44 +1484,71 @@ private fun AppearanceLayoutPackSection(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    ThemedSwitchRow(
-                        title = "Refractive glass & specular blur",
-                        summary = "AGSL fluid refraction on Android 13+ with crisp specular glass fallback",
-                        checked = glassEffectsEnabled,
-                        onCheckedChange = {
-                            performHaptic(HapticEffect.CHIP_TAP)
-                            onToggleGlassEffects(it)
-                        },
-                        modifier = Modifier
-                            .padding(horizontal = 8.dp)
-                            .testTag("appearance_glass_effects_switch"),
-                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.settings_appearance_glass_title),
+                            summary = stringResource(R.string.settings_appearance_glass_summary),
+                            checked = glassEffectsEnabled,
+                            onCheckedChange = {
+                                performHaptic(HapticEffect.CHIP_TAP)
+                                onToggleGlassEffects(it)
+                            },
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp)
+                                .testTag("appearance_glass_effects_switch"),
+                        )
+                        if (glassPausedByPowerPolicy) {
+                            Text(
+                                text = stringResource(R.string.settings_appearance_effects_paused_note),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                                    .testTag("appearance_glass_paused_note"),
+                            )
+                        }
+                    }
                 }
             }
         }
-        Column(
+        val activeLayout = LayoutPacks.byKey(currentLayoutKey)
+        val gridPad = (activeLayout.spacingUnit * 0.65f).coerceIn(6.dp, 12.dp)
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceDim.copy(alpha = 0.45f),
             modifier = Modifier
                 .fillMaxWidth()
-                .selectableGroup(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .testTag("appearance_layout_packs_recessed_container"),
         ) {
-            for (pair in LayoutPacks.ALL.chunked(2)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    for (pack in pair) {
-                        LayoutPackTile(
-                            pack = pack,
-                            selected = currentLayoutKey == pack.key,
-                            onClick = {
-                                performHaptic(HapticEffect.CHIP_TAP)
-                                onSelectLayout(pack.key)
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(gridPad)
+                    .selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (pair in LayoutPacks.ALL.chunked(2)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (pack in pair) {
+                            val isSelected = currentLayoutKey == pack.key
+                            LayoutPackTile(
+                                pack = pack,
+                                selected = isSelected,
+                                onClick = {
+                                    performHaptic(HapticEffect.CHIP_TAP)
+                                    if (isSelected) {
+                                        performUiAudio(UiInteractionSound.SELECTION_TICK)
+                                    }
+                                    onSelectLayout(pack.key)
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
         }
@@ -732,6 +1566,7 @@ private fun AppearanceColourPackSection(
     val lp = LocalLinkpoint.current
     val layout = LocalLinkpointLayout.current
     val performHaptic = rememberHapticPerformer()
+    val performUiAudio = rememberUiAudioPerformer()
     val activePalette = Palettes.byKey(currentPaletteKey)
     val activeGroup = activePalette.family()
 
@@ -752,7 +1587,7 @@ private fun AppearanceColourPackSection(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             ThemedSectionTitle(
-                title = "Colour Presets (${Palettes.ALL.size})",
+                title = stringResource(R.string.settings_appearance_colour_presets_title, Palettes.ALL.size),
                 modifier = Modifier.weight(1f),
             )
             ThemedButton(
@@ -770,7 +1605,13 @@ private fun AppearanceColourPackSection(
                 variant = ThemedButtonVariant.TEXT,
             ) {
                 Text(
-                    text = if (allVisibleExpanded) "Minimize all" else "Expand all",
+                    text = stringResource(
+                        if (allVisibleExpanded) {
+                            R.string.settings_appearance_minimize_all
+                        } else {
+                            R.string.settings_appearance_expand_all
+                        },
+                    ),
                     style = MaterialTheme.typography.labelMedium,
                 )
             }
@@ -882,11 +1723,13 @@ private fun AppearanceColourPackSection(
                                     onClickLabel = if (isExpanded) "Minimize ${group.label}" else "Expand ${group.label}",
                                 ) {
                                     performHaptic(HapticEffect.CHIP_TAP)
-                                    expandedGroupKeys = if (isExpanded) {
-                                        expandedGroupKeys - group.name
-                                    } else {
+                                    val nextExpanded = !isExpanded
+                                    expandedGroupKeys = if (nextExpanded) {
                                         expandedGroupKeys + group.name
+                                    } else {
+                                        expandedGroupKeys - group.name
                                     }
+                                    LinkpointUiAudio.performToggle(performUiAudio, nextExpanded)
                                 }
                                 .semantics {
                                     stateDescription = if (isExpanded) "Expanded" else "Minimized"
@@ -1283,7 +2126,13 @@ private fun PaletteRow(
             titleAccessory = {
                 Icon(
                     imageVector = if (palette.light) Icons.Filled.LightMode else Icons.Filled.DarkMode,
-                    contentDescription = if (palette.light) "Light palette" else "Dark palette",
+                    contentDescription = stringResource(
+                        if (palette.light) {
+                            R.string.settings_appearance_palette_light_cd
+                        } else {
+                            R.string.settings_appearance_palette_dark_cd
+                        },
+                    ),
                     modifier = Modifier.size(13.dp),
                     tint = if (selected) groupAccent else cs.onSurfaceVariant,
                 )

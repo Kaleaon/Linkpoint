@@ -19,26 +19,37 @@ import kotlin.math.roundToInt
 enum class HapticEffect {
     /** Switch or checkbox transitioned to ON. */
     TOGGLE_ON,
+
     /** Switch or checkbox transitioned to OFF. */
     TOGGLE_OFF,
+
     /** Radio option, preset pill, or segmented tab selected. */
     SELECTION_TICK,
+
     /** Discrete detent tick while scrubbing a stepped or continuous slider. */
     SLIDER_STEP,
+
     /** Compact HUD cockpit chip or toolbar pill tap. */
     CHIP_TAP,
+
     /** 3D viewport raycast picked an in-world object or avatar to inspect. */
     VIEWPORT_PICK,
+
     /** 3D viewport Quick-Touch dispatched directly to a scripted object face. */
     VIEWPORT_QUICK_TOUCH,
+
     /** Worn 3D HUD prim tapped inside the viewport. */
     HUD_TAP,
+
     /** D-pad movement, vertical flight, or single-pointer camera zoom tap/press. */
     MOVEMENT_PRESS,
+
     /** Two-finger pinch-zoom gesture engaged in the 3D viewport. */
     GESTURE_START,
+
     /** Explicit confirmation (snapshot saved, camera/HUD reset, preset saved). */
     CONFIRM,
+
     /** Rejected or failed action (snapshot failed, invalid input). */
     REJECT,
 }
@@ -73,26 +84,41 @@ object LinkpointHaptics {
      */
     fun resolveConstant(effect: HapticEffect, sdkInt: Int = Build.VERSION.SDK_INT): Int = when (effect) {
         HapticEffect.TOGGLE_ON ->
-            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) API34_TOGGLE_ON
-            else HapticFeedbackConstants.CONTEXT_CLICK
+            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                API34_TOGGLE_ON
+            } else {
+                HapticFeedbackConstants.CONTEXT_CLICK
+            }
 
         HapticEffect.TOGGLE_OFF ->
-            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) API34_TOGGLE_OFF
-            else HapticFeedbackConstants.CLOCK_TICK
+            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                API34_TOGGLE_OFF
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
 
         HapticEffect.SELECTION_TICK ->
-            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) API34_SEGMENT_TICK
-            else HapticFeedbackConstants.CLOCK_TICK
+            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                API34_SEGMENT_TICK
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
 
         HapticEffect.SLIDER_STEP ->
-            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) API34_SEGMENT_FREQUENT_TICK
-            else HapticFeedbackConstants.CLOCK_TICK
+            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                API34_SEGMENT_FREQUENT_TICK
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
 
         HapticEffect.CHIP_TAP -> HapticFeedbackConstants.CONTEXT_CLICK
 
         HapticEffect.VIEWPORT_PICK ->
-            if (sdkInt >= Build.VERSION_CODES.R) API30_CONFIRM
-            else HapticFeedbackConstants.CONTEXT_CLICK
+            if (sdkInt >= Build.VERSION_CODES.R) {
+                API30_CONFIRM
+            } else {
+                HapticFeedbackConstants.CONTEXT_CLICK
+            }
 
         HapticEffect.VIEWPORT_QUICK_TOUCH -> HapticFeedbackConstants.CONTEXT_CLICK
 
@@ -101,16 +127,25 @@ object LinkpointHaptics {
         HapticEffect.MOVEMENT_PRESS -> HapticFeedbackConstants.KEYBOARD_TAP
 
         HapticEffect.GESTURE_START ->
-            if (sdkInt >= Build.VERSION_CODES.R) API30_GESTURE_START
-            else HapticFeedbackConstants.CLOCK_TICK
+            if (sdkInt >= Build.VERSION_CODES.R) {
+                API30_GESTURE_START
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
 
         HapticEffect.CONFIRM ->
-            if (sdkInt >= Build.VERSION_CODES.R) API30_CONFIRM
-            else HapticFeedbackConstants.CONTEXT_CLICK
+            if (sdkInt >= Build.VERSION_CODES.R) {
+                API30_CONFIRM
+            } else {
+                HapticFeedbackConstants.CONTEXT_CLICK
+            }
 
         HapticEffect.REJECT ->
-            if (sdkInt >= Build.VERSION_CODES.R) API30_REJECT
-            else HapticFeedbackConstants.LONG_PRESS
+            if (sdkInt >= Build.VERSION_CODES.R) {
+                API30_REJECT
+            } else {
+                HapticFeedbackConstants.LONG_PRESS
+            }
     }
 
     /**

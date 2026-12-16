@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class UpdateInfoTest {
 
@@ -244,6 +246,36 @@ class UpdateInfoTest {
         val unknown = UpdateUiState.Downloading(release("v2.0.0.15"), downloaded = 10L, total = -1L)
         assertEquals(0f, unknown.fraction, 0.0001f)
         assertEquals(0, unknown.percent)
+    }
+
+    // ---- pruneUpdateApks ------------------------------------------------
+
+    @Test
+    fun `pruneUpdateApks removes stale apks and preserves kept pending apk`() {
+        val updatesDir = Files.createTempDirectory("linkpoint-updates-test").toFile()
+        try {
+            val oldApk = File(updatesDir, "Linkpoint-2.0.0.14.apk").apply { writeBytes(ByteArray(128) { 1 }) }
+            val activeApk = File(updatesDir, "Linkpoint-2.0.0.15.apk").apply { writeBytes(ByteArray(256) { 2 }) }
+            val stalePartial = File(updatesDir, "Linkpoint-2.0.0.13.apk.part").apply { writeBytes(ByteArray(64) { 3 }) }
+
+            val deletedKeepingActive = UpdateController.pruneUpdateApks(updatesDir, keepFile = activeApk)
+            assertEquals(2, deletedKeepingActive)
+            assertFalse("Old APK must be removed", oldApk.exists())
+            assertFalse("Stale partial file must be removed", stalePartial.exists())
+            assertTrue("Pending APK must be preserved when keepFile is specified", activeApk.exists())
+
+            val deletedAll = UpdateController.pruneUpdateApks(updatesDir)
+            assertEquals(1, deletedAll)
+            assertFalse("Pending APK must be removed on full sweep", activeApk.exists())
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `pruneUpdateApks handles missing directory safely`() {
+        val missingDir = File(System.getProperty("java.io.tmpdir"), "linkpoint-nonexistent-updates-${System.nanoTime()}")
+        assertEquals(0, UpdateController.pruneUpdateApks(missingDir))
     }
 
     private companion object {

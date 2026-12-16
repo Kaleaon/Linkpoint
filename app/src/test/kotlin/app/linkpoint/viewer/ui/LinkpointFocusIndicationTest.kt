@@ -14,9 +14,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,6 +49,8 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.viewer.SubViewEntry
 import app.linkpoint.viewer.TestLinkpointApp
@@ -54,14 +62,21 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.theme.computeInsetFocusOutline
 import app.linkpoint.viewer.ui.components.ChamferedCornerShape
+import app.linkpoint.viewer.ui.components.OverflowMenuAction
 import app.linkpoint.viewer.ui.components.SkinSlider
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedCheckboxRow
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedClickableSurface
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
+import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
+import app.linkpoint.viewer.ui.components.ThemedFilledTonalIconButton
 import app.linkpoint.viewer.ui.components.ThemedHoldActionButton
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedOverflowActionMenu
 import app.linkpoint.viewer.ui.components.ThemedRadioRow
 import app.linkpoint.viewer.ui.components.ThemedSegmentedSubViewBar
 import app.linkpoint.viewer.ui.components.ThemedSwitch
@@ -367,11 +382,9 @@ class LinkpointFocusIndicationTest {
                 title = "Settings",
                 subtitle = "Connected",
                 balance = "L$ 0",
-                selectedTab = selectedDest.toCompatTab(),
                 isWide = isWide,
                 snack = snack,
                 host = app.host,
-                onSelectTab = { selectedDest = NavDestination.fromCompatTab(it) },
                 onOpenBalance = {},
                 onOpenMyProfile = {},
                 onOpenAppearance = {},
@@ -535,5 +548,260 @@ class LinkpointFocusIndicationTest {
 
         val _ = composeRule.onNodeWithTag("indication_null_scrim").performClick()
         assertEquals(1, scrimClicks)
+    }
+
+    @Test
+    fun themedM3FocusWrappersEmitFocusInteractionsApplyExpectedShapeAndMeet48DpMinimum() {
+        val iconFocus = FocusRequester()
+        val tonalFocus = FocusRequester()
+        val customTonalFocus = FocusRequester()
+        val menuItemFocus = FocusRequester()
+        val surfaceFocus = FocusRequester()
+
+        val iconSource = MutableInteractionSource()
+        val tonalSource = MutableInteractionSource()
+        val customTonalSource = MutableInteractionSource()
+        val menuItemSource = MutableInteractionSource()
+        val surfaceSource = MutableInteractionSource()
+
+        val customTonalShape = RoundedCornerShape(10.dp)
+        val surfaceShape = RoundedCornerShape(16.dp)
+
+        var iconFocusCount = 0
+        var iconUnfocusCount = 0
+        var tonalFocusCount = 0
+        var customTonalFocusCount = 0
+        var menuItemFocusCount = 0
+        var surfaceFocusCount = 0
+
+        var iconClicks = 0
+        var tonalClicks = 0
+        var customTonalClicks = 0
+        var menuItemClicks = 0
+        var surfaceClicks = 0
+
+        var iconCapturedShape: Shape? = null
+        var tonalCapturedShape: Shape? = null
+        var customTonalCapturedShape: Shape? = null
+        var menuItemCapturedShape: Shape? = null
+        var surfaceChildCapturedShape: Shape? = null
+        var expectedTileShape: Shape? = null
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.byKey("liquid_glass")) {
+                expectedTileShape = LocalLinkpointLook.current.tileShape
+
+                LaunchedEffect(iconSource) {
+                    iconSource.interactions.collect { interaction ->
+                        when (interaction) {
+                            is FocusInteraction.Focus -> iconFocusCount++
+                            is FocusInteraction.Unfocus -> iconUnfocusCount++
+                        }
+                    }
+                }
+                LaunchedEffect(tonalSource) {
+                    tonalSource.interactions.collect { interaction ->
+                        if (interaction is FocusInteraction.Focus) tonalFocusCount++
+                    }
+                }
+                LaunchedEffect(customTonalSource) {
+                    customTonalSource.interactions.collect { interaction ->
+                        if (interaction is FocusInteraction.Focus) customTonalFocusCount++
+                    }
+                }
+                LaunchedEffect(menuItemSource) {
+                    menuItemSource.interactions.collect { interaction ->
+                        if (interaction is FocusInteraction.Focus) menuItemFocusCount++
+                    }
+                }
+                LaunchedEffect(surfaceSource) {
+                    surfaceSource.interactions.collect { interaction ->
+                        if (interaction is FocusInteraction.Focus) surfaceFocusCount++
+                    }
+                }
+
+                Column {
+                    ThemedIconButton(
+                        onClick = { iconClicks++ },
+                        interactionSource = iconSource,
+                        modifier = Modifier
+                            .focusRequester(iconFocus)
+                            .testTag("wrapper_icon_btn"),
+                    ) {
+                        iconCapturedShape = LocalFocusRingShape.current
+                        Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                    }
+
+                    ThemedFilledTonalIconButton(
+                        onClick = { tonalClicks++ },
+                        interactionSource = tonalSource,
+                        modifier = Modifier
+                            .focusRequester(tonalFocus)
+                            .testTag("wrapper_tonal_icon_btn"),
+                    ) {
+                        tonalCapturedShape = LocalFocusRingShape.current
+                        Icon(Icons.Filled.Close, contentDescription = "Close")
+                    }
+
+                    ThemedFilledTonalIconButton(
+                        onClick = { customTonalClicks++ },
+                        shape = customTonalShape,
+                        interactionSource = customTonalSource,
+                        modifier = Modifier
+                            .focusRequester(customTonalFocus)
+                            .testTag("wrapper_custom_tonal_icon_btn"),
+                    ) {
+                        customTonalCapturedShape = LocalFocusRingShape.current
+                        Icon(Icons.Filled.MoreVert, contentDescription = "More")
+                    }
+
+                    ThemedDropdownMenuItem(
+                        text = {
+                            menuItemCapturedShape = LocalFocusRingShape.current
+                            Text("Teleport")
+                        },
+                        onClick = { menuItemClicks++ },
+                        interactionSource = menuItemSource,
+                        modifier = Modifier
+                            .focusRequester(menuItemFocus)
+                            .testTag("wrapper_menu_item"),
+                    )
+
+                    ThemedClickableSurface(
+                        onClick = { surfaceClicks++ },
+                        shape = surfaceShape,
+                        interactionSource = surfaceSource,
+                        modifier = Modifier
+                            .focusRequester(surfaceFocus)
+                            .testTag("wrapper_clickable_surface"),
+                    ) {
+                        surfaceChildCapturedShape = LocalFocusRingShape.current
+                        Text("Recent location")
+                    }
+                }
+            }
+        }
+
+        // Verify expected LocalFocusRingShape per control geometry
+        assertEquals(CircleShape, iconCapturedShape)
+        assertEquals(CircleShape, tonalCapturedShape)
+        assertEquals(customTonalShape, customTonalCapturedShape)
+        assertEquals(expectedTileShape, menuItemCapturedShape)
+        assertEquals(expectedTileShape, surfaceChildCapturedShape)
+
+        // Verify >= 48.dp touch target bounds across all four wrappers
+        for (tag in listOf(
+            "wrapper_icon_btn",
+            "wrapper_tonal_icon_btn",
+            "wrapper_custom_tonal_icon_btn",
+            "wrapper_menu_item",
+            "wrapper_clickable_surface",
+        )) {
+            val bounds = composeRule.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+            assertTrue("$tag width (${bounds.width}) must be >= 48.dp", bounds.width >= 48.dp)
+            assertTrue("$tag height (${bounds.height}) must be >= 48.dp", bounds.height >= 48.dp)
+        }
+
+        // Verify FocusInteraction.Focus emission and click handling on each wrapper
+        composeRule.runOnUiThread { val _ = iconFocus.requestFocus() }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("wrapper_icon_btn").assertIsFocused().performClick()
+        assertEquals(1, iconFocusCount)
+        assertEquals(1, iconClicks)
+
+        composeRule.runOnUiThread { val _ = tonalFocus.requestFocus() }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("wrapper_tonal_icon_btn").assertIsFocused().performClick()
+        assertEquals(1, iconUnfocusCount)
+        assertEquals(1, tonalFocusCount)
+        assertEquals(1, tonalClicks)
+
+        composeRule.runOnUiThread { val _ = customTonalFocus.requestFocus() }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("wrapper_custom_tonal_icon_btn").assertIsFocused().performClick()
+        assertEquals(1, customTonalFocusCount)
+        assertEquals(1, customTonalClicks)
+
+        composeRule.runOnUiThread { val _ = menuItemFocus.requestFocus() }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("wrapper_menu_item").assertIsFocused().performClick()
+        assertEquals(1, menuItemFocusCount)
+        assertEquals(1, menuItemClicks)
+
+        composeRule.runOnUiThread { val _ = surfaceFocus.requestFocus() }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("wrapper_clickable_surface").assertIsFocused().performClick()
+        assertEquals(1, surfaceFocusCount)
+        assertEquals(1, surfaceClicks)
+    }
+
+    @Test
+    fun overflowMenuAndEntityIconButtonAcceptFocusAndMeet48DpMinimum() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        var overflowActionClicks = 0
+        var entityClicks = 0
+        var bellClicks = 0
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first(), layout = LayoutPacks.byKey("swiss")) {
+                Column {
+                    ThemedOverflowActionMenu(
+                        actions = listOf(
+                            OverflowMenuAction(
+                                label = "Inspect",
+                                testTag = "overflow_item_inspect",
+                                onClick = { overflowActionClicks++ },
+                            ),
+                        ),
+                        contentDescription = "More actions",
+                        triggerTestTag = "overflow_trigger",
+                        menuTestTag = "overflow_menu",
+                        playInteractionSound = false,
+                    )
+
+                    ThemedEntityIconButton(
+                        icon = Icons.Filled.Settings,
+                        actionLabel = "Configure",
+                        entityName = "Parcel",
+                        onClick = { entityClicks++ },
+                        playInteractionSound = false,
+                        modifier = Modifier.testTag("entity_icon_btn"),
+                    )
+
+                    NotificationBellButton(
+                        host = app.host,
+                        onClick = { bellClicks++ },
+                        tonalFloating = true,
+                        testTagName = "bell_floating_btn",
+                    )
+                }
+            }
+        }
+
+        for (tag in listOf("overflow_trigger", "entity_icon_btn", "bell_floating_btn")) {
+            val node = composeRule.onNodeWithTag(tag)
+            val bounds = node.getUnclippedBoundsInRoot()
+            assertTrue("$tag width (${bounds.width}) must be >= 48.dp", bounds.width >= 48.dp)
+            assertTrue("$tag height (${bounds.height}) must be >= 48.dp", bounds.height >= 48.dp)
+            val _ = node.performSemanticsAction(SemanticsActions.RequestFocus)
+            composeRule.waitForIdle()
+            val _ = node.assertIsFocused()
+        }
+
+        val _ = composeRule.onNodeWithTag("entity_icon_btn").performClick()
+        assertEquals(1, entityClicks)
+
+        val _ = composeRule.onNodeWithTag("bell_floating_btn").performClick()
+        assertEquals(1, bellClicks)
+
+        val _ = composeRule.onNodeWithTag("overflow_trigger").performClick()
+        composeRule.waitForIdle()
+        val inspectItem = composeRule.onNodeWithTag("overflow_item_inspect")
+        val itemBounds = inspectItem.getUnclippedBoundsInRoot()
+        assertTrue("overflow_item_inspect height (${itemBounds.height}) must be >= 48.dp", itemBounds.height >= 48.dp)
+        val _ = inspectItem.performSemanticsAction(SemanticsActions.RequestFocus)
+        composeRule.waitForIdle()
+        val _ = inspectItem.assertIsFocused().performClick()
+        assertEquals(1, overflowActionClicks)
     }
 }

@@ -99,6 +99,9 @@ data class GltfMaterial(
     val doubleSided: Boolean = false,
     val textures: Map<TextureSlot, UUID> = emptyMap(),
     val transforms: Map<TextureSlot, TextureTransform> = emptyMap(),
+    val normalScale: Float = 1f,
+    val occlusionStrength: Float = 1f,
+    val emissiveStrength: Float = 1f,
 ) {
     /**
      * Serialize this material as a glTF 2.0 JSON string with the material at index 0 —
@@ -124,10 +127,15 @@ data class GltfMaterial(
                 images += id
             }
         }
-        fun JsonObjectBuilder.textureInfo(slot: TextureSlot, key: String) {
+        fun JsonObjectBuilder.textureInfo(
+            slot: TextureSlot,
+            key: String,
+            extra: (JsonObjectBuilder.() -> Unit)? = null,
+        ) {
             val idx = textureIndex[slot] ?: return
             putJsonObject(key) {
                 put("index", JsonPrimitive(idx))
+                extra?.invoke(this)
                 val xf = transforms[slot] ?: TextureTransform()
                 if (xf != TextureTransform()) {
                     putJsonObject("extensions") {
@@ -160,12 +168,26 @@ data class GltfMaterial(
                         textureInfo(TextureSlot.BASE_COLOR, "baseColorTexture")
                         textureInfo(TextureSlot.METALLIC_ROUGHNESS, "metallicRoughnessTexture")
                     }
-                    textureInfo(TextureSlot.NORMAL, "normalTexture")
+                    textureInfo(TextureSlot.NORMAL, "normalTexture") {
+                        if (normalScale != 1f) put("scale", JsonPrimitive(normalScale))
+                    }
+                    if (occlusionStrength != 1f) {
+                        textureInfo(TextureSlot.METALLIC_ROUGHNESS, "occlusionTexture") {
+                            put("strength", JsonPrimitive(occlusionStrength))
+                        }
+                    }
                     textureInfo(TextureSlot.EMISSIVE, "emissiveTexture")
                     putJsonArray("emissiveFactor") { for (f in emissive) add(JsonPrimitive(f)) }
                     if (alphaMode != AlphaMode.OPAQUE) put("alphaMode", JsonPrimitive(alphaMode.name))
                     if (alphaCutoff != 0.5f) put("alphaCutoff", JsonPrimitive(alphaCutoff))
                     if (doubleSided) put("doubleSided", JsonPrimitive(true))
+                    if (emissiveStrength != 1f) {
+                        putJsonObject("extensions") {
+                            putJsonObject("KHR_materials_emissive_strength") {
+                                put("emissiveStrength", JsonPrimitive(emissiveStrength))
+                            }
+                        }
+                    }
                 }
             }
             if (texturesJson.isNotEmpty()) put("textures", texturesJson)
@@ -235,11 +257,30 @@ data class GltfMaterial(
                 return id to transform
             }
 
-            val pbr = mat["pbrMetallicRoughness"]?.jsonObject ?: JsonObject(emptyMap())
-            val (baseTex, baseXform) = textureSlot(TextureSlot.BASE_COLOR, pbr["baseColorTexture"]?.jsonObject)
-            val (mrTex, mrXform) = textureSlot(TextureSlot.METALLIC_ROUGHNESS, pbr["metallicRoughnessTexture"]?.jsonObject)
-            val (normalTex, normalXform) = textureSlot(TextureSlot.NORMAL, mat["normalTexture"]?.jsonObject)
-            val (emissiveTex, emissiveXform) = textureSlot(TextureSlot.EMISSIVE, mat["emissiveTexture"]?.jsonObject)
+            val pbr = mat["pbrMetallicRoughness"] as? JsonObject ?: JsonObject(emptyMap())
+            val normalInfo = mat["normalTexture"] as? JsonObject
+            val occlusionInfo = mat["occlusionTexture"] as? JsonObject
+            val emissiveStrengthExt = (mat["extensions"] as? JsonObject)
+                ?.get("KHR_materials_emissive_strength") as? JsonObject
+            val (baseTex, baseXform) = textureSlot(TextureSlot.BASE_COLOR, pbr["baseColorTexture"] as? JsonObject)
+            val (mrTex, mrXform) = textureSlot(TextureSlot.METALLIC_ROUGHNESS, pbr["metallicRoughnessTexture"] as? JsonObject)
+            val (normalTex, normalXform) = textureSlot(TextureSlot.NORMAL, normalInfo)
+            val (emissiveTex, emissiveXform) = textureSlot(TextureSlot.EMISSIVE, mat["emissiveTexture"] as? JsonObject)
+
+            val normalScale = (normalInfo?.get("scale") as? JsonPrimitive)
+                ?.floatOrNull
+                ?.takeIf { it.isFinite() }
+                ?: 1f
+            val occlusionStrength = (occlusionInfo?.get("strength") as? JsonPrimitive)
+                ?.floatOrNull
+                ?.takeIf { it.isFinite() }
+                ?.coerceIn(0f, 1f)
+                ?: 1f
+            val emissiveStrength = (emissiveStrengthExt?.get("emissiveStrength") as? JsonPrimitive)
+                ?.floatOrNull
+                ?.takeIf { it.isFinite() }
+                ?.coerceAtLeast(0f)
+                ?: 1f
 
             return GltfMaterial(
                 baseColor = pbr["baseColorFactor"]?.jsonArray?.floatArray(4) ?: floatArrayOf(1f, 1f, 1f, 1f),
@@ -265,6 +306,9 @@ data class GltfMaterial(
                     TextureSlot.METALLIC_ROUGHNESS to mrXform,
                     TextureSlot.EMISSIVE to emissiveXform,
                 ),
+                normalScale = normalScale,
+                occlusionStrength = occlusionStrength,
+                emissiveStrength = emissiveStrength,
             )
         }
 
@@ -475,6 +519,10 @@ data class ResolvedPbr(
     val doubleSided: Boolean,
     val textures: Map<TextureSlot, UUID>,
     val transforms: Map<TextureSlot, TextureTransform>,
+    val normalScale: Float = 1f,
+    val occlusionStrength: Float = 1f,
+    val emissiveStrength: Float = 1f,
+    val legacySpecular: LegacySpecularParams? = null,
 ) {
     companion object {
         fun resolve(base: GltfMaterial?, override: MaterialOverride?): ResolvedPbr {
@@ -503,6 +551,9 @@ data class ResolvedPbr(
                 doubleSided = o?.doubleSided ?: base?.doubleSided ?: false,
                 textures = textures,
                 transforms = transforms,
+                normalScale = (base?.normalScale ?: 1f).takeIf { it.isFinite() } ?: 1f,
+                occlusionStrength = (base?.occlusionStrength ?: 1f).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
+                emissiveStrength = (base?.emissiveStrength ?: 1f).takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 1f,
             )
         }
     }
@@ -524,6 +575,10 @@ data class ResolvedPbr(
         h = 31 * h + doubleSided.hashCode()
         h = 31 * h + textures.hashCode()
         h = 31 * h + transforms.hashCode()
+        h = 31 * h + normalScale.hashCode()
+        h = 31 * h + occlusionStrength.hashCode()
+        h = 31 * h + emissiveStrength.hashCode()
+        h = 31 * h + (legacySpecular?.hashCode() ?: 0)
         return h
     }
 }

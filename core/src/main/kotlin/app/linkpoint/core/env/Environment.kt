@@ -15,13 +15,28 @@ import kotlin.math.sqrt
 
 /** Sky and water settings and the derived light, following the official viewer. World space is Z up. Port of eep.ts / atmosphere.ts. */
 class Sky(
-    val sunlightColor: DoubleArray, val ambient: DoubleArray, val blueHorizon: DoubleArray, val blueDensity: DoubleArray,
-    val hazeHorizon: Double, val hazeDensity: Double, val densityMultiplier: Double, val distanceMultiplier: Double, val maxY: Double,
-    val glow: DoubleArray, val cloudShadow: Double, val gamma: Double,
-    val sunRotation: DoubleArray, val moonRotation: DoubleArray,
-    val moonBrightness: Double, val starBrightness: Double, val sunScale: Double, val moonScale: Double, val cloudColor: DoubleArray,
+    val sunlightColor: DoubleArray,
+    val ambient: DoubleArray,
+    val blueHorizon: DoubleArray,
+    val blueDensity: DoubleArray,
+    val hazeHorizon: Double,
+    val hazeDensity: Double,
+    val densityMultiplier: Double,
+    val distanceMultiplier: Double,
+    val maxY: Double,
+    val glow: DoubleArray,
+    val cloudShadow: Double,
+    val gamma: Double,
+    val sunRotation: DoubleArray,
+    val moonRotation: DoubleArray,
+    val moonBrightness: Double,
+    val starBrightness: Double,
+    val sunScale: Double,
+    val moonScale: Double,
+    val cloudColor: DoubleArray,
     /** Cloud position/density pairs (LLSettingsSky cloud_pos_density1/2, vec4; only .x/.y/.z reach the shader). */
-    val cloudPosDensity1: DoubleArray, val cloudPosDensity2: DoubleArray,
+    val cloudPosDensity1: DoubleArray,
+    val cloudPosDensity2: DoubleArray,
     /** Cloud noise UV scale (LLSettingsSky cloud_scale). */
     val cloudScale: Double,
     /** Cloud scroll rate in UV units (LLSettingsSky cloud_scroll_rate, vec2). */
@@ -58,9 +73,17 @@ class Sky(
 )
 
 class Water(
-    val fogColor: DoubleArray, val fogDensity: Double, val fogMod: Double, val fresnelOffset: Double, val fresnelScale: Double,
-    val blurMultiplier: Double, val normalScale: DoubleArray, val scaleAbove: Double, val scaleBelow: Double,
-    val wave1Direction: DoubleArray, val wave2Direction: DoubleArray,
+    val fogColor: DoubleArray,
+    val fogDensity: Double,
+    val fogMod: Double,
+    val fresnelOffset: Double,
+    val fresnelScale: Double,
+    val blurMultiplier: Double,
+    val normalScale: DoubleArray,
+    val scaleAbove: Double,
+    val scaleBelow: Double,
+    val wave1Direction: DoubleArray,
+    val wave2Direction: DoubleArray,
     /** Normal-map texture asset (LLSettingsWater normal_map). Texture fields cannot lerp — see [Env.blendWater]. */
     val normalMap: UUID,
     /** Transparent (opaque-water) texture asset (LLSettingsWater transparent_texture). */
@@ -68,7 +91,10 @@ class Water(
 )
 
 class SkyState(
-    val sunDirection: DoubleArray, val moonDirection: DoubleArray, val sunUp: Boolean, val moonUp: Boolean,
+    val sunDirection: DoubleArray,
+    val moonDirection: DoubleArray,
+    val sunUp: Boolean,
+    val moonUp: Boolean,
     /** Towards whichever of sun / moon is up (the sun when both are); (0, 0, -1) when neither is up (viewer `getLightDirection` else-branch, `llsettingssky.cpp:1352-1367`). */
     val lightDirection: DoubleArray,
     /** The scene light colour: the sun diffuse when the sun is up, the moon diffuse when only the moon is up, black when neither is up (viewer `getLightDiffuse` + `setupHWLights` Light0 black, design §6, all-effects audit E-1). */
@@ -83,22 +109,31 @@ class SkyState(
      * the raise in-shader for the analytic amblit term only. [moonAmbient] is the
      * viewer's fixed mMoonAmbient (LLColor3(0.66, 0.66, 1.2) * 0.0125), no raise.
      */
-    val sunDiffuse: DoubleArray, val sunAmbient: DoubleArray, val moonDiffuse: DoubleArray, val moonAmbient: DoubleArray,
+    val sunDiffuse: DoubleArray,
+    val sunAmbient: DoubleArray,
+    val moonDiffuse: DoubleArray,
+    val moonAmbient: DoubleArray,
 )
 
 object Env {
     /** Dome clamp for the cloud shader (DOME_OFFSET 0.96 * DOME_RADIUS 15000, llsettingssky.cpp:151-152). */
     const val CLOUD_DOME_MAX_Y = 14400.0
+
     /** Default cloud noise texture (LLSettingsSky::DEFAULT_CLOUD_ID, llsettingssky.cpp:147). */
     val DEFAULT_CLOUD_NOISE: UUID = UUID.fromString("1dc1368f-e8fe-f02d-a08d-9d9f11c1af6b")
+
     /** Default bloom texture (LLSettingsSky::GetDefaultBloomTextureId() == IMG_BLOOM1, indra/llinventory/llsettingssky.cpp:36,1787-1790). */
     val DEFAULT_BLOOM: UUID = UUID.fromString("3c59f7fe-9dc8-47f9-8aaf-a9dd1fbc3bef")
+
     /** Default moon disc texture (LLSettingsSky::GetDefaultMoonTextureId() == DEFAULT_MOON_ID == IMG_MOON, indra/llinventory/llsettingssky.cpp:145,1777-1780). */
     val DEFAULT_MOON: UUID = UUID.fromString("d07f6eed-b96a-47cd-b51d-400ad4a1c428")
+
     /** Blank-sky sun texture (LLSettingsSky::GetBlankSunTextureId() == DEFAULT_SUN_ID, :146,1772-1775) — for a new/blank sky, NOT the default (the default sun id is null, so a default sky draws no sun disc). */
     val DEFAULT_SUN_BLANK: UUID = UUID.fromString("32bfbcea-24b1-fb9d-1ef9-48a28a63730f")
+
     /** Default rainbow texture (LLSettingsSky::GetDefaultRainbowTextureId() == IMG_RAINBOW, indra/llinventory/llsettingssky.cpp:43). */
     val DEFAULT_RAINBOW: UUID = UUID.fromString("11b4c57c-56b3-04ed-1f82-2004363882e4")
+
     /** Default halo texture (LLSettingsSky::GetDefaultHaloTextureId() == IMG_HALO, indra/llinventory/llsettingssky.cpp:44). */
     val DEFAULT_HALO: UUID = UUID.fromString("12149143-f599-91a7-77ac-b52a3c0f59cd")
 
@@ -127,8 +162,10 @@ object Env {
 
     /** Default water normal map (LLSettingsWater::DEFAULT_WATER_NORMAL, indra/llcommon/indra_constants.cpp). */
     val DEFAULT_WATER_NORMAL: UUID = UUID.fromString("822ded49-9a6c-f61c-cb89-6df54f42cdf4")
+
     /** Default transparent texture (LLSettingsWater transparent_texture default). */
     val DEFAULT_WATER_TRANSPARENT: UUID = UUID.fromString("2bfd3884-7e27-69b9-ba3a-3e673f680004")
+
     /** Default water settings asset (LLSettingsWater::DEFAULT_ASSET_ID). */
     val DEFAULT_WATER_SETTINGS: UUID = UUID.fromString("59d1a851-47e7-0e5f-1ed7-6b715154f41a")
 
@@ -145,21 +182,36 @@ object Env {
 
     // ---- reading settings (LLSD maps, snake_case or camelCase) ------------------------------------
 
-    private fun pick(m: Map<String, Any?>?, vararg keys: String): Any? { for (k in keys) { val v = m?.get(k); if (v != null) return v }; return null }
+    private fun pick(m: Map<String, Any?>?, vararg keys: String): Any? {
+        for (k in keys) {
+            val v = m?.get(k)
+            if (v != null) return v
+        }
+        return null
+    }
     private fun d(v: Any?): Double? = (v as? Number)?.toDouble() ?: (v as? String)?.toDoubleOrNull()
     private fun vec3(v: Any?, fallback: DoubleArray): DoubleArray {
         val l = v.asLlsdList()
-        if (l != null && l.size >= 3) { val a = l.take(3).map { d(it) }; if (a.all { it != null && it.isFinite() }) return DoubleArray(3) { a[it]!! } }
+        if (l != null && l.size >= 3) {
+            val a = l.take(3).map { d(it) }
+            if (a.all { it != null && it.isFinite() }) return DoubleArray(3) { a[it]!! }
+        }
         return fallback.copyOf()
     }
     private fun vec2(v: Any?, fallback: DoubleArray): DoubleArray {
         val l = v.asLlsdList()
-        if (l != null && l.size >= 2) { val a = l.take(2).map { d(it) }; if (a.all { it != null && it.isFinite() }) return DoubleArray(2) { a[it]!! } }
+        if (l != null && l.size >= 2) {
+            val a = l.take(2).map { d(it) }
+            if (a.all { it != null && it.isFinite() }) return DoubleArray(2) { a[it]!! }
+        }
         return fallback.copyOf()
     }
     private fun vec4(v: Any?, fallback: DoubleArray): DoubleArray {
         val l = v.asLlsdList()
-        if (l != null && l.size >= 4) { val a = l.take(4).map { d(it) }; if (a.all { it != null && it.isFinite() }) return DoubleArray(4) { a[it]!! } }
+        if (l != null && l.size >= 4) {
+            val a = l.take(4).map { d(it) }
+            if (a.all { it != null && it.isFinite() }) return DoubleArray(4) { a[it]!! }
+        }
         return fallback.copyOf()
     }
     private fun uuidVal(v: Any?, fallback: UUID): UUID {
@@ -171,6 +223,7 @@ object Env {
         // A nil UUID means "no map" in the wire format; fall back to the viewer default.
         return if (u == null || (u.mostSignificantBits == 0L && u.leastSignificantBits == 0L)) fallback else u
     }
+
     /** A texture id that may be absent: nil/garbage/unparseable → null (the viewer's null sun texture — no disc is drawn). */
     private fun uuidOrNull(v: Any?): UUID? {
         val u = when (v) {
@@ -241,7 +294,10 @@ object Env {
         val dflt = DEFAULT_WATER
         fun dir(v: Any?, f: DoubleArray): DoubleArray {
             val l = v.asLlsdList()
-            if (l != null && l.size >= 2) { val a = l.take(2).map { d(it) }; if (a.all { it != null && it.isFinite() }) return doubleArrayOf(a[0]!!, a[1]!!) }
+            if (l != null && l.size >= 2) {
+                val a = l.take(2).map { d(it) }
+                if (a.all { it != null && it.isFinite() }) return doubleArrayOf(a[0]!!, a[1]!!)
+            }
             return f.copyOf()
         }
         fun uuid(v: Any?, fallback: UUID): UUID = uuidVal(v, fallback)
@@ -272,8 +328,10 @@ object Env {
             val n = sqrt(q.sumOf { it * it })
             return DoubleArray(4) { q[it] / n }
         }
-        val theta = acos(min(1.0, dot)); val s = sin(theta)
-        val wa = sin((1 - t) * theta) / s; val wb = sin(t * theta) / s
+        val theta = acos(min(1.0, dot))
+        val s = sin(theta)
+        val wa = sin((1 - t) * theta) / s
+        val wb = sin(t * theta) / s
         return DoubleArray(4) { a[it] * wa + bb[it] * wb }
     }
 
@@ -324,8 +382,7 @@ object Env {
     fun cloudDensity(cloudShadow: Double) = 2.0 * (cloudShadow - 0.25)
 
     /** Altitude fade (cloudsF.glsl:171): 0 below the horizon, 1 at/above the dome clamp. */
-    fun cloudAltitudeBlend(relUp: Double, maxY: Double = CLOUD_DOME_MAX_Y): Double =
-        min(1.0, max(0.0, (relUp + 512.0) / maxY))
+    fun cloudAltitudeBlend(relUp: Double, maxY: Double = CLOUD_DOME_MAX_Y): Double = min(1.0, max(0.0, (relUp + 512.0) / maxY))
 
     /**
      * Cloud scroll delta (LLEnvironment::updateCloudScroll, llenvironment.cpp:1668-1686):
@@ -348,8 +405,13 @@ object Env {
      * texture, so it lives in the shader — this function takes the final density.
      */
     fun cloudAlphas(
-        n1: Double, n2: Double, n3: Double, density: Double,
-        posDensity1Z: Double, posDensity2Z: Double, altitudeBlend: Double,
+        n1: Double,
+        n2: Double,
+        n3: Double,
+        density: Double,
+        posDensity1Z: Double,
+        posDensity2Z: Double,
+        altitudeBlend: Double,
     ): DoubleArray {
         var a1 = (n1 - 0.5) + (n3 - 0.5) * posDensity2Z
         a1 = min(max(a1 + density, 0.0) * 10.0 * posDensity1Z, 1.0)
@@ -393,11 +455,31 @@ object Env {
         if (keys.isEmpty()) return null
         if (keys.size == 1) return Bracket(keys[0].frame, keys[0].frame, 0.0)
         val next = keys.indexOfFirst { it.time > fraction }
-        val prev: Key; val after: Key; val span: Double; val into: Double
+        val prev: Key
+        val after: Key
+        val span: Double
+        val into: Double
         when {
-            next == -1 -> { prev = keys.last(); after = keys[0]; span = 1 - prev.time + after.time; into = fraction - prev.time }
-            next == 0 -> { prev = keys.last(); after = keys[0]; span = 1 - prev.time + after.time; into = fraction + 1 - prev.time }
-            else -> { prev = keys[next - 1]; after = keys[next]; span = after.time - prev.time; into = fraction - prev.time }
+            next == -1 -> {
+                prev = keys.last()
+                after = keys[0]
+                span = 1 - prev.time + after.time
+                into = fraction - prev.time
+            }
+
+            next == 0 -> {
+                prev = keys.last()
+                after = keys[0]
+                span = 1 - prev.time + after.time
+                into = fraction + 1 - prev.time
+            }
+
+            else -> {
+                prev = keys[next - 1]
+                after = keys[next]
+                span = after.time - prev.time
+                into = fraction - prev.time
+            }
         }
         return Bracket(prev.frame, after.frame, if (span > 1e-9) (into / span).coerceIn(0.0, 1.0) else 0.0)
     }
@@ -435,7 +517,10 @@ object Env {
     fun waterPair(cycle: Map<String, Any?>?, fraction: Double): Triple<Water, Water, Double> {
         if (cycle != null) {
             bracket(cycle, 0, fraction)?.let { return Triple(normalizeWater(it.a), normalizeWater(it.b), it.t) }
-            findWaterFrame(cycle)?.let { val w = normalizeWater(it); return Triple(w, w, 0.0) }
+            findWaterFrame(cycle)?.let {
+                val w = normalizeWater(it)
+                return Triple(w, w, 0.0)
+            }
         }
         return Triple(DEFAULT_WATER, DEFAULT_WATER, 0.0)
     }
@@ -454,7 +539,10 @@ object Env {
             for (track in 1..4) bracket(cycle, track, fraction)?.let { return Triple(normalizeSky(it.a), normalizeSky(it.b), it.t) }
             val frames = cycle["frames"].asLlsdMap()?.values.orEmpty()
             val sky = frames.firstNotNullOfOrNull { f -> f.asLlsdMap()?.takeIf { pick(it, "type") == "sky" || pick(it, "sunlightColor", "sunlight_color") != null } }
-            if (sky != null) { val s = normalizeSky(sky); return Triple(s, s, 0.0) }
+            if (sky != null) {
+                val s = normalizeSky(sky)
+                return Triple(s, s, 0.0)
+            }
         }
         return Triple(DEFAULT_SKY, DEFAULT_SKY, 0.0)
     }
@@ -482,7 +570,10 @@ object Env {
 
     /** World direction of the sun/moon: the +X axis rotated by the quaternion (x, y, z, w). */
     fun directionFrom(q: DoubleArray): DoubleArray {
-        val x = q[0]; val y = q[1]; val z = q[2]; val w = q[3]
+        val x = q[0]
+        val y = q[1]
+        val z = q[2]
+        val w = q[3]
         val v = doubleArrayOf(1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y))
         val n = sqrt(v.sumOf { it * it })
         return if (n > 1e-9) DoubleArray(3) { v[it] / n } else doubleArrayOf(0.0, 0.0, 1.0)
@@ -498,13 +589,26 @@ object Env {
         }
         val sunDir = unit(sun) ?: directionFrom(sky.sunRotation)
         val moonDir = unit(moon) ?: directionFrom(sky.moonRotation)
-        val sunUp = sunDir[2] >= 0; val moonUp = moonDir[2] >= 0
+        val sunUp = sunDir[2] >= 0
+        val moonUp = moonDir[2] >= 0
         // One scene light (design §6, all-effects audit E-1): the sun when it is up, the
         // moon when only it is up, straight down when neither is up — the viewer's
         // getLightDirection() else-branch (z_axis_neg). The pre-E-1 trunk used the
         // below-horizon moon direction here when neither body was up.
-        val light = if (sunUp) sunDir else if (moonUp) moonDir else doubleArrayOf(0.0, 0.0, -1.0)
-        val glow = if (sunUp) 1.0 else if (moonUp) sky.moonBrightness * 0.25 else 0.0
+        val light = if (sunUp) {
+            sunDir
+        } else if (moonUp) {
+            moonDir
+        } else {
+            doubleArrayOf(0.0, 0.0, -1.0)
+        }
+        val glow = if (sunUp) {
+            1.0
+        } else if (moonUp) {
+            sky.moonBrightness * 0.25
+        } else {
+            0.0
+        }
         val lightAtten = DoubleArray(3) { (sky.blueDensity[it] + sky.hazeDensity * 0.25) * sky.densityMultiplier * sky.maxY }
         val transmittance = DoubleArray(3) { exp(-(sky.blueDensity[it] + sky.hazeDensity) * sky.densityMultiplier * sky.maxY) }
         var lighty = abs(light[2])
@@ -518,7 +622,13 @@ object Env {
         val moonAmbient = doubleArrayOf(0.66 * 0.0125, 0.66 * 0.0125, 1.2 * 0.0125)
         // Black when neither body is up (viewer setupHWLights: Light0 black) — the
         // pre-E-1 trunk fed the 0.001× moon diffuse here, nearly black but not black.
-        val lightDiffuse = if (sunUp) sunDiffuse else if (moonUp) moonDiffuse else doubleArrayOf(0.0, 0.0, 0.0)
+        val lightDiffuse = if (sunUp) {
+            sunDiffuse
+        } else if (moonUp) {
+            moonDiffuse
+        } else {
+            doubleArrayOf(0.0, 0.0, 0.0)
+        }
         return SkyState(sunDir, moonDir, sunUp, moonUp, light, lightDiffuse, glow, sunDiffuse, sunAmbient, moonDiffuse, moonAmbient)
     }
 
@@ -527,8 +637,13 @@ object Env {
         val n = sqrt(dirIn.sumOf { it * it }).let { if (it == 0.0) 1.0 else it }
         val dv = DoubleArray(3) { dirIn[it] / n }
         var rel = doubleArrayOf(dv[0] * 15000, dv[1] * 15000, dv[2] * 15000 + 50)
-        if (rel[2] > 0) { val k = sky.maxY / rel[2]; rel = DoubleArray(3) { rel[it] * k } }
-        else if (rel[2] < 0) { val k = -32000 / rel[2]; rel = DoubleArray(3) { rel[it] * k } }
+        if (rel[2] > 0) {
+            val k = sky.maxY / rel[2]
+            rel = DoubleArray(3) { rel[it] * k }
+        } else if (rel[2] < 0) {
+            val k = -32000 / rel[2]
+            rel = DoubleArray(3) { rel[it] * k }
+        }
         val relLen = sqrt(rel.sumOf { it * it })
         val relNorm = DoubleArray(3) { rel[it] / relLen }
         val light = state.lightDirection
@@ -540,7 +655,8 @@ object Env {
         // colour, not the sunlight; there is no 0.7 on sunlight anywhere in the viewer.
         // (The clouds shader correctly has no 0.7 at all — cloudsF has no moonlight term.)
         val lightColor = if (state.sunUp) sky.sunlightColor else sky.sunlightColor.map { it * 0.7 }.toDoubleArray()
-        val blue = sky.blueDensity; val haze = sky.hazeDensity
+        val blue = sky.blueDensity
+        val haze = sky.hazeDensity
         val combined = DoubleArray(3) { max(abs(blue[it]) + abs(haze), 1e-6) }
         val blueWeight = DoubleArray(3) { blue[it] / combined[it] }
         val hazeWeight = DoubleArray(3) { haze / combined[it] }

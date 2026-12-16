@@ -10,9 +10,9 @@ import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WaterPrim
 import app.linkpoint.core.scene.WaterPrimTracker
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Killer Frost water prims (studio-plan/water-prims-format.md): the marker,
@@ -249,8 +249,10 @@ class WaterPrimTest {
 
     @Test fun trackerPruneDropsDepartedObjects() {
         val t = WaterPrimTracker()
-        t.note(idA, true, true); t.markFetched(idA)
-        t.note(idB, true, true); t.markFetched(idB)
+        t.note(idA, true, true)
+        t.markFetched(idA)
+        t.note(idB, true, true)
+        t.markFetched(idB)
         t.prune(setOf(idA))
         assertTrue(t.isMarked(idA))
         assertFalse(t.isMarked(idB))
@@ -260,8 +262,10 @@ class WaterPrimTest {
 
     @Test fun trackerRemoveAllDropsKilledObjectsDirectly() {
         val t = WaterPrimTracker()
-        t.note(idA, true, true); t.markFetched(idA)
-        t.note(idB, true, true); t.markFetched(idB)
+        t.note(idA, true, true)
+        t.markFetched(idA)
+        t.note(idB, true, true)
+        t.markFetched(idB)
         t.removeAll(setOf(idB))
         assertTrue(t.isMarked(idA))
         assertFalse(t.isMarked(idB))

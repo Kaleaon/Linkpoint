@@ -1,6 +1,5 @@
 package app.linkpoint.viewer.ui
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
@@ -74,6 +73,7 @@ import app.linkpoint.core.tools.PairingPayloadCodec
 import app.linkpoint.viewer.McpRuntimeStatus
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.security.SensitiveClipboard
 import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.LocaleFormatters
@@ -130,6 +130,9 @@ fun McpControlCenterScreen(
     var publicUrlInput by remember(publicUrlStored) { mutableStateOf(publicUrlStored) }
     var relayUrlInput by remember(relayUrlStored) { mutableStateOf(relayUrlStored) }
 
+    LaunchedEffect(Unit) {
+        host.ensureMcpTokensLoadedAsync()
+    }
     LaunchedEffect(publicUrlStored) {
         if (publicUrlInput != publicUrlStored) publicUrlInput = publicUrlStored
     }
@@ -165,9 +168,10 @@ fun McpControlCenterScreen(
     fun copyText(
         label: String,
         text: String,
+        isSensitive: Boolean = false,
     ) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(SensitiveClipboard.newPlainText(label, text, isSensitive = isSensitive))
         copiedNotice = "$label copied to clipboard"
     }
 
@@ -689,7 +693,7 @@ fun McpControlCenterScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             ThemedButton(
-                                onClick = { copyText("Relay Registration Token", relayToken) },
+                                onClick = { copyText("Relay Registration Token", relayToken, isSensitive = true) },
                                 variant = ThemedButtonVariant.OUTLINED,
                                 modifier =
                                 Modifier
@@ -795,7 +799,7 @@ fun McpControlCenterScreen(
                             Text(stringResource(R.string.settings_mcp_control_center_copy_url))
                         }
                         ThemedButton(
-                            onClick = { copyText("Bearer Token", token) },
+                            onClick = { copyText("Bearer Token", token, isSensitive = true) },
                             modifier =
                             Modifier
                                 .defaultMinSize(minHeight = 48.dp)
@@ -807,7 +811,7 @@ fun McpControlCenterScreen(
                             Text(stringResource(R.string.settings_mcp_control_center_copy_token))
                         }
                         ThemedButton(
-                            onClick = { copyText("MCP Client JSON", buildClientConfigSnippet()) },
+                            onClick = { copyText("MCP Client JSON", buildClientConfigSnippet(), isSensitive = true) },
                             modifier =
                             Modifier
                                 .defaultMinSize(minHeight = 48.dp)
@@ -856,7 +860,7 @@ fun McpControlCenterScreen(
                             summaryRows = mcpSummaryRows,
                             isSensitive = includeMcpQrSecrets,
                             copyActionLabel = stringResource(R.string.qr_copy_client_config),
-                            onCopyClick = { copyText("MCP Client JSON", buildClientConfigSnippet()) },
+                            onCopyClick = { copyText("MCP Client JSON", buildClientConfigSnippet(), isSensitive = true) },
                             onDismiss = {
                                 includeMcpQrSecrets = false
                                 showMcpQrSheet = false

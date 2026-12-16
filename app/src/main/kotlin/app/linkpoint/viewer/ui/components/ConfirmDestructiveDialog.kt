@@ -6,6 +6,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -29,6 +30,7 @@ fun ConfirmDestructiveDialog(
     dismissTestTag: String = "confirm_destructive_dismiss",
 ) {
     val cs = MaterialTheme.colorScheme
+    val buttonMinWidth = if (LocalDensity.current.fontScale >= 1.5f) 140.dp else 120.dp
     val destructiveContent = ColorContrast.bestOnColor(
         container = cs.error,
         preferred = cs.onError,
@@ -44,8 +46,7 @@ fun ConfirmDestructiveDialog(
                 onClick = onDismiss,
                 variant = ThemedButtonVariant.OUTLINED,
                 modifier = Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = 48.dp)
+                    .defaultMinSize(minWidth = buttonMinWidth, minHeight = 48.dp)
                     .testTag(dismissTestTag),
             ) {
                 Text(dismissLabel)
@@ -60,8 +61,7 @@ fun ConfirmDestructiveDialog(
                     contentColor = destructiveContent,
                 ),
                 modifier = Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = 48.dp)
+                    .defaultMinSize(minWidth = buttonMinWidth, minHeight = 48.dp)
                     .testTag(confirmTestTag),
             ) {
                 Text(confirmLabel)

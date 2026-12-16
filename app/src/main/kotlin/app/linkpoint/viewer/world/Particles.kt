@@ -1,7 +1,10 @@
+@file:Suppress("ktlint:standard:filename")
+
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.ParticleSprite
+import app.linkpoint.core.scene.WaterRenderLayers
 import com.google.android.filament.Box
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
@@ -52,6 +55,7 @@ class ParticleBatch(
             .culling(false)
             .castShadows(false)
             .receiveShadows(false)
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
             .build(engine, entity)
         scene.addEntity(entity)
     }
@@ -93,8 +97,12 @@ class ParticleBatch(
                 (((s.g.coerceIn(0f, 1f) * 255).toInt()) shl 8) or
                 (((s.b.coerceIn(0f, 1f) * 255).toInt()) shl 16) or
                 (((effectiveAlpha * 255).toInt()) shl 24)
-            val rxH = rx * hx; val ryH = ry * hx; val rzH = rz * hx
-            val uxH = ux * hy; val uyH = uy * hy; val uzH = uz * hy
+            val rxH = rx * hx
+            val ryH = ry * hx
+            val rzH = rz * hx
+            val uxH = ux * hy
+            val uyH = uy * hy
+            val uzH = uz * hy
             // Bottom-left (-1, -1, 0, 0)
             data.putFloat(s.x - rxH - uxH).putFloat(s.y - ryH - uyH).putFloat(s.z - rzH - uzH).putInt(c).putFloat(0f).putFloat(0f)
             // Bottom-right (+1, -1, 1, 0)

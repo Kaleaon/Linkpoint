@@ -68,7 +68,7 @@ class WaterNormalMapTest {
             listOf(
                 mapOf("keyKeyframe" to 0.0, "keyName" to "w0"),
                 mapOf("keyKeyframe" to 0.5, "keyName" to "w1"),
-            )
+            ),
         ),
         "frames" to mapOf(
             "w0" to mapOf("type" to "water", "normalMap" to otherNormal),
@@ -91,7 +91,7 @@ class WaterNormalMapTest {
 
     @Test fun waterPairWithoutABracketIsTheSameFrameTwice() {
         val single = mapOf<String, Any?>(
-            "frames" to mapOf("w0" to mapOf("type" to "water", "normalMap" to otherNormal))
+            "frames" to mapOf("w0" to mapOf("type" to "water", "normalMap" to otherNormal)),
         )
         val (current, next, t) = Env.waterPair(single, 0.3)
         assertEquals(otherNormal, current.normalMap)

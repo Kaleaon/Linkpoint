@@ -1,6 +1,10 @@
 package app.linkpoint.viewer.ui
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -43,7 +47,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -72,7 +75,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import app.linkpoint.core.login.Grid
+import app.linkpoint.core.tools.PresenceConfig
 import app.linkpoint.core.tools.PresenceStatus
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
@@ -80,6 +85,8 @@ import app.linkpoint.viewer.data.ChatHistoryHydrator
 import app.linkpoint.viewer.data.ChatLogNavigationTarget
 import app.linkpoint.viewer.data.ChatLogRecord
 import app.linkpoint.viewer.data.ChatLogStore
+import app.linkpoint.viewer.data.ChatLogWindow
+import app.linkpoint.viewer.data.SafDocumentWriter
 import app.linkpoint.viewer.data.SavedAccountProfile
 import app.linkpoint.viewer.security.BiometricAuthResult
 import app.linkpoint.viewer.security.BiometricGate
@@ -97,14 +104,19 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedEntityActionButton
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -209,6 +221,30 @@ fun PresenceSettingsDialog(
     var autoDeclineInventory by remember(presence.busyAutoDeclineInventory) {
         mutableStateOf(presence.busyAutoDeclineInventory)
     }
+    var autoAwayTimeoutSeconds by remember(presence.autoAwayTimeoutSeconds) {
+        mutableStateOf(presence.normalizedAutoAwayTimeoutSeconds())
+    }
+    var autoAwayOnBackground by remember(presence.autoAwayOnBackground) {
+        mutableStateOf(presence.autoAwayOnBackground)
+    }
+    var autoResponseEnabled by remember(presence.autoResponseEnabled) {
+        mutableStateOf(presence.autoResponseEnabled)
+    }
+    var autoResponseDraft by remember(presence.autoResponseMessage) {
+        mutableStateOf(presence.autoResponseMessage)
+    }
+    var autoResponseNonFriendsEnabled by remember(presence.autoResponseNonFriendsEnabled) {
+        mutableStateOf(presence.autoResponseNonFriendsEnabled)
+    }
+    var autoResponseNonFriendsDraft by remember(presence.autoResponseNonFriendsMessage) {
+        mutableStateOf(presence.autoResponseNonFriendsMessage)
+    }
+    var autoResponseMutedEnabled by remember(presence.autoResponseMutedEnabled) {
+        mutableStateOf(presence.autoResponseMutedEnabled)
+    }
+    var autoResponseMutedDraft by remember(presence.autoResponseMutedMessage) {
+        mutableStateOf(presence.autoResponseMutedMessage)
+    }
 
     DisposableEffect(host.worldInput) {
         onDispose { host.worldInput.textInputFocused = false }
@@ -227,6 +263,14 @@ fun PresenceSettingsDialog(
                         busyMessage = busyDraft,
                         busyAutoDeclineTp = autoDeclineTp,
                         busyAutoDeclineInventory = autoDeclineInventory,
+                        autoAwayTimeoutSeconds = autoAwayTimeoutSeconds,
+                        autoAwayOnBackground = autoAwayOnBackground,
+                        autoResponseEnabled = autoResponseEnabled,
+                        autoResponseMessage = autoResponseDraft,
+                        autoResponseNonFriendsEnabled = autoResponseNonFriendsEnabled,
+                        autoResponseNonFriendsMessage = autoResponseNonFriendsDraft,
+                        autoResponseMutedEnabled = autoResponseMutedEnabled,
+                        autoResponseMutedMessage = autoResponseMutedDraft,
                     )
                     onDismiss()
                 },
@@ -316,6 +360,97 @@ fun PresenceSettingsDialog(
                 onCheckedChange = { autoDeclineInventory = it },
                 modifier = Modifier.testTag("presence_busy_decline_inventory_switch"),
             )
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedSectionTitle("Auto-Away on Inactivity")
+            FlowRow(
+                modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PresenceConfig.AUTO_AWAY_TIMEOUT_PRESETS_SECONDS.forEach { seconds ->
+                    val label = if (seconds == 0) "Off" else "${seconds / 60}m"
+                    ThemedHudChip(
+                        label = label,
+                        icon = Icons.Filled.Schedule,
+                        selected = autoAwayTimeoutSeconds == seconds,
+                        role = Role.RadioButton,
+                        onClick = { autoAwayTimeoutSeconds = seconds },
+                        modifier = Modifier.testTag("presence_auto_away_${seconds}s"),
+                    )
+                }
+            }
+            ThemedSwitchRow(
+                title = "Auto-away when app is backgrounded",
+                summary = "Immediately mark Away when switching apps and restore Online on return",
+                checked = autoAwayOnBackground,
+                onCheckedChange = { autoAwayOnBackground = it },
+                modifier = Modifier.testTag("presence_auto_away_background_switch"),
+            )
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedSectionTitle("Granular IM Auto-Response")
+            ThemedSwitchRow(
+                title = "Standalone Auto-Response",
+                summary = "Reply automatically to live IMs while staying Online",
+                checked = autoResponseEnabled,
+                onCheckedChange = { autoResponseEnabled = it },
+                modifier = Modifier.testTag("presence_auto_response_switch"),
+            )
+            if (autoResponseEnabled) {
+                ThemedTextField(
+                    value = autoResponseDraft,
+                    onValueChange = { autoResponseDraft = it },
+                    label = { Text("Standalone auto-reply") },
+                    maxLines = 3,
+                    modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .worldTextInputFocus(host.worldInput)
+                        .testTag("presence_auto_response_message_input"),
+                )
+            }
+            ThemedSwitchRow(
+                title = "Auto-Response to Non-Friends",
+                summary = "Reply automatically to live IMs from residents not on your friends list",
+                checked = autoResponseNonFriendsEnabled,
+                onCheckedChange = { autoResponseNonFriendsEnabled = it },
+                modifier = Modifier.testTag("presence_auto_response_non_friends_switch"),
+            )
+            if (autoResponseNonFriendsEnabled) {
+                ThemedTextField(
+                    value = autoResponseNonFriendsDraft,
+                    onValueChange = { autoResponseNonFriendsDraft = it },
+                    label = { Text("Non-friend auto-reply") },
+                    maxLines = 3,
+                    modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .worldTextInputFocus(host.worldInput)
+                        .testTag("presence_auto_response_non_friends_message_input"),
+                )
+            }
+            ThemedSwitchRow(
+                title = "Auto-Response to Muted Residents",
+                summary = "Send an auto-reply to live IMs from muted residents while keeping messages hidden",
+                checked = autoResponseMutedEnabled,
+                onCheckedChange = { autoResponseMutedEnabled = it },
+                modifier = Modifier.testTag("presence_auto_response_muted_switch"),
+            )
+            if (autoResponseMutedEnabled) {
+                ThemedTextField(
+                    value = autoResponseMutedDraft,
+                    onValueChange = { autoResponseMutedDraft = it },
+                    label = { Text("Muted resident auto-reply") },
+                    maxLines = 3,
+                    modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .worldTextInputFocus(host.worldInput)
+                        .testTag("presence_auto_response_muted_message_input"),
+                )
+            }
         }
     }
 }
@@ -344,22 +479,61 @@ fun ChatLogHistorySheet(
     val selfId = host.session.selfId
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var allRecords by remember { mutableStateOf<List<ChatLogRecord>>(emptyList()) }
+    val initialDisplayLimit = remember(host.deviceTier) { host.defaultChatLogDisplayWindow() }
+    var displayLimit by remember { mutableStateOf(initialDisplayLimit) }
+    var window by remember {
+        mutableStateOf(
+            ChatLogWindow(
+                records = emptyList(),
+                totalStoredCount = 0,
+                totalMatchingCount = 0,
+                channels = listOf(ChatLogStore.CHANNEL_ALL to "All"),
+                hasMore = false,
+            ),
+        )
+    }
     var loading by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
     var selectedChannel by remember { mutableStateOf(ChatLogStore.CHANNEL_ALL) }
+    var filtered by remember { mutableStateOf<List<ChatLogRecord>>(emptyList()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
+    var reloadRevision by remember { mutableStateOf(0) }
 
-    val channels = remember(allRecords) { ChatLogStore.channels(allRecords) }
-    val filtered =
-        remember(allRecords, searchQuery, selectedChannel) {
-            ChatLogStore.filter(allRecords, searchQuery, selectedChannel).asReversed()
+    val channels = window.channels
+    val selectedChannelLabel =
+        remember(channels, selectedChannel) {
+            if (selectedChannel == ChatLogStore.CHANNEL_ALL) {
+                "All Channels"
+            } else {
+                channels.firstOrNull { it.first == selectedChannel }?.second ?: selectedChannel
+            }
         }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isEmpty()) {
+            debouncedQuery = ""
+        } else {
+            delay(180L)
+            debouncedQuery = searchQuery
+        }
+    }
+
+    LaunchedEffect(debouncedQuery, selectedChannel, displayLimit, reloadRevision) {
         loading = true
-        allRecords = host.loadChatLogs()
+        val loaded =
+            host.loadChatLogWindow(
+                query = debouncedQuery,
+                channelKey = selectedChannel,
+                limit = displayLimit,
+            )
+        val refined =
+            withContext(Dispatchers.Default) {
+                ChatLogStore.filter(loaded.records, debouncedQuery, selectedChannel)
+            }
+        window = loaded
+        filtered = refined
         loading = false
     }
 
@@ -369,22 +543,24 @@ fun ChatLogHistorySheet(
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             scope.launch {
-                val exportText =
-                    ChatLogStore.formatPlainTextExport(
-                        records = filtered.asReversed(),
-                        accountLabel = host.activeAccountLabel(),
-                    )
                 val result =
                     withContext(Dispatchers.IO) {
-                        runCatching {
-                            context.contentResolver.openOutputStream(uri)?.use { out ->
-                                out.write(exportText.toByteArray(Charsets.UTF_8))
-                            } ?: error("Unable to open destination file.")
+                        SafDocumentWriter.writeStream(
+                            context = context,
+                            uri = uri,
+                            openErrorMessage = "Unable to open destination file.",
+                        ) { out ->
+                            host.exportChatLogsToStream(
+                                output = out,
+                                query = debouncedQuery,
+                                channelKey = selectedChannel,
+                                channelLabel = selectedChannelLabel,
+                            )
                         }
                     }
                 statusMessage =
                     result.fold(
-                        onSuccess = { "Saved ${filtered.size} log lines." },
+                        onSuccess = { exportedCount -> "Saved $exportedCount log lines." },
                         onFailure = { "Export failed: ${it.message ?: "unknown error"}" },
                     )
             }
@@ -426,7 +602,7 @@ fun ChatLogHistorySheet(
                         stringResource(
                             R.string.social_presence_and_logs_stored_lines,
                             host.activeAccountLabel(),
-                            allRecords.size,
+                            window.totalStoredCount,
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
@@ -434,7 +610,7 @@ fun ChatLogHistorySheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                IconButton(
+                ThemedIconButton(
                     onClick = {
                         val safeName =
                             host
@@ -443,7 +619,7 @@ fun ChatLogHistorySheet(
                                 .ifBlank { "linkpoint" }
                         exportLauncher.launch("linkpoint_chat_$safeName.txt")
                     },
-                    enabled = filtered.isNotEmpty(),
+                    enabled = window.totalMatchingCount > 0,
                     modifier =
                     Modifier
                         .minimumInteractiveComponentSize()
@@ -451,26 +627,62 @@ fun ChatLogHistorySheet(
                 ) {
                     Icon(Icons.Filled.Download, contentDescription = "Save logs as text file")
                 }
-                IconButton(
+                ThemedIconButton(
                     onClick = {
-                        val exportText =
-                            ChatLogStore.formatPlainTextExport(
-                                records = filtered.asReversed(),
-                                accountLabel = host.activeAccountLabel(),
+                        scope.launch {
+                            val safeName =
+                                host
+                                    .activeAccountLabel()
+                                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                                    .ifBlank { "linkpoint" }
+                            val shareResult =
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val sharedDir = File(context.cacheDir, "shared").apply {
+                                            val _ = mkdirs()
+                                        }
+                                        val shareFile = File(sharedDir, "linkpoint_chat_$safeName.txt")
+                                        val exportedCount =
+                                            FileOutputStream(shareFile).use { out ->
+                                                host.exportChatLogsToStream(
+                                                    output = out,
+                                                    query = debouncedQuery,
+                                                    channelKey = selectedChannel,
+                                                    channelLabel = selectedChannelLabel,
+                                                )
+                                            }
+                                        val uri =
+                                            FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.files",
+                                                shareFile,
+                                            )
+                                        uri to exportedCount
+                                    }
+                                }
+                            shareResult.fold(
+                                onSuccess = { (uri, _) ->
+                                    val chooser =
+                                        buildChatLogShareIntent(
+                                            context = context,
+                                            uri = uri,
+                                            subject = "Linkpoint Chat Log — ${host.activeAccountLabel()}",
+                                        )
+                                    val _ =
+                                        runCatching {
+                                            context.startActivity(chooser)
+                                        }.onFailure { error ->
+                                            if (error is CancellationException) throw error
+                                            statusMessage = "Share unavailable on this device."
+                                        }
+                                },
+                                onFailure = {
+                                    statusMessage = "Share failed: ${it.message ?: "unknown error"}"
+                                },
                             )
-                        val shareIntent =
-                            Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "Linkpoint Chat Log — ${host.activeAccountLabel()}")
-                                putExtra(Intent.EXTRA_TEXT, exportText)
-                            }
-                        runCatching {
-                            context.startActivity(Intent.createChooser(shareIntent, "Share chat logs"))
-                        }.onFailure {
-                            statusMessage = "Share unavailable on this device."
                         }
                     },
-                    enabled = filtered.isNotEmpty(),
+                    enabled = window.totalMatchingCount > 0,
                     modifier =
                     Modifier
                         .minimumInteractiveComponentSize()
@@ -478,9 +690,9 @@ fun ChatLogHistorySheet(
                 ) {
                     Icon(Icons.Filled.Share, contentDescription = "Share chat logs")
                 }
-                IconButton(
+                ThemedIconButton(
                     onClick = { confirmClear = true },
-                    enabled = allRecords.isNotEmpty(),
+                    enabled = window.totalStoredCount > 0,
                     modifier =
                     Modifier
                         .minimumInteractiveComponentSize()
@@ -506,7 +718,7 @@ fun ChatLogHistorySheet(
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
+                        ThemedIconButton(onClick = { searchQuery = "" }) {
                             Icon(Icons.Filled.Clear, contentDescription = "Clear log search")
                         }
                     }
@@ -529,12 +741,15 @@ fun ChatLogHistorySheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     for ((key, label) in channels) {
-                        val chipLabel = if (key == ChatLogStore.CHANNEL_ALL) "All (${allRecords.size})" else label
+                        val chipLabel = if (key == ChatLogStore.CHANNEL_ALL) "All (${window.totalStoredCount})" else label
                         ThemedHudChip(
                             label = chipLabel,
                             selected = selectedChannel == key,
                             role = Role.Tab,
-                            onClick = { selectedChannel = key },
+                            onClick = {
+                                selectedChannel = key
+                                displayLimit = initialDisplayLimit
+                            },
                             modifier = Modifier.testTag("chat_logs_filter_$key"),
                         )
                     }
@@ -578,7 +793,7 @@ fun ChatLogHistorySheet(
                     ) {
                         Text(
                             text =
-                            if (allRecords.isEmpty()) {
+                            if (window.totalStoredCount == 0) {
                                 "No saved chat transcripts yet for this account."
                             } else {
                                 "No log entries match your current filter."
@@ -691,6 +906,22 @@ fun ChatLogHistorySheet(
                                 }
                             }
                         }
+                        if (window.hasMore) {
+                            item(key = "chat_logs_load_more") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    ThemedButton(
+                                        onClick = { displayLimit += initialDisplayLimit },
+                                        variant = ThemedButtonVariant.TEXT,
+                                        modifier = Modifier.testTag("chat_logs_load_more_button"),
+                                    ) {
+                                        Text("Load older entries (${window.totalMatchingCount - filtered.size} more)")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -712,7 +943,17 @@ fun ChatLogHistorySheet(
                         confirmClear = false
                         scope.launch {
                             host.clearChatLogs()
-                            allRecords = emptyList()
+                            displayLimit = initialDisplayLimit
+                            window =
+                                ChatLogWindow(
+                                    records = emptyList(),
+                                    totalStoredCount = 0,
+                                    totalMatchingCount = 0,
+                                    channels = listOf(ChatLogStore.CHANNEL_ALL to "All"),
+                                    hasMore = false,
+                                )
+                            filtered = emptyList()
+                            reloadRevision++
                             statusMessage = "Cleared saved logs."
                         }
                     },
@@ -1007,7 +1248,7 @@ private fun SavedAccountRow(
                     modifier = Modifier.testTag("alt_switch_${profile.gridKey}_${profile.residentName}"),
                 )
             }
-            IconButton(
+            ThemedIconButton(
                 onClick = onRemove,
                 modifier =
                 Modifier
@@ -1020,6 +1261,29 @@ private fun SavedAccountRow(
                     tint = cs.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+internal fun buildChatLogShareIntent(
+    context: Context,
+    uri: Uri,
+    subject: String,
+    chooserTitle: CharSequence = "Share chat logs",
+    addNewTaskFlag: Boolean = context !is Activity,
+): Intent {
+    val shareIntent =
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(context.contentResolver, chooserTitle, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    return Intent.createChooser(shareIntent, chooserTitle).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (addNewTaskFlag) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 }

@@ -25,7 +25,7 @@ object XmlRpc {
 
     fun methodCall(method: String, struct: Map<String, Any?>): String {
         val sb = StringBuilder("<?xml version=\"1.0\"?>\n<methodCall>\n<methodName>")
-        sb.append(escape(method)).append("</methodName>\n<params>\n<param>\n")
+        sb.append(XmlSupport.escapeXml(method)).append("</methodName>\n<params>\n<param>\n")
         writeValue(sb, struct)
         sb.append("\n</param>\n</params>\n</methodCall>\n")
         return sb.toString()
@@ -55,12 +55,12 @@ object XmlRpc {
 
             is Double -> sb.append("<double>").append(v).append("</double>")
 
-            is String -> sb.append("<string>").append(escape(v)).append("</string>")
+            is String -> sb.append("<string>").append(XmlSupport.escapeXml(v)).append("</string>")
 
             is Map<*, *> -> {
                 sb.append("<struct>")
                 for ((k, x) in v) {
-                    sb.append("<member><name>").append(escape(k.toString())).append("</name>")
+                    sb.append("<member><name>").append(XmlSupport.escapeXml(k.toString())).append("</name>")
                     writeValue(sb, x)
                     sb.append("</member>")
                 }
@@ -416,17 +416,6 @@ object XmlRpc {
             "dateTime.iso8601" -> text.trim()
             "nil" -> null
             else -> throw IllegalArgumentException("Unknown XML-RPC type <$tag>")
-        }
-    }
-
-    private fun escape(s: String) = buildString(s.length) {
-        for (c in s) {
-            when (c) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                else -> append(c)
-            }
         }
     }
 }

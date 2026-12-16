@@ -13,21 +13,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
- * Behavioral, contrast, and contract tests for the measured 3D HUD slot coordinator,
- * mutually exclusive transient overlay state, Back dismissal order, unified [ThemedHudSurface]
- * adoption across all 17 layout packs, and 48dp minimum touch target compliance.
+ * Behavioral and contrast tests for the measured 3D HUD slot coordinator,
+ * mutually exclusive transient overlay state, Back dismissal order, and unified [ThemedHudSurface]
+ * contrast across all 17 layout packs. Rendered Compose overlay tags and 48dp touch targets are
+ * verified in [WorldHudOverlaysComposeRobolectricTest].
  */
 class WorldHudCoordinatorTest {
-
-    private fun readAppSource(relPath: String): String {
-        val candidates = listOf(File(relPath), File("app", relPath))
-        val file = candidates.firstOrNull { it.exists() }
-            ?: error("Could not locate $relPath from ${File(".").absolutePath}")
-        return file.readText()
-    }
 
     @Test
     fun computeHudTopClearancePreventsOverlapAcrossAllTopStackHeights() {
@@ -205,87 +198,63 @@ class WorldHudCoordinatorTest {
     }
 
     @Test
-    fun worldScreenUsesMeasuredTopClearanceUnifiedTopCenterStackAndExclusiveCameraBackHandling() {
-        val world = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
-
-        // Top-start HUD stack must measure its rendered height dynamically via onSizeChanged
-        assertTrue("WorldScreen must measure top HUD height with onSizeChanged", world.contains(".onSizeChanged { topHudHeightPx = it.height }"))
-        assertTrue("WorldScreen must compute hudTopClearance via computeHudTopClearance", world.contains("computeHudTopClearance("))
-
-        // Hardcoded 60.dp, 64.dp, and 112.dp top offsets must be eliminated
-        assertFalse("WorldScreen must not hardcode top = 60.dp", world.contains("top = 60.dp"))
-        assertFalse("WorldScreen must not hardcode top = 64.dp", world.contains("top = 64.dp"))
-        assertFalse("WorldScreen must not hardcode top = 112.dp", world.contains("top = 112.dp"))
-
-        // Non-modal docked Camera Controls must stay excluded from anyOverlayOpen while BackHandler still dismisses it
-        val anyOverlayBlock = world.substringAfter("val anyOverlayOpen =").substringBefore("val viewportHoldsFocus")
-        assertFalse("anyOverlayOpen must exclude non-modal camControlsExpanded", anyOverlayBlock.contains("camControlsExpanded"))
-
-        val backBlock = world.substringAfter("BackHandler(enabled =").substringBefore("val owner = LocalLifecycleOwner.current")
-        val menuIdx = backBlock.indexOf("hudMenuOpen ->")
-        val camIdx = backBlock.indexOf("camControlsExpanded ->")
-        val pickIdx = backBlock.indexOf("selectedPick != null ->")
-        assertTrue("BackHandler must dismiss camControlsExpanded right after hudMenuOpen", menuIdx in 0 until camIdx)
-        assertTrue("BackHandler must dismiss camControlsExpanded before selectedPick", camIdx in 0 until pickIdx)
-
-        // Consolidated Cam ModalBottomSheet preserves required testTags
-        assertTrue("world_cam_bottom_sheet tag must be preserved", world.contains("world_cam_bottom_sheet"))
-        assertTrue("world_camera_controls_panel tag must be preserved", world.contains("world_camera_controls_panel"))
-        assertTrue("world_cam_controls_toggle tag must be preserved", world.contains("world_cam_controls_toggle"))
-
-        // Quick-touch open sheet button must meet 48dp minimum height
-        val quickTouchIdx = world.indexOf("world_quick_touch_open_sheet")
-        assertTrue("world_quick_touch_open_sheet must exist", quickTouchIdx >= 0)
-        val quickTouchWindow = world.substring((quickTouchIdx - 120).coerceAtLeast(0), quickTouchIdx)
-        assertTrue("world_quick_touch_open_sheet must enforce 48.dp minHeight", quickTouchWindow.contains("minHeight = 48.dp"))
-
-        // TopEnd minimap uses measured topClearance and Top-Center priority banner slot (hosting MCP approval & autopilot) uses hudTopClearance
-        val hudFnBody = world.substringAfter("private fun BoxScope.WorldMinimapHud(")
-        assertTrue("WorldMinimapHud must apply measured topClearance", hudFnBody.contains(".padding(top = topClearance, end = 10.dp)"))
-        val topBannerBlock = world
-            .substringAfter("// Slot 3 (Top-Center):")
-            .substringBefore("TopCenterBannerKind.HUD_ADJUST ->")
-        assertTrue("Top-Center priority banner slot must use measured hudTopClearance", topBannerBlock.contains("hudTopClearance"))
-        assertTrue("Top-Center priority banner slot must use computeHudTopClearance(0.dp) in Zen mode", topBannerBlock.contains("computeHudTopClearance(0.dp)"))
-
-        // 10 Hz agentPosition collection must stay scoped outside WorldScreen main body
-        val worldScreenBody = world.substringAfter("fun WorldScreen(").substringBefore("private fun DirectionalPadButton(")
-        assertFalse(
-            "WorldScreen body must not collect 10 Hz agentPosition directly",
-            worldScreenBody.contains("agentPosition.collectAsState()"),
+    fun topCenterBannerQueuePrioritizesModeAndSafetyBannersAndComputesMinimapClearance() {
+        assertEquals(
+            TopCenterBannerKind.HUD_ADJUST,
+            WorldHudBannerQueue.selectHighestPriority(
+                hudAdjustActive = true,
+                mcpApprovalPending = true,
+                autopilotActive = true,
+            ),
         )
-    }
+        assertEquals(
+            TopCenterBannerKind.MCP_APPROVAL,
+            WorldHudBannerQueue.selectHighestPriority(
+                mcpApprovalPending = true,
+                lovenseConsentPending = true,
+                autopilotActive = true,
+            ),
+        )
+        assertEquals(
+            TopCenterBannerKind.AUTOPILOT,
+            WorldHudBannerQueue.selectHighestPriority(
+                autopilotActive = true,
+                captureStatusVisible = true,
+                cameraDecoupled = true,
+            ),
+        )
+        assertEquals(
+            TopCenterBannerKind.CAPTURE_STATUS,
+            WorldHudBannerQueue.selectHighestPriority(
+                captureStatusVisible = true,
+                cameraDecoupled = true,
+            ),
+        )
+        assertEquals(
+            TopCenterBannerKind.CAMERA_RESET,
+            WorldHudBannerQueue.selectHighestPriority(
+                cameraDecoupled = true,
+            ),
+        )
 
-    @Test
-    fun persistentOverlaysAdoptThemedToolChromeAndMeet48DpTouchTargets() {
-        val minimap = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldMinimapOverlay.kt")
-        val perf = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldPerformanceOverlay.kt")
-        val mcp = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/McpHudOverlays.kt")
-
-        // ThemedToolChrome adoption
-        assertTrue("WorldMinimapOverlay must use ThemedHudSurface", minimap.contains("ThemedHudSurface("))
-        assertTrue("WorldMinimapOverlay zoom/rotate controls must use ThemedHudChip", minimap.contains("ThemedHudChip("))
-        assertTrue("WorldMinimapOverlay container must widen to 196.dp", minimap.contains(".width(196.dp)"))
-        assertTrue("WorldPerformanceMonitorOverlay must use ThemedHudSurface", perf.contains("ThemedHudSurface("))
-        assertTrue("McpHudKillSwitchChip must use ThemedHudChip", mcp.contains("ThemedHudChip("))
-        assertTrue("McpApprovalOverlayCard must use ThemedHudSurface", mcp.contains("ThemedHudSurface("))
-
-        // Required testTags preserved
-        for (tag in listOf("world_minimap_overlay", "minimap_close_button", "minimap_zoom_button", "minimap_rotate_button", "world_autopilot_strip", "autopilot_stop_button")) {
-            assertTrue("WorldMinimapOverlay.kt must preserve testTag $tag", minimap.contains("\"$tag\""))
-        }
-        assertTrue("WorldPerformanceOverlay.kt must preserve world_performance_monitor_overlay", perf.contains("\"world_performance_monitor_overlay\""))
-        assertTrue("McpHudOverlays.kt must preserve world_mcp_kill_switch_chip", mcp.contains("\"world_mcp_kill_switch_chip\""))
-        assertTrue("McpHudOverlays.kt must preserve mcp_approval_card", mcp.contains("\"mcp_approval_card\""))
-
-        // 48dp touch targets on minimap and autopilot controls (no 32dp or 36dp undersized buttons remaining)
-        assertFalse("WorldMinimapOverlay must not contain undersized 32.dp touch targets", minimap.contains(".size(32.dp)"))
-        assertFalse("WorldMinimapOverlay must not contain undersized 36.dp touch targets", minimap.contains("36.dp"))
-        for (tag in listOf("minimap_close_button", "minimap_zoom_button", "minimap_rotate_button", "autopilot_stop_button")) {
-            val idx = minimap.indexOf("\"$tag\"")
-            val snippet = minimap.substring((idx - 140).coerceAtLeast(0), idx)
-            assertTrue("$tag must declare 48.dp minimum touch target", snippet.contains("minHeight = 48.dp"))
-        }
+        val baseClearance = computeHudTopClearance(56.dp)
+        val minimapNoBanner = computeMinimapTopClearance(
+            hudTopClearance = baseClearance,
+            measuredBannerHeight = 0.dp,
+            isCompactPhone = true,
+            bannerActive = false,
+        )
+        val minimapWithBanner = computeMinimapTopClearance(
+            hudTopClearance = baseClearance,
+            measuredBannerHeight = 64.dp,
+            isCompactPhone = true,
+            bannerActive = true,
+        )
+        assertEquals(baseClearance, minimapNoBanner)
+        assertTrue(
+            "Minimap top clearance with active banner ($minimapWithBanner) must clear banner height + gutter",
+            minimapWithBanner >= baseClearance + 64.dp + HUD_SLOT_VERTICAL_GUTTER,
+        )
     }
 
     @Test
@@ -371,55 +340,59 @@ class WorldHudCoordinatorTest {
             for (placement in ThumbstickPlacement.entries) {
                 for (useDpad in listOf(false, true)) {
                     for (isSeated in listOf(false, true)) {
-                        for (hasWornHud in listOf(false, true)) {
-                            val geom = WorldHudSlotLayout.solveBottomSlots(
-                                viewportWidthDp = width,
-                                viewportHeightDp = height,
-                                placement = placement,
-                                useDpad = useDpad,
-                                movementPadRevealed = true,
-                                isSeated = isSeated,
-                                hasWornHud = hasWornHud,
-                                hudAdjustActive = false,
-                                chatBarVisible = true,
-                            )
-                            val label = "${width.toInt()}x${height.toInt()} $placement dpad=$useDpad seated=$isSeated hud=$hasWornHud"
-                            assertTrue("Compact action rows expected at $label", geom.compactActionRows)
-                            assertFalse(
-                                "Movement pad must not overlap opposing action cluster ($label)",
-                                geom.movementPadBounds.overlaps(geom.actionClusterBounds),
-                            )
-                            val chatBar = requireNotNull(geom.chatBarBounds)
-                            assertFalse(
-                                "Movement pad must not overlap chat bar ($label)",
-                                geom.movementPadBounds.overlaps(chatBar),
-                            )
-                            assertFalse(
-                                "Action cluster must not overlap chat bar ($label)",
-                                geom.actionClusterBounds.overlaps(chatBar),
-                            )
-                            if (isSeated) {
-                                val stand = requireNotNull(geom.standButtonBounds)
+                        val groundSitStates = if (isSeated) listOf(false, true) else listOf(false)
+                        for (isGroundSitting in groundSitStates) {
+                            for (hasWornHud in listOf(false, true)) {
+                                val geom = WorldHudSlotLayout.solveBottomSlots(
+                                    viewportWidthDp = width,
+                                    viewportHeightDp = height,
+                                    placement = placement,
+                                    useDpad = useDpad,
+                                    movementPadRevealed = true,
+                                    isSeated = isSeated,
+                                    isGroundSitting = isGroundSitting,
+                                    hasWornHud = hasWornHud,
+                                    hudAdjustActive = false,
+                                    chatBarVisible = true,
+                                )
+                                val label = "${width.toInt()}x${height.toInt()} $placement dpad=$useDpad seated=$isSeated groundSit=$isGroundSitting hud=$hasWornHud"
+                                assertTrue("Compact action rows expected at $label", geom.compactActionRows)
                                 assertFalse(
-                                    "Seated Stand button must not overlap movement pad ($label)",
-                                    stand.overlaps(geom.movementPadBounds),
+                                    "Movement pad must not overlap opposing action cluster ($label)",
+                                    geom.movementPadBounds.overlaps(geom.actionClusterBounds),
+                                )
+                                val chatBar = requireNotNull(geom.chatBarBounds)
+                                assertFalse(
+                                    "Movement pad must not overlap chat bar ($label)",
+                                    geom.movementPadBounds.overlaps(chatBar),
                                 )
                                 assertFalse(
-                                    "Seated Stand button must not overlap opposing action cluster ($label)",
-                                    stand.overlaps(geom.actionClusterBounds),
+                                    "Action cluster must not overlap chat bar ($label)",
+                                    geom.actionClusterBounds.overlaps(chatBar),
                                 )
-                                assertFalse(
-                                    "Seated Stand button must not overlap chat bar ($label)",
-                                    stand.overlaps(chatBar),
-                                )
-                                assertTrue(
-                                    "Seated Stand button must sit >= 8dp above movement pad ($label)",
-                                    stand.verticalGapTo(geom.movementPadBounds) >= 8f,
-                                )
-                                assertTrue(
-                                    "Seated Stand button must sit >= 8dp above action cluster ($label)",
-                                    stand.verticalGapTo(geom.actionClusterBounds) >= 8f,
-                                )
+                                if (isSeated) {
+                                    val stand = requireNotNull(geom.standButtonBounds)
+                                    assertFalse(
+                                        "Seated Stand button must not overlap movement pad ($label)",
+                                        stand.overlaps(geom.movementPadBounds),
+                                    )
+                                    assertFalse(
+                                        "Seated Stand button must not overlap opposing action cluster ($label)",
+                                        stand.overlaps(geom.actionClusterBounds),
+                                    )
+                                    assertFalse(
+                                        "Seated Stand button must not overlap chat bar ($label)",
+                                        stand.overlaps(chatBar),
+                                    )
+                                    assertTrue(
+                                        "Seated Stand button must sit >= 8dp above movement pad ($label)",
+                                        stand.verticalGapTo(geom.movementPadBounds) >= 8f,
+                                    )
+                                    assertTrue(
+                                        "Seated Stand button must sit >= 8dp above action cluster ($label)",
+                                        stand.verticalGapTo(geom.actionClusterBounds) >= 8f,
+                                    )
+                                }
                             }
                         }
                     }
@@ -429,18 +402,84 @@ class WorldHudCoordinatorTest {
     }
 
     @Test
-    fun worldScreenMeasuresTopEndWidthBannerHeightAndBottomClustersForCompactSlots() {
-        val world = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
-        val minimap = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldMinimapOverlay.kt")
+    fun solveBottomSlotsIncludesSitChipBoundsWhileSeatedOnObjectAndHidesWhenGroundSitting() {
+        // Narrow phone (390x844dp): seated on an object shows [Sit] row above [Cam] row; ground-sitting hides [Sit].
+        val narrowObjectSeat = WorldHudSlotLayout.solveBottomSlots(
+            viewportWidthDp = 390f,
+            viewportHeightDp = 844f,
+            isSeated = true,
+            isGroundSitting = false,
+            isFlying = false,
+            hasWornHud = false,
+        )
+        val narrowGroundSit = WorldHudSlotLayout.solveBottomSlots(
+            viewportWidthDp = 390f,
+            viewportHeightDp = 844f,
+            isSeated = true,
+            isGroundSitting = true,
+            isFlying = false,
+            hasWornHud = false,
+        )
+        assertTrue(
+            "Narrow action cluster height must include the Sit chip row while seated on an object",
+            narrowObjectSeat.actionClusterBounds.height > narrowGroundSit.actionClusterBounds.height,
+        )
+        val narrowStand = requireNotNull(narrowObjectSeat.standButtonBounds)
+        assertFalse(
+            "Stand button must not overlap narrow action cluster when Sit chip is shown",
+            narrowStand.overlaps(narrowObjectSeat.actionClusterBounds),
+        )
 
-        assertTrue("WorldScreen must measure top-end row width dynamically", world.contains(".onSizeChanged { topEndHudWidthPx = it.width }"))
-        assertTrue("WorldScreen must compute top-start trailing padding via computeHudTopStartEndPadding", world.contains("computeHudTopStartEndPadding("))
-        assertFalse("WorldScreen must not hardcode end = 64.dp on top-start column", world.contains("end = 64.dp"))
-        assertTrue("WorldScreen must measure top-center banner height", world.contains(".onSizeChanged { topBannerHeightPx = it.height }"))
-        assertTrue("WorldScreen must compute minimap clearance via computeMinimapTopClearance", world.contains("computeMinimapTopClearance("))
-        assertTrue("WorldScreen must compute seated Stand band via computeBottomCenterBandBottomPadding", world.contains("computeBottomCenterBandBottomPadding("))
-        assertTrue("WorldMinimapOverlay must support 168.dp compact width", minimap.contains(".width(168.dp)"))
-        assertTrue("WorldMinimapOverlay must use 140.dp compact radar canvas constant", minimap.contains("HUD_MINIMAP_COMPACT_CANVAS"))
+        // Wide viewport (600x800dp): seated on an object includes Sit chip width alongside Cam/HUD; ground-sitting hides Sit.
+        val wideObjectSeat = WorldHudSlotLayout.solveBottomSlots(
+            viewportWidthDp = 600f,
+            viewportHeightDp = 800f,
+            isSeated = true,
+            isGroundSitting = false,
+            isFlying = false,
+            hasWornHud = true,
+        )
+        val wideGroundSit = WorldHudSlotLayout.solveBottomSlots(
+            viewportWidthDp = 600f,
+            viewportHeightDp = 800f,
+            isSeated = true,
+            isGroundSitting = true,
+            isFlying = false,
+            hasWornHud = true,
+        )
+        assertTrue(
+            "Wide action cluster width must include Sit chip while seated on an object",
+            wideObjectSeat.actionClusterBounds.width > wideGroundSit.actionClusterBounds.width,
+        )
+    }
+
+    @Test
+    fun compactSlotClearanceHelpersRespondDynamicallyToMeasuredDimensions() {
+        val narrowEndPad = computeHudTopStartEndPadding(measuredTopEndWidth = 56.dp)
+        val wideEndPad = computeHudTopStartEndPadding(measuredTopEndWidth = 180.dp)
+        assertTrue(
+            "Top-start end padding must grow when top-end controls widen ($wideEndPad > $narrowEndPad)",
+            wideEndPad > narrowEndPad,
+        )
+
+        val standLow = computeBottomCenterBandBottomPadding(
+            hudBottomClearance = 72.dp,
+            measuredMovementPadHeight = 104.dp,
+            measuredActionClusterHeight = 104.dp,
+            isCompactPhone = true,
+            bottomClustersVisible = true,
+        )
+        val standTall = computeBottomCenterBandBottomPadding(
+            hudBottomClearance = 72.dp,
+            measuredMovementPadHeight = 160.dp,
+            measuredActionClusterHeight = 120.dp,
+            isCompactPhone = true,
+            bottomClustersVisible = true,
+        )
+        assertTrue(
+            "Seated Stand band padding must rise above taller movement pad ($standTall > $standLow)",
+            standTall > standLow,
+        )
     }
 
     @Test
@@ -561,11 +600,6 @@ class WorldHudCoordinatorTest {
                 )
             }
         }
-        val world = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
-        assertTrue(
-            "WorldScreen must render compact 2-column joystick toolbar grid on narrow widths",
-            world.contains("world_joystick_toolbar_grid"),
-        )
     }
 
     @Test
@@ -601,10 +635,6 @@ class WorldHudCoordinatorTest {
                 perfRect.right > top.topEndBounds.left - HUD_SLOT_HORIZONTAL_GUTTER.value,
             )
         }
-        val perfSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldPerformanceOverlay.kt")
-        assertTrue("WorldPerformanceMonitorOverlay must accept dynamic maxWidth", perfSrc.contains("maxWidth: Dp"))
-        assertTrue("WorldPerformanceMonitorOverlay must allow shrinking down to HUD_PERF_OVERLAY_MIN_WIDTH (148.dp)", perfSrc.contains("HUD_PERF_OVERLAY_MIN_WIDTH"))
-        assertFalse("WorldPerformanceMonitorOverlay must not hardcode min = 240.dp", perfSrc.contains("min = 240.dp"))
     }
 
     @Test
@@ -635,9 +665,6 @@ class WorldHudCoordinatorTest {
                 shouldShowRootAutoPilotChip(isZen = true, destination = dest),
             )
         }
-        val rootSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/Root.kt")
-        assertTrue("Root.kt must gate LovenseConsentBanner with shouldShowRootLovenseConsentBanner", rootSrc.contains("shouldShowRootLovenseConsentBanner("))
-        assertTrue("Root.kt must gate AutoPilotFloatingChip with shouldShowRootAutoPilotChip", rootSrc.contains("shouldShowRootAutoPilotChip("))
     }
 
     @Test
@@ -654,13 +681,5 @@ class WorldHudCoordinatorTest {
         val dismissed = expanded.dismissTopOverlayOnBack()
         assertFalse("Back press must dismiss expanded chat mini-feed", dismissed.chatMiniFeedExpanded)
         assertFalse("No transient overlays should remain after dismissing chat mini-feed", dismissed.anyTransientOverlayOpen)
-
-        val chatBarSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldChatBar.kt")
-        val worldSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
-        assertTrue("WorldChatBar must expose feedExpanded parameter", chatBarSrc.contains("feedExpanded: Boolean? = null"))
-        assertTrue("WorldChatBar must expose onFeedExpandedChange callback", chatBarSrc.contains("onFeedExpandedChange: ((Boolean) -> Unit)? = null"))
-        assertTrue("WorldScreen must wire chatMiniFeedExpanded into WorldChatBar", worldSrc.contains("feedExpanded = chatMiniFeedExpanded"))
-        assertTrue("WorldScreen must hide minimap via anyBottomSheetExpanded when chatMiniFeedExpanded is true", worldSrc.contains("chatMiniFeedExpanded") && worldSrc.contains("showMinimap = !anyBottomSheetExpanded"))
-        assertTrue("WorldScreen must fade movement pad when chatMiniFeedExpanded is true", worldSrc.contains("chatMiniFeedExpanded -> 0.3f"))
     }
 }

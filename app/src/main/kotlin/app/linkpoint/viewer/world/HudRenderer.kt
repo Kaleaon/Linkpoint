@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.HudExtents
 import app.linkpoint.core.scene.HudLayout
 import app.linkpoint.core.scene.HudPrimPlacement
@@ -8,6 +9,7 @@ import app.linkpoint.core.scene.MeshFetcher
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SculptFetcher
 import app.linkpoint.core.scene.SimObject
+import app.linkpoint.viewer.world.shared.ProjectedWorldLabel
 import app.linkpoint.viewer.world.shared.SharedHudPassCoordinator
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
@@ -18,6 +20,7 @@ import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
+import java.util.UUID
 
 /** A worn HUD the user can display: one entry of Lumiya's selectHUDtoDisplay list. */
 data class HudOption(
@@ -26,6 +29,8 @@ data class HudOption(
     /** The object's name when the session knows it, else a point-based label. */
     val label: String,
     val pointName: String,
+    val attachItemId: UUID? = null,
+    val fullId: UUID? = null,
 )
 
 /**
@@ -55,6 +60,7 @@ class HudRenderer(
         val hudId: Long,
         val rootEntity: Int,
         val members: HashMap<Long, WorldRenderer.Drawn> = HashMap(),
+        val texAnimMemberIds: ArrayList<Long> = ArrayList(),
         var placements: List<HudPrimPlacement> = emptyList(),
         var extents: HudExtents? = null,
         var fingerprint: Int = 0,
@@ -70,6 +76,7 @@ class HudRenderer(
         sculpts = sculpts,
         lodFactorProvider = { host.lodFactor },
         geometrySignature = { host.signature(it) },
+        onHudMediaPickProvider = { host.onHudMediaPick },
     )
     private val syncGate = HudSyncGate()
     private val hudScene: Scene = engine.createScene()
@@ -106,6 +113,19 @@ class HudRenderer(
         for (slot in slots.values) {
             for (d in slot.members.values) {
                 out.addAll(d.faces)
+            }
+        }
+    }
+
+    /** Record all texture UUIDs currently bound to displayed HUD prim faces. */
+    fun collectActiveTextures(out: MutableSet<java.util.UUID>) {
+        if (destroyed) return
+        for (slot in slots.values) {
+            for (d in slot.members.values) {
+                for (id in d.applied) if (id != null) out += id
+                for (id in d.appliedNormal) if (id != null) out += id
+                for (id in d.appliedMr) if (id != null) out += id
+                for (id in d.appliedEmissive) if (id != null) out += id
             }
         }
     }
@@ -302,6 +322,35 @@ class HudRenderer(
         }
     }
 
+    /** Step live `llSetTextureAnim` UV transforms on animated HUD prim faces. */
+    fun stepTextureAnims(elapsedSeconds: Float, rm: RenderableManager) {
+        if (destroyed || slots.isEmpty()) return
+        for (slot in slots.values) {
+            val animIds = slot.texAnimMemberIds
+            if (animIds.isEmpty()) continue
+            for (idx in animIds.indices) {
+                val localId = animIds[idx]
+                val d = slot.members[localId] ?: continue
+                val o = session.scene.get(localId) ?: continue
+                val anim = o.textureAnim ?: continue
+                if (!anim.isEnabled) continue
+                val inst = rm.getInstance(d.entity)
+                if (inst == 0) continue
+                for (i in d.faces.indices) {
+                    val faceIdx = d.faces[i].faceIndex
+                    if (!anim.appliesToFace(faceIdx)) continue
+                    val baseApp = d.apps.getOrNull(i) ?: DEFAULT_APPEARANCE
+                    val animated = anim.applyTo(baseApp, faceIdx, elapsedSeconds)
+                    val mi = rm.getMaterialInstanceAt(inst, i)
+                    val _ = runCatching {
+                        mi.setParameter("uUvXform", animated.repeatU, animated.repeatV, animated.offsetU, animated.offsetV)
+                        mi.setParameter("uRotation", animated.rotation)
+                    }
+                }
+            }
+        }
+    }
+
     /** Draw all visible HUDs over the world, inside the host's beginFrame/endFrame. */
     fun render(renderer: Renderer) {
         if (destroyed || slots.isEmpty()) return
@@ -341,6 +390,12 @@ class HudRenderer(
     fun virtualNodes(viewWidth: Int, viewHeight: Int): List<VirtualWorldNode> {
         if (destroyed) return emptyList()
         return passCoordinator.virtualNodes(host.visibleHudIds, host::hudTransformFor, viewWidth, viewHeight)
+    }
+
+    /** Project visible worn HUD prim `llSetText` hovertext into 2D screen-space labels. */
+    fun projectedHoverLabels(viewWidth: Int, viewHeight: Int): List<ProjectedWorldLabel> {
+        if (destroyed) return emptyList()
+        return passCoordinator.projectedHoverLabels(host.visibleHudIds, host::hudTransformFor, viewWidth, viewHeight)
     }
 
     /**
@@ -388,6 +443,9 @@ class HudRenderer(
             }
             val d = host.buildDrawn(p.obj, host.signature(p.obj), faces, hudScene, hud = true) ?: continue
             slot.members[p.obj.localId] = d
+            if (p.obj.textureAnim?.isEnabled == true) {
+                slot.texAnimMemberIds.add(p.obj.localId)
+            }
             val m = Geometry.transform(
                 p.position.x, p.position.y, p.position.z,
                 p.rotation.x, p.rotation.y, p.rotation.z, p.rotation.w,
@@ -403,6 +461,7 @@ class HudRenderer(
     private fun clearSlotMembers(slot: HudSlot) {
         for (d in slot.members.values) host.destroyDrawn(d)
         slot.members.clear()
+        slot.texAnimMemberIds.clear()
         slot.placements = emptyList()
         slot.extents = null
         slot.incomplete = false
@@ -424,5 +483,9 @@ class HudRenderer(
         slots.clear()
         passCoordinator.clearSnapshots()
         if (hadSlots) host.notifyHudVirtualNodesChanged()
+    }
+
+    private companion object {
+        val DEFAULT_APPEARANCE = FaceAppearance(FaceAppearance.NULL_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f)
     }
 }

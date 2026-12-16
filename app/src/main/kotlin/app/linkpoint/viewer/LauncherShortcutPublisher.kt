@@ -223,6 +223,26 @@ object LauncherShortcutPlanner {
  * `ViewerHost.savedAccounts` or `host.session.favoriteLandmarks` change.
  */
 object LauncherShortcutPublisher {
+    internal val MANAGED_DYNAMIC_SHORTCUT_IDS: Set<String> = setOf(
+        LauncherShortcutActions.ID_DYNAMIC_SAVED_ACCOUNT,
+        LauncherShortcutActions.ID_DYNAMIC_FAVORITE_LANDMARK,
+    )
+
+    internal fun <T> applyManagedDynamicShortcutUpdate(
+        desiredIds: Set<String>,
+        shortcuts: List<T>,
+        removeDynamicShortcuts: (List<String>) -> Unit,
+        addDynamicShortcuts: (List<T>) -> Unit,
+    ) {
+        val idsToRemove = MANAGED_DYNAMIC_SHORTCUT_IDS.filter { it !in desiredIds }
+        if (idsToRemove.isNotEmpty()) {
+            removeDynamicShortcuts(idsToRemove)
+        }
+        if (shortcuts.isNotEmpty()) {
+            addDynamicShortcuts(shortcuts)
+        }
+    }
+
     fun publish(
         context: Context,
         savedAccounts: List<SavedAccountProfile>,
@@ -245,7 +265,7 @@ object LauncherShortcutPublisher {
             },
         )
         val shortcuts = specs.map { spec ->
-            val launchIntent = Intent(context, MainActivity::class.java).apply {
+            val launchIntent = Intent(context, LauncherShortcutActivity::class.java).apply {
                 action = spec.action
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 for ((key, value) in spec.extras) {
@@ -265,7 +285,14 @@ object LauncherShortcutPublisher {
                 .build()
         }
         val _ = runCatching {
-            ShortcutManagerCompat.setDynamicShortcuts(context, shortcuts)
+            applyManagedDynamicShortcutUpdate(
+                desiredIds = specs.mapTo(LinkedHashSet()) { it.id },
+                shortcuts = shortcuts,
+                removeDynamicShortcuts = { ids -> ShortcutManagerCompat.removeDynamicShortcuts(context, ids) },
+                addDynamicShortcuts = { items ->
+                    val _ = ShortcutManagerCompat.addDynamicShortcuts(context, items)
+                },
+            )
         }
     }
 

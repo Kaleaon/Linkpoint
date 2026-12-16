@@ -181,8 +181,9 @@ class SharedViewportPickCoordinator(
                 selfAvatarId = selfAvatarIdProvider(),
             )
             if (hit != null && !isDestroyed() && pickGeneration.get() == gen) {
+                val anchoredHit = hit.copy(screenX = tapX, screenY = tapY)
                 postToMainThread {
-                    if (!isDestroyed()) onWorldPickProvider()?.invoke(hit)
+                    if (!isDestroyed()) onWorldPickProvider()?.invoke(anchoredHit)
                 }
             }
         }
@@ -226,7 +227,7 @@ class SharedViewportPickCoordinator(
             isRiggedProvider = pickingSupport::isRiggedMeshObject,
             derenderedIds = blacklist.objectAndAvatarIds,
             selfAvatarId = selfAvatarIdProvider(),
-        )
+        )?.copy(screenX = xPx, screenY = yPx)
     }
 
     /** Cast a picking ray straight through the center reticle (Mouselook / Gamepad interact). */

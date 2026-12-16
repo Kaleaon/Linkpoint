@@ -174,6 +174,21 @@ class SharedMediaSheetLogicTest {
     }
 
     @Test
+    fun webViewAutoplayGateAndMuteFallbackScriptRespectNativeMuteSupport() {
+        assertFalse(SharedMediaLogic.mediaPlaybackRequiresUserGesture(supportsNativeMute = true))
+        assertTrue(SharedMediaLogic.mediaPlaybackRequiresUserGesture(supportsNativeMute = false))
+
+        assertEquals(
+            "(function(){try{document.querySelectorAll('audio,video').forEach(function(el){el.muted=true;});}catch(e){}})();",
+            SharedMediaLogic.buildWebViewMuteFallbackScript(muted = true),
+        )
+        assertEquals(
+            "(function(){try{document.querySelectorAll('audio,video').forEach(function(el){el.muted=false;});}catch(e){}})();",
+            SharedMediaLogic.buildWebViewMuteFallbackScript(muted = false),
+        )
+    }
+
+    @Test
     fun sharedMediaUiWiringAndGuardrailsArePresent() {
         val worldScreenSrc = readAppSource("app/linkpoint/viewer/ui/WorldScreen.kt")
         val actionSheetSrc = readAppSource("app/linkpoint/viewer/ui/WorldActionSheet.kt")

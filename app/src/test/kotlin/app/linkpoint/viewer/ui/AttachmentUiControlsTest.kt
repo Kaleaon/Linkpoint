@@ -58,6 +58,51 @@ class AttachmentUiControlsTest {
     }
 
     @Test
+    fun resolveWornAttachmentLabelFallsBackToTrackedPointIdWhenSceneObjectMissing() {
+        val scene = SceneStore()
+        val cofFolderId = UUID.randomUUID()
+        val liveTargetId = UUID.randomUUID()
+        val trackedTargetId = UUID.randomUUID()
+        val trackedLinkId = UUID.randomUUID()
+        val unknownTargetId = UUID.randomUUID()
+
+        scene.putForTest(
+            SimObject(
+                localId = 201L,
+                fullId = UUID.randomUUID(),
+                parentId = 1L,
+                attachmentPoint = 5, // Left Hand (live scene wins over tracker)
+                attachItemId = liveTargetId,
+            ),
+        )
+
+        val liveItem = InventoryItem(UUID.randomUUID(), cofFolderId, "Live Sword", 24, 6, "", liveTargetId)
+        val trackedByTarget = InventoryItem(UUID.randomUUID(), cofFolderId, "Pending Ring", 24, 6, "", trackedTargetId)
+        val trackedByLink = InventoryItem(trackedLinkId, cofFolderId, "Pending Hat", 24, 6, "", UUID.randomUUID())
+        val unknownItem = InventoryItem(UUID.randomUUID(), cofFolderId, "Unknown", 24, 6, "", unknownTargetId)
+
+        val trackerLookup: (UUID) -> Int? = { id ->
+            when (id) {
+                liveTargetId -> 6
+
+                // Right Hand (should be overridden by live scene Left Hand)
+                trackedTargetId -> 41
+
+                // Left Ring Finger
+                trackedLinkId -> 2
+
+                // Skull
+                else -> null
+            }
+        }
+
+        assertEquals("Left Hand", resolveWornAttachmentLabel(liveItem, scene, "Attachment", trackerLookup))
+        assertEquals("Left Ring Finger", resolveWornAttachmentLabel(trackedByTarget, scene, "Attachment", trackerLookup))
+        assertEquals("Skull", resolveWornAttachmentLabel(trackedByLink, scene, "Attachment", trackerLookup))
+        assertEquals("Attachment", resolveWornAttachmentLabel(unknownItem, scene, "Attachment", trackerLookup))
+    }
+
+    @Test
     fun worldActionSheetAttachmentEligibilityHelpersDistinguishOwnedWorldObjectsAndWornAttachments() {
         val selfId = UUID.randomUUID()
         val otherId = UUID.randomUUID()
@@ -75,6 +120,13 @@ class AttachmentUiControlsTest {
         assertTrue(isLocalWornAttachment(wornRoot, selfAvatarLocalId = 10L))
         assertFalse(isLocalWornAttachment(otherWornRoot, selfAvatarLocalId = 10L))
         assertFalse(isLocalWornAttachment(null, selfAvatarLocalId = 10L))
+
+        val wornChild = SimObject(localId = 602L, fullId = UUID.randomUUID(), parentId = wornRoot.localId)
+        assertTrue(canPerformWorldObjectInventoryActions(worldObj, attachRoot = null))
+        assertFalse(canPerformWorldObjectInventoryActions(avatarObj, attachRoot = null))
+        assertFalse(canPerformWorldObjectInventoryActions(wornRoot, attachRoot = wornRoot))
+        assertFalse(canPerformWorldObjectInventoryActions(wornChild, attachRoot = wornRoot))
+        assertFalse(canPerformWorldObjectInventoryActions(otherWornRoot, attachRoot = otherWornRoot))
     }
 
     @Test
@@ -86,6 +138,9 @@ class AttachmentUiControlsTest {
         val worldSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldActionSheet.kt")
 
         assertTrue(outfitsSrc.contains("resolveWornAttachmentLabel("))
+        assertTrue(outfitsSrc.contains("host.session.scene.structuralRevision.collectAsState()"))
+        assertTrue(outfitsSrc.contains("remember(wornAttachments, searchQuery, attachmentFallbackLabel, structuralRevision)"))
+        assertTrue(outfitsSrc.contains("resolveTrackedPointId = host.session::resolveAttachmentPointId"))
 
         assertTrue(infoSrc.contains("inventory_sheet_attach_slot"))
         assertTrue(infoSrc.contains("inventory_sheet_add_attachment"))
@@ -101,7 +156,9 @@ class AttachmentUiControlsTest {
 
         assertTrue(worldSrc.contains("world_action_attach"))
         assertTrue(worldSrc.contains("world_action_detach"))
-        assertTrue(worldSrc.contains("session.attachWorldObject("))
+        assertTrue(worldSrc.contains("session.attachWorldObject(worldActionRoot.localId"))
         assertTrue(worldSrc.contains("session.detachSceneObject("))
+        assertTrue(worldSrc.contains("canPerformWorldObjectInventoryActions(obj, attachRoot)"))
+        assertTrue(worldSrc.contains("if (showWorldInventoryActions)"))
     }
 }

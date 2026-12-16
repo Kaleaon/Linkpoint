@@ -3,7 +3,7 @@ package app.linkpoint.core.scene
 import kotlin.math.max
 import kotlin.math.min
 
-/**
+/*
  * Punctual-light fade hysteresis (design §6, E-3; pinned official viewer
  * `cf58687` — `lllightconstants.h:32` `LIGHT_FADE_TIME = 0.2f`,
  * `pipeline.cpp` blob `686638a0` `calcNearbyLights` `:5565` +
@@ -99,8 +99,10 @@ data class FadedNearbyLight(
     val fadedColorR: Float get() = params.colorR * visibility
     val fadedColorG: Float get() = params.colorG * visibility
     val fadedColorB: Float get() = params.colorB * visibility
+
     /** Intensity already multiplied by visibility. */
     val fadedIntensity: Float get() = params.intensity * visibility
+
     /** True when the light has a projection texture (a spot). */
     val isSpotlight: Boolean get() = lightImage?.isSpotlight == true
 }
@@ -162,14 +164,21 @@ class NearbyLightFader {
             var fade = entry.fade
             if (fade <= -LIGHT_FADE_TIME) continue // fully faded out: dropped.
             val dist = lightDistance(
-                candidate.params, candidate.position, cameraPos,
-                candidate.isMoving, candidate.isSelected, maxDistance,
+                candidate.params,
+                candidate.position,
+                cameraPos,
+                candidate.isMoving,
+                candidate.isSelected,
+                maxDistance,
             )
             if (dist < maxDistance) {
                 if (fade < 0f) fade += LIGHT_FADE_TIME // reverse: keep visibility, fade back in.
             } else {
-                if (fade >= LIGHT_FADE_TIME) fade = FADE_OUT_START // was fully visible: start fading out.
-                else if (fade >= 0f) fade -= LIGHT_FADE_TIME // reverse: keep visibility, fade out.
+                if (fade >= LIGHT_FADE_TIME) {
+                    fade = FADE_OUT_START // was fully visible: start fading out.
+                } else if (fade >= 0f) {
+                    fade -= LIGHT_FADE_TIME // reverse: keep visibility, fade out.
+                }
             }
             kept[localId] = Entry(fade, dist)
         }
@@ -179,8 +188,12 @@ class NearbyLightFader {
         // FIND new in-range lights (`calcNearbyLights`).
         var fresh = candidates.filter { entries[it.localId] == null }.mapNotNull { candidate ->
             val dist = lightDistance(
-                candidate.params, candidate.position, cameraPos,
-                candidate.isMoving, candidate.isSelected, maxDistance,
+                candidate.params,
+                candidate.position,
+                cameraPos,
+                candidate.isMoving,
+                candidate.isSelected,
+                maxDistance,
             )
             if (dist < maxDistance) NearbyLight(candidate.localId, candidate.position, candidate.params, dist, candidate.rotation, candidate.lightImage) else null
         }.sortedBy { it.distance }
@@ -198,8 +211,11 @@ class NearbyLightFader {
             val farthest = entries.maxByOrNull { it.value.distance } ?: continue
             if (light.distance < farthest.value.distance) {
                 var fade = farthest.value.fade
-                if (fade >= LIGHT_FADE_TIME) fade = FADE_OUT_START
-                else if (fade >= 0f) fade -= LIGHT_FADE_TIME
+                if (fade >= LIGHT_FADE_TIME) {
+                    fade = FADE_OUT_START
+                } else if (fade >= 0f) {
+                    fade -= LIGHT_FADE_TIME
+                }
                 entries[farthest.key] = Entry(fade, farthest.value.distance)
             } else {
                 break // sorted closest first: none of the rest can displace.

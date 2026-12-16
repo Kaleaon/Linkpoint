@@ -5,12 +5,12 @@ import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.KeyframeAnim
 import app.linkpoint.core.scene.Quat
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Pins the Phase 1 deviation-2 fix (plan run 35): the ease cross-fade blends

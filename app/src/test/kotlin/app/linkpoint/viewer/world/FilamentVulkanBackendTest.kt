@@ -3,6 +3,7 @@ package app.linkpoint.viewer.world
 import android.content.SharedPreferences
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.data.PrefsKeyRegistry
+import com.google.android.filament.Texture
 import com.google.android.filament.filamat.MaterialBuilder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -605,5 +606,27 @@ class FilamentVulkanBackendTest {
             vulkanCapability = flagshipCap,
         )
         assertEquals(FilamentBackendApi.VULKAN, autoFlagship.activeFilamentApi)
+    }
+
+    @Test
+    fun `localProbeCapturePass cubemap usage includes GEN_MIPMAPPABLE for Vulkan generateMipmaps`() {
+        val usage = LocalProbeCapturePass.CUBEMAP_USAGE
+        assertTrue(
+            "LocalProbeCapturePass cubemap must include COLOR_ATTACHMENT",
+            (usage and Texture.Usage.COLOR_ATTACHMENT) != 0,
+        )
+        assertTrue(
+            "LocalProbeCapturePass cubemap must include SAMPLEABLE",
+            (usage and Texture.Usage.SAMPLEABLE) != 0,
+        )
+        assertTrue(
+            "LocalProbeCapturePass cubemap must include GEN_MIPMAPPABLE for Vulkan generateMipmaps()",
+            (usage and Texture.Usage.GEN_MIPMAPPABLE) != 0,
+        )
+    }
+
+    @Test
+    fun `mobileMaterialCompiler filamentVersion matches pinned Filament 1_81_1 runtime`() {
+        assertEquals("1.81.1", MobileMaterialCompiler.FILAMENT_VERSION)
     }
 }

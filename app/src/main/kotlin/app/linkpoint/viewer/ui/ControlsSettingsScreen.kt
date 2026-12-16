@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Keyboard
@@ -32,7 +31,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -80,9 +78,10 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
-import app.linkpoint.viewer.ui.components.ThemedSwitch
+import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.showUndoSnackbar
 import app.linkpoint.viewer.wrapKeyInterceptingWindowCallback
@@ -254,7 +253,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                         "Connected: ${gamepads.joinToString(", ")}"
                     },
                     headerActions = {
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { host.worldInput.refreshConnectedGamepads() },
                             modifier =
                             Modifier
@@ -265,87 +264,39 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                         }
                     },
                 ) {
-                    Row(
-                        modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .toggleable(
-                                value = config.keyboardEnabled,
-                                role = Role.Switch,
-                                onValueChange = { host.updateInputConfig(config.copy(keyboardEnabled = it)) },
-                            ).semantics(mergeDescendants = true) {
-                                stateDescription = if (config.keyboardEnabled) "On" else "Off"
-                            }.testTag("controls_keyboard_toggle"),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                    ThemedSwitchRow(
+                        title = stringResource(R.string.settings_controls_settings_hardware_keyboard_sl_standard),
+                        summary = stringResource(R.string.settings_controls_settings_wasd_arrows_move_shift_a),
+                        checked = config.keyboardEnabled,
+                        onCheckedChange = { host.updateInputConfig(config.copy(keyboardEnabled = it)) },
+                        leadingContent = {
                             Icon(Icons.Filled.Keyboard, contentDescription = null, tint = cs.primary)
-                            Column {
-                                Text(
-                                    stringResource(R.string.settings_controls_settings_hardware_keyboard_sl_standard),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                Text(
-                                    stringResource(R.string.settings_controls_settings_wasd_arrows_move_shift_a),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.onSurfaceVariant,
-                                )
+                        },
+                        modifier = Modifier
+                            .semantics(mergeDescendants = true) {
+                                stateDescription = if (config.keyboardEnabled) "On" else "Off"
                             }
-                        }
-                        ThemedSwitch(
-                            checked = config.keyboardEnabled,
-                            onCheckedChange = null,
-                        )
-                    }
+                            .testTag("controls_keyboard_toggle"),
+                    )
 
                     HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
 
-                    Row(
-                        modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .toggleable(
-                                value = config.gamepadEnabled,
-                                role = Role.Switch,
-                                onValueChange = { host.updateInputConfig(config.copy(gamepadEnabled = it)) },
-                            ).semantics(mergeDescendants = true) {
-                                stateDescription = if (config.gamepadEnabled) "On" else "Off"
-                            }.testTag("controls_gamepad_toggle"),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                    ThemedSwitchRow(
+                        title = stringResource(
+                            R.string.settings_controls_settings_game_controller_second_life_twin,
+                        ),
+                        summary = stringResource(R.string.settings_controls_settings_left_stick_moves_right_stick),
+                        checked = config.gamepadEnabled,
+                        onCheckedChange = { host.updateInputConfig(config.copy(gamepadEnabled = it)) },
+                        leadingContent = {
                             Icon(Icons.Filled.Gamepad, contentDescription = null, tint = cs.secondary)
-                            Column {
-                                Text(
-                                    stringResource(
-                                        R.string.settings_controls_settings_game_controller_second_life_twin,
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                Text(
-                                    stringResource(R.string.settings_controls_settings_left_stick_moves_right_stick),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.onSurfaceVariant,
-                                )
+                        },
+                        modifier = Modifier
+                            .semantics(mergeDescendants = true) {
+                                stateDescription = if (config.gamepadEnabled) "On" else "Off"
                             }
-                        }
-                        ThemedSwitch(
-                            checked = config.gamepadEnabled,
-                            onCheckedChange = null,
-                        )
-                    }
+                            .testTag("controls_gamepad_toggle"),
+                    )
                 }
             }
 
@@ -439,55 +390,27 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             )
                         }
 
-                        Row(
-                            modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
-                                .toggleable(
-                                    value = config.invertLookY,
-                                    role = Role.Switch,
-                                    onValueChange = { host.updateInputConfig(config.copy(invertLookY = it)) },
-                                ).semantics(mergeDescendants = true) {
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.settings_controls_settings_invert_look_y_pitch),
+                            checked = config.invertLookY,
+                            onCheckedChange = { host.updateInputConfig(config.copy(invertLookY = it)) },
+                            modifier = Modifier
+                                .semantics(mergeDescendants = true) {
                                     stateDescription = if (config.invertLookY) "On" else "Off"
-                                }.testTag("controls_invert_y_toggle"),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                stringResource(R.string.settings_controls_settings_invert_look_y_pitch),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            ThemedSwitch(
-                                checked = config.invertLookY,
-                                onCheckedChange = null,
-                            )
-                        }
+                                }
+                                .testTag("controls_invert_y_toggle"),
+                        )
 
-                        Row(
-                            modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
-                                .toggleable(
-                                    value = config.invertLookX,
-                                    role = Role.Switch,
-                                    onValueChange = { host.updateInputConfig(config.copy(invertLookX = it)) },
-                                ).semantics(mergeDescendants = true) {
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.settings_controls_settings_invert_look_x_yaw),
+                            checked = config.invertLookX,
+                            onCheckedChange = { host.updateInputConfig(config.copy(invertLookX = it)) },
+                            modifier = Modifier
+                                .semantics(mergeDescendants = true) {
                                     stateDescription = if (config.invertLookX) "On" else "Off"
-                                }.testTag("controls_invert_x_toggle"),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                stringResource(R.string.settings_controls_settings_invert_look_x_yaw),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            ThemedSwitch(
-                                checked = config.invertLookX,
-                                onCheckedChange = null,
-                            )
-                        }
+                                }
+                                .testTag("controls_invert_x_toggle"),
+                        )
                     }
                 }
             }

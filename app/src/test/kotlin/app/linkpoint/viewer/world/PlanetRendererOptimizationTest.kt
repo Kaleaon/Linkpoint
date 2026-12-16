@@ -1,9 +1,11 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.worlds.LocalWorldSession
 import app.linkpoint.core.worlds.PlanetParams
 import app.linkpoint.core.worlds.Quatd
 import app.linkpoint.core.worlds.Vec3d
+import app.linkpoint.viewer.MemoryTrimTier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -185,7 +187,112 @@ class PlanetRendererOptimizationTest {
 
         assertFalse("doFrame must not allocate FloatArray(16)", doFrameBody.contains("FloatArray(16)"))
         assertFalse("doFrame must not allocate listOf(...)", doFrameBody.contains("listOf("))
+        assertFalse("doFrame must not allocate DynamicResolutionOptions", doFrameBody.contains("DynamicResolutionOptions("))
+        assertTrue(
+            "doFrame must gate rendering via WorldRenderOptimization.shouldRenderFrame",
+            doFrameBody.contains("WorldRenderOptimization.shouldRenderFrame("),
+        )
         assertNotNull(doFrameBody)
+    }
+
+    @Test
+    fun `PlanetRenderer 30 FPS pacing skips intermediate 60Hz vsyncs under CONSTRAINED, Battery Saver, and THROTTLED`() {
+        val frameStep60HzNs = 16_666_667L
+        val cappedProfiles = listOf(
+            PlanetRendererConfig.resolveRenderProfile(DeviceTier.CONSTRAINED),
+            PlanetRendererConfig.resolveRenderProfile(DeviceTier.STANDARD, batterySaverEnabled = true),
+            PlanetRendererConfig.resolveRenderProfile(DeviceTier.HIGH_END, thermalTier = ThermalHeadroomTier.THROTTLED),
+        )
+
+        for (profile in cappedProfiles) {
+            assertTrue("Expected capTo30Fps=true for $profile", profile.capTo30Fps)
+            var renderedFrames = 0
+            var lastRenderedNs = 0L
+            for (tick in 0 until 60) {
+                val frameTimeNs = 1_000_000_000L + tick * frameStep60HzNs
+                if (WorldRenderOptimization.shouldRenderFrame(
+                        frameTimeNanos = frameTimeNs,
+                        lastRenderedFrameNanos = lastRenderedNs,
+                        batterySaverEnabled = profile.capTo30Fps,
+                    )
+                ) {
+                    renderedFrames++
+                    lastRenderedNs = frameTimeNs
+                }
+            }
+            assertEquals("60 Hz display capped to 30 FPS must render 30 of 60 vsyncs", 30, renderedFrames)
+        }
+
+        val uncappedProfile = PlanetRendererConfig.resolveRenderProfile(DeviceTier.STANDARD)
+        assertFalse(uncappedProfile.capTo30Fps)
+        var uncappedRendered = 0
+        var lastUncappedNs = 0L
+        for (tick in 0 until 60) {
+            val frameTimeNs = 1_000_000_000L + tick * frameStep60HzNs
+            if (WorldRenderOptimization.shouldRenderFrame(
+                    frameTimeNanos = frameTimeNs,
+                    lastRenderedFrameNanos = lastUncappedNs,
+                    batterySaverEnabled = uncappedProfile.capTo30Fps,
+                )
+            ) {
+                uncappedRendered++
+                lastUncappedNs = frameTimeNs
+            }
+        }
+        assertEquals("Uncapped STANDARD profile renders all 60 vsyncs", 60, uncappedRendered)
+    }
+
+    @Test
+    fun `RenderThreadTrimDispatcher drains trim when started or stopped and never runs after destroy`() {
+        val pendingTrim = PendingTrimSignal()
+        val posted = ArrayDeque<Runnable>()
+        var started = true
+        var destroyed = false
+        val drainedTiers = mutableListOf<MemoryTrimTier>()
+
+        val dispatcher = RenderThreadTrimDispatcher(
+            pendingTrim = pendingTrim,
+            postToMain = { posted.addLast(it) },
+            removeFromMain = { posted.remove(it) },
+            isStarted = { started },
+            isDestroyed = { destroyed },
+            onDrainStopped = {
+                pendingTrim.consumeTier()?.let { drainedTiers += it }
+            },
+        )
+
+        // While started, trim stays pending for doFrame rather than posting a stopped drain.
+        dispatcher.requestTrim(MemoryTrimTier.MODERATE)
+        assertTrue(pendingTrim.isPending)
+        assertTrue("No stopped drain posted while started", posted.isEmpty())
+        assertEquals(MemoryTrimTier.MODERATE, pendingTrim.consumeTier())
+
+        // While stopped, trim posts a single coalesced drain runnable to the main thread.
+        started = false
+        dispatcher.requestTrim(MemoryTrimTier.NORMAL)
+        dispatcher.requestTrim(MemoryTrimTier.AGGRESSIVE)
+        assertEquals("Coalesced to a single main-thread drain runnable", 1, posted.size)
+        posted.removeFirst().run()
+        assertEquals(listOf(MemoryTrimTier.AGGRESSIVE), drainedTiers)
+
+        // Pending trim requested just before stop() drains via onStopped().
+        started = true
+        dispatcher.requestTrim(MemoryTrimTier.NORMAL)
+        started = false
+        dispatcher.onStopped()
+        assertEquals(1, posted.size)
+        posted.removeFirst().run()
+        assertEquals(listOf(MemoryTrimTier.AGGRESSIVE, MemoryTrimTier.NORMAL), drainedTiers)
+
+        // After cancel() / destroy(), queued or new trim requests must not execute.
+        dispatcher.requestTrim(MemoryTrimTier.AGGRESSIVE)
+        assertEquals(1, posted.size)
+        destroyed = true
+        dispatcher.cancel()
+        assertTrue("cancel() removes queued main-thread drain runnable", posted.isEmpty())
+        dispatcher.requestTrim(MemoryTrimTier.AGGRESSIVE)
+        assertTrue("No drain scheduled after destroy()", posted.isEmpty())
+        assertFalse(pendingTrim.isPending)
     }
 
     @Test

@@ -1,14 +1,11 @@
 package app.linkpoint.viewer.ui.components
 
-import android.content.Context
-import android.os.Build
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
@@ -18,11 +15,9 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalAccessibilityManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -32,14 +27,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.WeakHashMap
-import android.view.accessibility.AccessibilityManager as AndroidAccessibilityManager
 import androidx.compose.ui.platform.AccessibilityManager as ComposeAccessibilityManager
 
 /** Default 5-second Undo window for local state resets and reversible removals. */
 const val UNDO_SNACKBAR_TIMEOUT_MS: Long = 5_000L
-
-/** Minimum 15-second Undo window on Android API 26-28 when touch exploration is active. */
-const val UNDO_SNACKBAR_TOUCH_EXPLORATION_FALLBACK_MS: Long = 15_000L
 
 /**
  * Shell-level [SnackbarHostState] provided by `Root` so Undo snackbars survive
@@ -49,36 +40,24 @@ val LocalSnackbarHostState = staticCompositionLocalOf<SnackbarHostState?> { null
 
 /**
  * Computes the effective Undo snackbar timeout honoring Android's accessibility timeout
- * preferences (WCAG 2.2 SC 2.2.1):
- * - On Android API 29+ (`Build.VERSION_CODES.Q`), queries Compose
- *   [ComposeAccessibilityManager.calculateRecommendedTimeoutMillis] (backed by Android
- *   `AccessibilityManager.getRecommendedTimeoutMillis`) with `containsText = true` and
- *   `containsControls = true`.
- * - On Android API 26–28, falls back to at least [UNDO_SNACKBAR_TOUCH_EXPLORATION_FALLBACK_MS]
- *   (15 seconds) whenever touch exploration is enabled.
+ * preferences (WCAG 2.2 SC 2.2.1) by querying Compose
+ * [ComposeAccessibilityManager.calculateRecommendedTimeoutMillis] (backed by Android API 29+
+ * `AccessibilityManager.getRecommendedTimeoutMillis`) with `containsText = true` and
+ * `containsControls = true`, clamping to at least [baseTimeoutMs].
  */
 internal fun resolveUndoSnackbarTimeoutMs(
     baseTimeoutMs: Long = UNDO_SNACKBAR_TIMEOUT_MS,
-    sdkInt: Int = Build.VERSION.SDK_INT,
     composeAccessibilityManager: ComposeAccessibilityManager? = null,
-    isTouchExplorationEnabled: Boolean = false,
 ): Long {
     val safeBase = baseTimeoutMs.coerceAtLeast(0L)
-    if (sdkInt >= Build.VERSION_CODES.Q) {
-        val recommended =
-            composeAccessibilityManager?.calculateRecommendedTimeoutMillis(
-                originalTimeoutMillis = safeBase,
-                containsIcons = false,
-                containsText = true,
-                containsControls = true,
-            ) ?: safeBase
-        return recommended.coerceAtLeast(safeBase)
-    }
-    return if (isTouchExplorationEnabled) {
-        maxOf(safeBase, UNDO_SNACKBAR_TOUCH_EXPLORATION_FALLBACK_MS)
-    } else {
-        safeBase
-    }
+    val recommended =
+        composeAccessibilityManager?.calculateRecommendedTimeoutMillis(
+            originalTimeoutMillis = safeBase,
+            containsIcons = false,
+            containsText = true,
+            containsControls = true,
+        ) ?: safeBase
+    return recommended.coerceAtLeast(safeBase)
 }
 
 /**
@@ -132,17 +111,13 @@ suspend fun showUndoSnackbar(
     undoLabel: String = "Undo",
     timeoutMs: Long = UNDO_SNACKBAR_TIMEOUT_MS,
     accessibilityManager: ComposeAccessibilityManager? = null,
-    isTouchExplorationEnabled: Boolean? = null,
-    sdkInt: Int = Build.VERSION.SDK_INT,
     onUndo: () -> Unit,
 ): Boolean = coroutineScope {
     val effectiveTimeoutMs =
-        if (accessibilityManager != null || isTouchExplorationEnabled != null) {
+        if (accessibilityManager != null) {
             resolveUndoSnackbarTimeoutMs(
                 baseTimeoutMs = timeoutMs,
-                sdkInt = sdkInt,
                 composeAccessibilityManager = accessibilityManager,
-                isTouchExplorationEnabled = isTouchExplorationEnabled == true,
             )
         } else {
             UndoSnackbarTimeoutRegistry.resolve(hostState, timeoutMs)
@@ -184,8 +159,7 @@ suspend fun showUndoSnackbar(
 /**
  * Linkpoint [SnackbarHost] whose action and optional dismiss buttons enforce a minimum 48dp
  * touch target size for thumb-zone ergonomics across mobile shells, and which bridges
- * [LocalAccessibilityManager] and Android's API 26–28 touch-exploration fallback into
- * [showUndoSnackbar].
+ * [LocalAccessibilityManager] into [showUndoSnackbar].
  */
 @Composable
 fun LinkpointSnackbarHost(
@@ -193,17 +167,11 @@ fun LinkpointSnackbarHost(
     modifier: Modifier = Modifier,
 ) {
     val composeAccessibilityManager = LocalAccessibilityManager.current
-    val context = LocalContext.current
-    val androidAccessibilityManager =
-        remember(context) {
-            context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AndroidAccessibilityManager
-        }
-    DisposableEffect(hostState, composeAccessibilityManager, androidAccessibilityManager) {
+    DisposableEffect(hostState, composeAccessibilityManager) {
         val resolver: (Long) -> Long = { baseMs ->
             resolveUndoSnackbarTimeoutMs(
                 baseTimeoutMs = baseMs,
                 composeAccessibilityManager = composeAccessibilityManager,
-                isTouchExplorationEnabled = androidAccessibilityManager?.isTouchExplorationEnabled == true,
             )
         }
         UndoSnackbarTimeoutRegistry.register(hostState, resolver)
@@ -245,7 +213,7 @@ fun LinkpointSnackbarHost(
             dismissAction =
             if (data.visuals.withDismissAction) {
                 {
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { data.dismiss() },
                         modifier =
                         Modifier

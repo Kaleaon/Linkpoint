@@ -27,16 +27,17 @@ class LightFadeTest {
         isMoving: Boolean = false,
         isSelected: Boolean = false,
     ) = LightCandidate(
-        localId, Vec3(x, 0f, 0f),
+        localId,
+        Vec3(x, 0f, 0f),
         LightParams(1f, 1f, 1f, intensity, radius, 0.75f, 0f),
-        isMoving, isSelected,
+        isMoving,
+        isSelected,
     )
 
     /** Run [frames] updates with the same candidates; return the last shown list. */
-    private fun settle(fader: NearbyLightFader, candidates: List<LightCandidate>, frames: Int, deferred: Boolean = true) =
-        (1..frames).fold(emptyList<app.linkpoint.core.scene.FadedNearbyLight>()) { _, _ ->
-            fader.update(candidates, cam, farClip = 512f, deferred = deferred, frameIntervalSeconds = dt)
-        }
+    private fun settle(fader: NearbyLightFader, candidates: List<LightCandidate>, frames: Int, deferred: Boolean = true) = (1..frames).fold(emptyList<app.linkpoint.core.scene.FadedNearbyLight>()) { _, _ ->
+        fader.update(candidates, cam, farClip = 512f, deferred = deferred, frameIntervalSeconds = dt)
+    }
 
     @Test fun v1FadeIn() {
         // One light at x=15 (distance 5). Frame 1: not shown (visibility 0).

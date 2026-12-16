@@ -12,7 +12,10 @@ class BitReader(private val data: ByteArray, private var bytePos: Int = 0) {
     private fun bit(): Int {
         require(bytePos < data.size) { "Ran out of terrain data" }
         val b = (data[bytePos].toInt() shr (7 - bitPos)) and 1
-        if (++bitPos >= 8) { bitPos = 0; bytePos++ }
+        if (++bitPos >= 8) {
+            bitPos = 0
+            bytePos++
+        }
         return b
     }
 
@@ -43,7 +46,9 @@ class BitWriter(capacity: Int = 4096) {
     private var bytePos = 0
     private var bitPos = 0
 
-    private fun ensure() { if (bytePos >= data.size) data = data.copyOf(data.size * 2) }
+    private fun ensure() {
+        if (bytePos >= data.size) data = data.copyOf(data.size * 2)
+    }
 
     fun bits(value: Long, count: Int) {
         var left = count
@@ -56,7 +61,10 @@ class BitWriter(capacity: Int = 4096) {
                 val bit = (chunk shr i) and 1
                 val mask = 0x80 shr bitPos
                 data[bytePos] = if (bit != 0) (data[bytePos].toInt() or mask).toByte() else (data[bytePos].toInt() and mask.inv()).toByte()
-                if (++bitPos >= 8) { bitPos = 0; bytePos++ }
+                if (++bitPos >= 8) {
+                    bitPos = 0
+                    bytePos++
+                }
             }
             byteIndex++
             left -= take

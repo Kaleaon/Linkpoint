@@ -78,6 +78,19 @@ class InventoryMutationsSessionTest {
         InventoryFolder(childFolderId, userFolderId, "Drafts", -1, 1),
     )
 
+    private suspend fun syncInitialWearables(sim: FakeSim, session: ViewerSession) {
+        val w = WireWriter()
+            .uuid(sim.agent)
+            .uuid(UUID.randomUUID())
+            .u32(1L)
+            .u8(1)
+            .uuid(UUID.fromString("10000000-0000-4000-8000-0000000000fe"))
+            .uuid(UUID.fromString("20000000-0000-4000-8000-0000000000fe"))
+            .u8(WearableType.SHAPE.code)
+        sim.inject(Outgoing(Msg.AgentWearablesUpdate, w.toByteArray(), reliable = true))
+        val _ = session.wornWearables.awaitState(what = "initial worn shape") { WearableType.SHAPE in it }
+    }
+
     private fun buildLogin(sim: FakeSim, seedUrl: String) = LoginResult(
         agentId = sim.agent.toString(),
         sessionId = UUID.randomUUID().toString(),
@@ -1581,6 +1594,7 @@ class InventoryMutationsSessionTest {
                 val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
                 session.connect(buildLogin(sim, "http://sim.test/seed").copy(inventorySkeleton = foldersWithOutfit))
                 val _ = session.capabilities.awaitState(what = "InventoryAPIv3 cap") { it.containsKey("InventoryAPIv3") }
+                syncInitialWearables(sim, session)
 
                 // Neither outfitFolderId nor currentOutfitId is loaded yet -> must batch into 1 POST
                 assertTrue(session.wearOutfitFolder(outfitFolderId, replace = true))
@@ -2271,6 +2285,7 @@ class InventoryMutationsSessionTest {
                     val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
                     session.connect(buildLogin(sim, "http://sim.test/seed").copy(inventorySkeleton = folders))
                     val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2 cap") { it.containsKey("FetchInventoryDescendents2") }
+                    syncInitialWearables(sim, session)
 
                     assertTrue(session.wearOutfitFolder(outfitFolderId, replace = true))
                     val _ = sim.awaitState(what = "RemoveInventoryItem") {
@@ -2972,6 +2987,7 @@ class InventoryMutationsSessionTest {
                 val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
                 session.connect(buildLogin(sim, "http://sim.test/seed").copy(inventorySkeleton = folders))
                 val _ = session.capabilities.awaitState(what = "InventoryAPIv3 cap") { it.containsKey("InventoryAPIv3") }
+                syncInitialWearables(sim, session)
 
                 // 52 items + 1 outfit folder link = 53 links total: chunk 1 (50) via AIS -> version 51,
                 // chunk 2 (3) returns HTTP 503 -> falls back to UDP and increments COF version 3 times to 54.
@@ -3632,6 +3648,264 @@ class InventoryMutationsSessionTest {
             } finally {
                 scope.cancel()
             }
+        }
+    }
+
+    @Test
+    fun saveNotecardTextPreservesEmbeddedItemsAcrossCacheFallbackFailClosedAndCreate(): Unit = runBlocking {
+        val embeddedBlock = """
+            LLEmbeddedItems version 1
+            {
+            count 1
+            {
+            ext char index 0
+            inv_item	0
+            	{
+            	item_id	11111111-2222-3333-4444-555555555555
+            	name	Preserved Landmark|
+            	}
+            }
+            }
+        """.trimIndent()
+        val originalAssetBytes = NotecardParser.encodeLindenNotecard(
+            bodyText = "Original notecard body",
+            embeddedItemsBlock = embeddedBlock.toByteArray(Charsets.UTF_8),
+        )
+        val uploadedPayloads = CopyOnWriteArrayList<ByteArray>()
+        val newAssetId1 = UUID.fromString("30000000-0000-4000-8000-000000000001")
+        val newAssetId2 = UUID.fromString("30000000-0000-4000-8000-000000000002")
+        val newAssetId3 = UUID.fromString("30000000-0000-4000-8000-000000000003")
+        val createdNotecardItemId = UUID.fromString("10000000-0000-4000-8000-000000000099")
+        val createdInitialAssetId = UUID.fromString("20000000-0000-4000-8000-000000000099")
+        var viewerAssetShouldFail = false
+        val uploadAssetIds = ArrayDeque(listOf(newAssetId1, newAssetId2, newAssetId3))
+
+        val tempDir = kotlin.io.path.createTempDirectory("notecard-cache-test").toFile()
+        try {
+            FakeSim().use { sim ->
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val calls = CopyOnWriteArrayList<RecordedHttpCall>()
+                    val http = object : Http {
+                        override suspend fun get(
+                            url: String,
+                            headers: Map<String, String>,
+                            timeoutMs: Int,
+                            maxResponseBytes: Int,
+                        ): HttpResponse = request("GET", url, null, null, headers, timeoutMs)
+
+                        override suspend fun post(
+                            url: String,
+                            body: ByteArray,
+                            contentType: String,
+                            headers: Map<String, String>,
+                            timeoutMs: Int,
+                            maxResponseBytes: Int,
+                        ): HttpResponse = request("POST", url, body, contentType, headers, timeoutMs)
+
+                        override suspend fun request(
+                            method: String,
+                            url: String,
+                            body: ByteArray?,
+                            contentType: String?,
+                            headers: Map<String, String>,
+                            timeoutMs: Int,
+                            maxResponseBytes: Int,
+                        ): HttpResponse {
+                            calls += RecordedHttpCall(method, url, body?.toString(Charsets.UTF_8), contentType, headers)
+                            return when {
+                                url == "http://sim.test/seed" -> HttpResponse(
+                                    200,
+                                    Llsd.toXml(
+                                        mapOf(
+                                            "FetchInventoryDescendents2" to "http://sim.test/inv",
+                                            "ViewerAsset" to "http://sim.test/asset",
+                                            "UpdateNotecardAgentInventory" to "http://sim.test/update_notecard",
+                                        ),
+                                    ).toByteArray(),
+                                )
+
+                                url == "http://sim.test/inv" -> {
+                                    val req = Llsd.parseXml(body ?: ByteArray(0)) as Map<*, *>
+                                    val folderId = ((req["folders"] as List<*>).first() as Map<*, *>)["folder_id"] as UUID
+                                    val items = if (folderId == notecardsId) {
+                                        listOf(
+                                            mapOf(
+                                                "item_id" to notecardItemId,
+                                                "parent_id" to notecardsId,
+                                                "name" to "Welcome Guide",
+                                                "type" to 7,
+                                                "inv_type" to 7,
+                                                "desc" to "Guide with attachment",
+                                                "asset_id" to notecardAssetId,
+                                            ),
+                                        )
+                                    } else {
+                                        emptyList()
+                                    }
+                                    HttpResponse(
+                                        200,
+                                        Llsd.toXml(
+                                            mapOf(
+                                                "folders" to listOf(
+                                                    mapOf(
+                                                        "folder_id" to folderId,
+                                                        "owner_id" to UUID.randomUUID(),
+                                                        "version" to 1,
+                                                        "descendents" to items.size,
+                                                        "categories" to emptyList<Any>(),
+                                                        "items" to items,
+                                                    ),
+                                                ),
+                                            ),
+                                        ).toByteArray(),
+                                    )
+                                }
+
+                                url.startsWith("http://sim.test/asset?notecard_id=") -> {
+                                    if (viewerAssetShouldFail) {
+                                        HttpResponse(503, "Unavailable".toByteArray())
+                                    } else {
+                                        HttpResponse(200, originalAssetBytes)
+                                    }
+                                }
+
+                                url == "http://sim.test/update_notecard" -> HttpResponse(
+                                    200,
+                                    Llsd.toXml(mapOf("uploader" to "http://sim.test/upload_notecard")).toByteArray(),
+                                )
+
+                                url == "http://sim.test/upload_notecard" -> {
+                                    uploadedPayloads += (body ?: ByteArray(0))
+                                    val minted = uploadAssetIds.removeFirst()
+                                    HttpResponse(
+                                        200,
+                                        Llsd.toXml(
+                                            mapOf(
+                                                "state" to "complete",
+                                                "new_asset" to minted,
+                                            ),
+                                        ).toByteArray(),
+                                    )
+                                }
+
+                                else -> HttpResponse(404, ByteArray(0))
+                            }
+                        }
+                    }
+
+                    val diskCache = app.linkpoint.core.cache.DiskByteCache(tempDir, initialMaxBytes = 1024L * 1024L)
+                    val session = ViewerSession(
+                        http = http,
+                        scope = scope,
+                        assetDiskCache = diskCache,
+                        endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+                    )
+                    session.connect(buildLogin(sim, "http://sim.test/seed"))
+                    val _ = session.capabilities.awaitState(what = "notecard caps") {
+                        it.containsKey("ViewerAsset") && it.containsKey("UpdateNotecardAgentInventory")
+                    }
+                    session.fetchInventoryFolder(notecardsId)
+                    val notecard = session.inventory.value.items[notecardsId]!!.single()
+
+                    // 1. Cache-hit path: fetchNotecard populates diskCache, then saveNotecardText without
+                    // passing embeddedItemsBlock reuses the cached raw asset with zero extra ViewerAsset GETs.
+                    val fetched = session.fetchNotecard(notecard)
+                    assertEquals("Original notecard body", fetched.bodyText)
+                    assertEquals(1, fetched.embeddedItemCount)
+                    assertArrayEquals(embeddedBlock.toByteArray(Charsets.UTF_8), fetched.embeddedItemsBlock)
+                    val assetGetsAfterFetch = calls.count { it.url.startsWith("http://sim.test/asset?notecard_id=") }
+                    assertEquals(1, assetGetsAfterFetch)
+
+                    val savedId1 = session.saveNotecardText(notecard, "Edited via cache hit")
+                    assertEquals(newAssetId1, savedId1)
+                    assertEquals(
+                        "Cache hit should avoid a second ViewerAsset GET",
+                        1,
+                        calls.count { it.url.startsWith("http://sim.test/asset?notecard_id=") },
+                    )
+                    val parsedUpload1 = NotecardParser.parse(uploadedPayloads.last())
+                    assertEquals("Edited via cache hit", parsedUpload1.bodyText)
+                    assertEquals(1, parsedUpload1.embeddedItemCount)
+                    assertArrayEquals(embeddedBlock.toByteArray(Charsets.UTF_8), parsedUpload1.embeddedItemsBlock)
+
+                    // 2. ViewerAsset fallback path: uncached asset ID falls back to ViewerAsset GET before upload.
+                    val uncachedAssetId = UUID.fromString("20000000-0000-4000-8000-000000000077")
+                    val uncachedNotecard = notecard.copy(assetId = uncachedAssetId)
+                    val savedId2 = session.saveNotecardText(uncachedNotecard, "Edited via ViewerAsset fallback")
+                    assertEquals(newAssetId2, savedId2)
+                    assertTrue(calls.any { it.url == "http://sim.test/asset?notecard_id=$uncachedAssetId" })
+                    val parsedUpload2 = NotecardParser.parse(uploadedPayloads.last())
+                    assertEquals("Edited via ViewerAsset fallback", parsedUpload2.bodyText)
+                    assertEquals(1, parsedUpload2.embeddedItemCount)
+                    assertArrayEquals(embeddedBlock.toByteArray(Charsets.UTF_8), parsedUpload2.embeddedItemsBlock)
+
+                    // 3. Fail-closed path: uncached asset whose ViewerAsset GET fails aborts with IOException
+                    // and never calls UpdateNotecardAgentInventory.
+                    viewerAssetShouldFail = true
+                    val failingAssetId = UUID.fromString("20000000-0000-4000-8000-000000000088")
+                    val updateCallsBeforeFail = calls.count { it.url == "http://sim.test/update_notecard" }
+                    val failResult = runCatching {
+                        session.saveNotecardText(notecard.copy(assetId = failingAssetId), "Should not overwrite")
+                    }
+                    assertTrue("Expected IOException when existing notecard cannot be loaded", failResult.exceptionOrNull() is java.io.IOException)
+                    assertEquals(
+                        "UpdateNotecardAgentInventory must not be called on fail-closed abort",
+                        updateCallsBeforeFail,
+                        calls.count { it.url == "http://sim.test/update_notecard" },
+                    )
+
+                    // 4. createNotecardAsync passes preserveExistingEmbeddedItems = false so it saves
+                    // without attempting ViewerAsset GET even when ViewerAsset is failing.
+                    val createJob = scope.launch {
+                        val createPacket = sim.awaitState(what = "CreateInventoryItem packet") {
+                            sim.receivedPackets.firstOrNull { it.first == Msg.CreateInventoryItem }
+                        }
+                        val reader = WireReader(createPacket.second)
+                        val _ = reader.uuid() // agentId
+                        val _ = reader.uuid() // sessionId
+                        val callbackId = reader.u32()
+                        val _ = reader.uuid() // folderId
+                        val txId = reader.uuid()
+                        sim.inject(
+                            Outgoing(
+                                Msg.UpdateCreateInventoryItem,
+                                encodeUpdateCreateInventoryItem(
+                                    agentId = sim.agent,
+                                    itemId = createdNotecardItemId,
+                                    parentFolderId = notecardsId,
+                                    callbackId = callbackId,
+                                    name = "Brand New Note",
+                                    assetType = 7,
+                                    invType = 7,
+                                    assetId = createdInitialAssetId,
+                                    transactionId = txId,
+                                ),
+                                reliable = true,
+                            ),
+                        )
+                    }
+                    val created = session.createNotecardAsync(
+                        folderId = notecardsId,
+                        name = "Brand New Note",
+                        bodyText = "Fresh body",
+                    )
+                    createJob.join()
+                    assertEquals(createdNotecardItemId, created.id)
+                    assertEquals(newAssetId3, created.assetId)
+                    assertFalse(
+                        "createNotecardAsync must not fetch ViewerAsset for newly created notecard",
+                        calls.any { it.url == "http://sim.test/asset?notecard_id=$createdInitialAssetId" },
+                    )
+                    val parsedUpload3 = NotecardParser.parse(uploadedPayloads.last())
+                    assertEquals("Fresh body", parsedUpload3.bodyText)
+                    assertEquals(0, parsedUpload3.embeddedItemCount)
+                } finally {
+                    scope.cancel()
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 }

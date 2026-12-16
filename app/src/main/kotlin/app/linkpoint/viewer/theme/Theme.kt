@@ -71,7 +71,29 @@ val LocalCrtEffectsEnabled = staticCompositionLocalOf { true }
 /** Whether Liquid Glass AGSL refractive shaders, frosted blur, and animated silk-wave effects are enabled. */
 val LocalGlassEffectsEnabled = staticCompositionLocalOf { true }
 
+/** Whether continuous decorative animations (silk wave, EQ visualizer, skeleton shimmer) are allowed by power/tier policy. */
+val LocalDecorativeMotionAllowed = staticCompositionLocalOf { true }
+
+/** Whether the in-app semantic Large Type typography scale is active. */
+val LocalLargeTypeEnabled = staticCompositionLocalOf { false }
+
+/** Minimum effective font scale floor applied to responsive layout guards when Large Type is active. */
+const val LARGE_TYPE_FONT_SCALE_FLOOR: Float = 1.35f
+
+/**
+ * Returns the effective font scale for responsive layout guards (scrollable nav bars,
+ * adaptive side rail widths, collapsed header actions), applying a [LARGE_TYPE_FONT_SCALE_FLOOR]
+ * floor when [largeTypeEnabled] is active while preserving higher Android OS font scales.
+ */
+fun effectiveFontScale(fontScale: Float, largeTypeEnabled: Boolean): Float = if (largeTypeEnabled) {
+    maxOf(fontScale, LARGE_TYPE_FONT_SCALE_FLOOR)
+} else {
+    fontScale
+}
+
 private fun PaletteDef.color(k: String) = Color(c.getValue(k))
+
+private fun PaletteDef.optionalColor(k: String): Color? = c[k]?.let(::Color)
 
 private fun resolveRawPrimary(
     palette: PaletteDef,
@@ -156,7 +178,8 @@ fun buildLinkpointColorScheme(
     val onTertContainer = ColorContrast.bestOnColor(tertContainer, ink, rawBg, ColorContrast.WCAG_AA_TEXT)
 
     val err = ColorContrast.ensureMinContrastAgainstAll(palette.color("err"), panelSurfaces, ColorContrast.WCAG_AA_TEXT)
-    val onErr = ColorContrast.bestOnColor(err, if (effectiveLight) Color.White else rawBg, ink, ColorContrast.WCAG_AA_TEXT)
+    val preferredOnErr = palette.optionalColor("onerr") ?: if (effectiveLight) Color.White else rawBg
+    val onErr = ColorContrast.bestOnColor(err, preferredOnErr, ink, ColorContrast.WCAG_AA_TEXT)
     val errContainer = if (effectiveLight) {
         ColorContrast.blend(err, Color.White, 0.84f)
     } else {
@@ -313,8 +336,8 @@ fun buildLinkpointExtraColors(
     val info = statusToken(palette.color("info"), ColorContrast.WCAG_AA_TEXT)
     val badge = statusToken(palette.color("bdg"), ColorContrast.WCAG_AA_CHROME)
     val onBadge = ColorContrast.bestOnColor(badge, palette.color("onbdg"), ink, ColorContrast.WCAG_AA_TEXT)
-    val onOk = ColorContrast.bestOnColor(ok, bg, ink, ColorContrast.WCAG_AA_TEXT)
-    val onWarn = ColorContrast.bestOnColor(warn, bg, ink, ColorContrast.WCAG_AA_TEXT)
+    val onOk = ColorContrast.bestOnColor(ok, palette.optionalColor("onok") ?: bg, ink, ColorContrast.WCAG_AA_TEXT)
+    val onWarn = ColorContrast.bestOnColor(warn, palette.optionalColor("onwarn") ?: bg, ink, ColorContrast.WCAG_AA_TEXT)
     val onInfo = ColorContrast.bestOnColor(info, bg, ink, ColorContrast.WCAG_AA_TEXT)
     val overlayScrim = if (effectiveLight) {
         ColorContrast.blend(surf, Color.White, 0.35f)
@@ -373,7 +396,7 @@ fun buildLinkpointExtraColors(
         minRatio = ColorContrast.WCAG_AA_CHROME,
     )
     val mutedOnSurface = ColorContrast.ensureMinContrastAgainstAll(
-        fg = ColorContrast.blend(ink2, surf, 0.20f),
+        fg = palette.optionalColor("muted") ?: ColorContrast.blend(ink2, surf, 0.20f),
         backgrounds = listOf(bg, surf, surfLowest, surfLow, surf2, surfHighest),
         minRatio = ColorContrast.WCAG_AA_TEXT,
     )
@@ -414,15 +437,27 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 fun LinkpointTheme(
     palette: PaletteDef,
     layout: LayoutPack = LayoutPacks.DEFAULT,
+    customTheme: CustomTheme? = null,
     crtEffectsEnabled: Boolean = true,
     glassEffectsEnabled: Boolean = true,
+    decorativeMotionAllowed: Boolean = true,
+    largeTypeEnabled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val scheme = remember(palette.key, layout.key) { buildLinkpointColorScheme(palette, layout) }
-    val extra = remember(palette.key, layout.key) { buildLinkpointExtraColors(palette, layout) }
-    val resolvedLook = remember(palette.key, layout.key) { LookResolver.resolve(layout, scheme, extra) }
+    val effectivePalette = remember(palette.key, palette.c, customTheme) {
+        CustomThemeCodec.mergeWithPalette(palette, customTheme)
+    }
+    val scheme = remember(effectivePalette.key, effectivePalette.c, customTheme, layout.key) {
+        buildLinkpointColorScheme(effectivePalette, layout)
+    }
+    val extra = remember(effectivePalette.key, effectivePalette.c, customTheme, layout.key) {
+        buildLinkpointExtraColors(effectivePalette, layout)
+    }
+    val resolvedLook = remember(effectivePalette.key, effectivePalette.c, customTheme, layout.key) {
+        LookResolver.resolve(layout, scheme, extra)
+    }
     val shapes = remember(layout.key) { LayoutPacks.shapesFor(layout) }
-    val typography = remember(layout.key) { LayoutPacks.typographyFor(layout) }
+    val typography = remember(layout.key, largeTypeEnabled) { LayoutPacks.typographyFor(layout, largeTypeEnabled) }
 
     val view = LocalView.current
     val isInInspection = LocalInspectionMode.current
@@ -446,6 +481,8 @@ fun LinkpointTheme(
         LocalFocusRingShape provides resolvedLook.tileShape,
         LocalCrtEffectsEnabled provides crtEffectsEnabled,
         LocalGlassEffectsEnabled provides glassEffectsEnabled,
+        LocalDecorativeMotionAllowed provides decorativeMotionAllowed,
+        LocalLargeTypeEnabled provides largeTypeEnabled,
     ) {
         MaterialTheme(
             colorScheme = scheme,

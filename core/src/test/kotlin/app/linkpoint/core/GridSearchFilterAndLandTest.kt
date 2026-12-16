@@ -111,6 +111,16 @@ class GridSearchFilterAndLandTest {
                         )
                     }
 
+                    Msg.LogoutRequest -> {
+                        send(
+                            Outgoing(
+                                Msg.LogoutReply,
+                                WireWriter().uuid(agentId).uuid(sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
+                                true,
+                            ),
+                        )
+                    }
+
                     Msg.DirLandQuery -> {
                         r.uuid() // AgentID
                         r.uuid() // SessionID
@@ -359,10 +369,9 @@ class GridSearchFilterAndLandTest {
         FakeDirSim().use { sim ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
-                val session = ViewerSession(
+                val session = createTestViewerSession(
                     UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL),
                     scope,
-                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
                 session.connect(sim.loginResult())
 

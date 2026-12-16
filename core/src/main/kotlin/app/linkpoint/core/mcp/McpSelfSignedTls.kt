@@ -163,18 +163,15 @@ internal object McpSelfSignedTls {
         return derSequence(basicConstraints, keyUsage, extKeyUsage, san)
     }
 
-    private fun derExtension(oid: IntArray, critical: Boolean, value: ByteArray): ByteArray =
-        if (critical) {
-            derSequence(derOid(oid), derBoolean(true), derOctetString(value))
-        } else {
-            derSequence(derOid(oid), derOctetString(value))
-        }
+    private fun derExtension(oid: IntArray, critical: Boolean, value: ByteArray): ByteArray = if (critical) {
+        derSequence(derOid(oid), derBoolean(true), derOctetString(value))
+    } else {
+        derSequence(derOid(oid), derOctetString(value))
+    }
 
-    private fun derBoolean(value: Boolean): ByteArray =
-        byteArrayOf(0x01, 0x01, if (value) 0xFF.toByte() else 0x00)
+    private fun derBoolean(value: Boolean): ByteArray = byteArrayOf(0x01, 0x01, if (value) 0xFF.toByte() else 0x00)
 
-    private fun derInteger(value: BigInteger): ByteArray =
-        derTag(0x02, value.toByteArray())
+    private fun derInteger(value: BigInteger): ByteArray = derTag(0x02, value.toByteArray())
 
     private fun derBitString(data: ByteArray, unusedBits: Int = 0): ByteArray {
         val content = ByteArray(data.size + 1)
@@ -183,11 +180,9 @@ internal object McpSelfSignedTls {
         return derTag(0x03, content)
     }
 
-    private fun derOctetString(data: ByteArray): ByteArray =
-        derTag(0x04, data)
+    private fun derOctetString(data: ByteArray): ByteArray = derTag(0x04, data)
 
-    private fun derUtf8String(text: String): ByteArray =
-        derTag(0x0C, text.toByteArray(Charsets.UTF_8))
+    private fun derUtf8String(text: String): ByteArray = derTag(0x0C, text.toByteArray(Charsets.UTF_8))
 
     private fun derTime(instant: Instant): ByteArray {
         val year = instant.atZone(ZoneOffset.UTC).year
@@ -225,14 +220,11 @@ internal object McpSelfSignedTls {
         }
     }
 
-    private fun derSequence(vararg elements: ByteArray): ByteArray =
-        derConstructed(0x30, elements)
+    private fun derSequence(vararg elements: ByteArray): ByteArray = derConstructed(0x30, elements)
 
-    private fun derSet(vararg elements: ByteArray): ByteArray =
-        derConstructed(0x31, elements)
+    private fun derSet(vararg elements: ByteArray): ByteArray = derConstructed(0x31, elements)
 
-    private fun derExplicitTag(tagNumber: Int, inner: ByteArray): ByteArray =
-        derTag(0xA0 or tagNumber, inner)
+    private fun derExplicitTag(tagNumber: Int, inner: ByteArray): ByteArray = derTag(0xA0 or tagNumber, inner)
 
     private fun derConstructed(tag: Int, elements: Array<out ByteArray>): ByteArray {
         val body = ByteArrayOutputStream()

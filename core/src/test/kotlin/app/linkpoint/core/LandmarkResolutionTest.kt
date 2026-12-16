@@ -546,4 +546,94 @@ class LandmarkResolutionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun resolvedLandmarksCacheUpdatesOnRenameAndClearsOnDelete() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootId = UUID.randomUUID()
+        val lmFolderId = UUID.randomUUID()
+        val itemId = UUID.randomUUID()
+        val assetId = UUID.randomUUID()
+        val ahernHandle = MapTiles.regionHandle(1000, 1000)
+
+        val http = FakeHttp { url, _ ->
+            if (url.contains("landmark_id=$assetId")) {
+                HttpResponse(
+                    200,
+                    "Landmark version 2\nlocal_pos 128.0 128.0 30.0\nregion_handle $ahernHandle".toByteArray(),
+                )
+            } else {
+                HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        try {
+            FakeSim().use { sim ->
+                val folders = listOf(
+                    InventoryFolder(rootId, Messages.NULL_UUID, "My Inventory", 8, 1),
+                    InventoryFolder(lmFolderId, rootId, "Landmarks", ViewerSession.FT_LANDMARK, 1),
+                )
+                val session = createTestViewerSession(
+                    http = http,
+                    scope = scope,
+                    endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+                )
+                session.connect(makeLogin(sim, folders = folders, rootId = rootId))
+                setSessionCapabilities(session, mapOf("ViewerAsset" to "https://sim.example/cap/viewer_asset"))
+                sim.inject(
+                    mapBlockReplyPacket(
+                        sim.agent,
+                        listOf(MapBlockInfo(1000, 1000, "Ahern", 13, 0L, 20, 5, Messages.NULL_UUID)),
+                    ),
+                )
+                val _ = session.mapBlocks.awaitState(timeoutMs = 3_000L, what = "Ahern map block") {
+                    (1000 to 1000) in it
+                }
+
+                val lm = InventoryItem(
+                    id = itemId,
+                    parentId = lmFolderId,
+                    name = "Old Plaza",
+                    assetType = 3,
+                    invType = 3,
+                    description = "Initial desc",
+                    assetId = assetId,
+                )
+                setSessionInventory(
+                    session,
+                    InventoryState(
+                        rootId = rootId,
+                        folders = folders.associateBy { it.id },
+                        items = mapOf(lmFolderId to listOf(lm)),
+                        loaded = setOf(rootId, lmFolderId),
+                    ),
+                )
+                session.resolveLandmarksForMap()
+                val resolved = session.resolvedLandmarks.awaitState(timeoutMs = 3_000L, what = "resolved landmark") {
+                    it[itemId]?.status == app.linkpoint.core.tools.ResolvedLandmark.Status.RESOLVED
+                }
+                assertEquals("Old Plaza", resolved[itemId]?.name)
+                assertEquals("Ahern", resolved[itemId]?.regionName)
+
+                // Rename updates cached resolvedLandmarks entry name in place
+                session.renameInventoryItemAsync(itemId, "Renamed Plaza")
+                val afterRename = session.resolvedLandmarks.awaitState(timeoutMs = 3_000L, what = "renamed landmark in cache") {
+                    it[itemId]?.name == "Renamed Plaza"
+                }
+                assertEquals("Renamed Plaza", afterRename[itemId]?.name)
+                assertEquals("Ahern", afterRename[itemId]?.regionName)
+
+                // Removing the item clears the stale entry from resolvedLandmarks
+                session.removeInventoryItemAsync(itemId)
+                val afterDelete = session.resolvedLandmarks.awaitState(timeoutMs = 3_000L, what = "deleted landmark removed from cache") {
+                    itemId !in it
+                }
+                assertNull(afterDelete[itemId])
+
+                session.logout()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
 }

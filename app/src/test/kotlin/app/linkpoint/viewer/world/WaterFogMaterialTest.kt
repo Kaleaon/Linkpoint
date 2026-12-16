@@ -9,16 +9,12 @@ import java.io.File
 
 /**
  * Water fog — the underwater look for objects seen through water (design
- * §6, underwater bullet; session 247, all-effects audit E-4). The viewer
- * fogs objects ONLY in the alpha/blend passes (`waterFogF.glsl`,
- * `applySkyAndWaterFog` callers at cf58687: `fullbrightF.glsl:92` IS_ALPHA,
- * `materialF.glsl:419` BLEND, `alphaF.glsl:305`, `pbralphaF.glsl:214`,
- * `pbrmetallicroughnessF.glsl:318` ALPHA_BLEND) — never on the opaque lit
- * path, whose objects are fogged through the water surface's framebuffer
- * sample (`waterF.glsl:282-283`). So the trunk fogs `prim_blend.mat` (the
- * transparent unlit path) + `prim_lit_mask.mat` (the masked lit path) and
- * deliberately NOT `prim_lit.mat` (opaque) or `prim.mat` (opaque unlit;
- * masked-fullbright faces share it, a recorded gap).
+ * §6, underwater bullet; session 247, all-effects audit E-4). Because
+ * Filament disables view fog underwater and has no fullscreen underwater
+ * fog pass, the trunk applies per-material world-space water fog across
+ * `prim_blend.mat`, `prim_lit.mat`, `prim_lit_mask.mat`, `prim_lit_blend.mat`,
+ * and `terrain.mat`, while deliberately excluding `prim.mat` (opaque unlit /
+ * HUD geometry).
  *
  * The materials dir is passed as `-Dlinkpoint.materials.dir=<repo>/materials`
  * by the sandbox verify script; Gradle runs resolve it relative to the module
@@ -56,6 +52,7 @@ class WaterFogMaterialTest {
 
     private val foggedMaterials get() = listOf(
         "prim_blend.mat" to blend,
+        "prim_lit.mat" to opaqueLit,
         "prim_lit_mask.mat" to masked,
         "prim_lit_blend.mat" to litBlend,
         "terrain.mat" to terrain,
@@ -117,8 +114,8 @@ class WaterFogMaterialTest {
         val particle = mat("particle.mat")
         val particleAdd = mat("particle_add.mat")
         assertTrue("prim_blend.mat must disable depthWrite", blend.contains("depthWrite : false"))
-        assertTrue("particle.mat must premultiply RGB by alpha", particle.contains("material.baseColor = vec4(c.rgb * c.a, c.a);"))
-        assertTrue("particle_add.mat must weight additive RGB by alpha", particleAdd.contains("material.baseColor = vec4(c.rgb * c.a, c.a);"))
+        assertTrue("particle.mat must premultiply exposed RGB by alpha", particle.contains("material.baseColor = vec4(c.rgb * getExposure() * c.a, c.a);"))
+        assertTrue("particle_add.mat must weight exposed additive RGB by alpha", particleAdd.contains("material.baseColor = vec4(c.rgb * getExposure() * c.a, c.a);"))
 
         val assetsMaterialsDir = listOf(
             File("src/main/assets/materials"),
@@ -145,18 +142,19 @@ class WaterFogMaterialTest {
     @Test fun maskedAndLitBlendFogLiveInsideMaterialWithCorrectPostLightingBlending() {
         // Filament strips any custom `void postLighting(...)` fragment function;
         // underwater fog must execute inside `material(inout MaterialInputs)`.
+        assertFalse("prim_lit.mat must not define uninvoked postLighting()", opaqueLit.contains("void postLighting("))
         assertFalse("prim_lit_mask.mat must not define uninvoked postLighting()", masked.contains("void postLighting("))
         assertFalse("prim_lit_blend.mat must not define uninvoked postLighting()", litBlend.contains("void postLighting("))
         assertFalse("terrain.mat must not define uninvoked postLighting()", terrain.contains("void postLighting("))
 
-        // Masked lit and terrain: postLightingBlending : transparent blends
-        // `post.rgb + lit.rgb * (1 - post.a)` = `(lit + postAdd) * D + fogAdd`.
-        for ((name, src) in listOf("prim_lit_mask.mat" to masked, "terrain.mat" to terrain)) {
+        // Opaque lit, masked lit, and terrain: postLightingBlending : transparent
+        // blends `post.rgb + lit.rgb * (1 - post.a)` = `(lit + postAdd) * D + fogAdd`.
+        for ((name, src) in listOf("prim_lit.mat" to opaqueLit, "prim_lit_mask.mat" to masked, "terrain.mat" to terrain)) {
             assertTrue("$name: postLightingBlending : transparent", src.contains("postLightingBlending : transparent,"))
-            assertTrue("$name: above-water postLightingColor", src.contains("material.postLightingColor = vec4(postAdd, 0.0);"))
+            assertTrue("$name: above-water postLightingColor", src.contains("material.postLightingColor = vec4(postAdd * exposure, 0.0);"))
             assertTrue(
                 "$name: underwater postLightingColor blends (lit + postAdd) * D + fogAdd",
-                src.contains("postAdd * D + srgbToLinear(materialParams.uWaterFogColor) * L,") &&
+                src.contains("(postAdd * D + srgbToLinear(materialParams.uWaterFogColor) * L) * exposure,") &&
                     src.contains("clamp(1.0 - D, 0.0, 1.0)"),
             )
         }
@@ -166,22 +164,22 @@ class WaterFogMaterialTest {
         assertTrue("prim_lit_blend.mat: postLightingBlending : add", litBlend.contains("postLightingBlending : add,"))
         assertTrue("prim_lit_blend.mat: scales baseColor.rgb by D", litBlend.contains("material.baseColor.rgb *= D;"))
         assertTrue("prim_lit_blend.mat: scales emissive.rgb by D", litBlend.contains("material.emissive.rgb *= D;"))
-        assertTrue("prim_lit_blend.mat: scales reflectance by sqrt(D)", litBlend.contains("material.reflectance = 0.5 * sqrt(D);"))
+        assertTrue("prim_lit_blend.mat: scales reflectance by sqrt(D)", litBlend.contains("material.reflectance *= sqrt(D);"))
         assertTrue(
             "prim_lit_blend.mat: premultiplied underwater fog in-scatter",
             litBlend.contains("waterFogAdd = srgbToLinear(materialParams.uWaterFogColor) * L * c.a;"),
         )
         assertTrue(
-            "prim_lit_blend.mat: adds postAdd + waterFogAdd with alpha 0.0",
-            litBlend.contains("material.postLightingColor = vec4(postAdd + waterFogAdd, 0.0);"),
+            "prim_lit_blend.mat: adds exposed postAdd + waterFogAdd with alpha 0.0",
+            litBlend.contains("material.postLightingColor = vec4((postAdd + waterFogAdd) * getExposure(), 0.0);"),
         )
         assertFalse("prim_lit_blend.mat: must not double-attenuate postAdd by D", litBlend.contains("postAdd * D"))
     }
 
     @Test fun opaqueMaterialsCarryNoFogTerm() {
-        // Viewer-faithful: the opaque lit path (materialF non-BLEND) and the
-        // opaque unlit path never call applySkyAndWaterFog.
-        for ((name, src) in listOf("prim_lit.mat" to opaqueLit, "prim.mat" to opaqueUnlit)) {
+        // Opaque unlit / HUD geometry (`prim.mat`) deliberately carries no
+        // water fog term to avoid HUD fog regressions.
+        for ((name, src) in listOf("prim.mat" to opaqueUnlit)) {
             assertFalse("$name: no fog colour param", src.contains("uWaterFogColor"))
             assertFalse("$name: no fog density param", src.contains("uWaterFogDensity"))
             assertFalse("$name: no fog KS param", src.contains("uWaterFogKS"))
@@ -189,7 +187,6 @@ class WaterFogMaterialTest {
             assertFalse("$name: no fog term", src.contains("waterFog("))
             assertFalse("$name: no NoClip core", src.contains("float t1 = -kd * pow(0.98, ks * e0);"))
         }
-        assertFalse("prim_lit.mat: no postLighting fog hook", opaqueLit.contains("void postLighting(inout vec4 color, vec2 uv) {"))
     }
 
     private fun worldSource(name: String): String {

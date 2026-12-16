@@ -19,7 +19,12 @@ import app.linkpoint.core.scene.ColladaToGltfOptions
 import app.linkpoint.core.scene.GltfMaterial
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.MeshUploadEncoder
+import app.linkpoint.viewer.InboundShareParser
 import app.linkpoint.viewer.ui.components.LocaleFormatters
+import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -172,6 +177,67 @@ sealed class AssetInspection {
     ) : AssetInspection()
 }
 
+/** Result of reading a stream with a strict upper byte limit. */
+sealed class BoundedReadResult {
+    data class Success(val bytes: ByteArray) : BoundedReadResult()
+    data class TooLarge(val maxBytes: Long) : BoundedReadResult()
+    data object Empty : BoundedReadResult()
+}
+
+/** Thrown by [BoundedInputStream] when a stream exceeds its configured maximum byte limit. */
+internal class AssetTooLargeStreamException(
+    val maxBytes: Long,
+) : IOException("File exceeds maximum allowed upload size of $maxBytes bytes.")
+
+/**
+ * [FilterInputStream] that enforces a strict [maxBytes] cap during streaming reads (such as
+ * `BitmapFactory.decodeStream`), stopping immediately once the limit is exceeded so callers
+ * never read unbounded streams when `OpenableColumns.SIZE` is unavailable (`-1` or `null`).
+ */
+internal class BoundedInputStream(
+    delegate: InputStream,
+    private val maxBytes: Long,
+) : FilterInputStream(delegate) {
+    init {
+        require(maxBytes > 0L) { "maxBytes must be positive ($maxBytes)" }
+    }
+
+    var bytesRead: Long = 0L
+        private set
+
+    var exceeded: Boolean = false
+        private set
+
+    override fun read(): Int {
+        if (exceeded) throw AssetTooLargeStreamException(maxBytes)
+        val value = super.read()
+        if (value >= 0) {
+            bytesRead++
+            if (bytesRead > maxBytes) {
+                exceeded = true
+                throw AssetTooLargeStreamException(maxBytes)
+            }
+        }
+        return value
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (exceeded) throw AssetTooLargeStreamException(maxBytes)
+        if (len == 0) return 0
+        val remaining = maxBytes - bytesRead
+        val toRead = if (remaining <= 0L) 1 else minOf(len.toLong(), remaining + 1L).toInt()
+        val count = super.read(b, off, toRead)
+        if (count > 0) {
+            bytesRead += count
+            if (bytesRead > maxBytes) {
+                exceeded = true
+                throw AssetTooLargeStreamException(maxBytes)
+            }
+        }
+        return count
+    }
+}
+
 /**
  * Pure, JVM-testable rules for local asset type detection, on-device asset encoding
  * (multi-LOD `LLMesh`, `.j2c`, BVH -> `.anim`, WAV -> Vorbis), SL permission bitmasks,
@@ -185,6 +251,134 @@ object AssetUploadLogic {
     const val PERM_MOVE = 0x00080000
 
     const val UNKNOWN_PLACEHOLDER = "—"
+
+    const val MAX_IMAGE_INGESTION_BYTES: Long = InboundShareParser.MAX_SHARED_IMAGE_BYTES
+    const val MAX_MESH_INGESTION_BYTES: Long = 50L * 1024L * 1024L
+    const val MAX_ANIMATION_INGESTION_BYTES: Long = 10L * 1024L * 1024L
+    const val MAX_SOUND_INGESTION_BYTES: Long = 20L * 1024L * 1024L
+    const val MAX_MATERIAL_INGESTION_BYTES: Long = 2L * 1024L * 1024L
+    const val MAX_TEXT_INGESTION_BYTES: Long = 2L * 1024L * 1024L
+    const val MAX_ANY_INGESTION_BYTES: Long = MAX_MESH_INGESTION_BYTES
+
+    internal const val HEADER_SNIFF_MAX_BYTES: Int = 4096
+    private const val STREAM_READ_BUFFER_SIZE: Int = 16 * 1024
+
+    /** Maximum permitted raw file byte size for on-device ingestion of [kind]. */
+    fun maxIngestionBytes(kind: UploadAssetKind): Long = when (kind) {
+        UploadAssetKind.MESH -> MAX_MESH_INGESTION_BYTES
+        UploadAssetKind.IMAGE -> MAX_IMAGE_INGESTION_BYTES
+        UploadAssetKind.ANIMATION -> MAX_ANIMATION_INGESTION_BYTES
+        UploadAssetKind.SOUND -> MAX_SOUND_INGESTION_BYTES
+        UploadAssetKind.MATERIAL -> MAX_MATERIAL_INGESTION_BYTES
+        UploadAssetKind.TEXT -> MAX_TEXT_INGESTION_BYTES
+    }
+
+    /** Format a clear user-facing error message when a picked file exceeds [maxBytes]. */
+    fun formatTooLargeError(
+        kind: UploadAssetKind,
+        maxBytes: Long,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        val limitLabel = formatByteSize(maxBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), locale = locale)
+        return "${kind.shortLabel} file exceeds the $limitLabel upload limit."
+    }
+
+    /**
+     * Read at most [maxHeaderBytes] leading bytes from [input] for format sniffing without
+     * loading the full payload into heap memory.
+     */
+    fun readHeaderBytes(
+        input: InputStream,
+        maxHeaderBytes: Int = HEADER_SNIFF_MAX_BYTES,
+    ): ByteArray {
+        require(maxHeaderBytes > 0) { "maxHeaderBytes must be positive ($maxHeaderBytes)" }
+        val out = ByteArrayOutputStream(minOf(maxHeaderBytes, 256))
+        val buffer = ByteArray(minOf(maxHeaderBytes, 1024))
+        var remaining = maxHeaderBytes
+        while (remaining > 0) {
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read <= 0) break
+            out.write(buffer, 0, read)
+            remaining -= read
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Read [input] in chunks while enforcing a strict [maxBytes] upper bound.
+     * Stops immediately once total bytes exceed [maxBytes] without reading the rest of the stream.
+     */
+    fun readStreamBounded(
+        input: InputStream,
+        maxBytes: Long,
+        prefix: ByteArray = ByteArray(0),
+    ): BoundedReadResult {
+        require(maxBytes > 0L) { "maxBytes must be positive ($maxBytes)" }
+        if (prefix.size.toLong() > maxBytes) {
+            return BoundedReadResult.TooLarge(maxBytes = maxBytes)
+        }
+        val out = ByteArrayOutputStream(prefix.size.coerceAtLeast(1024))
+        var totalBytes = 0L
+        if (prefix.isNotEmpty()) {
+            out.write(prefix)
+            totalBytes = prefix.size.toLong()
+        }
+        val buffer = ByteArray(STREAM_READ_BUFFER_SIZE)
+        while (true) {
+            val remaining = maxBytes - totalBytes
+            val toRead = if (remaining <= 0L) 1 else minOf(buffer.size.toLong(), remaining + 1L).toInt()
+            val read = input.read(buffer, 0, toRead)
+            if (read <= 0) break
+            totalBytes += read
+            if (totalBytes > maxBytes) {
+                return BoundedReadResult.TooLarge(maxBytes = maxBytes)
+            }
+            out.write(buffer, 0, read)
+        }
+        if (totalBytes <= 0L) return BoundedReadResult.Empty
+        return BoundedReadResult.Success(out.toByteArray())
+    }
+
+    /**
+     * Compute a power-of-two `BitmapFactory.Options.inSampleSize` so that both decoded dimensions
+     * stay at or below [maxDimension] (defaulting to [J2kEncoder.SL_MAX_TEXTURE_DIMENSION] = 1024 px).
+     */
+    fun computeDecodeSampleSize(
+        widthPx: Int,
+        heightPx: Int,
+        maxDimension: Int = J2kEncoder.SL_MAX_TEXTURE_DIMENSION,
+    ): Int {
+        if (widthPx <= 0 || heightPx <= 0 || maxDimension <= 0) return 1
+        var sampleSize = 1
+        while (widthPx / sampleSize > maxDimension || heightPx / sampleSize > maxDimension) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
+    /** True when [headerBytes] begins with the raw ISO 15444-1 JPEG2000 codestream SOC marker (`0xFF 0x4F`). */
+    fun isRawJ2cHeader(headerBytes: ByteArray): Boolean = headerBytes.size >= 2 && headerBytes[0] == 0xFF.toByte() && headerBytes[1] == 0x4F.toByte()
+
+    /** Detect a display format label from leading [headerBytes] (at least 12 bytes) and [fileName]. */
+    fun detectImageFormatLabel(headerBytes: ByteArray, fileName: String): String {
+        val lower = fileName.lowercase(Locale.ROOT)
+        return when {
+            headerBytes.size >= 4 && headerBytes[0] == 0x89.toByte() && headerBytes[1] == 0x50.toByte() -> "PNG"
+
+            headerBytes.size >= 3 && headerBytes[0] == 0xFF.toByte() && headerBytes[1] == 0xD8.toByte() -> "JPEG"
+
+            headerBytes.size >= 12 && String(headerBytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                String(headerBytes, 8, 4, Charsets.US_ASCII) == "WEBP" -> "WebP"
+
+            isRawJ2cHeader(headerBytes) -> "JPEG 2000 (.j2c)"
+
+            lower.endsWith(".tga") -> "TGA"
+
+            lower.endsWith(".j2k") || lower.endsWith(".j2c") || lower.endsWith(".jp2") -> "JPEG 2000"
+
+            else -> fileName.substringAfterLast('.', "IMAGE").uppercase(Locale.ROOT)
+        }
+    }
 
     /** Format a Linden Dollar amount, rendering unknown/unquoted amounts as `—` (never synthetic L$10). */
     fun formatLindenOrPlaceholder(
@@ -275,6 +469,9 @@ object AssetUploadLogic {
                 return UploadAssetKind.IMAGE
             }
             val fourCc = String(bytes, 0, 4, Charsets.US_ASCII)
+            if (fourCc == "RIFF" && bytes.size >= 12 && String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP") {
+                return UploadAssetKind.IMAGE
+            }
             if (fourCc == "RIFF" || fourCc == "OggS") return UploadAssetKind.SOUND
         }
         if (bytes.size >= 9) {
@@ -358,6 +555,38 @@ object AssetUploadLogic {
         )
     }
 
+    /**
+     * Inspect image format and original dimensions from leading [headerBytes] and [sourceByteSize]
+     * without requiring the full source `ByteArray`, optionally attaching an encoded `.j2c` payload.
+     */
+    fun inspectImage(
+        headerBytes: ByteArray,
+        sourceByteSize: Int,
+        fileName: String,
+        widthPx: Int,
+        heightPx: Int,
+        encodedJ2cBytes: ByteArray? = null,
+        encodedWidthPx: Int = widthPx,
+        encodedHeightPx: Int = heightPx,
+        hasAlpha: Boolean = false,
+        wasResizedForPot: Boolean = false,
+    ): AssetInspection.Image {
+        val format = detectImageFormatLabel(headerBytes, fileName)
+        val isPot = widthPx > 0 && heightPx > 0 && isPowerOfTwo(widthPx) && isPowerOfTwo(heightPx)
+        return AssetInspection.Image(
+            formatLabel = format,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            byteSize = sourceByteSize.coerceAtLeast(0),
+            isPowerOfTwo = isPot,
+            encodedJ2cBytes = encodedJ2cBytes,
+            encodedWidthPx = encodedWidthPx,
+            encodedHeightPx = encodedHeightPx,
+            hasAlpha = hasAlpha,
+            wasResizedForPot = wasResizedForPot,
+        )
+    }
+
     /** Inspect image format and dimensions, optionally attaching an already-encoded `.j2c` payload. */
     fun inspectImage(
         bytes: ByteArray,
@@ -370,37 +599,52 @@ object AssetUploadLogic {
         hasAlpha: Boolean = false,
         wasResizedForPot: Boolean = false,
     ): AssetInspection.Image {
-        val lower = fileName.lowercase(Locale.ROOT)
-        val isRawJ2c = bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0x4F.toByte()
-        val format = when {
-            bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> "PNG"
-
-            bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "JPEG"
-
-            bytes.size >= 12 && String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP" -> "WebP"
-
-            isRawJ2c -> "JPEG 2000 (.j2c)"
-
-            lower.endsWith(".tga") -> "TGA"
-
-            lower.endsWith(".j2k") || lower.endsWith(".j2c") || lower.endsWith(".jp2") -> "JPEG 2000"
-
-            else -> fileName.substringAfterLast('.', "IMAGE").uppercase(Locale.ROOT)
-        }
-        val isPot = widthPx > 0 && heightPx > 0 && isPowerOfTwo(widthPx) && isPowerOfTwo(heightPx)
-        val finalJ2c = encodedJ2cBytes ?: if (isRawJ2c) bytes else null
-        return AssetInspection.Image(
-            formatLabel = format,
+        val finalJ2c = encodedJ2cBytes ?: if (isRawJ2cHeader(bytes)) bytes else null
+        return inspectImage(
+            headerBytes = bytes,
+            sourceByteSize = bytes.size,
+            fileName = fileName,
             widthPx = widthPx,
             heightPx = heightPx,
-            byteSize = bytes.size,
-            isPowerOfTwo = isPot,
             encodedJ2cBytes = finalJ2c,
             encodedWidthPx = encodedWidthPx,
             encodedHeightPx = encodedHeightPx,
             hasAlpha = hasAlpha,
             wasResizedForPot = wasResizedForPot,
+        )
+    }
+
+    /**
+     * Encode decoded interleaved RGB (3-channel) or RGBA (4-channel) pixels into a Second Life
+     * JPEG2000 `.j2c` codestream (power-of-two `<= 1024 px`, lossless alpha) without requiring
+     * the full compressed source `ByteArray`. [sourceWidthPx] and [sourceHeightPx] preserve the
+     * original image dimensions in [AssetInspection.Image] when the caller pre-subsampled/scaled
+     * the input pixels to [widthPx] × [heightPx].
+     */
+    fun encodeImagePixelsToJ2c(
+        headerBytes: ByteArray,
+        sourceByteSize: Int,
+        fileName: String,
+        widthPx: Int,
+        heightPx: Int,
+        components: Int,
+        pixels: ByteArray,
+        options: J2kEncodeOptions = J2kEncodeOptions(),
+        sourceWidthPx: Int = widthPx,
+        sourceHeightPx: Int = heightPx,
+    ): AssetInspection.Image {
+        val encoded = J2kEncoder.encode(widthPx, heightPx, components, pixels, options)
+        return inspectImage(
+            headerBytes = headerBytes,
+            sourceByteSize = sourceByteSize,
+            fileName = fileName,
+            widthPx = sourceWidthPx,
+            heightPx = sourceHeightPx,
+            encodedJ2cBytes = encoded.bytes,
+            encodedWidthPx = encoded.width,
+            encodedHeightPx = encoded.height,
+            hasAlpha = encoded.hasAlpha,
+            wasResizedForPot = encoded.resized || encoded.width != sourceWidthPx || encoded.height != sourceHeightPx,
         )
     }
 
@@ -416,20 +660,18 @@ object AssetUploadLogic {
         components: Int,
         pixels: ByteArray,
         options: J2kEncodeOptions = J2kEncodeOptions(),
-    ): AssetInspection.Image {
-        val encoded = J2kEncoder.encode(widthPx, heightPx, components, pixels, options)
-        return inspectImage(
-            bytes = sourceBytes,
-            fileName = fileName,
-            widthPx = widthPx,
-            heightPx = heightPx,
-            encodedJ2cBytes = encoded.bytes,
-            encodedWidthPx = encoded.width,
-            encodedHeightPx = encoded.height,
-            hasAlpha = encoded.hasAlpha,
-            wasResizedForPot = encoded.resized,
-        )
-    }
+    ): AssetInspection.Image = encodeImagePixelsToJ2c(
+        headerBytes = sourceBytes,
+        sourceByteSize = sourceBytes.size,
+        fileName = fileName,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        components = components,
+        pixels = pixels,
+        options = options,
+        sourceWidthPx = widthPx,
+        sourceHeightPx = heightPx,
+    )
 
     /** Inspect `.wav` PCM or `.ogg` audio headers, optionally attaching a transcoded Ogg Vorbis payload. */
     fun inspectSound(
@@ -773,6 +1015,24 @@ object AssetUploadLogic {
             )
         }
         return UploadQuoteState.Failed(error.message ?: "Asset upload failed.")
+    }
+
+    /**
+     * Returns true when `upload_error_text` should attach a polite live region. When [quoteState]
+     * is already displaying the exact same failure or expiry message through the live-region
+     * `quote_error_text` node, suppress the duplicate live region so TalkBack announces it once.
+     */
+    fun shouldAnnounceUploadErrorLiveRegion(
+        uploadError: String?,
+        quoteState: UploadQuoteState,
+    ): Boolean {
+        if (uploadError.isNullOrBlank()) return false
+        val quoteTrayMessage = when (quoteState) {
+            is UploadQuoteState.Failed -> quoteState.message
+            is UploadQuoteState.Expired -> quoteState.message
+            else -> null
+        }
+        return quoteTrayMessage != uploadError
     }
 
     /** Validate whether the current session L$ balance can cover [quotedFeeLinden]. */

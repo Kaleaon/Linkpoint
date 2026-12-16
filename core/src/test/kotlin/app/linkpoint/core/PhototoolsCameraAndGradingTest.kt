@@ -2,6 +2,7 @@ package app.linkpoint.core
 
 import app.linkpoint.core.scene.CameraBookmark
 import app.linkpoint.core.scene.CameraBookmarkCodec
+import app.linkpoint.core.scene.CameraFocusTarget
 import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.CinematicLook
@@ -97,7 +98,7 @@ class PhototoolsCameraAndGradingTest {
         )
         rig.applyBookmark(focusBookmark)
         assertEquals(CameraMode.FOCUS, rig.mode)
-        assertEquals(Vec3(130f, 125f, 27.5f), rig.focusTarget)
+        assertEquals(CameraFocusTarget(fallbackPosition = Vec3(130f, 125f, 27.5f)), rig.focusTarget)
         assertEquals(Vec3.ZERO, rig.freeOffset)
         assertEquals(20f, rig.fovDegrees, 1e-4f)
         assertEquals(15f, rig.rollDegrees, 1e-4f)
@@ -135,13 +136,13 @@ class PhototoolsCameraAndGradingTest {
             fovDegrees = 135f
             rollDegrees = -22.5f
             mode = CameraMode.FOCUS
-            focusTarget = Vec3(10f, 20f, 30f)
+            focusTarget = CameraFocusTarget(fallbackPosition = Vec3(10f, 20f, 30f))
         }
         val dst = CameraRig()
         dst.copyFrom(src)
         assertEquals(135f, dst.fovDegrees, 1e-4f)
         assertEquals(-22.5f, dst.rollDegrees, 1e-4f)
-        assertEquals(Vec3(10f, 20f, 30f), dst.focusTarget)
+        assertEquals(CameraFocusTarget(fallbackPosition = Vec3(10f, 20f, 30f)), dst.focusTarget)
     }
 
     @Test

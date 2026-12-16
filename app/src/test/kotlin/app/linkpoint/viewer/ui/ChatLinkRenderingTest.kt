@@ -34,7 +34,7 @@ class ChatLinkRenderingTest {
         assertTrue(worldChatSrc.contains("host.handleViewerUri"))
 
         assertTrue(rootSrc.contains("session.chatUnreadState.collectAsState()"))
-        assertTrue(rootSrc.contains("Tab.CHAT to maxOf(chatUnread.totalCount, unreadChatCount)"))
+        assertTrue(rootSrc.contains("NavDestination.CHAT to maxOf(chatUnread.totalCount, unreadChatCount)"))
 
         assertTrue(hostSrc.contains("fun openWebLinkCaution(url: String"))
     }

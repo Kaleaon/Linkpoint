@@ -7,11 +7,11 @@ import android.media.MediaFormat
 import app.linkpoint.core.audio.AudioUploadTranscoder
 import app.linkpoint.core.audio.TranscodedAudioResult
 import app.linkpoint.core.audio.WavPcmParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /**
  * Android `:app` implementation of [AudioUploadTranscoder].
@@ -130,6 +130,7 @@ class AndroidVorbisAudioTranscoder : AudioUploadTranscoder {
                         outFmt.getByteBuffer("csd-0")?.let { idHeader = copyRemaining(it) }
                         outFmt.getByteBuffer("csd-1")?.let { setupHeader = copyRemaining(it) }
                     }
+
                     outIdx >= 0 -> {
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {

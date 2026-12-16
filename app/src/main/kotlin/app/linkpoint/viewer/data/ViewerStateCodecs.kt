@@ -19,8 +19,7 @@ object CameraBookmarkCodec {
     const val MAX_NAME_LENGTH = 64
     private const val MAX_COORD = 4096f
 
-    fun sanitizeName(raw: String): String =
-        raw.trim().replace(Regex("\\s+"), " ").take(MAX_NAME_LENGTH)
+    fun sanitizeName(raw: String): String = raw.trim().replace(Regex("\\s+"), " ").take(MAX_NAME_LENGTH)
 
     fun addOrReplace(
         existing: List<CameraBookmark>,

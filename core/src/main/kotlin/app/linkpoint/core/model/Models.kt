@@ -1,10 +1,54 @@
 package app.linkpoint.core.model
 
 import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.tools.MapTiles
 import java.util.UUID
 import kotlin.math.floor
+
+/**
+ * Second Life / OpenSimulator account maturity preference (`agent_access` / `agent_access_max`
+ * and `access_prefs.max` wire codes: `PG`, `M`, `A`).
+ */
+enum class MaturityRating(
+    val code: String,
+    val label: String,
+    val level: Int,
+) {
+    GENERAL("PG", "General", 0),
+    MODERATE("M", "Moderate", 1),
+    ADULT("A", "Adult", 2),
+    ;
+
+    fun allows(other: MaturityRating): Boolean = level >= other.level
+
+    companion object {
+        fun fromWire(raw: String?): MaturityRating? {
+            val normalized = raw?.trim()?.uppercase().orEmpty()
+            return when (normalized) {
+                "PG", "G", "GENERAL" -> GENERAL
+                "M", "MATURE", "MODERATE" -> MODERATE
+                "A", "ADULT" -> ADULT
+                else -> null
+            }
+        }
+    }
+}
+
+/** Server-synced account maturity state initialized from login and updated via capabilities. */
+data class AccountMaturityState(
+    val current: MaturityRating? = null,
+    val maxAllowed: MaturityRating? = null,
+    val serverBacked: Boolean = false,
+    val canUpdate: Boolean = false,
+    val updating: Boolean = false,
+    val lastError: String? = null,
+    val lastConfirmedAtMs: Long = 0L,
+) {
+    val canRaise: Boolean
+        get() = canUpdate && current != null && maxAllowed != null && maxAllowed.level > current.level
+}
 
 enum class ChatKind { LOCAL, IM, OBJECT_IM, SYSTEM }
 
@@ -159,7 +203,15 @@ class TerrainInfo(
     val detailTextureIds: List<UUID>,
     val startHeights: FloatArray,
     val heightRanges: FloatArray,
-)
+    /** Optional four glTF 2.0 PBR terrain material UUIDs (null where a layer uses legacy diffuse). */
+    val materialIds: List<UUID?> = List(4) { null },
+    /** Optional per-layer UV transforms for PBR terrain layers (identity when absent). */
+    val materialTransforms: List<TextureTransform> = List(4) { TextureTransform() },
+) {
+    /** True when at least one terrain layer specifies a non-null PBR material UUID. */
+    val hasPbrMaterials: Boolean
+        get() = materialIds.any { it != null && (it.mostSignificantBits != 0L || it.leastSignificantBits != 0L) }
+}
 
 enum class ConnectionState { DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING, LOGGING_OUT }
 
@@ -177,6 +229,7 @@ sealed class ViewerNotice {
         val text: String,
         val expectedUserError: Boolean = false,
         val reasonCode: String? = null,
+        val transientRecovery: Boolean = false,
     ) : ViewerNotice()
 }
 
@@ -615,53 +668,242 @@ sealed interface SaveOutfitResult {
     data object NotConnected : SaveOutfitResult
 }
 
+/** In-place link description update for an existing kept outfit link. */
+data class OutfitLinkDescriptionUpdate(
+    val existingItem: InventoryItem,
+    val newDescription: String,
+)
+
 /** Diff between an existing outfit folder's links and the desired target item UUIDs. */
 data class OutfitLinkDiff(
     val staleLinkIds: List<UUID>,
     val missingTargetIds: List<UUID>,
+    val descriptionUpdates: List<OutfitLinkDescriptionUpdate> = emptyList(),
 ) {
-    val isEmpty: Boolean get() = staleLinkIds.isEmpty() && missingTargetIds.isEmpty()
+    val isEmpty: Boolean
+        get() = staleLinkIds.isEmpty() && missingTargetIds.isEmpty() && descriptionUpdates.isEmpty()
 }
 
 /**
  * Compute the minimal link diff to reconcile [existingItems] in an outfit folder with
- * [desiredTargetIds].
+ * [desiredTargetIds] and optional [desiredDescriptions].
  *
  * - Ignores `AT_LINK_FOLDER` (`assetType == 25`) entries.
  * - Unwraps `AT_LINK` (`assetType == 24`) entries to their target `assetId` when present.
  * - Marks entries whose target UUID is not in [desiredTargetIds] — as well as duplicate links
  *   to the same target UUID — as [OutfitLinkDiff.staleLinkIds].
+ * - For kept `AT_LINK` entries (`assetType == 24`, non-null `assetId`, `id != assetId`) whose target
+ *   UUID has an entry in [desiredDescriptions] that differs from the existing link's description,
+ *   records an in-place [OutfitLinkDescriptionUpdate] in [OutfitLinkDiff.descriptionUpdates] instead
+ *   of marking the link stale. Non-link real items are never emitted in `descriptionUpdates`.
  * - Marks target UUIDs in [desiredTargetIds] not yet present in [existingItems] (preserving
  *   unique desired order) as [OutfitLinkDiff.missingTargetIds].
  */
 fun computeOutfitLinkDiff(
     existingItems: List<InventoryItem>,
     desiredTargetIds: Collection<UUID>,
+    desiredDescriptions: Map<UUID, String> = emptyMap(),
 ): OutfitLinkDiff {
     val desiredUnique = LinkedHashSet<UUID>(desiredTargetIds.size)
     for (id in desiredTargetIds) {
-        desiredUnique.add(id)
+        desiredUnique += id
     }
     val keptTargets = HashSet<UUID>()
     val staleLinkIds = ArrayList<UUID>()
+    val descriptionUpdates = ArrayList<OutfitLinkDescriptionUpdate>()
     for (item in existingItems) {
         if (item.assetType == 25) continue
-        val targetId = if (item.assetType == 24 && item.assetId != null) item.assetId else item.id
+        val linkTargetId = item.assetId.takeIf { item.assetType == 24 && it != null && item.id != it }
+        val isLink = linkTargetId != null
+        val targetId = linkTargetId ?: item.id
         if (targetId in desiredUnique && keptTargets.add(targetId)) {
+            if (isLink) {
+                val desiredDesc = desiredDescriptions[targetId]
+                if (desiredDesc != null && item.description != desiredDesc) {
+                    descriptionUpdates += OutfitLinkDescriptionUpdate(
+                        existingItem = item,
+                        newDescription = desiredDesc,
+                    )
+                }
+            }
             continue
         }
-        staleLinkIds.add(item.id)
+        staleLinkIds += item.id
     }
     val missingTargetIds = ArrayList<UUID>()
     for (desiredId in desiredUnique) {
         if (desiredId !in keptTargets) {
-            missingTargetIds.add(desiredId)
+            missingTargetIds += desiredId
         }
     }
     return OutfitLinkDiff(
         staleLinkIds = staleLinkIds,
         missingTargetIds = missingTargetIds,
+        descriptionUpdates = descriptionUpdates,
     )
+}
+
+/**
+ * Immutable incremental index of landmark (`assetType == 3`) and link (`assetType == 24`) items
+ * per folder, plus an ID lookup table of tracked items for `AT_LINK` resolution without building
+ * [InventoryState.itemById] over all loaded inventory items.
+ */
+internal class InventoryLandmarkIndex private constructor(
+    val candidatesByFolder: Map<UUID, List<InventoryItem>>,
+    val targetById: Map<UUID, InventoryItem>,
+) {
+    /**
+     * Resolve `AT_LINK` (`assetType == 24`) chains against [targetById] without triggering a full
+     * [InventoryState.itemById] map build.
+     */
+    fun resolveItem(item: InventoryItem): InventoryItem {
+        if (item.assetType != 24) return item
+        val firstTargetId = item.assetId ?: return item
+        if (firstTargetId == item.id) return item
+        val firstTarget = targetById[firstTargetId] ?: return item
+        if (firstTarget.assetType != 24) return firstTarget
+        var cur = firstTarget
+        val visited = HashSet<UUID>(4)
+        visited += item.id
+        while (cur.assetType == 24 && visited.add(cur.id)) {
+            val targetId = cur.assetId ?: break
+            cur = targetById[targetId] ?: break
+        }
+        return cur
+    }
+
+    /**
+     * Incrementally update this index in `O(k)` where `k` is the item count in [updatedFolders].
+     * Returns `this` without allocating when neither removed nor updated folders affect tracked
+     * landmark or link items.
+     */
+    fun applyFolderDelta(
+        removedFolderIds: Collection<UUID> = emptyList(),
+        updatedFolders: Map<UUID, List<InventoryItem>> = emptyMap(),
+    ): InventoryLandmarkIndex {
+        if (removedFolderIds.isEmpty() && updatedFolders.isEmpty()) return this
+
+        var anyOldAffected = false
+        for (fid in removedFolderIds) {
+            if (fid in candidatesByFolder) {
+                anyOldAffected = true
+                break
+            }
+        }
+        if (!anyOldAffected) {
+            for (fid in updatedFolders.keys) {
+                if (fid in candidatesByFolder) {
+                    anyOldAffected = true
+                    break
+                }
+            }
+        }
+
+        var newCandidatesByFolder: LinkedHashMap<UUID, List<InventoryItem>>? = null
+        for ((fid, folderItems) in updatedFolders) {
+            var filtered: ArrayList<InventoryItem>? = null
+            for (item in folderItems) {
+                if (isTracked(item)) {
+                    if (filtered == null) filtered = ArrayList()
+                    filtered += item
+                }
+            }
+            if (filtered != null) {
+                if (newCandidatesByFolder == null) newCandidatesByFolder = LinkedHashMap()
+                newCandidatesByFolder[fid] = filtered
+            }
+        }
+
+        if (!anyOldAffected && newCandidatesByFolder == null) {
+            return this
+        }
+
+        val nextCandidates = LinkedHashMap<UUID, List<InventoryItem>>(candidatesByFolder)
+        val nextTargets = HashMap<UUID, InventoryItem>(targetById)
+        val removedIds = HashSet<UUID>()
+
+        for (fid in removedFolderIds) {
+            val oldList = nextCandidates.remove(fid) ?: continue
+            for (oldItem in oldList) {
+                val _ = nextTargets.remove(oldItem.id)
+                removedIds += oldItem.id
+            }
+        }
+        for (fid in updatedFolders.keys) {
+            val oldList = nextCandidates.remove(fid) ?: continue
+            for (oldItem in oldList) {
+                val _ = nextTargets.remove(oldItem.id)
+                removedIds += oldItem.id
+            }
+        }
+        if (newCandidatesByFolder != null) {
+            for ((fid, newList) in newCandidatesByFolder) {
+                nextCandidates[fid] = newList
+                for (item in newList) {
+                    nextTargets[item.id] = item
+                    removedIds -= item.id
+                }
+            }
+        }
+        if (removedIds.isNotEmpty() && nextCandidates.isNotEmpty()) {
+            for (list in nextCandidates.values) {
+                for (item in list) {
+                    if (item.id in removedIds) {
+                        val _ = nextTargets.putIfAbsent(item.id, item)
+                        removedIds -= item.id
+                        if (removedIds.isEmpty()) break
+                    }
+                }
+                if (removedIds.isEmpty()) break
+            }
+        }
+
+        if (nextCandidates.isEmpty()) return EMPTY
+        return InventoryLandmarkIndex(
+            candidatesByFolder = nextCandidates,
+            targetById = nextTargets,
+        )
+    }
+
+    fun applySingleFolderDelta(
+        folderId: UUID,
+        folderItems: List<InventoryItem>,
+    ): InventoryLandmarkIndex = applyFolderDelta(updatedFolders = mapOf(folderId to folderItems))
+
+    companion object {
+        val EMPTY: InventoryLandmarkIndex = InventoryLandmarkIndex(
+            candidatesByFolder = emptyMap(),
+            targetById = emptyMap(),
+        )
+
+        fun isTracked(item: InventoryItem): Boolean = item.assetType == 3 || item.assetType == 24
+
+        fun fromItems(items: Map<UUID, List<InventoryItem>>): InventoryLandmarkIndex {
+            if (items.isEmpty()) return EMPTY
+            var candidatesByFolder: LinkedHashMap<UUID, List<InventoryItem>>? = null
+            var targetById: HashMap<UUID, InventoryItem>? = null
+            for ((folderId, folderItems) in items) {
+                var folderCandidates: ArrayList<InventoryItem>? = null
+                for (item in folderItems) {
+                    if (isTracked(item)) {
+                        if (folderCandidates == null) folderCandidates = ArrayList()
+                        folderCandidates += item
+                        if (targetById == null) targetById = HashMap()
+                        val _ = targetById.putIfAbsent(item.id, item)
+                    }
+                }
+                if (folderCandidates != null) {
+                    if (candidatesByFolder == null) candidatesByFolder = LinkedHashMap()
+                    candidatesByFolder[folderId] = folderCandidates
+                }
+            }
+            if (candidatesByFolder == null) return EMPTY
+            return InventoryLandmarkIndex(
+                candidatesByFolder = candidatesByFolder,
+                targetById = targetById ?: emptyMap(),
+            )
+        }
+    }
 }
 
 /** The resident's inventory as far as it has been fetched: the folder tree from login plus folder contents on demand. */
@@ -671,8 +913,10 @@ data class InventoryState(
     val items: Map<UUID, List<InventoryItem>> = emptyMap(),
     /** Folders whose contents have been fetched. */
     val loaded: Set<UUID> = emptySet(),
+    val libraryRootId: UUID? = null,
+    val libraryOwnerId: UUID? = null,
 ) {
-    private val itemById: Map<UUID, InventoryItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    private val itemByIdLazy: Lazy<Map<UUID, InventoryItem>> = lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (items.isEmpty()) return@lazy emptyMap()
         var total = 0
         for (list in items.values) {
@@ -682,10 +926,71 @@ data class InventoryState(
         val index = HashMap<UUID, InventoryItem>((total * 4) / 3 + 1)
         for (list in items.values) {
             for (item in list) {
-                index.putIfAbsent(item.id, item)
+                val _ = index.putIfAbsent(item.id, item)
             }
         }
         index
+    }
+
+    private val itemById: Map<UUID, InventoryItem>
+        get() = itemByIdLazy.value
+
+    internal fun isItemByIdInitialized(): Boolean = itemByIdLazy.isInitialized()
+
+    @Volatile
+    private var precomputedLandmarkIndex: InventoryLandmarkIndex? = null
+
+    private val landmarkIndexLazy: Lazy<InventoryLandmarkIndex> = lazy(LazyThreadSafetyMode.PUBLICATION) {
+        precomputedLandmarkIndex ?: InventoryLandmarkIndex.fromItems(items)
+    }
+
+    internal val landmarkIndex: InventoryLandmarkIndex
+        get() = precomputedLandmarkIndex ?: if (items.isEmpty()) InventoryLandmarkIndex.EMPTY else landmarkIndexLazy.value
+
+    internal fun landmarkIndexIfInitialized(): InventoryLandmarkIndex? = precomputedLandmarkIndex
+        ?: if (items.isEmpty()) {
+            InventoryLandmarkIndex.EMPTY
+        } else if (landmarkIndexLazy.isInitialized()) {
+            landmarkIndexLazy.value
+        } else {
+            null
+        }
+
+    internal fun withLandmarkIndex(index: InventoryLandmarkIndex): InventoryState = apply {
+        precomputedLandmarkIndex = index
+    }
+
+    internal fun copyWithFolderItemsDelta(
+        folders: Map<UUID, InventoryFolder> = this.folders,
+        items: Map<UUID, List<InventoryItem>> = this.items,
+        loaded: Set<UUID> = this.loaded,
+        removedFolderIds: Collection<UUID> = emptyList(),
+        updatedFolders: Map<UUID, List<InventoryItem>> = emptyMap(),
+    ): InventoryState {
+        val nextIndex = landmarkIndex.applyFolderDelta(
+            removedFolderIds = removedFolderIds,
+            updatedFolders = updatedFolders,
+        )
+        return copy(
+            folders = folders,
+            items = items,
+            loaded = loaded,
+        ).withLandmarkIndex(nextIndex)
+    }
+
+    internal fun copyWithSingleFolderItems(
+        folderId: UUID,
+        folderItems: List<InventoryItem>,
+        folders: Map<UUID, InventoryFolder> = this.folders,
+        items: Map<UUID, List<InventoryItem>> = this.items + (folderId to folderItems),
+        loaded: Set<UUID> = this.loaded,
+    ): InventoryState {
+        val nextIndex = landmarkIndex.applySingleFolderDelta(folderId, folderItems)
+        return copy(
+            folders = folders,
+            items = items,
+            loaded = loaded,
+        ).withLandmarkIndex(nextIndex)
     }
 
     private val childrenByParent: Map<UUID, List<InventoryFolder>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -703,8 +1008,47 @@ data class InventoryState(
         grouped
     }
 
+    private val librarySubtreeIds: Set<UUID> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val libRoot = libraryRootId ?: return@lazy emptySet()
+        val inLibrary = HashSet<UUID>()
+        inLibrary.add(libRoot)
+        val notInLibrary = HashSet<UUID>()
+        val path = ArrayList<UUID>()
+        for (folderId in folders.keys) {
+            if (folderId in inLibrary || folderId in notInLibrary) continue
+            path.clear()
+            var cur: UUID? = folderId
+            var foundLibrary = false
+            while (cur != null) {
+                if (cur in inLibrary) {
+                    foundLibrary = true
+                    break
+                }
+                if (cur in notInLibrary || cur in path) {
+                    break
+                }
+                path.add(cur)
+                cur = folders[cur]?.parentId
+            }
+            if (foundLibrary) {
+                inLibrary.addAll(path)
+            } else {
+                notInLibrary.addAll(path)
+            }
+        }
+        inLibrary
+    }
+
     private val trashFolderIdCached: UUID? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        folders.values.firstOrNull { it.typeDefault == 14 }?.id
+        folders.values.firstOrNull { it.typeDefault == 14 && !isLibraryFolder(it.id) }?.id
+    }
+
+    private val lostAndFoundFolderIdCached: UUID? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        folders.values.firstOrNull { it.typeDefault == 16 && !isLibraryFolder(it.id) }?.id
+    }
+
+    private val favoritesFolderIdCached: UUID? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        folders.values.firstOrNull { it.typeDefault == 23 }?.id
     }
 
     private val trashSubtreeIds: Set<UUID> by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -741,22 +1085,33 @@ data class InventoryState(
     private val loadedItemCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (items.isEmpty()) return@lazy 0
         var total = 0
-        for (folderItems in items.values) {
-            total += folderItems.size
-        }
-        if (total == 0) return@lazy 0
-        val seen = HashSet<UUID>((total * 4) / 3 + 1)
-        for (folderItems in items.values) {
-            for (item in folderItems) {
-                seen.add(item.id)
+        for ((folderId, folderItems) in items) {
+            if (isLibraryFolder(folderId)) continue
+            total += if (libraryOwnerId != null && folderId !in folders) {
+                folderItems.count { !isLibraryItem(it) }
+            } else {
+                folderItems.size
             }
         }
-        seen.size
+        total
     }
 
     private val unloadedFolderCountCached: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        folders.keys.count { it !in loaded }
+        folders.keys.count { it !in loaded && !isLibraryFolder(it) }
     }
+
+    /** True when [folderId] is the grid Library root or lies inside its subtree. */
+    fun isLibraryFolder(folderId: UUID): Boolean = libraryRootId != null && folderId in librarySubtreeIds
+
+    /** True when [item] belongs to the read-only grid Library. */
+    fun isLibraryItem(item: InventoryItem): Boolean = isLibraryFolder(item.parentId) ||
+        (item.parentId !in folders && libraryOwnerId != null && item.ownerId == libraryOwnerId)
+
+    /** Count of personal (non-Library) folders in [folders]. */
+    fun personalFolderCount(): Int = folders.keys.count { !isLibraryFolder(it) }
+
+    /** Count of personal (non-Library) folders whose contents have been loaded. */
+    fun loadedPersonalFolderCount(): Int = loaded.count { !isLibraryFolder(it) }
 
     fun children(folder: UUID): List<InventoryFolder> = childrenByParent[folder].orEmpty()
 
@@ -803,6 +1158,12 @@ data class InventoryState(
      * and falling back to [InventoryItem.invType] when the target folder has not been fetched.
      */
     fun effectiveAssetType(item: InventoryItem): Int = effectiveAssetTypeForResolved(resolveItem(item))
+
+    /**
+     * True when [item] (or its resolved `AT_LINK` target / unloaded link `invType` fallback)
+     * is an attachable object (`6`) or mesh (`49`).
+     */
+    fun isAttachableItem(item: InventoryItem): Boolean = isAttachableAssetType(effectiveAssetType(item))
 
     /**
      * Determine the effective asset type from an already-resolved [InventoryItem] (the result of
@@ -870,6 +1231,16 @@ data class InventoryState(
         }
     }
 
+    /**
+     * True when [item] resolves to an unloaded wearable link (`assetType == 24`, `invType == 18`)
+     * with `(flags and 0xFF) == 0`, whose underlying target could be either a mandatory `SHAPE`
+     * body part or an AISv3 zero-flag clothing wearable.
+     */
+    fun isUnresolvedAmbiguousWearableLink(item: InventoryItem): Boolean {
+        val resolved = resolveItem(item)
+        return resolved.assetType == 24 && resolved.invType == 18 && (resolved.flags and 0xFF) == 0
+    }
+
     /** Resolve the [WearableType] for [item], inspecting loaded link targets when available. */
     fun resolveWearableType(item: InventoryItem): WearableType? {
         val resolved = resolveItem(item)
@@ -892,18 +1263,93 @@ data class InventoryState(
     /** Returns the Trash system folder (`FT_TRASH = 14`), if present in the folder skeleton. */
     fun trashFolderId(): UUID? = trashFolderIdCached
 
+    /** Returns the Lost And Found system folder (`FT_LOST_AND_FOUND = 16`), if present in the folder skeleton. */
+    fun lostAndFoundFolderId(): UUID? = lostAndFoundFolderIdCached
+
+    /** Returns the Favorites system folder (`FT_FAVORITES = 23`), if present in the folder skeleton. */
+    fun favoritesFolderId(): UUID? = favoritesFolderIdCached
+
+    /**
+     * Extract landmark items from the `Favorites` system folder (`typeDefault == 23`),
+     * resolving `AT_LINK` items through [landmarkIndex] without building [itemById].
+     */
+    fun extractFavoriteLandmarks(): List<InventoryItem> {
+        val favFolderId = favoritesFolderId() ?: return emptyList()
+        val index = landmarkIndex
+        val candidates = index.candidatesByFolder[favFolderId] ?: return emptyList()
+        val result = ArrayList<InventoryItem>(candidates.size)
+        for (item in candidates) {
+            if (effectiveAssetTypeForResolved(index.resolveItem(item)) == 3) {
+                result += item
+            }
+        }
+        if (result.size > 1) {
+            result.sortBy { it.name.lowercase() }
+        }
+        return result
+    }
+
+    /**
+     * Extract all non-Trash landmarks across loaded inventory folders, preferring entries
+     * outside `Favorites` (`typeDefault == 23`) to avoid duplicating pinned copies while
+     * still including landmarks that only live inside `Favorites`, without building [itemById].
+     */
+    fun extractAllLandmarks(): List<InventoryItem> {
+        val index = landmarkIndex
+        if (index.candidatesByFolder.isEmpty()) return emptyList()
+        val trashId = trashFolderId()
+        val favId = favoritesFolderId()
+        val primary = ArrayList<InventoryItem>()
+        val seenAssetIds = HashSet<UUID>()
+        val seenNameDesc = HashSet<Pair<String, String>>()
+        for ((folderId, candidates) in index.candidatesByFolder) {
+            if (folderId == trashId || folderId == favId) continue
+            for (item in candidates) {
+                val resolved = index.resolveItem(item)
+                if (effectiveAssetTypeForResolved(resolved) != 3) continue
+                primary += item
+                resolved.assetId?.let { seenAssetIds += it }
+                seenNameDesc += item.name.lowercase() to item.description.lowercase()
+            }
+        }
+        if (favId != null) {
+            val favCandidates = index.candidatesByFolder[favId]
+            if (favCandidates != null) {
+                for (item in favCandidates) {
+                    val resolved = index.resolveItem(item)
+                    if (effectiveAssetTypeForResolved(resolved) != 3) continue
+                    val resolvedAsset = resolved.assetId
+                    val alreadyPresent = (resolvedAsset != null && resolvedAsset in seenAssetIds) ||
+                        (item.name.lowercase() to item.description.lowercase()) in seenNameDesc
+                    if (!alreadyPresent) {
+                        primary += item
+                    }
+                }
+            }
+        }
+        if (primary.size > 1) {
+            primary.sortBy { it.name.lowercase() }
+        }
+        return primary
+    }
+
     /** Returns the Received Items / Marketplace inbox folder (`FT_INBOX = 50`), if present. */
-    fun receivedItemsFolderId(): UUID? = folders.values.firstOrNull { it.typeDefault == 50 }?.id
+    fun receivedItemsFolderId(): UUID? = folders.values.firstOrNull { it.typeDefault == 50 && !isLibraryFolder(it.id) }?.id
 
     /** Returns the Current Outfit folder (`FT_CURRENT_OUTFIT = 46`), if present. */
-    fun currentOutfitFolderId(): UUID? = folders.values.firstOrNull { it.typeDefault == 46 }?.id
+    fun currentOutfitFolderId(): UUID? = folders.values.firstOrNull { it.typeDefault == 46 && !isLibraryFolder(it.id) }?.id
 
-    /** Deduplicated list of all currently loaded items across loaded folders. */
-    fun allLoadedItems(excludeTrash: Boolean = false): List<InventoryItem> {
+    /** Deduplicated list of all currently loaded items across loaded folders. Excludes Library items by default. */
+    fun allLoadedItems(
+        excludeTrash: Boolean = false,
+        excludeLibrary: Boolean = true,
+    ): List<InventoryItem> {
         val seen = HashSet<UUID>()
         val result = ArrayList<InventoryItem>()
-        for (folderItems in items.values) {
+        for ((folderId, folderItems) in items) {
+            if (excludeLibrary && isLibraryFolder(folderId)) continue
             for (item in folderItems) {
+                if (excludeLibrary && isLibraryItem(item)) continue
                 if (excludeTrash && isItemInTrash(item)) continue
                 if (seen.add(item.id)) {
                     result.add(item)
@@ -913,12 +1359,28 @@ data class InventoryState(
         return result
     }
 
-    /** Total number of distinct loaded items across all loaded folders. */
+    /** Deduplicated list of all currently loaded Library items. */
+    fun allLoadedLibraryItems(): List<InventoryItem> {
+        if (libraryRootId == null) return emptyList()
+        val seen = HashSet<UUID>()
+        val result = ArrayList<InventoryItem>()
+        for ((folderId, folderItems) in items) {
+            if (!isLibraryFolder(folderId)) continue
+            for (item in folderItems) {
+                if (seen.add(item.id)) {
+                    result.add(item)
+                }
+            }
+        }
+        return result
+    }
+
+    /** Total number of distinct loaded personal items across loaded non-Library folders. */
     fun totalLoadedItemCount(): Int = loadedItemCount
 
-    /** True when [folderId] is the root folder or carries a protected system `typeDefault != -1` (excluding `FT_OUTFIT = 47`). */
+    /** True when [folderId] is the root folder, a Library folder, or carries a protected system `typeDefault != -1` (excluding `FT_OUTFIT = 47`). */
     fun isProtectedFolder(folderId: UUID): Boolean {
-        if (folderId == rootId) return true
+        if (folderId == rootId || isLibraryFolder(folderId)) return true
         val folder = folders[folderId] ?: return false
         return folder.isProtectedDefault
     }
@@ -990,6 +1452,9 @@ data class InventoryState(
     ): String? {
         val destination = folders[destinationFolderId]
             ?: return "Destination folder not found."
+        if (isLibraryFolder(destination.id)) {
+            return "Cannot place items or folders in the Library."
+        }
         if (isInCurrentOutfit(destination.id)) {
             return "Cannot place items or folders in Current Outfit."
         }
@@ -1089,7 +1554,7 @@ data class InventoryState(
         return prunedFolders to prunedItems
     }
 
-    /** Ordered ancestor folders from [rootId] down to [folderId] for clickable breadcrumb navigation. */
+    /** Ordered ancestor folders from [rootId] (or [libraryRootId]) down to [folderId] for clickable breadcrumb navigation. */
     fun folderBreadcrumbFolders(folderId: UUID): List<InventoryFolder> {
         val chain = ArrayList<InventoryFolder>()
         var cur: UUID? = folderId
@@ -1097,7 +1562,7 @@ data class InventoryState(
         while (cur != null && visited.add(cur)) {
             val f = folders[cur] ?: break
             chain.add(f)
-            if (cur == rootId) break
+            if (cur == rootId || cur == libraryRootId) break
             cur = f.parentId
         }
         return chain.asReversed()
@@ -1110,13 +1575,13 @@ data class InventoryState(
         return segments.joinToString(" / ") { it.name.ifBlank { "Folder" } }
     }
 
-    /** Navigation path from immediately below [rootId] down to [folderId], suitable for UI `path` state. */
+    /** Navigation path from immediately below [rootId] (or [libraryRootId]) down to [folderId], suitable for UI `path` state. */
     fun navigationPathTo(folderId: UUID): List<UUID> {
-        if (folderId == rootId) return emptyList()
+        if (folderId == rootId || folderId == libraryRootId) return emptyList()
         val chain = ArrayList<UUID>()
         var cur: UUID? = folderId
         val visited = HashSet<UUID>()
-        while (cur != null && cur != rootId && visited.add(cur)) {
+        while (cur != null && cur != rootId && cur != libraryRootId && visited.add(cur)) {
             val f = folders[cur] ?: break
             chain.add(f.id)
             cur = f.parentId
@@ -1125,8 +1590,8 @@ data class InventoryState(
     }
 
     /**
-     * Searches across all known folders (excluding [rootId] itself) matching [query] case-insensitively.
-     * Excludes Trash and its descendants unless [includeTrash] is true.
+     * Searches across all known personal folders (excluding [rootId] and Library folders) matching
+     * [query] case-insensitively. Excludes Trash and its descendants unless [includeTrash] is true.
      */
     fun searchFolders(
         query: String,
@@ -1138,7 +1603,21 @@ data class InventoryState(
         return folders.values
             .filter { folder ->
                 folder.id != rootId &&
+                    !isLibraryFolder(folder.id) &&
                     folder.id !in excludedTrash &&
+                    folder.name.contains(q, ignoreCase = true)
+            }.sortedWith(CASE_INSENSITIVE_FOLDER_NAME_COMPARATOR)
+    }
+
+    /** Searches across known Library folders (excluding [libraryRootId] itself) matching [query] case-insensitively. */
+    fun searchLibraryFolders(query: String): List<InventoryFolder> {
+        val q = query.trim()
+        val libRoot = libraryRootId ?: return emptyList()
+        if (q.isEmpty()) return emptyList()
+        return folders.values
+            .filter { folder ->
+                folder.id != libRoot &&
+                    isLibraryFolder(folder.id) &&
                     folder.name.contains(q, ignoreCase = true)
             }.sortedWith(CASE_INSENSITIVE_FOLDER_NAME_COMPARATOR)
     }
@@ -1163,6 +1642,40 @@ data class InventoryState(
     }
 
     /**
+     * Returns true when [item] (or its resolved `AT_LINK` target [resolved]) matches [query]
+     * against item name, description, item UUID, non-zero asset UUID, non-zero creator UUID, or
+     * cached creator name in [knownNames].
+     */
+    fun matchesSearchQuery(
+        item: InventoryItem,
+        query: String,
+        knownNames: Map<UUID, String> = emptyMap(),
+        resolved: InventoryItem = resolveItem(item),
+    ): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return true
+        if (matchesSingleItemQuery(item, q, knownNames)) return true
+        return resolved !== item && matchesSingleItemQuery(resolved, q, knownNames)
+    }
+
+    private fun matchesSingleItemQuery(
+        candidate: InventoryItem,
+        trimmedQuery: String,
+        knownNames: Map<UUID, String>,
+    ): Boolean {
+        if (candidate.name.contains(trimmedQuery, ignoreCase = true)) return true
+        if (candidate.description.contains(trimmedQuery, ignoreCase = true)) return true
+        if (candidate.id != ZERO_UUID && candidate.id.toString().contains(trimmedQuery, ignoreCase = true)) return true
+        val assetId = candidate.assetId
+        if (assetId != null && assetId != ZERO_UUID && assetId.toString().contains(trimmedQuery, ignoreCase = true)) return true
+        if (candidate.creatorId != ZERO_UUID) {
+            if (candidate.creatorId.toString().contains(trimmedQuery, ignoreCase = true)) return true
+            if (knownNames[candidate.creatorId]?.contains(trimmedQuery, ignoreCase = true) == true) return true
+        }
+        return false
+    }
+
+    /**
      * Returns loaded non-trashed items created at or after [minCreationDateSec] (Unix epoch seconds),
      * optionally filtered by [assetTypes] and [query], and ordered by [sortOrder].
      */
@@ -1171,20 +1684,20 @@ data class InventoryState(
         assetTypes: Set<Int> = emptySet(),
         query: String = "",
         sortOrder: InventorySortOrder = InventorySortOrder.NEWEST_FIRST,
+        knownNames: Map<UUID, String> = emptyMap(),
     ): List<InventoryItem> {
         val q = query.trim()
         val seen = HashSet<UUID>()
         val matches = ArrayList<InventoryItem>()
-        for (folderItems in items.values) {
+        for ((folderId, folderItems) in items) {
+            if (isLibraryFolder(folderId)) continue
             for (item in folderItems) {
                 if (!seen.add(item.id)) continue
+                if (isLibraryItem(item)) continue
                 if (isItemInTrash(item)) continue
                 if (minCreationDateSec > 0 && item.creationDate < minCreationDateSec) continue
                 if (assetTypes.isNotEmpty() && effectiveAssetType(item) !in assetTypes) continue
-                if (q.isNotEmpty() &&
-                    !item.name.contains(q, ignoreCase = true) &&
-                    !item.description.contains(q, ignoreCase = true)
-                ) {
+                if (q.isNotEmpty() && !matchesSearchQuery(item, q, knownNames)) {
                     continue
                 }
                 matches.add(item)
@@ -1195,32 +1708,29 @@ data class InventoryState(
 
     /**
      * Searches across all loaded items in all loaded folders matching [query] by raw or resolved
-     * `AT_LINK` target name or description. Excludes items inside Trash unless [includeTrash] is
-     * true, and optionally filters by [assetTypes] using [effectiveAssetType] so `AT_LINK` items
-     * match their target type.
+     * `AT_LINK` target name, description, UUID fields, or cached creator name in [knownNames].
+     * Excludes items inside Trash unless [includeTrash] is true, and optionally filters by
+     * [assetTypes] using [effectiveAssetType] so `AT_LINK` items match their target type.
      */
     fun searchItems(
         query: String,
         assetTypes: Set<Int>? = null,
         includeTrash: Boolean = false,
         sortOrder: InventorySortOrder = InventorySortOrder.NAME_ASC,
+        knownNames: Map<UUID, String> = emptyMap(),
     ): List<InventoryItem> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         val excludedTrash = if (includeTrash || trashFolderIdCached == null) emptySet() else trashSubtreeIds
         val seen = HashSet<UUID>()
         val matches = ArrayList<InventoryItem>()
-        for (folderItems in items.values) {
+        for ((folderId, folderItems) in items) {
+            if (isLibraryFolder(folderId)) continue
             for (item in folderItems) {
+                if (isLibraryItem(item)) continue
                 if (item.parentId in excludedTrash) continue
                 if (!assetTypes.isNullOrEmpty() && effectiveAssetType(item) !in assetTypes) continue
-                val resolved = resolveItem(item)
-                val matchesQuery =
-                    item.name.contains(q, ignoreCase = true) ||
-                        item.description.contains(q, ignoreCase = true) ||
-                        resolved.name.contains(q, ignoreCase = true) ||
-                        resolved.description.contains(q, ignoreCase = true)
-                if (matchesQuery && seen.add(item.id)) {
+                if (matchesSearchQuery(item, q, knownNames) && seen.add(item.id)) {
                     matches.add(item)
                 }
             }
@@ -1255,6 +1765,11 @@ data class InventoryState(
         )
 
     companion object {
+        private val ZERO_UUID = UUID(0L, 0L)
+
+        /** True when [assetType] is an attachable object (`6`) or mesh (`49`). */
+        fun isAttachableAssetType(assetType: Int): Boolean = assetType == 6 || assetType == 49
+
         private val CASE_INSENSITIVE_FOLDER_NAME_COMPARATOR: Comparator<InventoryFolder> =
             Comparator { a, b -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name) }
 
@@ -1304,6 +1819,18 @@ object GroupPowers {
 
     /** Deed land and buy land for group (`GP_LAND_DEED = 0x1 << 12`). */
     const val GP_LAND_DEED: Long = 1L shl 12
+
+    /** Abandon/release group-owned land (`GP_LAND_RELEASE = 0x1 << 13`). */
+    const val GP_LAND_RELEASE: Long = 1L shl 13
+
+    /** Set parcel sale price and authorized buyer for group-owned land (`GP_LAND_SET_SALE_INFO = 0x1 << 14`). */
+    const val GP_LAND_SET_SALE_INFO: Long = 1L shl 14
+
+    /** Moderate group chat and voice sessions (`GP_SESSION_MODERATOR = 0x1 << 37`). */
+    const val SESSION_MODERATE: Long = 1L shl 37
+
+    /** View group L$ accounting summary, details, and sales/transaction logs (`GP_ACCOUNTING_ACCOUNTABLE = 0x1 << 40`). */
+    const val GP_ACCOUNTING_ACCOUNTABLE: Long = 1L shl 40
     const val NOTICES_SEND: Long = 1L shl 42
     const val NOTICES_RECEIVE: Long = 1L shl 43
 
@@ -1408,6 +1935,50 @@ fun canManageParcel(
     return (owningGroup.powers and ParcelGroupPowers.MANAGE_PARCEL_MASK) != 0L
 }
 
+/**
+ * Returns true when [selfId] is authorized to list, edit, or cancel a parcel sale on [parcel]:
+ * - Godlike agents
+ * - Direct individual parcel owners (`!parcel.isGroupOwned && parcel.ownerId == selfId`)
+ * - Members of the owning group who hold `GroupPowers.GP_LAND_SET_SALE_INFO`
+ */
+fun canSetParcelSale(
+    parcel: ParcelInfo?,
+    selfId: UUID?,
+    groups: List<GroupInfo>,
+    isGodlike: Boolean = false,
+): Boolean {
+    if (parcel == null || parcel.localId < 0) return false
+    if (isGodlike) return true
+    if (selfId == null || (selfId.mostSignificantBits == 0L && selfId.leastSignificantBits == 0L)) return false
+    val owner = parcel.ownerId ?: return false
+    if (owner.mostSignificantBits == 0L && owner.leastSignificantBits == 0L) return false
+    if (!parcel.isGroupOwned && owner == selfId) return true
+    val owningGroup = groups.firstOrNull { it.id == owner } ?: return false
+    return GroupPowers.hasPower(owningGroup.powers, GroupPowers.GP_LAND_SET_SALE_INFO)
+}
+
+/**
+ * Returns true when [selfId] is authorized to permanently abandon/release [parcel]:
+ * - Godlike agents
+ * - Direct individual parcel owners (`!parcel.isGroupOwned && parcel.ownerId == selfId`)
+ * - Members of the owning group who hold `GroupPowers.GP_LAND_RELEASE`
+ */
+fun canReleaseParcel(
+    parcel: ParcelInfo?,
+    selfId: UUID?,
+    groups: List<GroupInfo>,
+    isGodlike: Boolean = false,
+): Boolean {
+    if (parcel == null || parcel.localId < 0) return false
+    if (isGodlike) return true
+    if (selfId == null || (selfId.mostSignificantBits == 0L && selfId.leastSignificantBits == 0L)) return false
+    val owner = parcel.ownerId ?: return false
+    if (owner.mostSignificantBits == 0L && owner.leastSignificantBits == 0L) return false
+    if (!parcel.isGroupOwned && owner == selfId) return true
+    val owningGroup = groups.firstOrNull { it.id == owner } ?: return false
+    return GroupPowers.hasPower(owningGroup.powers, GroupPowers.GP_LAND_RELEASE)
+}
+
 data class ParcelInfo(
     val localId: Int,
     val name: String,
@@ -1499,6 +2070,9 @@ object ParcelUpdateFlags {
 
     /** Combined Options tab flags and landing routing settings. */
     const val OPTIONS: Long = OPTIONS_FLAGS or LANDING
+
+    /** Sale listing fields only: `FOR_SALE` parcel flag, sale price, and authorized buyer UUID. */
+    const val SALE: Long = PARCEL_FLAGS or SALE_PRICE or AUTH_BUYER_ID
 
     /** All 17 defined `ParcelPropertiesUpdate` fields. */
     const val ALL: Long =
@@ -1671,6 +2245,51 @@ data class EstateCovenantInfo(
     val estateOwnerId: UUID,
 )
 
+/** Report type for Second Life `LandStatRequest` / `LandStatReply` (`Low 421` / `Low 422`). */
+enum class LandStatReportType(val code: Long) {
+    TOP_SCRIPTS(0L),
+    TOP_COLLIDERS(1L),
+    ;
+
+    companion object {
+        fun fromCode(code: Long): LandStatReportType = entries.firstOrNull { it.code == code } ?: TOP_SCRIPTS
+    }
+}
+
+/** Request flag bitmask constants for `LandStatRequest` (`Low 421`). */
+object LandStatRequestFlags {
+    const val NONE: Long = 0L
+    const val FILTER_BY_PARCEL: Long = 1L
+    const val FILTER_BY_OWNER: Long = 2L
+    const val FILTER_BY_OBJECT: Long = 4L
+    const val FILTER_BY_PARCEL_NAME: Long = 8L
+}
+
+/** One scripted or colliding object row returned by `LandStatReply` (`Low 422`). */
+data class LandStatEntry(
+    val taskLocalId: Long,
+    val taskId: UUID,
+    val locationX: Float,
+    val locationY: Float,
+    val locationZ: Float,
+    val score: Float,
+    val taskName: String,
+    val ownerName: String,
+    val timeStamp: Float? = null,
+    val monoScore: Float? = null,
+    val publicUrls: Int? = null,
+)
+
+/** Reactive state for the active estate Top Scripts / Top Colliders inspection in [ViewerSession]. */
+data class LandStatReportState(
+    val reportType: LandStatReportType = LandStatReportType.TOP_SCRIPTS,
+    val requestFlags: Long = LandStatRequestFlags.NONE,
+    val entries: List<LandStatEntry> = emptyList(),
+    val totalObjectCount: Int = 0,
+    val isLoading: Boolean = false,
+    val hasReceivedReply: Boolean = false,
+)
+
 /** Something another resident or scripted object asked of us that needs an explicit answer. */
 sealed class PendingOffer {
     abstract val id: UUID
@@ -1813,6 +2432,37 @@ data class ConferenceSession(
     val hostInitiated: Boolean = false,
 )
 
+/** Live participant state reported by `ChatterBoxSessionAgentListUpdates` for a group chat session. */
+data class GroupSessionParticipant(
+    val agentId: UUID,
+    val name: String = "—",
+    val isModerator: Boolean = false,
+    val isTextMuted: Boolean = false,
+    val isVoiceMuted: Boolean = false,
+)
+
+/** Result of a group chat moderation `ChatSessionRequest` (`"mute update"`). */
+data class GroupModerationResult(
+    val ok: Boolean,
+    val errorMessage: String? = null,
+)
+
+/**
+ * Evaluates whether the local resident has moderation authority for [groupId], either via the
+ * simulator's live `is_moderator` flag in [liveRoster] or via [GroupPowers.SESSION_MODERATE] on
+ * the resident's [GroupInfo].
+ */
+fun isLocalGroupModerator(
+    groupId: UUID,
+    selfId: UUID?,
+    groups: List<GroupInfo>,
+    liveRoster: Map<UUID, GroupSessionParticipant>,
+): Boolean {
+    if (selfId != null && liveRoster[selfId]?.isModerator == true) return true
+    val group = groups.firstOrNull { it.id == groupId }
+    return group?.hasPower(GroupPowers.SESSION_MODERATE) == true
+}
+
 enum class NoticeAttachmentState { AVAILABLE, ACCEPTED, DECLINED }
 
 /** A received group notice (`IM_GROUP_NOTICE`, dialog = 32) with optional inventory attachment metadata. */
@@ -1854,6 +2504,8 @@ data class ScriptDialog(
     /** The owner's agent id when the simulator sent the OwnerData block, else null. */
     val ownerId: UUID? = null,
     val receivedAt: Long = 0,
+    /** True when the dialog originated from an object worn on one of the local avatar's HUD slots. */
+    val isFromWornHud: Boolean = false,
 ) {
     /** Index of the text-box marker button, or -1 for an ordinary button dialog. */
     val textBoxIndex: Int get() = buttons.indexOf(TEXT_BOX_MARKER)
@@ -1873,6 +2525,25 @@ data class ScriptDialog(
          */
         const val MAX_REPLY_BYTES = 254
     }
+}
+
+/** A decoded `ScriptTeleportRequest` (`Low 195` / `llMapDestination`) event emitted for the World Map. */
+data class ScriptTeleportRequestEvent(
+    val objectName: String,
+    val simName: String,
+    val x: Int,
+    val y: Int,
+    val z: Int,
+    val lookAtX: Float = 0f,
+    val lookAtY: Float = 0f,
+    val lookAtZ: Float = 0f,
+) {
+    fun toSlurlDestination(): app.linkpoint.core.tools.SlurlDestination = app.linkpoint.core.tools.SlurlDestination(
+        region = simName,
+        x = x,
+        y = y,
+        z = z,
+    )
 }
 
 enum class TeleportPhase {
@@ -1937,13 +2608,21 @@ data class TeleportSessionState(
  */
 object TeleportMessages {
     const val CODE_NO_HOST = "no_host"
+    const val CODE_INVALID_TELEPORT = "invalid_tport"
     const val CODE_LANDMARK_NOT_FOUND = "landmark_not_found"
     const val CODE_REGION_FULL = "region_full"
+    const val CODE_PARCEL_FULL = "parcel_full"
+    const val CODE_REGION_RESTARTING = "region_restarting"
     const val CODE_ACCESS_DENIED = "access_denied"
     const val CODE_MATURITY_RESTRICTED = "maturity_restricted"
     const val CODE_PAYMENT_INFO_REQUIRED = "payment_info_required"
     const val CODE_IN_PROGRESS = "in_progress"
     const val CODE_CANCELLED = "cancelled"
+    const val CODE_NO_RESPONSE = "no_response"
+    const val CODE_COULDNT_START = "couldnt_start_teleport"
+    const val CODE_TOO_MANY_REQUESTS = "too_many_requests"
+    const val CODE_NO_HOME = "no_home"
+    const val CODE_CANNOT_TELEPORT_SITTING = "cannot_teleport_while_sitting"
 
     data class ClassifiedFailure(
         val message: String,
@@ -1955,21 +2634,30 @@ object TeleportMessages {
         "destination region is full",
         "region is full",
         "target region is full",
+        "parcel is full",
         "could not find teleport destination",
         "unable to locate teleport destination",
         "destination is offline",
         "region is offline",
         "region is currently offline",
         "region is restarting",
+        "destination is restarting",
+        "region is shutting down",
         "teleport refused",
         "you are banned",
         "not allowed to enter",
+        "not allowed to teleport",
+        "do not have access",
+        "don't have access",
+        "no access to",
         "access to this region",
         "access to the parcel",
         "maturity rating",
+        "age verification",
         "payment info",
         "too many teleports",
         "cannot teleport",
+        "cannot teleport while sitting",
         "teleport cancelled",
         "teleport canceled",
     )
@@ -1991,6 +2679,9 @@ object TeleportMessages {
             "no_destination",
             "region_offline",
             "region_down",
+            "region_not_found",
+            "destination_not_found",
+            "no_region",
             "teleportnohost",
             -> ClassifiedFailure(
                 message = "Unable to locate teleport destination. The region may be offline or no longer exists.",
@@ -1998,9 +2689,20 @@ object TeleportMessages {
                 expectedUserError = true,
             )
 
+            "invalid_tport",
+            "invalid_teleport",
+            "teleport_invalid",
+            -> ClassifiedFailure(
+                message = "Problem encountered processing your teleport request. Please try again, or log out and back in if the issue persists.",
+                reasonCode = CODE_INVALID_TELEPORT,
+                expectedUserError = true,
+            )
+
             "could_not_find_landmark",
             "no_landmark",
             "landmark_not_found",
+            "invalid_landmark",
+            "bad_landmark",
             -> ClassifiedFailure(
                 message = "The landmark destination could not be found.",
                 reasonCode = CODE_LANDMARK_NOT_FOUND,
@@ -2015,11 +2717,41 @@ object TeleportMessages {
                 expectedUserError = true,
             )
 
+            "parcel_full",
+            "parcel_at_capacity",
+            -> ClassifiedFailure(
+                message = "The destination parcel is full.",
+                reasonCode = CODE_PARCEL_FULL,
+                expectedUserError = true,
+            )
+
+            "region_restarting",
+            "region_shutting_down",
+            "sim_restarting",
+            "restarting",
+            -> ClassifiedFailure(
+                message = "The destination region is restarting. Please try again in a few minutes.",
+                reasonCode = CODE_REGION_RESTARTING,
+                expectedUserError = true,
+            )
+
+            "noaccess_tport",
+            "no_access_tport",
+            "noaccess_teleport",
             "no_access",
             "banned",
+            "estate_banned",
+            "parcel_banned",
             "blocked",
             "telehub_blocked",
             "access_denied",
+            "access_list",
+            "not_on_access_list",
+            "parcel_access_denied",
+            "region_access_denied",
+            "estate_access_denied",
+            "god_only",
+            "linden_only",
             -> ClassifiedFailure(
                 message = "Access to the teleport destination is restricted.",
                 reasonCode = CODE_ACCESS_DENIED,
@@ -2030,6 +2762,11 @@ object TeleportMessages {
             "too_young",
             "age_restricted",
             "maturity_restricted",
+            "adult_only",
+            "moderate_only",
+            "age_verified_required",
+            "maturity_mismatch",
+            "account_maturity",
             -> ClassifiedFailure(
                 message = "Your account maturity settings do not allow access to this destination.",
                 reasonCode = CODE_MATURITY_RESTRICTED,
@@ -2037,6 +2774,10 @@ object TeleportMessages {
             )
 
             "payment_info_required",
+            "no_payment_info",
+            "payment_required",
+            "payment_info_on_file_required",
+            "piof_required",
             -> ClassifiedFailure(
                 message = "The destination requires payment information on file.",
                 reasonCode = CODE_PAYMENT_INFO_REQUIRED,
@@ -2044,7 +2785,10 @@ object TeleportMessages {
             )
 
             "busy",
+            "busy_tport",
             "in_progress",
+            "teleport_in_progress",
+            "already_teleporting",
             -> ClassifiedFailure(
                 message = "Another teleport is already in progress.",
                 reasonCode = CODE_IN_PROGRESS,
@@ -2053,9 +2797,65 @@ object TeleportMessages {
 
             "cancelled",
             "canceled",
+            "teleport_cancelled",
+            "teleport_canceled",
+            "user_cancelled",
+            "user_canceled",
             -> ClassifiedFailure(
                 message = "Teleport was cancelled.",
                 reasonCode = CODE_CANCELLED,
+                expectedUserError = true,
+            )
+
+            "no_response",
+            "no_reply",
+            "destination_no_response",
+            -> ClassifiedFailure(
+                message = "The destination region did not respond to the teleport request.",
+                reasonCode = CODE_NO_RESPONSE,
+                expectedUserError = true,
+            )
+
+            "couldnt_start_teleport",
+            "could_not_start_teleport",
+            "failed_to_start_teleport",
+            "cant_tport_initiate",
+            "cannot_start_teleport",
+            "no_tport",
+            -> ClassifiedFailure(
+                message = "Unable to start teleport. Please try again in a moment.",
+                reasonCode = CODE_COULDNT_START,
+                expectedUserError = true,
+            )
+
+            "too_many_requests",
+            "teleport_throttled",
+            "rate_limited",
+            "toofast_tport",
+            "too_fast_tport",
+            "throttle_tport",
+            "too_many_teleports",
+            -> ClassifiedFailure(
+                message = "Too many teleport requests. Please wait a moment and try again.",
+                reasonCode = CODE_TOO_MANY_REQUESTS,
+                expectedUserError = true,
+            )
+
+            "no_home",
+            "home_not_set",
+            "no_home_location",
+            -> ClassifiedFailure(
+                message = "You do not have a home location set.",
+                reasonCode = CODE_NO_HOME,
+                expectedUserError = true,
+            )
+
+            "sitting",
+            "cannot_teleport_while_sitting",
+            "avatar_sitting",
+            -> ClassifiedFailure(
+                message = "You cannot teleport while sitting. Stand up and try again.",
+                reasonCode = CODE_CANNOT_TELEPORT_SITTING,
                 expectedUserError = true,
             )
 
@@ -2303,8 +3103,72 @@ data class ScriptPermissionPrompt(
     }
 }
 
+/** Resident decision for an incoming Second Life Experience permission prompt. */
+enum class ExperiencePermissionDecision {
+    ALLOW,
+    IGNORE,
+    BLOCK,
+}
+
 /**
- * Active script control capture state updated from simulator `ScriptControlChange` (Low 193) packets.
+ * Metadata summary for a Second Life Experience fetched from the `GetExperienceInfo` capability.
+ */
+data class ExperienceSummary(
+    val experienceId: UUID,
+    val name: String,
+    val description: String = "",
+    val ownerId: UUID? = null,
+    val ownerName: String = "",
+    val groupId: UUID? = null,
+    val logoId: UUID? = null,
+    val maturity: Int = 0,
+    val properties: Int = 0,
+    val slurl: String = "",
+)
+
+/**
+ * Incoming Second Life Experience permission request delivered via `EventQueueGet`
+ * (`ExperiencePermissionRequest`), optionally enriched asynchronously via `GetExperienceInfo`.
+ */
+data class ExperiencePermissionPrompt(
+    val experienceId: UUID,
+    val objectId: UUID? = null,
+    val objectName: String = "",
+    val ownerId: UUID? = null,
+    val ownerName: String = "",
+    val experienceName: String = "",
+    val description: String = "",
+    val permissionMessage: String = "",
+    val summary: ExperienceSummary? = null,
+    val receivedAt: Long = System.currentTimeMillis(),
+) {
+    /** Resolved Experience title, falling back to the raw object name or Experience UUID. */
+    val displayTitle: String
+        get() = summary?.name?.takeIf { it.isNotBlank() }
+            ?: experienceName.takeIf { it.isNotBlank() }
+            ?: objectName.takeIf { it.isNotBlank() }
+            ?: experienceId.toString()
+
+    /** Resolved Experience owner name, or "—" when unknown. */
+    val displayOwner: String
+        get() = summary?.ownerName?.takeIf { it.isNotBlank() }
+            ?: ownerName.takeIf { it.isNotBlank() }
+            ?: "—"
+
+    /** Resolved Experience description or simulator-supplied permission explanation. */
+    val displayDescription: String
+        get() = summary?.description?.takeIf { it.isNotBlank() }
+            ?: description.takeIf { it.isNotBlank() }
+            ?: permissionMessage.takeIf { it.isNotBlank() }
+            ?: ""
+
+    /** Requesting scripted object name when provided by the simulator. */
+    val displayObjectName: String
+        get() = objectName.takeIf { it.isNotBlank() } ?: ""
+}
+
+/**
+ * Active script control capture state updated from simulator `ScriptControlChange` (Low 189) packets.
  *
  * [capturedMask] records all `AgentControl` bit flags currently held by scripts. [passOnMask] is the
  * subset of [capturedMask] where `PassToAgent` is true (normal avatar movement still applies alongside
@@ -2341,6 +3205,87 @@ data class ScriptControlState(
         /** Bitmask covering `LBUTTON_DOWN`, `LBUTTON_UP`, `ML_LBUTTON_DOWN`, and `ML_LBUTTON_UP` (bits 28–31). */
         const val BUTTON_CAPTURE_MASK: Long =
             0x10000000L or 0x20000000L or 0x40000000L or 0x80000000L
+    }
+}
+
+/**
+ * Per-bit reference counter for active script control holds across all 32 unsigned `AgentControl`
+ * bits (`0..31`).
+ *
+ * `ScriptControlChange` (Low 193) packets carry no script ID, so overlapping scripts holding the
+ * same control bits must be reference-counted per bit:
+ * - A bit is present in [ScriptControlState.capturedMask] whenever its taken count is greater than `0`.
+ * - A bit is present in [ScriptControlState.passOnMask] only when every holder of that bit passed
+ *   controls through to the agent (`passedOnCount[bit] == takenCount[bit]`).
+ *
+ * Not thread-safe on its own; callers must synchronize access externally.
+ */
+class ScriptControlTracker {
+    private val takenCount = IntArray(CONTROL_BIT_COUNT)
+    private val passedOnCount = IntArray(CONTROL_BIT_COUNT)
+
+    /** Apply one `ScriptControlChange` entry, updating per-bit take and pass-on counts. */
+    fun apply(takeControls: Boolean, controls: Long, passToAgent: Boolean) {
+        if (controls == 0L) return
+        for (bit in 0 until CONTROL_BIT_COUNT) {
+            val flag = 1L shl bit
+            if ((controls and flag) == 0L) continue
+            if (takeControls) {
+                if (takenCount[bit] < Int.MAX_VALUE) {
+                    takenCount[bit]++
+                }
+                if (passToAgent && passedOnCount[bit] < takenCount[bit]) {
+                    passedOnCount[bit]++
+                }
+            } else {
+                if (takenCount[bit] > 0) {
+                    takenCount[bit]--
+                }
+                if (passToAgent && passedOnCount[bit] > 0) {
+                    passedOnCount[bit]--
+                }
+                if (passedOnCount[bit] > takenCount[bit]) {
+                    passedOnCount[bit] = takenCount[bit]
+                }
+            }
+        }
+    }
+
+    /** Derive the current [ScriptControlState] bitmasks from the per-bit reference counts. */
+    fun toState(): ScriptControlState {
+        var captured = 0L
+        var passOn = 0L
+        for (bit in 0 until CONTROL_BIT_COUNT) {
+            val taken = takenCount[bit]
+            if (taken > 0) {
+                val flag = 1L shl bit
+                captured = captured or flag
+                if (passedOnCount[bit] == taken) {
+                    passOn = passOn or flag
+                }
+            }
+        }
+        return if (captured == 0L) {
+            ScriptControlState.NONE
+        } else {
+            ScriptControlState(capturedMask = captured, passOnMask = passOn)
+        }
+    }
+
+    /** Reset all per-bit take and pass-on counts to zero. */
+    fun reset() {
+        takenCount.fill(0)
+        passedOnCount.fill(0)
+    }
+
+    /** Current total holder count for [bit] (`0..31`), or `0` if out of range. */
+    fun takenCountForBit(bit: Int): Int = if (bit in 0 until CONTROL_BIT_COUNT) takenCount[bit] else 0
+
+    /** Current pass-on holder count for [bit] (`0..31`), or `0` if out of range. */
+    fun passedOnCountForBit(bit: Int): Int = if (bit in 0 until CONTROL_BIT_COUNT) passedOnCount[bit] else 0
+
+    companion object {
+        const val CONTROL_BIT_COUNT: Int = 32
     }
 }
 
@@ -3255,6 +4200,81 @@ object ParcelPurchaseValidator {
     }
 }
 
+/** Validation outcome for listing, updating, or canceling a parcel sale via `ParcelPropertiesUpdate`. */
+sealed class ParcelSaleValidationResult {
+    data class Valid(
+        val salePrice: Int,
+        val authBuyerId: UUID?,
+        val isFreePublicSale: Boolean,
+    ) : ParcelSaleValidationResult()
+
+    data object NoParcelSelected : ParcelSaleValidationResult()
+
+    data object NotAuthorized : ParcelSaleValidationResult()
+
+    data object InvalidPrice : ParcelSaleValidationResult()
+
+    data object MissingAuthorizedBuyer : ParcelSaleValidationResult()
+}
+
+/** Pure local validator for `SellLandModal` and `ViewerSession.setParcelForSale`. */
+object ParcelSaleValidator {
+    private val ZERO_UUID = UUID(0L, 0L)
+
+    /** Parse a user-entered non-negative L$ sale price (allowing commas/spaces), or null if invalid. */
+    fun parseSalePrice(raw: String): Int? {
+        val cleaned = raw.trim().replace(",", "").replace(" ", "")
+        if (cleaned.isEmpty()) return null
+        val parsed = cleaned.toIntOrNull() ?: return null
+        return parsed.takeIf { it >= 0 }
+    }
+
+    /** True when listing a parcel for L$ 0 to Anyone, which requires an inline warning before submission. */
+    fun isFreeSaleToAnyone(
+        salePrice: Int,
+        authBuyerId: UUID?,
+    ): Boolean = salePrice == 0 && (authBuyerId == null || authBuyerId == ZERO_UUID)
+
+    /** Validate a parcel sale listing or sale cancellation request. */
+    fun validateSale(
+        parcel: ParcelInfo?,
+        selfId: UUID?,
+        groups: List<GroupInfo>,
+        forSale: Boolean,
+        salePrice: Int?,
+        specificBuyer: Boolean = false,
+        authBuyerId: UUID? = null,
+        isGodlike: Boolean = false,
+    ): ParcelSaleValidationResult {
+        if (parcel == null || parcel.localId < 0) {
+            return ParcelSaleValidationResult.NoParcelSelected
+        }
+        if (!canSetParcelSale(parcel = parcel, selfId = selfId, groups = groups, isGodlike = isGodlike)) {
+            return ParcelSaleValidationResult.NotAuthorized
+        }
+        if (!forSale) {
+            return ParcelSaleValidationResult.Valid(
+                salePrice = 0,
+                authBuyerId = null,
+                isFreePublicSale = false,
+            )
+        }
+        if (salePrice == null || salePrice < 0) {
+            return ParcelSaleValidationResult.InvalidPrice
+        }
+        val normalizedBuyer = authBuyerId?.takeIf { it != ZERO_UUID }
+        if (specificBuyer && normalizedBuyer == null) {
+            return ParcelSaleValidationResult.MissingAuthorizedBuyer
+        }
+        val effectiveBuyer = if (specificBuyer) normalizedBuyer else null
+        return ParcelSaleValidationResult.Valid(
+            salePrice = salePrice,
+            authBuyerId = effectiveBuyer,
+            isFreePublicSale = isFreeSaleToAnyone(salePrice, effectiveBuyer),
+        )
+    }
+}
+
 /** Official Second Life mute entry types (`LLMute::EType` in `llmutelist.h`). */
 enum class MuteType(
     val code: Int,
@@ -3491,6 +4511,155 @@ data class GroupProfile(
     val ownerRole: UUID = UUID(0L, 0L),
     val allowPublish: Boolean = true,
     val maturePublish: Boolean = false,
+    val money: Int = 0,
+)
+
+/** Group-owned parcel entry returned by `PlacesReply` (Low 30). */
+data class GroupParcelInfo(
+    val ownerId: UUID,
+    val name: String,
+    val description: String = "",
+    val actualArea: Int = 0,
+    val billableArea: Int = 0,
+    val flags: Int = 0,
+    val globalX: Float = 0f,
+    val globalY: Float = 0f,
+    val globalZ: Float = 0f,
+    val simName: String = "",
+    val snapshotId: UUID = UUID(0L, 0L),
+    val dwell: Float = 0f,
+    val price: Int = 0,
+    val parcelId: UUID = UUID(0L, 0L),
+) {
+    /** 64-bit simulator region handle derived from [globalX] and [globalY], or `0L` when unknown. */
+    val regionHandle: Long
+        get() {
+            if (globalX <= 0f && globalY <= 0f) return 0L
+            val gx = (globalX.toLong() / 256L) * 256L
+            val gy = (globalY.toLong() / 256L) * 256L
+            return (gx shl 32) or (gy and 0xFFFFFFFFL)
+        }
+
+    val localX: Float get() = if (globalX > 0f) globalX % 256f else 128f
+    val localY: Float get() = if (globalY > 0f) globalY % 256f else 128f
+    val localZ: Float get() = globalZ
+}
+
+/** Per-group parcel listing state assembled from `PlacesQuery` / `PlacesReply` (Low 29/30). */
+data class GroupParcelsState(
+    val groupId: UUID,
+    val parcels: List<GroupParcelInfo> = emptyList(),
+    val totalLandInUse: Int = 0,
+    val loading: Boolean = false,
+    val complete: Boolean = false,
+    val hasReceivedReply: Boolean = false,
+    val error: String? = null,
+)
+
+/** Sub-views inside the Group L$ Accounting section. */
+enum class GroupAccountingSubView {
+    PLANNING,
+    DETAILS,
+    SALES,
+}
+
+/** Weekly planning summary returned by `GroupAccountSummaryReply` (Low 354). */
+data class GroupAccountSummary(
+    val groupId: UUID,
+    val requestId: UUID,
+    val intervalDays: Int,
+    val currentInterval: Int,
+    val startDate: String,
+    val balance: Int,
+    val totalCredits: Int,
+    val totalDebits: Int,
+    val objectTaxCurrent: Int = 0,
+    val lightTaxCurrent: Int = 0,
+    val landTaxCurrent: Int = 0,
+    val groupTaxCurrent: Int = 0,
+    val parcelDirFeeCurrent: Int = 0,
+    val objectTaxEstimate: Int = 0,
+    val lightTaxEstimate: Int = 0,
+    val landTaxEstimate: Int = 0,
+    val groupTaxEstimate: Int = 0,
+    val parcelDirFeeEstimate: Int = 0,
+    val nonExemptMembers: Int = 0,
+    val lastTaxDate: String = "",
+    val taxDate: String = "",
+) {
+    /** Combined land tax and parcel directory listing fees for the current interval. */
+    val landAndDirectoryFeesCurrent: Int get() = landTaxCurrent + parcelDirFeeCurrent
+
+    /** Total estimated liabilities for the upcoming tax date. */
+    val totalEstimatedLiabilities: Int
+        get() = objectTaxEstimate + lightTaxEstimate + landTaxEstimate + groupTaxEstimate + parcelDirFeeEstimate
+
+    /** Projected L$ stipend per non-exempt member, or `null` when [nonExemptMembers] is not positive. */
+    val projectedStipendPerMember: Int?
+        get() = if (nonExemptMembers > 0) (balance - totalEstimatedLiabilities) / nonExemptMembers else null
+}
+
+/** Single line item in `GroupAccountDetailsReply` (Low 356). */
+data class GroupAccountDetailEntry(
+    val description: String,
+    val amount: Int,
+)
+
+/** Itemized accounting breakdown returned by `GroupAccountDetailsReply` (Low 356). */
+data class GroupAccountDetails(
+    val groupId: UUID,
+    val requestId: UUID,
+    val intervalDays: Int,
+    val currentInterval: Int,
+    val startDate: String,
+    val items: List<GroupAccountDetailEntry> = emptyList(),
+)
+
+/** Single transaction entry in `GroupAccountTransactionsReply` (Low 358). */
+data class GroupAccountTransaction(
+    val time: String,
+    val user: String,
+    val type: Int,
+    val item: String,
+    val amount: Int,
+)
+
+/** Group sales/payout transaction log returned by `GroupAccountTransactionsReply` (Low 358). */
+data class GroupAccountTransactions(
+    val groupId: UUID,
+    val requestId: UUID,
+    val intervalDays: Int,
+    val currentInterval: Int,
+    val startDate: String,
+    val items: List<GroupAccountTransaction> = emptyList(),
+)
+
+/** Typed outcome of a `SetGroupContribution` (Low 369) submission attempt. */
+sealed interface GroupContributionResult {
+    /** The `SetGroupContribution` packet was sent to the simulator. */
+    data object Submitted : GroupContributionResult
+
+    /** The requested contribution was negative and rejected locally without sending a packet. */
+    data object InvalidAmount : GroupContributionResult
+
+    /** The session was disconnected or reconnecting so the packet could not be sent. */
+    data object NotConnected : GroupContributionResult
+}
+
+/** Per-group L$ accounting state managed by `GroupLandAccountingController`. */
+data class GroupAccountingState(
+    val groupId: UUID,
+    val intervalDays: Int = 7,
+    val currentInterval: Int = 0,
+    val summary: GroupAccountSummary? = null,
+    val details: GroupAccountDetails? = null,
+    val transactions: GroupAccountTransactions? = null,
+    val loadingSummary: Boolean = false,
+    val loadingDetails: Boolean = false,
+    val loadingTransactions: Boolean = false,
+    val summaryError: String? = null,
+    val detailsError: String? = null,
+    val transactionsError: String? = null,
 )
 
 /** Role title available to the current resident in a group (`GroupTitlesReply`, Low 376). */
@@ -3724,9 +4893,13 @@ data class TaskInventoryItem(
     val flags: Long = 0L,
     val ownerMask: Long = 0L,
     val nextOwnerMask: Long = 0L,
+    val ownerId: UUID? = null,
 ) {
     val isScript: Boolean get() = assetType == 10
     val isNotecard: Boolean get() = assetType == 7
+
+    /** True when the owner permission mask grants modify (`PERM_MODIFY = 0x4000L`). */
+    val canModify: Boolean get() = (ownerMask and InventoryPermissions.PERM_MODIFY) != 0L
     val typeLabel: String get() =
         when (assetType) {
             0 -> "Texture"
@@ -3839,6 +5012,7 @@ object TaskInventoryParser {
         var flags = 0L
         var ownerMask = 0L
         var nextMask = 0L
+        var ownerId: UUID? = null
 
         fun flush() {
             val id = itemId ?: return
@@ -3853,6 +5027,7 @@ object TaskInventoryParser {
                 flags = flags,
                 ownerMask = ownerMask,
                 nextOwnerMask = nextMask,
+                ownerId = ownerId?.takeIf { it.mostSignificantBits != 0L || it.leastSignificantBits != 0L },
             )
             itemId = null
             parentId = UUID(0, 0)
@@ -3864,6 +5039,7 @@ object TaskInventoryParser {
             flags = 0L
             ownerMask = 0L
             nextMask = 0L
+            ownerId = null
         }
 
         for (raw in rawText.lineSequence()) {
@@ -3909,6 +5085,7 @@ object TaskInventoryParser {
                         "flags" -> flags = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
                         "owner_mask" -> ownerMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
                         "next_owner_mask", "next_mask" -> nextMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
+                        "owner_id" -> ownerId = runCatching { UUID.fromString(value) }.getOrNull()
                     }
                 }
             }

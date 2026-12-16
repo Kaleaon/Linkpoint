@@ -709,7 +709,6 @@ private fun ShoulderButtonHotspot(
                 Text(
                     text = boundLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
                     color = contentColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -947,8 +946,6 @@ private fun PadNodeButton(
             Text(
                 text = shortAction,
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.sp,
-                lineHeight = 11.sp,
                 color = subColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1027,7 +1024,6 @@ private fun AnalogStickCard(
                 Text(
                     text = roleLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
                     color = cs.primary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,

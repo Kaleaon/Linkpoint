@@ -4,6 +4,10 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.model.InventoryItemPropertiesUpdate
 import app.linkpoint.core.net.Http
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -17,19 +21,31 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.atomic.AtomicLong
 
 open class AisHttpException(
     val statusCode: Int,
     message: String,
     cause: Throwable? = null,
-) : Exception(message, cause)
+    val headers: Map<String, String> = emptyMap(),
+    val retryAfterMs: Long? = null,
+) : Exception(message, cause) {
+    /** Case-insensitive header lookup. */
+    fun header(name: String): String? = headers[name]
+        ?: headers[name.lowercase()]
+        ?: headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+}
 
 class AisCapabilityUnavailableException(
     statusCode: Int,
     message: String,
     cause: Throwable? = null,
-) : AisHttpException(statusCode, message, cause)
+    headers: Map<String, String> = emptyMap(),
+) : AisHttpException(statusCode, message, cause, headers)
 
 @Serializable
 data class AisEmbeddedItem(
@@ -136,6 +152,15 @@ interface AisOperations {
         "updateItemProperties not implemented by ${this::class.simpleName}",
     )
 
+    suspend fun updateItemPropertiesWithVersions(
+        itemId: String,
+        update: InventoryItemPropertiesUpdate,
+    ): AisMutationResult<String> = AisMutationResult(
+        value = updateItemProperties(itemId, update),
+        categoryVersions = emptyMap(),
+        usedAis = true,
+    )
+
     suspend fun moveItem(
         itemId: String,
         targetFolderId: String,
@@ -199,37 +224,12 @@ interface AisTransport {
 data class AisHttpResponse(
     val statusCode: Int,
     val body: String,
-)
-
-class OkHttpAisTransport(
-    private val httpClient: (
-        method: String,
-        url: String,
-        body: String?,
-        headers: Map<String, String>,
-    ) -> AisHttpResponse,
-) : AisTransport {
-    override suspend fun execute(
-        method: String,
-        url: String,
-        body: String?,
-        headers: Map<String, String>,
-    ): AisHttpResponse {
-        val response = httpClient(method, url, body, headers)
-        if (response.statusCode == 405 || response.statusCode == 501) {
-            throw AisCapabilityUnavailableException(
-                response.statusCode,
-                "WebDAV verb $method unavailable or blocked by grid endpoint: HTTP ${response.statusCode}",
-            )
-        }
-        if (response.statusCode !in 200..299) {
-            throw AisHttpException(
-                response.statusCode,
-                "AIS HTTP $method request failed with status code ${response.statusCode}",
-            )
-        }
-        return response
-    }
+    val headers: Map<String, String> = emptyMap(),
+) {
+    /** Case-insensitive header lookup. */
+    fun header(name: String): String? = headers[name]
+        ?: headers[name.lowercase()]
+        ?: headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 }
 
 /** Bridges Linkpoint's coroutine [Http] interface into [AisTransport] for live `InventoryAPIv3` capabilities. */
@@ -256,17 +256,20 @@ class HttpAisTransport(
             )
         if (response.status == 405 || response.status == 501) {
             throw AisCapabilityUnavailableException(
-                response.status,
-                "WebDAV verb $method unavailable or blocked by grid endpoint: HTTP ${response.status}",
+                statusCode = response.status,
+                message = "WebDAV verb $method unavailable or blocked by grid endpoint: HTTP ${response.status}",
+                headers = response.headers,
             )
         }
         if (!response.ok) {
             throw AisHttpException(
-                response.status,
-                "AIS HTTP $method request failed with status code ${response.status}",
+                statusCode = response.status,
+                message = "AIS HTTP $method request failed with status code ${response.status}",
+                headers = response.headers,
+                retryAfterMs = AisClient.parseRetryAfterMs(response.headers, System.currentTimeMillis()),
             )
         }
-        return AisHttpResponse(response.status, response.text)
+        return AisHttpResponse(response.status, response.text, response.headers)
     }
 }
 
@@ -274,18 +277,156 @@ class AisClient(
     private val transport: AisTransport,
     capabilityUrl: String,
     internal val maxLinksPerBatch: Int = MAX_LINKS_PER_BATCH,
+    private val maxRetryAttempts: Int = DEFAULT_MAX_RETRY_ATTEMPTS,
+    private val baseBackoffMs: Long = DEFAULT_BASE_BACKOFF_MS,
+    private val maxRetryDelayMs: Long = DEFAULT_MAX_RETRY_DELAY_MS,
+    private val maxTotalRetryDurationMs: Long = DEFAULT_MAX_TOTAL_RETRY_DURATION_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+    private val jitterFraction: () -> Double = { ThreadLocalRandom.current().nextDouble() },
     private val onFolderVersionsUpdated: ((Map<String, Int>) -> Unit)? = null,
 ) : AisOperations {
     init {
         require(maxLinksPerBatch > 0) { "maxLinksPerBatch must be positive, got $maxLinksPerBatch" }
+        require(maxRetryAttempts >= 0) { "maxRetryAttempts must be non-negative, got $maxRetryAttempts" }
+        require(baseBackoffMs >= 0L) { "baseBackoffMs must be non-negative, got $baseBackoffMs" }
+        require(maxRetryDelayMs >= 0L) { "maxRetryDelayMs must be non-negative, got $maxRetryDelayMs" }
+        require(maxTotalRetryDurationMs >= 0L) { "maxTotalRetryDurationMs must be non-negative, got $maxTotalRetryDurationMs" }
     }
     private val baseUrl: String = capabilityUrl.trimEnd('/')
+    private val throttleUntilMs = AtomicLong(0L)
 
     private val json =
         Json {
             ignoreUnknownKeys = true
             isLenient = true
         }
+
+    private suspend fun executeWithRetry(
+        method: String,
+        url: String,
+        body: String? = null,
+        headers: Map<String, String> = emptyMap(),
+        treatRetry404AsSuccess: Boolean = false,
+    ): AisHttpResponse {
+        val startMs = clockMs()
+        val budgetDeadlineMs = startMs + maxTotalRetryDurationMs
+        var attempt = 0
+        var sawTimeout = false
+        var waitedThrottleUntilMs = 0L
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            waitedThrottleUntilMs = awaitSharedThrottle(budgetDeadlineMs, waitedThrottleUntilMs)
+            try {
+                return transport.execute(
+                    method = method,
+                    url = url,
+                    body = body,
+                    headers = headers,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AisHttpException) {
+                if (treatRetry404AsSuccess && sawTimeout && e.statusCode == 404) {
+                    return AisHttpResponse(statusCode = 204, body = "")
+                }
+                val isRetryable = e.statusCode == 429 || e.statusCode == 408
+                if (!isRetryable) {
+                    throw e
+                }
+                if (e.statusCode == 408) {
+                    sawTimeout = true
+                }
+                val now = clockMs()
+                val parsedRetryAfter = parseRetryAfterMs(e.headers, now) ?: e.retryAfterMs
+                val rawDelayMs = computeBackoffMs(
+                    headers = e.headers,
+                    attempt = attempt + 1,
+                    nowMs = now,
+                    retryAfterMsHint = parsedRetryAfter,
+                )
+                var throttleDeadline = 0L
+                if (e.statusCode == 429) {
+                    throttleDeadline = now + rawDelayMs
+                    val _ = throttleUntilMs.accumulateAndGet(throttleDeadline) { current, candidate ->
+                        maxOf(current, candidate)
+                    }
+                }
+                if (attempt >= maxRetryAttempts) {
+                    throw withParsedRetryAfter(e, parsedRetryAfter)
+                }
+                val elapsed = (now - startMs).coerceAtLeast(0L)
+                val remainingBudget = maxTotalRetryDurationMs - elapsed
+                if (remainingBudget <= 0L) {
+                    throw withParsedRetryAfter(e, parsedRetryAfter)
+                }
+                val sleepMs = minOf(rawDelayMs, remainingBudget)
+                currentCoroutineContext().ensureActive()
+                if (sleepMs > 0L) {
+                    delayFn(sleepMs)
+                }
+                if (throttleDeadline > 0L) {
+                    waitedThrottleUntilMs = maxOf(waitedThrottleUntilMs, throttleDeadline)
+                }
+                attempt++
+            }
+        }
+    }
+
+    private suspend fun awaitSharedThrottle(
+        budgetDeadlineMs: Long,
+        initialWaitedUntilMs: Long,
+    ): Long {
+        var waitedUntil = initialWaitedUntilMs
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val target = throttleUntilMs.get()
+            if (target <= waitedUntil) return waitedUntil
+            val now = clockMs()
+            val remaining = target - now
+            if (remaining <= 0L) return maxOf(waitedUntil, target)
+            val remainingBudget = budgetDeadlineMs - now
+            if (remainingBudget <= 0L) return waitedUntil
+            val sleepMs = minOf(remaining, maxRetryDelayMs, remainingBudget)
+            if (sleepMs <= 0L) return waitedUntil
+            waitedUntil = target
+            delayFn(sleepMs)
+        }
+    }
+
+    private fun computeBackoffMs(
+        headers: Map<String, String>,
+        attempt: Int,
+        nowMs: Long,
+        retryAfterMsHint: Long? = null,
+    ): Long {
+        val retryAfterMs = retryAfterMsHint ?: parseRetryAfterMs(headers, nowMs)
+        if (retryAfterMs != null) {
+            val minDelay = minOf(baseBackoffMs, maxRetryDelayMs)
+            return retryAfterMs.coerceIn(minDelay, maxRetryDelayMs)
+        }
+        val shift = (attempt - 1).coerceIn(0, 10)
+        val exp = (baseBackoffMs shl shift).coerceAtMost(maxRetryDelayMs)
+        val jitter = (exp * 0.25 * jitterFraction().coerceIn(0.0, 1.0)).toLong()
+        return (exp + jitter).coerceAtMost(maxRetryDelayMs)
+    }
+
+    private fun withParsedRetryAfter(
+        error: AisHttpException,
+        parsedRetryAfterMs: Long?,
+    ): AisHttpException {
+        if (parsedRetryAfterMs == null || error.retryAfterMs == parsedRetryAfterMs) {
+            return error
+        }
+        return AisHttpException(
+            statusCode = error.statusCode,
+            message = error.message ?: "AIS HTTP request failed with status code ${error.statusCode}",
+            cause = error.cause,
+            headers = error.headers,
+            retryAfterMs = parsedRetryAfterMs,
+        )
+    }
 
     override suspend fun copyCategory(folderId: String, targetFolderId: String): String = throw AisCapabilityUnavailableException(
         501,
@@ -296,7 +437,7 @@ class AisClient(
         val bodyPayload = Llsd.toXml(
             mapOf("parent_id" to parseUuidOrString(targetFolderId)),
         )
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "PATCH",
             url = "$baseUrl/category/$folderId",
             body = bodyPayload,
@@ -320,7 +461,7 @@ class AisClient(
                 ),
             ),
         )
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "POST",
             url = "$baseUrl/category/$parentId?tid=$tid",
             body = bodyPayload,
@@ -336,7 +477,7 @@ class AisClient(
 
     override suspend fun renameFolder(folderId: String, newName: String): String {
         val bodyPayload = Llsd.toXml(mapOf("name" to newName))
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "PATCH",
             url = "$baseUrl/category/$folderId",
             body = bodyPayload,
@@ -348,7 +489,7 @@ class AisClient(
 
     override suspend fun renameItem(itemId: String, newName: String): String {
         val bodyPayload = Llsd.toXml(mapOf("name" to newName))
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "PATCH",
             url = "$baseUrl/item/$itemId",
             body = bodyPayload,
@@ -361,7 +502,12 @@ class AisClient(
     override suspend fun updateItemProperties(
         itemId: String,
         update: InventoryItemPropertiesUpdate,
-    ): String {
+    ): String = updateItemPropertiesWithVersions(itemId, update).value
+
+    override suspend fun updateItemPropertiesWithVersions(
+        itemId: String,
+        update: InventoryItemPropertiesUpdate,
+    ): AisMutationResult<String> {
         val fields = LinkedHashMap<String, Any>()
         update.name?.let { fields["name"] = it }
         update.description?.let { fields["desc"] = it }
@@ -388,14 +534,21 @@ class AisClient(
         }
         val bodyPayload = Llsd.toXml(fields)
         val response =
-            transport.execute(
+            executeWithRetry(
                 method = "PATCH",
                 url = "$baseUrl/item/$itemId",
                 body = bodyPayload,
                 headers = mapOf("Content-Type" to CONTENT_TYPE_LLSD_XML),
             )
-        notifyFolderVersions(response.body)
-        return extractIdFromResponse(response.body, itemId)
+        val versions = extractCategoryVersions(response.body)
+        if (versions.isNotEmpty()) {
+            onFolderVersionsUpdated?.invoke(versions)
+        }
+        return AisMutationResult(
+            value = extractIdFromResponse(response.body, itemId),
+            categoryVersions = versions,
+            usedAis = true,
+        )
     }
 
     override suspend fun moveItem(itemId: String, targetFolderId: String, newName: String): String {
@@ -406,7 +559,7 @@ class AisClient(
             }
         }
         val bodyPayload = Llsd.toXml(fields)
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "PATCH",
             url = "$baseUrl/item/$itemId",
             body = bodyPayload,
@@ -422,7 +575,7 @@ class AisClient(
     )
 
     override suspend fun deleteFolder(folderId: String): Boolean {
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "DELETE",
             url = "$baseUrl/category/$folderId",
         )
@@ -431,7 +584,7 @@ class AisClient(
     }
 
     override suspend fun purgeFolder(folderId: String): Boolean {
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "DELETE",
             url = "$baseUrl/category/$folderId/children",
         )
@@ -442,9 +595,10 @@ class AisClient(
     override suspend fun deleteItem(itemId: String): Boolean = deleteItemWithVersions(itemId).value
 
     override suspend fun deleteItemWithVersions(itemId: String): AisMutationResult<Boolean> {
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "DELETE",
             url = "$baseUrl/item/$itemId",
+            treatRetry404AsSuccess = true,
         )
         val ok = response.statusCode in 200..299
         val versions = if (ok) extractCategoryVersions(response.body) else emptyMap()
@@ -455,7 +609,7 @@ class AisClient(
     }
 
     override suspend fun getItem(itemId: String): String {
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "GET",
             url = "$baseUrl/item/$itemId",
             headers = mapOf("Accept" to "application/llsd+xml"),
@@ -466,7 +620,7 @@ class AisClient(
     override suspend fun postInventory(folderId: String, jsonPayload: String): String {
         val tid = UUID.randomUUID().toString()
         val bodyPayload = normalizePayloadToLlsdXml(jsonPayload)
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "POST",
             url = "$baseUrl/category/$folderId?tid=$tid",
             body = bodyPayload,
@@ -555,7 +709,7 @@ class AisClient(
                 },
             ),
         )
-        val response = transport.execute(
+        val response = executeWithRetry(
             method = "POST",
             url = "$baseUrl/category/$folderId?tid=$tid",
             body = bodyPayload,
@@ -1024,7 +1178,30 @@ class AisClient(
     companion object {
         const val MAX_LINKS_PER_BATCH = 50
         const val CONTENT_TYPE_LLSD_XML = "application/llsd+xml"
+        const val DEFAULT_MAX_RETRY_ATTEMPTS = 3
+        const val DEFAULT_BASE_BACKOFF_MS = 250L
+        const val DEFAULT_MAX_RETRY_DELAY_MS = 10_000L
+        const val DEFAULT_MAX_TOTAL_RETRY_DURATION_MS = 20_000L
         private val EMBEDDED_GROUP_KEYS = listOf("categories", "links", "items")
         private val ROOT_ID_KEYS = listOf("category_id", "item_id", "folder_id", "id")
+
+        /**
+         * Parse an HTTP `Retry-After` header (delta seconds or RFC 1123 HTTP-date) into a
+         * non-negative delay in milliseconds relative to [nowMs]. Returns `null` if absent or invalid.
+         */
+        fun parseRetryAfterMs(headers: Map<String, String>, nowMs: Long): Long? {
+            val retryAfter = headers.entries.firstOrNull { it.key.equals("retry-after", ignoreCase = true) }?.value?.trim()
+            if (retryAfter.isNullOrEmpty()) return null
+            retryAfter.toLongOrNull()?.let { seconds ->
+                return seconds.coerceAtLeast(0L) * 1_000L
+            }
+            val dateMs = runCatching {
+                ZonedDateTime.parse(retryAfter, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+            }.getOrNull()
+            if (dateMs != null) {
+                return (dateMs - nowMs).coerceAtLeast(0L)
+            }
+            return null
+        }
     }
 }

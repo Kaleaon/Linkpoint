@@ -207,18 +207,36 @@ class AndroidWebRtcVoiceEngineLeaseTest {
             var voiceRequests = 0
             var voiceAbandons = 0
             var mediaRequests = 0
-            override fun requestVoiceFocus(onFocusChange: (Int) -> Unit): Int {
+            private val activeVoiceTokens = LinkedHashSet<Long>()
+            private val activeMediaTokens = LinkedHashSet<Long>()
+
+            override fun requestVoiceFocus(
+                token: Long,
+                onFocusChange: (Int) -> Unit,
+            ): Int {
                 voiceRequests++
+                val _ = activeVoiceTokens.add(token)
                 return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
-            override fun abandonVoiceFocus() {
-                voiceAbandons++
+
+            override fun abandonVoiceFocus(token: Long) {
+                if (activeVoiceTokens.remove(token)) {
+                    voiceAbandons++
+                }
             }
-            override fun requestMediaFocus(onFocusChange: (Int) -> Unit): Int {
+
+            override fun requestMediaFocus(
+                token: Long,
+                onFocusChange: (Int) -> Unit,
+            ): Int {
                 mediaRequests++
+                val _ = activeMediaTokens.add(token)
                 return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
-            override fun abandonMediaFocus() = Unit
+
+            override fun abandonMediaFocus(token: Long) {
+                val _ = activeMediaTokens.remove(token)
+            }
         }
         val coordinator = AppAudioFocusCoordinator(coordinatorBridge)
         assertEquals(MediaFocusState.GAINED, coordinator.setMediaPlaybackWanted(true))
@@ -257,5 +275,280 @@ class AndroidWebRtcVoiceEngineLeaseTest {
         // Late release on lease2 is a safe no-op.
         lease2.release()
         assertEquals(1, coordinatorBridge.voiceAbandons)
+    }
+
+    @Test
+    fun transientFocusLossMutesSpeakerBeforeReleasingModeAndDuckKeepsVoiceActive() {
+        val events = mutableListOf<String>()
+        val muteCalls = mutableListOf<Boolean>()
+        val bridge = object : VoiceAudioFocusController.AudioBridge by RecordingAudioBridge(
+            initialMode = AudioManager.MODE_NORMAL,
+        ) {
+            private var focusListener: ((Int) -> Unit)? = null
+
+            override fun requestAudioFocus(onFocusChange: (Int) -> Unit): Int {
+                focusListener = onFocusChange
+                return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+
+            override fun setMode(mode: Int) {
+                events += "setMode:$mode"
+            }
+
+            override fun getAvailableCommunicationDeviceTypes(): List<Int> = listOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+
+            override fun setCommunicationDeviceByType(type: Int): Boolean {
+                events += "setCommDevice:$type"
+                return true
+            }
+
+            override fun clearCommunicationDevice() {
+                events += "clearCommDevice"
+            }
+
+            fun dispatchFocusChange(change: Int) {
+                focusListener?.invoke(change)
+            }
+        }
+        val leaseManager = VoiceAudioLeaseManager(
+            setSpeakerMute = { muted ->
+                muteCalls += muted
+                events += "setSpeakerMute:$muted"
+            },
+        ) { onSuspended, onRestored, onLostPermanently ->
+            VoiceAudioFocusController(
+                bridge = bridge,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                onFocusSuspended = onSuspended,
+                onFocusRestored = onRestored,
+                onFocusLostPermanently = onLostPermanently,
+            )
+        }
+
+        val lease = leaseManager.acquireLease(onFocusSuspended = {}, onFocusRestored = {})
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertTrue(muteCalls.isEmpty())
+
+        // AUDIOFOCUS_LOSS_TRANSIENT mutes speaker strictly before clearing communication device and restoring MODE_NORMAL.
+        events.clear()
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertTrue(lease.isFocusMuted)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+        assertEquals(
+            listOf(
+                "setSpeakerMute:true",
+                "clearCommDevice",
+                "setMode:${AudioManager.MODE_NORMAL}",
+            ),
+            events,
+        )
+
+        // AUDIOFOCUS_GAIN restores MODE_IN_COMMUNICATION and routing strictly before unmuting speaker.
+        events.clear()
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertFalse(lease.isFocusMuted)
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false), muteCalls)
+        assertEquals(
+            listOf(
+                "setMode:${AudioManager.MODE_IN_COMMUNICATION}",
+                "setCommDevice:${AudioDeviceInfo.TYPE_BUILTIN_EARPIECE}",
+                "setSpeakerMute:false",
+            ),
+            events,
+        )
+
+        // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK keeps voice active and unmuted without changing mode or routing.
+        muteCalls.clear()
+        events.clear()
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertFalse(lease.isFocusMuted)
+        assertTrue(leaseManager.controller.isFocusDucked)
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertTrue(muteCalls.isEmpty())
+        assertTrue(events.isEmpty())
+
+        // AUDIOFOCUS_GAIN after ducking clears isFocusDucked without mutating mode, routing, or speaker mute.
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertFalse(leaseManager.controller.isFocusDucked)
+        assertFalse(lease.isFocusMuted)
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertTrue(muteCalls.isEmpty())
+        assertTrue(events.isEmpty())
+
+        lease.release()
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertTrue(muteCalls.isEmpty())
+    }
+
+    @Test
+    fun permanentFocusLossMutesSpeakerStrictlyBeforeRestoringNormalMode() {
+        val events = mutableListOf<String>()
+        val muteCalls = mutableListOf<Boolean>()
+        val bridge = object : VoiceAudioFocusController.AudioBridge by RecordingAudioBridge(
+            initialMode = AudioManager.MODE_NORMAL,
+        ) {
+            private var focusListener: ((Int) -> Unit)? = null
+
+            override fun requestAudioFocus(onFocusChange: (Int) -> Unit): Int {
+                focusListener = onFocusChange
+                return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+
+            override fun setMode(mode: Int) {
+                events += "setMode:$mode"
+            }
+
+            override fun abandonAudioFocus(externalLoss: Boolean) {
+                events += "abandonFocus:$externalLoss"
+                focusListener = null
+            }
+
+            fun dispatchFocusChange(change: Int) {
+                focusListener?.invoke(change)
+            }
+        }
+        val leaseManager = VoiceAudioLeaseManager(
+            setSpeakerMute = { muted ->
+                muteCalls += muted
+                events += "setSpeakerMute:$muted"
+            },
+        ) { onSuspended, onRestored, onLostPermanently ->
+            VoiceAudioFocusController(
+                bridge = bridge,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                onFocusSuspended = onSuspended,
+                onFocusRestored = onRestored,
+                onFocusLostPermanently = onLostPermanently,
+            )
+        }
+
+        val lease = leaseManager.acquireLease(onFocusSuspended = {}, onFocusRestored = {})
+        events.clear()
+
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+
+        assertTrue(lease.isFocusMuted)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+        val muteIdx = events.indexOf("setSpeakerMute:true")
+        val modeNormalIdx = events.indexOf("setMode:${AudioManager.MODE_NORMAL}")
+        assertTrue("Expected setSpeakerMute(true) strictly before setMode(MODE_NORMAL), got $events", muteIdx in 0 until modeNormalIdx)
+
+        lease.release()
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false), muteCalls)
+    }
+
+    @Test
+    fun reacquireUnmutesSpeakerOnlyWhenGrantedAfterTransientOrPermanentLossAndFailedInitialAcquire() {
+        val bridge = RecordingAudioBridge(initialMode = AudioManager.MODE_NORMAL).apply {
+            nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
+        val muteCalls = mutableListOf<Boolean>()
+        val leaseManager = VoiceAudioLeaseManager(
+            setSpeakerMute = { muteCalls += it },
+        ) { onSuspended, onRestored, onLostPermanently ->
+            VoiceAudioFocusController(
+                bridge = bridge,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                onFocusSuspended = onSuspended,
+                onFocusRestored = onRestored,
+                onFocusLostPermanently = onLostPermanently,
+            )
+        }
+
+        // Initial acquire fails -> speaker stays muted.
+        val lease = leaseManager.acquireLease(onFocusSuspended = {}, onFocusRestored = {})
+        assertFalse(lease.isAcquired)
+        assertTrue(lease.isFocusMuted)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+
+        // Reacquire while still denied -> stays muted without invoking setSpeakerMute(false).
+        assertFalse(lease.reacquire())
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+
+        // Reacquire succeeds -> unmutes speaker.
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        assertTrue(lease.reacquire())
+        assertTrue(lease.isAcquired)
+        assertFalse(lease.isFocusMuted)
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false), muteCalls)
+
+        // Transient loss -> reacquire denied stays muted -> reacquire granted unmutes.
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertEquals(listOf(true, false, true), muteCalls)
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        assertFalse(lease.reacquire())
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false, true), muteCalls)
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        assertTrue(lease.reacquire())
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false, true, false), muteCalls)
+
+        // Permanent loss -> reacquire denied stays muted -> reacquire granted unmutes.
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertEquals(listOf(true, false, true, false, true), muteCalls)
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        assertFalse(lease.reacquire())
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false, true, false, true), muteCalls)
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        assertTrue(lease.reacquire())
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false, true, false, true, false), muteCalls)
+
+        lease.release()
+    }
+
+    @Test
+    fun overlappingLeasesKeepSpeakerMutedDuringFocusLossUntilLastLeaseOrReleaseAll() {
+        val bridge = RecordingAudioBridge(initialMode = AudioManager.MODE_NORMAL)
+        val muteCalls = mutableListOf<Boolean>()
+        val leaseManager = VoiceAudioLeaseManager(
+            setSpeakerMute = { muteCalls += it },
+        ) { onSuspended, onRestored, onLostPermanently ->
+            VoiceAudioFocusController(
+                bridge = bridge,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                onFocusSuspended = onSuspended,
+                onFocusRestored = onRestored,
+                onFocusLostPermanently = onLostPermanently,
+            )
+        }
+
+        val lease1 = leaseManager.acquireLease(onFocusSuspended = {}, onFocusRestored = {})
+        val lease2 = leaseManager.acquireLease(onFocusSuspended = {}, onFocusRestored = {})
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+
+        // Releasing peer 1 while peer 2 remains open keeps speaker muted.
+        lease1.release()
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+
+        // Releasing peer 2 (last lease) resets speaker mute cleanly.
+        lease2.release()
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false), muteCalls)
+
+        // releaseAll() also resets speaker mute cleanly when leases remain open during focus loss.
+        muteCalls.clear()
+        val lease3 = leaseManager.acquireLease(onFocusSuspended = {}, onFocusRestored = {})
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true), muteCalls)
+
+        leaseManager.releaseAll()
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(listOf(true, false), muteCalls)
+        lease3.release()
+        assertEquals(listOf(true, false), muteCalls)
     }
 }

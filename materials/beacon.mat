@@ -4,6 +4,7 @@ material {
     blending : add,
     depthWrite : false,
     doubleSided : true,
+    variantFilter : [ shadowReceiver, skinning, vsm, ssr, stereo ],
     requires : [
         uv0
     ],

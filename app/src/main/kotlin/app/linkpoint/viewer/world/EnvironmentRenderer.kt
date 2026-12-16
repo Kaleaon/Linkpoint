@@ -226,14 +226,12 @@ class EnvironmentRenderer(
     private var appliedCloudBlend = -1.0
 
     /**
-     * Accumulated cloud scroll delta (LLEnvironment::mCloudScrollDelta, design §6):
-     * it persists across sky transitions so clouds do not jump when the sky changes,
-     * and is folded into the bound cloud_pos_density1.xy (x negated) each sync —
-     * there is no scroll uniform in the viewer. [lastCloudTimeSeconds] is the
-     * timeSeconds of the previous update, so dt is the real frame gap.
+     * Pure-Kotlin per-frame animation state: caches the latest 1 Hz [EnvSample]
+     * animation inputs (cloud scroll rate, base cloud_pos_density1, water fog
+     * density/modifier, water height, and underwater state) and accumulates
+     * cloud scroll delta in place with zero per-frame heap allocations.
      */
-    private var cloudScrollDelta = doubleArrayOf(0.0, 0.0)
-    private var lastCloudTimeSeconds: Float? = null
+    private val frameState = EnvironmentFrameAnimationState()
 
     /**
      * Displacer cuts for the region water (Killer Frost water prims, spec §3
@@ -312,7 +310,9 @@ class EnvironmentRenderer(
         val e = EntityManager.get().create()
         RenderableManager.Builder(1).boundingBox(Box(0f, 0f, 0f, 1.0e6f, 1.0e6f, 1.0e6f))
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, idx.size).material(0, skyMi)
-            .culling(false).priority(FilamentRenderPolicy.PRIORITY_SKY).castShadows(false).receiveShadows(false).build(engine, e)
+            .culling(false).priority(FilamentRenderPolicy.PRIORITY_SKY).castShadows(false).receiveShadows(false)
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
+            .build(engine, e)
         if (skyLayerVisible) {
             scene.addEntity(e)
             skyInScene = true
@@ -348,7 +348,9 @@ class EnvironmentRenderer(
         val e = EntityManager.get().create()
         RenderableManager.Builder(1).boundingBox(Box(0f, 0f, 0f, 1.0e6f, 1.0e6f, 1.0e6f))
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, idx.size).material(0, cloudMi)
-            .culling(false).priority(FilamentRenderPolicy.PRIORITY_CLOUDS).castShadows(false).receiveShadows(false).build(engine, e)
+            .culling(false).priority(FilamentRenderPolicy.PRIORITY_CLOUDS).castShadows(false).receiveShadows(false)
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
+            .build(engine, e)
         cloudEntity = e
         cloudVb = vb
         cloudIb = ib
@@ -388,7 +390,9 @@ class EnvironmentRenderer(
         val e = EntityManager.get().create()
         RenderableManager.Builder(1).boundingBox(Box(0f, 0f, 0f, 1.0e6f, 1.0e6f, 1.0e6f))
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, quads.indices.size).material(0, starsMi)
-            .culling(false).priority(FilamentRenderPolicy.PRIORITY_STARS_AND_AURORA).castShadows(false).receiveShadows(false).build(engine, e)
+            .culling(false).priority(FilamentRenderPolicy.PRIORITY_STARS_AND_AURORA).castShadows(false).receiveShadows(false)
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
+            .build(engine, e)
         starEntity = e
         starVb = vb
         starIb = ib
@@ -444,7 +448,9 @@ class EnvironmentRenderer(
         val e = EntityManager.get().create()
         RenderableManager.Builder(1).boundingBox(Box(0f, 0f, 0f, 1.0e6f, 1.0e6f, 1.0e6f))
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, idx.size).material(0, mi)
-            .culling(false).priority(FilamentRenderPolicy.PRIORITY_STARS_AND_AURORA).castShadows(false).receiveShadows(false).build(engine, e)
+            .culling(false).priority(FilamentRenderPolicy.PRIORITY_STARS_AND_AURORA).castShadows(false).receiveShadows(false)
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
+            .build(engine, e)
         auroraSkyEntity = e
         auroraSkyVb = vb
         auroraSkyIb = ib
@@ -482,8 +488,8 @@ class EnvironmentRenderer(
         RenderableManager.Builder(1).boundingBox(Box(0f, 0f, 0f, 1.0e6f, 1.0e6f, 1.0e6f))
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, idx.size).material(0, mi)
             .culling(false).priority(FilamentRenderPolicy.PRIORITY_GOD_RAYS).castShadows(false).receiveShadows(false)
-            // Keep sky god rays out of the refraction pass.
-            .layerMask(WaterRenderLayers.WATER_LAYER_SELECT, WaterRenderLayers.WATER_LAYER_VALUES)
+            // Keep sky god rays out of the projector shadow pass.
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
             .build(engine, e)
         godRaysEntity = e
         godRaysVb = vb
@@ -556,6 +562,50 @@ class EnvironmentRenderer(
         }
     }
 
+    /**
+     * Lightweight per-frame animation tick for clouds, stars, region water
+     * waves/reflections, and immediate underwater surface/fog transitions.
+     * Safely no-ops and returns `false` before the first [EnvSample] arrives.
+     * Returns `true` only when the underwater state (or water level) changed
+     * and [Materials.refog] should be invoked.
+     */
+    fun updateFrame(
+        waterHeight: Float,
+        camera: FloatArray,
+        timeSeconds: Float,
+        lighting: Lighting,
+    ): Boolean {
+        if (!frameState.hasSample) return false
+        lastRegionWaterHeight = waterHeight
+        return frameState.stepFrame(
+            waterHeight = waterHeight,
+            cameraZ = camera[2],
+            timeSeconds = timeSeconds,
+            cloudInScene = cloudInScene,
+            starInScene = starInScene,
+            onUpdateCloudScroll = { x, y, z ->
+                cloudMi.setParameter("uCloudPosDensity1", x, y, z)
+            },
+            onUpdateStars = { starTime, starAngle ->
+                starsMi.setParameter("uStarTime", starTime)
+                starsMi.setParameter("uStarAngle", starAngle)
+            },
+            onUpdateWater = { resolvedWaterHeight, eyeBelow ->
+                waterDriver.updateFrame(
+                    entity = waterEntity,
+                    camera = camera,
+                    timeSeconds = timeSeconds,
+                    waterHeight = resolvedWaterHeight,
+                    wantUnderwater = eyeBelow,
+                )
+            },
+            onFogChanged = { modifiedFogDensity, resolvedWaterHeight ->
+                lighting.fogDensity = modifiedFogDensity
+                lighting.waterHeight = resolvedWaterHeight
+            },
+        )
+    }
+
     /** Apply a new environment sample. [waterHeight] is the region's water level, [camera] the eye position. */
     fun update(s: EnvSample, waterHeight: Float, camera: FloatArray, timeSeconds: Float, pixelAngle: Float, lighting: Lighting) {
         setAtmosphereUniforms(skyMi, s)
@@ -578,19 +628,27 @@ class EnvironmentRenderer(
 
         setAtmosphereUniforms(cloudMi, s)
         val c = s.sky
+        val w = s.water
+        val eyeBelow = WaterFog.cameraUnderWater(camera[2].toDouble(), waterHeight.toDouble())
         val cd = f3(c.cloudColor)
         cloudMi.setParameter("uCloudColor", cd[0], cd[1], cd[2])
         // Scroll fold (design §6, CLOUD_SCROLL resolved): the accumulated delta is
         // folded into the bound d1.xy with x negated — there is no scroll uniform in
         // the viewer; the shader's `uv1 += d1.xy` is the only consumer. The delta
-        // lives here, in the renderer, because it persists across sky transitions
-        // (LLEnvironment::mCloudScrollDelta), and dt is the real gap between syncs
-        // (syncEnvironment throttles to ~1/s).
-        val dt = lastCloudTimeSeconds?.let { (timeSeconds - it).toDouble() } ?: 0.0
-        cloudScrollDelta = Env.accumulateCloudScroll(cloudScrollDelta, c.cloudScrollRate, dt)
-        lastCloudTimeSeconds = timeSeconds
-        val d1 = f3(c.cloudPosDensity1)
-        cloudMi.setParameter("uCloudPosDensity1", (d1[0] - cloudScrollDelta[0]).toFloat(), (d1[1] + cloudScrollDelta[1]).toFloat(), d1[2])
+        // lives in frameState because it persists across sky transitions
+        // (LLEnvironment::mCloudScrollDelta) and advances smoothly in updateFrame().
+        frameState.recordSync(
+            cloudScrollRate = c.cloudScrollRate,
+            cloudPosDensity1 = c.cloudPosDensity1,
+            waterFogDensity = w.fogDensity,
+            waterFogMod = w.fogMod,
+            waterHeight = waterHeight,
+            eyeUnderwater = eyeBelow,
+            timeSeconds = timeSeconds,
+            onUpdateCloudScroll = { x, y, z ->
+                cloudMi.setParameter("uCloudPosDensity1", x, y, z)
+            },
+        )
         val d2 = f3(c.cloudPosDensity2)
         cloudMi.setParameter("uCloudPosDensity2", d2[0], d2[1], d2[2])
         cloudMi.setParameter("uCloudScale", c.cloudScale.toFloat())
@@ -598,11 +656,9 @@ class EnvironmentRenderer(
         bindCloudNoise(s)
         bindStarBloom(s, timeSeconds)
 
-        val w = s.water
         val fog = f3(w.fogColor)
         val lc = f3(st.lightDiffuse)
         lastRegionWaterHeight = waterHeight
-        val eyeBelow = WaterFog.cameraUnderWater(camera[2].toDouble(), waterHeight.toDouble())
         val ns = f3(w.normalScale)
         waterDriver.update(
             entity = waterEntity,
@@ -682,6 +738,11 @@ class EnvironmentRenderer(
         waterDriver.bindRefractionMap(texture)
     }
 
+    /** Rebind region water normal-map samplers after [Materials.sampler] anisotropy changes. */
+    fun rebindWaterSamplers() {
+        waterDriver.rebindNormalMapSamplers()
+    }
+
     private fun bindCloudNoise(s: EnvSample) {
         if (!skyLayerVisible || !cloudsAndStarsVisible) {
             if (cloudInScene && cloudEntity != 0) {
@@ -690,8 +751,9 @@ class EnvironmentRenderer(
             }
             return
         }
-        val cur = gpuTextures.get(s.sky.cloudId)
-        val nxt = if (s.skyNext.cloudId != s.sky.cloudId) gpuTextures.get(s.skyNext.cloudId) else cur
+        val curFetched = gpuTextures.get(s.sky.cloudId)
+        val nxt = if (s.skyNext.cloudId != s.sky.cloudId) gpuTextures.get(s.skyNext.cloudId) else curFetched
+        val cur = if (s.skyNext.cloudId != s.sky.cloudId) gpuTextures.peekResident(s.sky.cloudId) else nxt
         val bind = resolveCloudBind(s.sky.cloudId, s.skyNext.cloudId, cur != null, nxt != null, s.sky.cloudScrollRate, s.skyBlend)
         if (bind.bind) {
             if (!cloudInScene) {
@@ -756,8 +818,9 @@ class EnvironmentRenderer(
             return
         }
         val alpha = starAlpha(s.sky.starBrightness)
-        val cur = gpuTextures.get(s.sky.bloomId)
-        val nxt = if (s.skyNext.bloomId != s.sky.bloomId) gpuTextures.get(s.skyNext.bloomId) else cur
+        val curFetched = gpuTextures.get(s.sky.bloomId)
+        val nxt = if (s.skyNext.bloomId != s.sky.bloomId) gpuTextures.get(s.skyNext.bloomId) else curFetched
+        val cur = if (s.skyNext.bloomId != s.sky.bloomId) gpuTextures.peekResident(s.sky.bloomId) else nxt
         val bind = resolveStarBind(s.sky.bloomId, s.skyNext.bloomId, cur != null, nxt != null, alpha)
         if (bind.bind) {
             if (!starInScene) {
@@ -805,9 +868,11 @@ class EnvironmentRenderer(
      * turns that disc back off until it lands.
      */
     private fun bindSunMoonTextures(s: EnvSample) {
-        val sunCurTex = s.sky.sunId?.let { gpuTextures.get(it) }
-        val sunNxtTex = if (s.skyNext.sunId != null && s.skyNext.sunId != s.sky.sunId) gpuTextures.get(s.skyNext.sunId!!) else sunCurTex
+        val sunCurFetched = s.sky.sunId?.let { gpuTextures.get(it) }
+        val _ = if (s.skyNext.sunId != null && s.skyNext.sunId != s.sky.sunId) gpuTextures.get(s.skyNext.sunId!!) else sunCurFetched
         val moonCurTex = gpuTextures.get(s.sky.moonId)
+        val sunCurTex = s.sky.sunId?.let { gpuTextures.peekResident(it) }
+        val sunNxtTex = s.skyNext.sunId?.let { gpuTextures.peekResident(it) }
         val bind = resolveSunMoonBind(
             s.sky.sunId, s.skyNext.sunId, sunCurTex != null, sunNxtTex != null, s.state.sunUp, s.skyBlend,
             s.sky.moonId, moonCurTex != null, s.state.moonUp,
@@ -886,8 +951,9 @@ class EnvironmentRenderer(
      * deliberate trunk improvement over the viewer's init-only fetch (design §6, W-8).
      */
     private fun bindRainbowHaloTextures(s: EnvSample) {
-        val rainbowTex = gpuTextures.get(s.sky.rainbowId)
+        val _ = gpuTextures.get(s.sky.rainbowId)
         val haloTex = gpuTextures.get(s.sky.haloId)
+        val rainbowTex = gpuTextures.peekResident(s.sky.rainbowId)
         val bind = resolveHaloRainbowBind(
             s.sky.rainbowId, rainbowTex != null, s.sky.moistureLevel, s.sky.dropletRadius,
             s.sky.haloId, haloTex != null, s.sky.iceLevel,
@@ -932,6 +998,20 @@ class EnvironmentRenderer(
             appliedHalo = null
             appliedHaloTex = null
         }
+    }
+
+    /** Record all texture UUIDs currently bound to sky, cloud, star, and region water samplers. */
+    fun collectActiveTextures(out: MutableSet<UUID>) {
+        waterDriver.collectActiveTextures(out)
+        appliedCloudNoise?.let { out += it }
+        appliedCloudNoiseNext?.let { out += it }
+        appliedBloom?.let { out += it }
+        appliedBloomNext?.let { out += it }
+        appliedSun?.let { out += it }
+        appliedSunNext?.let { out += it }
+        appliedMoon?.let { out += it }
+        appliedRainbow?.let { out += it }
+        appliedHalo?.let { out += it }
     }
 
     /** Rebind or safely unbind any environment sampler referencing [oldTexture] before Filament destroys it. */
@@ -1128,5 +1208,122 @@ class EnvironmentRenderer(
             idx[i * 3 + 2] = f[1]
         }
         return out to idx
+    }
+}
+
+/**
+ * Pure-Kotlin per-frame animation state for [EnvironmentRenderer].
+ * Caches the latest 1 Hz [EnvSample] animation inputs and advances cloud scroll,
+ * star twinkle/rotation, and underwater fog state transitions on every rendered
+ * frame with zero per-frame heap allocations.
+ */
+internal class EnvironmentFrameAnimationState {
+    var hasSample: Boolean = false
+        private set
+    val cloudScrollDelta = DoubleArray(2)
+    var lastWaterHeight: Float = 20f
+        private set
+    var lastEyeUnderwater: Boolean = false
+        private set
+
+    private var lastCloudTimeSeconds: Float = Float.NaN
+    private var hasCloudScrollRate: Boolean = false
+    private var cloudScrollRateX: Double = 0.0
+    private var cloudScrollRateY: Double = 0.0
+    private var cloudPosDensity1X: Float = 0f
+    private var cloudPosDensity1Y: Float = 0f
+    private var cloudPosDensity1Z: Float = 0f
+    private var waterFogDensity: Double = 0.0
+    private var waterFogMod: Double = 0.0
+
+    inline fun recordSync(
+        cloudScrollRate: DoubleArray,
+        cloudPosDensity1: DoubleArray,
+        waterFogDensity: Double,
+        waterFogMod: Double,
+        waterHeight: Float,
+        eyeUnderwater: Boolean,
+        timeSeconds: Float,
+        onUpdateCloudScroll: (x: Float, y: Float, z: Float) -> Unit,
+    ) {
+        hasSample = true
+        if (cloudScrollRate.size >= 2) {
+            hasCloudScrollRate = true
+            cloudScrollRateX = cloudScrollRate[0]
+            cloudScrollRateY = cloudScrollRate[1]
+        } else {
+            hasCloudScrollRate = false
+        }
+        cloudPosDensity1X = cloudPosDensity1[0].toFloat()
+        cloudPosDensity1Y = cloudPosDensity1[1].toFloat()
+        cloudPosDensity1Z = cloudPosDensity1[2].toFloat()
+        this.waterFogDensity = waterFogDensity
+        this.waterFogMod = waterFogMod
+        this.lastWaterHeight = waterHeight
+        this.lastEyeUnderwater = eyeUnderwater
+
+        advanceCloudScrollInPlace(timeSeconds)
+        onUpdateCloudScroll(
+            (cloudPosDensity1X - cloudScrollDelta[0]).toFloat(),
+            (cloudPosDensity1Y + cloudScrollDelta[1]).toFloat(),
+            cloudPosDensity1Z,
+        )
+    }
+
+    inline fun stepFrame(
+        waterHeight: Float,
+        cameraZ: Float,
+        timeSeconds: Float,
+        cloudInScene: Boolean,
+        starInScene: Boolean,
+        onUpdateCloudScroll: (x: Float, y: Float, z: Float) -> Unit,
+        onUpdateStars: (starTime: Float, starAngle: Float) -> Unit,
+        onUpdateWater: (waterHeight: Float, eyeUnderwater: Boolean) -> Unit,
+        onFogChanged: (modifiedFogDensity: Float, waterHeight: Float) -> Unit,
+    ): Boolean {
+        if (!hasSample) return false
+        advanceCloudScrollInPlace(timeSeconds)
+        if (cloudInScene) {
+            onUpdateCloudScroll(
+                (cloudPosDensity1X - cloudScrollDelta[0]).toFloat(),
+                (cloudPosDensity1Y + cloudScrollDelta[1]).toFloat(),
+                cloudPosDensity1Z,
+            )
+        }
+        if (starInScene) {
+            onUpdateStars(timeSeconds, timeSeconds * 0.01f)
+        }
+        val eyeBelow = WaterFog.cameraUnderWater(cameraZ.toDouble(), waterHeight.toDouble())
+        onUpdateWater(waterHeight, eyeBelow)
+
+        val waterHeightChanged = waterHeight != lastWaterHeight
+        val underwaterChanged = eyeBelow != lastEyeUnderwater
+        lastWaterHeight = waterHeight
+        if (underwaterChanged || waterHeightChanged) {
+            lastEyeUnderwater = eyeBelow
+            val modifiedFogDensity = WaterFog.modifiedWaterFogDensity(waterFogDensity, waterFogMod, eyeBelow).toFloat()
+            onFogChanged(modifiedFogDensity, waterHeight)
+            return true
+        }
+        return false
+    }
+
+    /**
+     * In-place equivalent of [Env.accumulateCloudScroll] so per-frame cloud
+     * scrolling never allocates a `DoubleArray`.
+     */
+    private fun advanceCloudScrollInPlace(timeSeconds: Float) {
+        val dt = if (lastCloudTimeSeconds.isNaN()) 0.0 else (timeSeconds - lastCloudTimeSeconds).toDouble()
+        lastCloudTimeSeconds = timeSeconds
+        if (!hasCloudScrollRate) return
+        if (cloudScrollRateX == 0.0 && cloudScrollRateY == 0.0) {
+            cloudScrollDelta[0] = 0.0
+            cloudScrollDelta[1] = 0.0
+            return
+        }
+        if (dt.isFinite() && dt > 0.0) {
+            cloudScrollDelta[0] += dt * cloudScrollRateX / 100.0
+            cloudScrollDelta[1] += dt * cloudScrollRateY / 100.0
+        }
     }
 }

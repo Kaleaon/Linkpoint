@@ -41,6 +41,12 @@ object MeshLod {
     /** LOD header keys in `LlMesh` order, indexed by viewer detail (0 = lowest). */
     val LOD_NAMES = listOf("lowest_lod", "low_lod", "medium_lod", "high_lod")
 
+    /** Discrete `PrimVolume.build` segment counts indexed by viewer detail tier (`0..3`). */
+    val PRIM_DETAIL_STEPS = intArrayOf(6, 10, 16, 24)
+
+    /** Discrete `Sculpt.build` maximum grid sizes indexed by viewer detail tier (`0..3`). */
+    val SCULPT_GRID_STEPS = intArrayOf(6, 8, 16, 32)
+
     /**
      * Resolve a viewer detail index (0 = lowest, 3 = highest) from an `LlMesh`
      * header key, or `null` if [lodName] is null or unrecognized.
@@ -50,6 +56,18 @@ object MeshLod {
         val idx = LOD_NAMES.indexOf(lodName)
         return if (idx >= 0) idx else null
     }
+
+    /** Map a viewer detail tier (`0..3`) to a discrete `PrimVolume.build` segment count (`6`, `10`, `16`, `24`). */
+    fun primDetailForTier(detail: Int): Int = PRIM_DETAIL_STEPS[detail.coerceIn(0, 3)]
+
+    /** Map an `LlMesh` LOD header key (or `null` -> highest detail) to a `PrimVolume.build` segment count. */
+    fun primDetailForLodName(lodName: String?): Int = primDetailForTier(detailFromName(lodName) ?: 3)
+
+    /** Map a viewer detail tier (`0..3`) to a discrete `Sculpt.build` maximum grid size (`6`, `8`, `16`, `32`). */
+    fun sculptGridForTier(detail: Int): Int = SCULPT_GRID_STEPS[detail.coerceIn(0, 3)]
+
+    /** Map an `LlMesh` LOD header key (or `null` -> highest detail) to a `Sculpt.build` maximum grid size. */
+    fun sculptGridForLodName(lodName: String?): Int = sculptGridForTier(detailFromName(lodName) ?: 3)
 
     /**
      * The viewer detail (0 = lowest, 3 = highest) for an object [distance]

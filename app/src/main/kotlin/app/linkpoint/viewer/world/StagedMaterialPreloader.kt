@@ -15,6 +15,43 @@ import kotlinx.coroutines.ensureActive
  */
 internal object StagedMaterialPreloader {
     /**
+     * Guard a staged renderer initialization attempt with a crash-recovery marker.
+     *
+     * When [shouldTrack] is true, [beginAttempt] is invoked synchronously before [block] runs.
+     * Callers invoke the supplied `markAttemptComplete` callback only after optional material
+     * staging and the first rendered frame complete, or immediately when falling back to a
+     * non-Filament engine. If the coroutine is cancelled via [CancellationException] before
+     * completion (for example, navigating away from `WorldScreen` or switching backends during
+     * preload, staging, or while waiting for the first frame), [completeAttempt] is invoked so
+     * normal cancellation never leaves a stale crash marker behind, whereas an uncaught native
+     * crash / process death still leaves the marker intact for next-launch recovery.
+     */
+    suspend fun <T> withRenderAttemptGuard(
+        shouldTrack: Boolean,
+        beginAttempt: () -> Unit,
+        completeAttempt: () -> Unit,
+        block: suspend (markAttemptComplete: () -> Unit) -> T,
+    ): T {
+        var attemptActive = false
+        if (shouldTrack) {
+            beginAttempt()
+            attemptActive = true
+        }
+        val markAttemptComplete: () -> Unit = {
+            if (attemptActive) {
+                attemptActive = false
+                completeAttempt()
+            }
+        }
+        return try {
+            block(markAttemptComplete)
+        } catch (e: CancellationException) {
+            markAttemptComplete()
+            throw e
+        }
+    }
+
+    /**
      * Execute staged initialization:
      * 1. Preload core material payloads off-main-thread when [needsCorePreload] is true.
      * 2. Construct the engine on the caller's (main) dispatcher after verifying coroutine liveness.
@@ -35,6 +72,7 @@ internal object StagedMaterialPreloader {
         attachOptional: (E, String, PreparedMaterialPayload) -> Boolean,
         warmOptionalVariant: (E, String) -> Unit = { _, _ -> },
         cancelPendingWarmups: (E) -> Unit = {},
+        onOptionalFailure: (String, Throwable) -> Unit = { _, _ -> },
     ): E {
         val corePayloads = if (needsCorePreload) {
             currentCoroutineContext().ensureActive()
@@ -50,11 +88,20 @@ internal object StagedMaterialPreloader {
             try {
                 for (name in optionalNames) {
                     currentCoroutineContext().ensureActive()
-                    val payload = prepareOptional(name)
-                    currentCoroutineContext().ensureActive()
-                    if (attachOptional(engine, name, payload)) {
+                    try {
+                        val payload = prepareOptional(name)
                         currentCoroutineContext().ensureActive()
-                        warmOptionalVariant(engine, name)
+                        if (attachOptional(engine, name, payload)) {
+                            currentCoroutineContext().ensureActive()
+                            warmOptionalVariant(engine, name)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        // An optional material must never take the whole viewport
+                        // down: skip it and keep staging the rest. The engine is
+                        // already published and renders without this material.
+                        onOptionalFailure(name, t)
                     }
                 }
             } catch (e: CancellationException) {

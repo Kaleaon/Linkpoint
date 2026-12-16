@@ -1,17 +1,141 @@
 package app.linkpoint.viewer.voice
 
+import android.app.Notification
+import android.content.Context
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import app.linkpoint.viewer.ViewerService
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class VoiceForegroundServiceAndCallNotificationTest {
+
+    private class FakeIntent(
+        private val fakeAction: String? = null,
+        private val booleanExtras: Map<String, Boolean> = emptyMap(),
+        private val stringExtras: Map<String, String> = emptyMap(),
+    ) : Intent() {
+        override fun getAction(): String? = fakeAction
+
+        override fun hasExtra(name: String?): Boolean = name != null && (name in booleanExtras || name in stringExtras)
+
+        override fun getBooleanExtra(name: String?, defaultValue: Boolean): Boolean = if (name != null) booleanExtras[name] ?: defaultValue else defaultValue
+
+        override fun getStringExtra(name: String?): String? = if (name != null) stringExtras[name] else null
+    }
+
+    private class FakeIncomingCallViewerService(
+        var fakeSdkInt: Int = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+        var fakeHasMicPerm: Boolean = true,
+        var fakeHasLiveHost: Boolean = true,
+    ) : ViewerService() {
+        data class BuiltNotificationArgs(
+            val statusText: String,
+            val voiceActive: Boolean,
+            val mediaActive: Boolean,
+            val nowPlaying: String?,
+        )
+
+        val foregroundCalls = mutableListOf<Pair<Int, Int>>()
+        val inPlacePosts = mutableListOf<String>()
+        val builtNotifications = mutableListOf<BuiltNotificationArgs>()
+        var cancelIncomingCallCount = 0
+        var stopForegroundCount = 0
+        var stopSelfCount = 0
+        var hostLogoutCount = 0
+        var startForegroundThrower: ((Int, Int) -> Throwable?)? = null
+        val loggedWarnings = mutableListOf<String>()
+
+        override fun currentSdkInt(): Int = fakeSdkInt
+
+        override fun hasRecordAudioPermission(): Boolean = fakeHasMicPerm
+
+        override fun hasLiveHost(): Boolean = fakeHasLiveHost
+
+        override fun buildNotification(
+            context: Context,
+            statusText: String,
+            voiceActive: Boolean,
+            mediaActive: Boolean,
+            nowPlaying: String?,
+        ): Notification {
+            builtNotifications += BuiltNotificationArgs(
+                statusText = statusText,
+                voiceActive = voiceActive,
+                mediaActive = mediaActive,
+                nowPlaying = nowPlaying,
+            )
+            return Notification()
+        }
+
+        override fun startForegroundCompat(
+            notificationId: Int,
+            notification: Notification,
+            fgsType: Int,
+        ) {
+            val err = startForegroundThrower?.invoke(notificationId, fgsType)
+            if (err != null) throw err
+            foregroundCalls += notificationId to fgsType
+        }
+
+        override fun stopForegroundCompat(flags: Int) {
+            stopForegroundCount++
+        }
+
+        override fun postNotificationInPlace(notification: Notification) {
+            inPlacePosts += lastStatusText
+        }
+
+        override fun cancelIncomingCallNotification() {
+            cancelIncomingCallCount++
+        }
+
+        override fun cancelMediaNotification() = Unit
+
+        override fun releaseMediaSession() = Unit
+
+        override fun releaseLocks() = Unit
+
+        override fun publishOfflinePresence() = Unit
+
+        override fun invokeHostLogout() {
+            hostLogoutCount++
+        }
+
+        override fun scheduleDisconnectFallback(delayMs: Long, action: Runnable) = Unit
+
+        override fun cancelDisconnectFallback() = Unit
+
+        override fun requestStopSelf(startId: Int) {
+            stopSelfCount++
+        }
+
+        override fun syncWifiLock() = Unit
+
+        override fun logWarning(message: String, error: Throwable?) {
+            loggedWarnings += message
+        }
+    }
+
+    @Before
+    fun setUp() {
+        ViewerService.isRunning = false
+        ViewerService.activeInstance = null
+    }
+
+    @After
+    fun tearDown() {
+        ViewerService.isRunning = false
+        ViewerService.activeInstance = null
+    }
 
     private fun repoRoot(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
@@ -414,5 +538,499 @@ class VoiceForegroundServiceAndCallNotificationTest {
             "AndroidManifest must not declare USE_FULL_SCREEN_INTENT",
             manifestText.contains("USE_FULL_SCREEN_INTENT"),
         )
+    }
+
+    @Test
+    fun `ViewerService hosts incoming CallStyle with currentFgsType and restores session notification on dismissal`() {
+        val service = FakeIncomingCallViewerService()
+        service.currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service
+
+        val hosted = ViewerService.showIncomingCallNotification(Notification())
+        assertTrue("Running ViewerService must host incoming CallStyle notification", hosted)
+        assertTrue(service.incomingCallRinging)
+        assertEquals(
+            listOf(
+                VoiceCallNotifications.NOTIFICATION_ID_INCOMING_CALL to ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+            ),
+            service.foregroundCalls,
+        )
+        val hostedType = service.foregroundCalls.single().second
+        assertEquals(0, hostedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        assertEquals(0, hostedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+
+        // Routine status and non-voice sync updates must not overwrite the ringing call.
+        assertTrue(
+            ViewerService.updateNotification(
+                context = service,
+                statusText = "Region updated",
+            ),
+        )
+        assertTrue(
+            ViewerService.syncMediaAndVoice(
+                context = service,
+                statusText = "Connected",
+                voiceActive = false,
+                mediaActive = false,
+                nowPlaying = null,
+                foregroundEligible = false,
+            ),
+        )
+        assertTrue(service.incomingCallRinging)
+        assertTrue("Routine updates must not post in-place session notification while ringing", service.inPlacePosts.isEmpty())
+        assertEquals(1, service.foregroundCalls.size)
+
+        // Dismissing restores NOTIFICATION_ID with currentFgsType and cancels NOTIFICATION_ID_INCOMING_CALL.
+        assertTrue(ViewerService.dismissIncomingCallNotification())
+        assertFalse(service.incomingCallRinging)
+        assertEquals(1, service.cancelIncomingCallCount)
+        assertEquals(
+            listOf(
+                VoiceCallNotifications.NOTIFICATION_ID_INCOMING_CALL to ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+                ViewerService.NOTIFICATION_ID to ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+            ),
+            service.foregroundCalls,
+        )
+
+        // Second dismiss is a clean no-op.
+        assertFalse(ViewerService.dismissIncomingCallNotification())
+        assertEquals(2, service.foregroundCalls.size)
+    }
+
+    @Test
+    fun `ViewerService incoming call hosting returns false when unavailable or startForeground throws`() {
+        // Not running / no active instance -> false.
+        assertFalse(ViewerService.showIncomingCallNotification(Notification()))
+
+        val service = FakeIncomingCallViewerService()
+        service.currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        service.startForegroundThrower = { _, _ -> IllegalArgumentException("CallStyle rejected") }
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service
+
+        assertFalse(ViewerService.showIncomingCallNotification(Notification()))
+        assertFalse(service.incomingCallRinging)
+        assertTrue(service.loggedWarnings.isNotEmpty())
+    }
+
+    @Test
+    fun `ViewerService preserves incomingCallRinging on syncMediaAndVoice with voiceActive and clears on disconnect and timeout`() {
+        // Case 1: voiceActive sync arrives while backgrounded and ringing (e.g. spatial voice already active).
+        val service1 = FakeIncomingCallViewerService()
+        service1.currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service1
+        assertTrue(ViewerService.showIncomingCallNotification(Notification()))
+
+        assertTrue(
+            ViewerService.syncMediaAndVoice(
+                context = service1,
+                statusText = "Connected · Voice active",
+                voiceActive = true,
+                mediaActive = true,
+                nowPlaying = "Parcel Radio",
+                foregroundEligible = false,
+                voiceMuted = true,
+                voiceCallLabel = "Spatial Voice",
+            ),
+        )
+        assertTrue(service1.incomingCallRinging)
+        assertEquals(0, service1.cancelIncomingCallCount)
+        assertTrue(service1.inPlacePosts.isEmpty())
+        assertEquals(
+            listOf(
+                VoiceCallNotifications.NOTIFICATION_ID_INCOMING_CALL to ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+            ),
+            service1.foregroundCalls,
+        )
+        assertEquals("Connected · Voice active", service1.lastStatusText)
+        assertTrue(service1.lastVoiceActive)
+        assertTrue(service1.lastVoiceMuted)
+        assertEquals("Spatial Voice", service1.lastVoiceCallLabel)
+        assertTrue(service1.lastMediaActive)
+        assertEquals("Parcel Radio", service1.lastNowPlaying)
+
+        // Explicit dismissal restores NOTIFICATION_ID with the latest cached state.
+        assertTrue(ViewerService.dismissIncomingCallNotification())
+        assertFalse(service1.incomingCallRinging)
+        assertEquals(1, service1.cancelIncomingCallCount)
+        assertEquals(
+            ViewerService.NOTIFICATION_ID to ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+            service1.foregroundCalls.last(),
+        )
+        assertEquals(
+            FakeIncomingCallViewerService.BuiltNotificationArgs(
+                statusText = "Connected · Voice active",
+                voiceActive = true,
+                mediaActive = true,
+                nowPlaying = "Parcel Radio",
+            ),
+            service1.builtNotifications.last(),
+        )
+
+        // Case 2: ACTION_DISCONNECT arrives while ringing.
+        val service2 = FakeIncomingCallViewerService(fakeHasLiveHost = true)
+        service2.currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service2
+        assertTrue(ViewerService.showIncomingCallNotification(Notification()))
+
+        val _ = service2.onStartCommand(FakeIntent(ViewerService.ACTION_DISCONNECT), 0, 1)
+        assertFalse(service2.incomingCallRinging)
+        assertEquals(1, service2.cancelIncomingCallCount)
+        assertEquals(
+            ViewerService.NOTIFICATION_ID to ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+            service2.foregroundCalls.last(),
+        )
+        assertEquals(1, service2.hostLogoutCount)
+
+        // Case 3: onTimeout stops service while ringing.
+        val service3 = FakeIncomingCallViewerService()
+        service3.currentFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service3
+        assertTrue(ViewerService.showIncomingCallNotification(Notification()))
+
+        service3.onTimeout(startId = 7, fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+        assertFalse(service3.incomingCallRinging)
+        assertEquals(1, service3.cancelIncomingCallCount)
+        assertEquals(1, service3.stopForegroundCount)
+        assertEquals(1, service3.stopSelfCount)
+    }
+
+    @Test
+    fun `ViewerService preserves incomingCallRinging across syncMediaAndVoice, updateNotification, and onStartCommand with voiceActive`() {
+        val service = FakeIncomingCallViewerService()
+        val fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        service.currentFgsType = fgsType
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service
+        assertTrue(ViewerService.showIncomingCallNotification(Notification()))
+
+        // 1. syncMediaAndVoice with voiceActive = true and foregroundEligible = true keeps 4101 ringing.
+        assertTrue(
+            ViewerService.syncMediaAndVoice(
+                context = service,
+                statusText = "Spatial voice live",
+                voiceActive = true,
+                mediaActive = true,
+                nowPlaying = "Ambient Stream",
+                foregroundEligible = true,
+                masterMuted = false,
+                voiceConnecting = false,
+                voiceMuted = false,
+                voiceCallLabel = "Spatial Voice",
+            ),
+        )
+        assertTrue(service.incomingCallRinging)
+        assertEquals(0, service.cancelIncomingCallCount)
+        assertEquals(1, service.foregroundCalls.size)
+        assertTrue(service.inPlacePosts.isEmpty())
+        assertEquals("Spatial voice live", service.lastStatusText)
+        assertTrue(service.lastVoiceActive)
+        assertTrue(service.lastMediaActive)
+        assertEquals("Ambient Stream", service.lastNowPlaying)
+
+        // 2. updateNotification with voiceActive = true keeps 4101 ringing and caches new fields.
+        assertTrue(
+            ViewerService.updateNotification(
+                context = service,
+                statusText = "Parcel changed",
+                voiceActive = true,
+                mediaActive = false,
+                clearNowPlaying = true,
+                voiceMuted = true,
+                voiceCallLabel = "Spatial Voice",
+            ),
+        )
+        assertTrue(service.incomingCallRinging)
+        assertEquals(0, service.cancelIncomingCallCount)
+        assertEquals(1, service.foregroundCalls.size)
+        assertTrue(service.inPlacePosts.isEmpty())
+        assertEquals("Parcel changed", service.lastStatusText)
+        assertTrue(service.lastVoiceActive)
+        assertTrue(service.lastVoiceMuted)
+        assertFalse(service.lastMediaActive)
+        assertNull(service.lastNowPlaying)
+
+        // 3. onStartCommand sync intent with voiceActive = true keeps 4101 ringing and updates cached fields.
+        val startResult = service.onStartCommand(
+            FakeIntent(
+                booleanExtras = mapOf(
+                    ViewerService.EXTRA_ACTIVE_SESSION to true,
+                    ViewerService.EXTRA_VOICE_ACTIVE to true,
+                    ViewerService.EXTRA_VOICE_MUTED to false,
+                    ViewerService.EXTRA_MEDIA_ACTIVE to true,
+                    ViewerService.EXTRA_FOREGROUND_ELIGIBLE to true,
+                ),
+                stringExtras = mapOf(
+                    ViewerService.EXTRA_STATUS to "Region sync",
+                    ViewerService.EXTRA_VOICE_CALL_LABEL to "Region Voice",
+                    ViewerService.EXTRA_NOW_PLAYING to "Club Stream",
+                ),
+            ),
+            0,
+            2,
+        )
+        assertEquals(android.app.Service.START_NOT_STICKY, startResult)
+        assertTrue(service.incomingCallRinging)
+        assertEquals(0, service.cancelIncomingCallCount)
+        assertEquals(1, service.foregroundCalls.size)
+        assertTrue(service.inPlacePosts.isEmpty())
+        assertEquals("Region sync", service.lastStatusText)
+        assertTrue(service.lastVoiceActive)
+        assertFalse(service.lastVoiceMuted)
+        assertEquals("Region Voice", service.lastVoiceCallLabel)
+        assertTrue(service.lastMediaActive)
+        assertEquals("Club Stream", service.lastNowPlaying)
+
+        // 4. Subsequent drop of voiceActive/mediaActive to false while ringing updates cached fields.
+        assertTrue(
+            ViewerService.syncMediaAndVoice(
+                context = service,
+                statusText = "Connected",
+                voiceActive = false,
+                mediaActive = false,
+                nowPlaying = null,
+                foregroundEligible = false,
+            ),
+        )
+        assertTrue(service.incomingCallRinging)
+        assertEquals(0, service.cancelIncomingCallCount)
+        assertEquals(1, service.foregroundCalls.size)
+
+        // 5. Explicit dismissal restores NOTIFICATION_ID with the latest cached state.
+        assertTrue(ViewerService.dismissIncomingCallNotification())
+        assertFalse(service.incomingCallRinging)
+        assertEquals(1, service.cancelIncomingCallCount)
+        assertEquals(
+            listOf(
+                VoiceCallNotifications.NOTIFICATION_ID_INCOMING_CALL to fgsType,
+                ViewerService.NOTIFICATION_ID to fgsType,
+            ),
+            service.foregroundCalls,
+        )
+        assertEquals(
+            FakeIncomingCallViewerService.BuiltNotificationArgs(
+                statusText = "Connected",
+                voiceActive = false,
+                mediaActive = false,
+                nowPlaying = null,
+            ),
+            service.builtNotifications.last(),
+        )
+    }
+
+    @Test
+    fun `VoiceCallNotifications routes through ViewerService first and falls back to non-CallStyle notification`() {
+        val events = mutableListOf<String>()
+
+        // Service available and accepts CallStyle -> does not build or post fallback.
+        val hostedResult = VoiceCallNotifications.routeIncomingCallNotification(
+            isServiceAvailable = { true },
+            buildCallStyle = {
+                events += "buildCallStyle"
+                Notification()
+            },
+            showInService = {
+                events += "showInService"
+                true
+            },
+            buildFallback = {
+                events += "buildFallback"
+                Notification()
+            },
+            postFallback = {
+                events += "postFallback"
+                true
+            },
+        )
+        assertTrue(hostedResult)
+        assertEquals(listOf("buildCallStyle", "showInService"), events)
+
+        // Service unavailable -> directly builds and posts non-CallStyle fallback.
+        events.clear()
+        val unavailableResult = VoiceCallNotifications.routeIncomingCallNotification(
+            isServiceAvailable = { false },
+            buildCallStyle = {
+                events += "buildCallStyle"
+                Notification()
+            },
+            showInService = {
+                events += "showInService"
+                true
+            },
+            buildFallback = {
+                events += "buildFallback"
+                Notification()
+            },
+            postFallback = {
+                events += "postFallback"
+                true
+            },
+        )
+        assertTrue(unavailableResult)
+        assertEquals(listOf("buildFallback", "postFallback"), events)
+
+        // Service rejects CallStyle -> falls back to non-CallStyle notification.
+        events.clear()
+        val rejectedResult = VoiceCallNotifications.routeIncomingCallNotification(
+            isServiceAvailable = { true },
+            buildCallStyle = {
+                events += "buildCallStyle"
+                Notification()
+            },
+            showInService = {
+                events += "showInService"
+                false
+            },
+            buildFallback = {
+                events += "buildFallback"
+                Notification()
+            },
+            postFallback = {
+                events += "postFallback"
+                true
+            },
+        )
+        assertTrue(rejectedResult)
+        assertEquals(listOf("buildCallStyle", "showInService", "buildFallback", "postFallback"), events)
+
+        // Verify fallback builder, dismissal order, and ViewerHost failure logging contracts.
+        val notifSrc = File(
+            repoRoot(),
+            "app/src/main/kotlin/app/linkpoint/viewer/voice/VoiceCallNotifications.kt",
+        ).readText()
+        val fallbackFn = notifSrc.substringAfter("fun buildIncomingCallFallbackNotification(")
+            .substringBefore("internal fun routeIncomingCallNotification(")
+        assertTrue("Fallback must use versioned incomingCallChannelId", fallbackFn.contains("incomingCallChannelId("))
+        assertTrue("Fallback must set CATEGORY_CALL", fallbackFn.contains("NotificationCompat.CATEGORY_CALL"))
+        assertTrue("Fallback must set PRIORITY_HIGH", fallbackFn.contains("NotificationCompat.PRIORITY_HIGH"))
+        assertTrue("Fallback must set FLAG_INSISTENT", fallbackFn.contains("Notification.FLAG_INSISTENT"))
+        assertTrue("Fallback must add Accept action", fallbackFn.contains("acceptIncomingCallPendingIntent("))
+        assertTrue("Fallback must add Decline action", fallbackFn.contains("ACTION_REJECT_INCOMING_CALL"))
+        assertFalse("Fallback must not apply CallStyle", fallbackFn.contains("CallStyle"))
+
+        val dismissFn = notifSrc.substringAfter("fun dismissIncomingCall(")
+            .substringBefore("fun buildIncomingCallFallbackNotification(")
+        val serviceDismissIdx = dismissFn.indexOf("ViewerService.dismissIncomingCallNotification()")
+        val nmCancelIdx = dismissFn.indexOf("nm.cancel(NOTIFICATION_ID_INCOMING_CALL)")
+        assertTrue("dismissIncomingCall must call ViewerService.dismissIncomingCallNotification()", serviceDismissIdx >= 0)
+        assertTrue("dismissIncomingCall must cancel NOTIFICATION_ID_INCOMING_CALL", nmCancelIdx >= 0)
+        assertTrue(
+            "dismissIncomingCall must call ViewerService.dismissIncomingCallNotification() before nm.cancel",
+            serviceDismissIdx < nmCancelIdx,
+        )
+
+        val viewerHostSrc = File(
+            repoRoot(),
+            "app/src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt",
+        ).readText()
+        val bgBranch = viewerHostSrc.substringAfter("IncomingCallAlertMode.BACKGROUND_NOTIFICATION -> {")
+            .substringBefore("IncomingCallAlertMode.NONE -> {")
+        assertTrue("ViewerHost must capture showIncomingCall result", bgBranch.contains("val posted = VoiceCallNotifications.showIncomingCall("))
+        assertTrue("ViewerHost must log a warning when posting fails", bgBranch.contains("Log.w("))
+    }
+
+    @Test
+    fun `VoiceCallNotifications logs warning when incoming call hosting and fallback both fail`() {
+        val warnings = mutableListOf<Pair<String, Throwable?>>()
+
+        val exceptionFallbackResult = VoiceCallNotifications.routeIncomingCallNotification(
+            isServiceAvailable = { true },
+            buildCallStyle = { Notification() },
+            showInService = { throw IllegalArgumentException("CallStyle rejected") },
+            buildFallback = { Notification() },
+            postFallback = { true },
+            logWarning = { message, error -> warnings += message to error },
+        )
+        assertTrue(exceptionFallbackResult)
+        assertEquals(1, warnings.size)
+        assertTrue(warnings.single().second is IllegalArgumentException)
+
+        warnings.clear()
+        val dualFailureByException = VoiceCallNotifications.routeIncomingCallNotification(
+            isServiceAvailable = { false },
+            buildCallStyle = { Notification() },
+            showInService = { true },
+            buildFallback = { Notification() },
+            postFallback = { throw SecurityException("Notifications blocked") },
+            logWarning = { message, error -> warnings += message to error },
+        )
+        assertFalse(dualFailureByException)
+        assertEquals(1, warnings.size)
+        assertTrue(warnings.single().second is SecurityException)
+
+        warnings.clear()
+        val dualFailureByReturnFalse = VoiceCallNotifications.routeIncomingCallNotification(
+            isServiceAvailable = { false },
+            buildCallStyle = { Notification() },
+            showInService = { true },
+            buildFallback = { Notification() },
+            postFallback = { false },
+            logWarning = { message, error -> warnings += message to error },
+        )
+        assertFalse(dualFailureByReturnFalse)
+        assertEquals(1, warnings.size)
+        assertNull(warnings.single().second)
+    }
+
+    @Test
+    fun `action dispatcher routes ACTION_TOGGLE_SPEAKER and computeForegroundState updates speaker label`() {
+        var speakerToggles = 0
+        val dispatcher = VoiceCallActionDispatcher(
+            onAccept = {},
+            onReject = {},
+            onToggleMute = {},
+            onToggleSpeaker = { speakerToggles++ },
+            onHangUp = {},
+            onDismissIncomingNotification = {},
+        )
+
+        assertTrue(dispatcher.dispatch(VoiceCallNotifications.ACTION_TOGGLE_SPEAKER, callId = null))
+        assertEquals(1, speakerToggles)
+
+        val earpieceState = ViewerService.computeForegroundState(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            voiceActive = true,
+            voiceConnecting = false,
+            voiceMuted = false,
+            voiceSpeakerOn = false,
+            voiceCallLabel = "Spatial Voice",
+            mediaActive = false,
+            nowPlaying = null,
+            statusText = null,
+            hasRecordAudioPermission = true,
+        )
+        assertEquals("Speaker", earpieceState.speakerActionLabel)
+
+        val speakerState = ViewerService.computeForegroundState(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            voiceActive = true,
+            voiceConnecting = false,
+            voiceMuted = false,
+            voiceSpeakerOn = true,
+            voiceCallLabel = "Spatial Voice",
+            mediaActive = false,
+            nowPlaying = null,
+            statusText = null,
+            hasRecordAudioPermission = true,
+        )
+        assertEquals("Earpiece", speakerState.speakerActionLabel)
+
+        val inactiveState = ViewerService.computeForegroundState(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            voiceActive = false,
+            voiceConnecting = false,
+            voiceMuted = false,
+            voiceSpeakerOn = true,
+            voiceCallLabel = null,
+            mediaActive = false,
+            nowPlaying = null,
+            statusText = "Connected",
+            hasRecordAudioPermission = true,
+        )
+        assertNull(inactiveState.speakerActionLabel)
     }
 }

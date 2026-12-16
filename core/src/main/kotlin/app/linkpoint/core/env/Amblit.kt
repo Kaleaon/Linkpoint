@@ -110,16 +110,14 @@ object Amblit {
      * ambient (the bound `ambient_color` uniform); [cloudShadow] is the
      * sky's `cloud_shadow` (0..1).
      */
-    fun tmpAmbient(ambient: DoubleArray, cloudShadow: Double): DoubleArray =
-        DoubleArray(3) { ambient[it] + (1.0 - ambient[it]) * cloudShadow * 0.5 }
+    fun tmpAmbient(ambient: DoubleArray, cloudShadow: Double): DoubleArray = DoubleArray(3) { ambient[it] + (1.0 - ambient[it]) * cloudShadow * 0.5 }
 
     /**
      * `amblit = pow(tmpAmbient, 0.9) * 0.57`, per channel
      * (`atmosphericsFuncs.glsl:125`) — still in display space; the
      * non-classic branch decodes it afterwards ([amblitGreyPerFrame]).
      */
-    fun amblitRaw(tmpAmbient: DoubleArray): DoubleArray =
-        DoubleArray(3) { tmpAmbient[it].pow(AMBLIT_EXPONENT) * AMBLIT_SCALE }
+    fun amblitRaw(tmpAmbient: DoubleArray): DoubleArray = DoubleArray(3) { tmpAmbient[it].pow(AMBLIT_EXPONENT) * AMBLIT_SCALE }
 
     /**
      * `ambientLighting(norm, light_dir)` (`atmosphericsFuncs.glsl:137-144`):
@@ -199,8 +197,7 @@ object Amblit {
      * (legacy / auto-adjust sky) → [PROBE_AMBIANCE_AUTO_ADJUST] (1.0);
      * present key → the asset value (`loadValuesFromLLSD` `:2197-2213`).
      */
-    fun probeScaleForAsset(assetValue: Double?): Double =
-        assetValue ?: PROBE_AMBIANCE_AUTO_ADJUST
+    fun probeScaleForAsset(assetValue: Double?): Double = assetValue ?: PROBE_AMBIANCE_AUTO_ADJUST
 
     /**
      * The per-frame amblit bind (design §6, E-6 remainder — the wiring chunk,

@@ -2,47 +2,33 @@ package app.linkpoint.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
-import java.io.File
+import org.junit.rules.TemporaryFolder
 
 /**
- * Static guardrail preventing non-live `:core` tests from reintroducing wall-clock polling loops
- * or local `eventually` / `waitUntil` / `waitFor` / `awaitUntil` polling helpers.
+ * Static guardrail preventing non-live `:core` tests from introducing new wall-clock polling loops,
+ * local `eventually` / `waitUntil` / `waitFor` / `awaitUntil` polling helpers, or tight
+ * `System.nanoTime()` microbenchmark assertions.
  *
- * Non-live tests must use the shared event-driven harness in [EventDrivenTestHarness.kt]
- * (`awaitState`, `awaitStateValue`, `awaitEvent`, `recordIn`, `TestSignal`, `ScriptedEventQueue`,
- * `FakeSim.awaitPacket`, `FakeSim.awaitState`, `MockGrid.awaitState`, etc.).
+ * Delegates scanning and downward-only ratchet verification to the shared [WallClockPollingScanner]
+ * in `:core` `testFixtures`.
  */
 class NoWallClockPollingGuardrailTest {
 
-    data class Violation(
-        val filePath: String,
-        val lineNumber: Int,
-        val reason: String,
-        val line: String,
-    ) {
-        override fun toString(): String = "$filePath:$lineNumber: $reason -> ${line.trim()}"
-    }
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun noNonLiveCoreTestsContainWallClockPolling() {
-        val testRoot = resolveCoreTestRoot()
-        val violations = mutableListOf<Violation>()
-
-        testRoot.walkTopDown()
-            .filter { it.isFile && it.extension == "kt" }
-            .filterNot { it.name in EXEMPT_FILES }
-            .sortedBy { it.path }
-            .forEach { file ->
-                val relativePath = file.relativeTo(testRoot).path
-                violations += scanSource(relativePath, file.readText())
-            }
+        val testRoot = WallClockPollingScanner.resolveModuleTestRoot("core")
+        val baselineFile = WallClockPollingScanner.resolveBaselineFile()
+        val errors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baselineFile)
 
         assertTrue(
-            "Wall-clock polling patterns found in non-live :core tests. " +
-                "Use EventDrivenTestHarness helpers instead:\n" +
-                violations.joinToString("\n"),
-            violations.isEmpty(),
+            "Wall-clock polling / microbenchmark guardrail failed in :core tests:\n" +
+                errors.joinToString("\n\n"),
+            errors.isEmpty(),
         )
     }
 
@@ -67,7 +53,7 @@ class NoWallClockPollingGuardrailTest {
             }
             """.trimIndent()
 
-        val violations = scanSource("SampleTest.kt", sample)
+        val violations = WallClockPollingScanner.scanSource("SampleTest.kt", sample)
         assertEquals(4, violations.size)
         assertTrue(violations.all { it.reason.contains("Local polling helper") })
     }
@@ -94,13 +80,161 @@ class NoWallClockPollingGuardrailTest {
             }
             """.trimIndent()
 
-        val violations = scanSource("SampleLoopTest.kt", sample)
+        val violations = WallClockPollingScanner.scanSource("SampleLoopTest.kt", sample)
         assertEquals(2, violations.size)
         assertTrue(violations.all { it.reason.contains("Wall-clock polling loop") })
     }
 
     @Test
-    fun acceptsLegitimateTimingAssertionsAndBlockingSocketLoops() {
+    fun rejectsNestedParenAndMultilineWhilePollingLoops() {
+        val sample =
+            """
+            package app.linkpoint.core
+            class BalancedWhileTest {
+                suspend fun nestedParenLoop() {
+                    val deadline = System.currentTimeMillis() + 2_000L
+                    while (textureRequests.get() < 1 && System.currentTimeMillis() < deadline) {
+                        delay(15L)
+                    }
+                }
+                suspend fun multilineWhileLoop() {
+                    val deadline = System.currentTimeMillis() + 5_000L
+                    while (
+                        (progress.value.isCrawling || visited.size < 10) &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        delay(10)
+                    }
+                }
+            }
+            """.trimIndent()
+
+        val violations = WallClockPollingScanner.scanSource("BalancedWhileTest.kt", sample)
+        assertEquals(2, violations.size)
+        assertTrue(violations.all { it.reason.contains("Wall-clock polling loop") })
+    }
+
+    @Test
+    fun rejectsRepeatWithEarlyExitAndWithTimeoutWhileDelayLoops() {
+        val sample =
+            """
+            package app.linkpoint.core
+            class RepeatAndTimeoutTest {
+                suspend fun repeatReturnPolling() {
+                    repeat(100) {
+                        if (fetcher.peek(id) != null) return@repeat
+                        delay(10)
+                    }
+                }
+                fun repeatBreakSleepPolling() {
+                    repeat(50) {
+                        if (ready) break
+                        Thread.sleep(5)
+                    }
+                }
+                suspend fun withTimeoutWhileDelay() {
+                    withTimeout(5_000) {
+                        while (count.get() < 3) delay(5)
+                    }
+                }
+                suspend fun withTimeoutQualifiedDelay() {
+                    withTimeoutOrNull(1_000L) {
+                        while (busy) {
+                            kotlinx.coroutines.delay(5L)
+                        }
+                    }
+                }
+            }
+            """.trimIndent()
+
+        val violations = WallClockPollingScanner.scanSource("RepeatAndTimeoutTest.kt", sample)
+        assertEquals(4, violations.size)
+        assertEquals(2, violations.count { it.reason.contains("repeat() polling loop") })
+        assertEquals(2, violations.count { it.reason.contains("withTimeout() while-delay") })
+    }
+
+    @Test
+    fun rejectsTightNanoTimeBenchmarkAssertions() {
+        val sample =
+            """
+            package app.linkpoint.core
+            class TightBenchTest {
+                fun latencyBench() {
+                    val startNs = System.nanoTime()
+                    doWork()
+                    val medianMs = (System.nanoTime() - startNs) / 1_000_000.0
+                    assertTrue("too slow", medianMs < 0.5)
+                }
+                fun speedupBench() = runBlocking {
+                    val t0 = System.nanoTime()
+                    doOld()
+                    val oldNs = System.nanoTime() - t0
+                    val t1 = System.nanoTime()
+                    doNew()
+                    val newNs = System.nanoTime() - t1
+                    val speedup = oldNs.toDouble() / newNs.toDouble()
+                    assertTrue("expected speedup", speedup >= 4.0)
+                    assertTrue("faster", newNs < oldNs)
+                }
+            }
+            """.trimIndent()
+
+        val violations = WallClockPollingScanner.scanSource("TightBenchTest.kt", sample)
+        assertEquals(3, violations.size)
+        assertTrue(violations.all { it.reason.contains("Tight System.nanoTime()") })
+    }
+
+    @Test
+    fun rejectsTightKotlinTimingHelperBenchmarkAssertions() {
+        val sample =
+            """
+            package app.linkpoint.core
+            class TightKotlinTimingBenchTest {
+                fun trailingLambdaMeasureNanoTime() {
+                    val cachedCountNs = measureNanoTime {
+                        doWork()
+                    }
+                    assertTrue("too slow", cachedCountNs < 50_000_000L)
+                }
+                fun parenthesizedMeasureTimeMillis() {
+                    val elapsedMs = measureTimeMillis({ doWork() })
+                    assertTrue(elapsedMs < 50L)
+                }
+                fun qualifiedMeasureNanoTime() {
+                    val scanNs = kotlin.system.measureNanoTime {
+                        doWork()
+                    }
+                    val scanMs = scanNs / 1_000_000.0
+                    assertTrue("scan too slow", scanMs < 50.0)
+                }
+                fun qualifiedMeasureTimeWithWholeNanos() {
+                    val elapsed = kotlin.time.measureTime {
+                        doWork()
+                    }
+                    assertTrue(elapsed.inWholeNanoseconds < 50_000_000L)
+                }
+                fun measureTimeWithWholeMillisAndDurationLiterals() {
+                    val elapsed = measureTime {
+                        doWork()
+                    }
+                    assertTrue(elapsed.inWholeMilliseconds < 50L)
+                    assertTrue(elapsed < 50.milliseconds)
+                    assertTrue(elapsed < 50_000_000.nanoseconds)
+                }
+            }
+            """.trimIndent()
+
+        val violations = WallClockPollingScanner.scanSource("TightKotlinTimingBenchTest.kt", sample)
+        assertEquals("Expected 7 tight Kotlin timing helper violations, got: $violations", 7, violations.size)
+        assertTrue(
+            violations.all {
+                it.reason.contains("Tight System.nanoTime()") && it.reason.contains("Kotlin timing helper")
+            },
+        )
+    }
+
+    @Test
+    fun acceptsLegitimateTimingAssertionsBlockingSocketsAndNonPollingRepeats() {
         val sample =
             """
             package app.linkpoint.core
@@ -110,6 +244,25 @@ class NoWallClockPollingGuardrailTest {
                     doWork()
                     val elapsed = System.currentTimeMillis() - start
                     assertTrue(elapsed < 5_000L)
+                }
+                fun coarseNanoDeadlineAssertion() {
+                    val startedAt = System.nanoTime()
+                    doRequest()
+                    val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                    assertTrue("must fail within 1s", elapsedMs < 1_000L)
+                    assertTrue("expected emissions <= 4", emissions.get() <= 4)
+                }
+                fun coarseKotlinTimingHelperAssertions() {
+                    val elapsedMs = measureTimeMillis { doRequest() }
+                    assertTrue("must complete within 1s", elapsedMs < 1_000L)
+                    assertTrue("non-timing count", emissions.get() <= 4)
+                    val elapsedNs = measureNanoTime { doRequest() }
+                    assertTrue("must complete within 1s", elapsedNs < 1_000_000_000L)
+                    val elapsed = measureTime { doRequest() }
+                    assertTrue(elapsed.inWholeMilliseconds < 1_000L)
+                    assertTrue(elapsed.inWholeNanoseconds < 1_000_000_000L)
+                    assertTrue(elapsed < 1_000.milliseconds)
+                    assertTrue(elapsed < 1.seconds)
                 }
                 fun blockingSocketReceiveLoop() {
                     val deadline = System.currentTimeMillis() + 5_000L
@@ -124,141 +277,78 @@ class NoWallClockPollingGuardrailTest {
                         socket.send(entry.packet)
                     }
                 }
+                suspend fun repeatLoadGeneratorWithoutEarlyExit() {
+                    repeat(20) {
+                        sendPacket()
+                        delay(5)
+                    }
+                }
+                fun commentsAndStringsIgnored() {
+                    // while (System.currentTimeMillis() < end) { delay(10) }
+                    /* withTimeout(5_000) { /* nested */ while (busy) delay(5) } */
+                    val text = "while (System.currentTimeMillis() < end) { delay(10) }"
+                    assertTrue(text.isNotEmpty())
+                }
             }
             """.trimIndent()
 
-        val violations = scanSource("LegitTest.kt", sample)
-        assertTrue("Legitimate timing/socket patterns must not be flagged: $violations", violations.isEmpty())
+        val violations = WallClockPollingScanner.scanSource("LegitTest.kt", sample)
+        assertTrue("Legitimate timing/socket/load patterns must not be flagged: $violations", violations.isEmpty())
     }
 
-    companion object {
-        private val EXEMPT_FILES =
-            setOf(
-                // Live-grid integration tests against real OpenSim / Second Life servers
-                "OpenSimLiveTest.kt",
-                "OpenSimLiveSessionTest.kt",
-                "OpenSimLiveSocialTest.kt",
-                "SecondLifeLiveTest.kt",
-                "MaterialIdsOpenSimLiveTest.kt",
-                // Harness & guardrail itself
-                "EventDrivenTestHarness.kt",
-                "NoWallClockPollingGuardrailTest.kt",
-            )
-
-        private val LOCAL_HELPER_REGEX =
-            Regex(
-                """^\s*(?:private\s+|internal\s+|protected\s+)?(?:suspend\s+)?fun\s+(?:<[^>]+>\s+)?(eventually|eventuallySuspend|waitUntil|waitFor|awaitUntil)\s*\(""",
-            )
-
-        private val WHILE_WALL_CLOCK_REGEX =
-            Regex(
-                """\bwhile\s*\([^)]*(?:System\.currentTimeMillis\s*\(\)|System\.nanoTime\s*\(\))""",
-            )
-
-        private val SLEEP_OR_DELAY_REGEX =
-            Regex("""\b(?:delay|Thread\.sleep)\s*\(""")
-
-        private fun resolveCoreTestRoot(): File {
-            val candidates =
-                listOf(
-                    File("src/test/kotlin"),
-                    File("core/src/test/kotlin"),
-                )
-            return candidates.firstOrNull { it.isDirectory }
-                ?: error("Could not locate core/src/test/kotlin from ${File(".").absolutePath}")
-        }
-
-        fun scanSource(
-            filePath: String,
-            source: String,
-        ): List<Violation> {
-            val violations = mutableListOf<Violation>()
-            val lines = source.lines()
-
-            var inBlockComment = false
-            for (index in lines.indices) {
-                val raw = lines[index]
-                val stripped = stripComments(raw, inBlockComment)
-                inBlockComment = stripped.second
-                val code = stripped.first
-
-                if (LOCAL_HELPER_REGEX.containsMatchIn(code)) {
-                    violations +=
-                        Violation(
-                            filePath = filePath,
-                            lineNumber = index + 1,
-                            reason = "Local polling helper definition",
-                            line = raw,
-                        )
-                }
-
-                if (WHILE_WALL_CLOCK_REGEX.containsMatchIn(code)) {
-                    val loopBlock = extractLoopBody(lines, index)
-                    if (SLEEP_OR_DELAY_REGEX.containsMatchIn(loopBlock)) {
-                        violations +=
-                            Violation(
-                                filePath = filePath,
-                                lineNumber = index + 1,
-                                reason = "Wall-clock polling loop with delay()/Thread.sleep()",
-                                line = raw,
-                            )
+    @Test
+    fun ratchetBaselineFailsOnUnlistedIncreasedAndStaleEntries() {
+        val testRoot = tempFolder.newFolder("core-src-test")
+        val pkgDir = testRoot.resolve("app/linkpoint/core").apply { val _ = mkdirs() }
+        val legacyFile = pkgDir.resolve("LegacyPollingTest.kt")
+        legacyFile.writeText(
+            """
+            package app.linkpoint.core
+            class LegacyPollingTest {
+                suspend fun legacy() {
+                    withTimeout(1_000) {
+                        while (!ready) delay(10)
                     }
                 }
             }
-            return violations
-        }
+            """.trimIndent(),
+        )
 
-        private fun stripComments(
-            line: String,
-            initiallyInBlockComment: Boolean,
-        ): Pair<String, Boolean> {
-            val out = StringBuilder(line.length)
-            var inBlock = initiallyInBlockComment
-            var i = 0
-            while (i < line.length) {
-                if (inBlock) {
-                    if (i + 1 < line.length && line[i] == '*' && line[i + 1] == '/') {
-                        inBlock = false
-                        i += 2
-                    } else {
-                        i++
-                    }
-                } else {
-                    if (i + 1 < line.length && line[i] == '/' && line[i + 1] == '/') {
-                        break
-                    } else if (i + 1 < line.length && line[i] == '/' && line[i + 1] == '*') {
-                        inBlock = true
-                        i += 2
-                    } else {
-                        out.append(line[i])
-                        i++
-                    }
+        val baseline = tempFolder.newFile("baseline.txt")
+        baseline.writeText("core/src/test/kotlin/app/linkpoint/core/LegacyPollingTest.kt 1\n")
+        assertTrue(
+            "Exact baseline match must pass",
+            WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline).isEmpty(),
+        )
+
+        // Stale higher ceiling must fail
+        baseline.writeText("core/src/test/kotlin/app/linkpoint/core/LegacyPollingTest.kt 2\n")
+        val staleErrors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline)
+        assertEquals(1, staleErrors.size)
+        assertTrue(staleErrors.single().contains("Stale baseline entry"))
+
+        // Unlisted file must fail
+        baseline.writeText("# empty\n")
+        val unlistedErrors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline)
+        assertEquals(1, unlistedErrors.size)
+        assertTrue(unlistedErrors.single().contains("Unlisted file"))
+        assertTrue(unlistedErrors.single().contains("EventDrivenTestHarness"))
+
+        // Increased count must fail
+        legacyFile.writeText(
+            """
+            package app.linkpoint.core
+            class LegacyPollingTest {
+                suspend fun legacy() {
+                    withTimeout(1_000) { while (!ready) delay(10) }
+                    withTimeout(1_000) { while (!done) delay(10) }
                 }
             }
-            return out.toString() to inBlock
-        }
-
-        private fun extractLoopBody(
-            lines: List<String>,
-            startIndex: Int,
-        ): String {
-            val sb = StringBuilder()
-            var depth = 0
-            var sawOpenBrace = false
-            for (i in startIndex until minOf(lines.size, startIndex + 40)) {
-                val line = lines[i]
-                sb.append(line).append('\n')
-                for (ch in line) {
-                    if (ch == '{') {
-                        depth++
-                        sawOpenBrace = true
-                    } else if (ch == '}') {
-                        depth--
-                    }
-                }
-                if (sawOpenBrace && depth <= 0) break
-            }
-            return sb.toString()
-        }
+            """.trimIndent(),
+        )
+        baseline.writeText("core/src/test/kotlin/app/linkpoint/core/LegacyPollingTest.kt 1\n")
+        val increasedErrors = WallClockPollingScanner.verifyModuleAgainstBaseline("core", testRoot, baseline)
+        assertEquals(1, increasedErrors.size)
+        assertTrue(increasedErrors.single().contains("increased violations from ceiling 1 to 2"))
     }
 }

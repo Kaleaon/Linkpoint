@@ -1,36 +1,75 @@
 package app.linkpoint.viewer.ui
 
+import android.content.Context
+import android.view.MotionEvent
 import android.view.SurfaceView
-import androidx.activity.compose.BackHandler
+import android.view.View
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -42,25 +81,49 @@ import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.input.InputAxesState
 import app.linkpoint.viewer.input.InputConfig
 import app.linkpoint.viewer.input.WorldAction
+import app.linkpoint.viewer.theme.LocalLargeTypeEnabled
+import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.effectiveFontScale
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
+import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedHoldActionButton
-import app.linkpoint.viewer.world.FilamentRuntimeState
-import app.linkpoint.viewer.world.PlanetRenderer
+import app.linkpoint.viewer.ui.components.ThemedHudSurface
+import app.linkpoint.viewer.ui.components.linkpointFocusable
+import app.linkpoint.viewer.ui.components.rememberHapticPerformer
+import app.linkpoint.viewer.ui.components.rememberPredictiveBackPreviewState
+import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
+import app.linkpoint.viewer.world.NativeGraphicsLoader
+import app.linkpoint.viewer.world.PlanetRenderSettings
+import app.linkpoint.viewer.world.PlanetRenderSurface
+import app.linkpoint.viewer.world.RenderBackendProbe
+import app.linkpoint.viewer.world.evaluatePlanetPreFlight
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicReference
 
+private const val HOLD_PAD_TAP_PULSE_MS = 180L
+private const val READOUT_POLL_MS = 250L
+
 internal const val PLANET_TOUCH_TURN_RATE_RAD_PER_SEC = 1.8
 internal const val PLANET_TOUCH_PITCH_RATE_RAD_PER_SEC = 1.2
 internal const val PLANET_LOOK_YAW_RATE_RAD_PER_SEC = 2.2
 internal const val PLANET_LOOK_PITCH_RATE_RAD_PER_SEC = 1.8
 
+private data class PlanetReadoutSnapshot(
+    val x: Double,
+    val y: Double,
+    val z: Double,
+    val grounded: Boolean,
+)
+
 /**
- * Thread-safe merger for [PlanetScreen] touch [HoldPad] state, one-shot jump latch,
+ * Thread-safe merger for [PlanetScreen] touch [PlanetHoldAction] state, one-shot jump latch,
  * and hardware [InputAxesState] from `host.worldInput`.
  */
 internal class PlanetInputController(
@@ -109,6 +172,22 @@ internal class PlanetInputController(
     fun updateHardwareInput(axes: InputAxesState, config: InputConfig) = updateLocked {
         hardwareAxes = axes
         inputConfig = config
+    }
+
+    /** Clears all held movement axes on focus loss or window blur while preserving fly mode. */
+    fun releaseHeldAxes() = updateLocked {
+        turnLeftHeld = false
+        turnRightHeld = false
+        lookUpHeld = false
+        lookDownHeld = false
+        strafeLeftHeld = false
+        strafeRightHeld = false
+        forwardHeld = false
+        backwardHeld = false
+        ascendHeld = false
+        descendHeld = false
+        pendingJump = false
+        hardwareAxes = InputAxesState()
     }
 
     /** Clears all held touch/hardware movement and pending jump on lifecycle pause or dispose. */
@@ -174,7 +253,7 @@ internal class PlanetInputController(
             hardwareAxes.lookYaw.toDouble() * PLANET_LOOK_YAW_RATE_RAD_PER_SEC
         val pitchRate = touchPitchRate +
             hardwareAxes.lookPitch.toDouble() * PLANET_LOOK_PITCH_RATE_RAD_PER_SEC
-        val jump = (includeJumpLatch && pendingJump) || ascendHeld || hardwareAxes.moveUp > 0.5f
+        val jump = (includeJumpLatch && pendingJump) || ascendHeld || hardwareAxes.moveUp > 0.5f || hardwareAxes.primaryFire
         val descend = descendHeld || hardwareAxes.moveUp < -0.5f
 
         return MoveInput(
@@ -190,29 +269,112 @@ internal class PlanetInputController(
 }
 
 /**
- * B0 manifold planet screen. Controls are plain hold/tap pads (no
- * long-press or gesture-only input — Joe's phone has neither to spare).
- * Movement intent is merged from touch pads and `host.worldInput` into an
- * [AtomicReference] the renderer reads each frame; the session itself is
- * f64 world space (see WorldSession).
+ * B0 manifold planet screen. Controls are accessible press-and-hold / tap actions
+ * arranged in a responsive two-tier dock that fits inside 360dp viewports at default
+ * and 200% font scale. Movement intent is merged from touch controls and `host.worldInput`
+ * into an [AtomicReference] the renderer reads each frame; the session itself is f64
+ * world space (see [WorldSession]).
  */
 @Composable
-fun PlanetScreen(host: ViewerHost, session: WorldSession) {
-    val inputController = remember { PlanetInputController() }
+fun PlanetScreen(
+    host: ViewerHost,
+    session: WorldSession,
+    isInPip: Boolean = false,
+) {
+    val performHaptic = rememberHapticPerformer()
+    val look = LocalLinkpointLook.current
+    val focusManager = LocalFocusManager.current
+    val inputModeManager = LocalInputModeManager.current
+    val inputController = remember(session) { PlanetInputController() }
     val lifecycleOwner = LocalLifecycleOwner.current
-    var fly by remember { mutableStateOf(false) }
+    val windowInfo = LocalWindowInfo.current
+    var fly by rememberSaveable { mutableStateOf(false) }
     var hudControlFocused by remember { mutableStateOf(false) }
-    var readout by remember { mutableStateOf("") }
-    var showLeaveConfirm by remember(session) { mutableStateOf(false) }
-    var rendererErrorDetail by remember {
+    var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+    var hudTouchRestoreNonce by remember { mutableIntStateOf(0) }
+    var readoutSnapshot by remember(session) {
+        val initial = session.state
         mutableStateOf(
-            FilamentRuntimeState.initError?.let { err ->
-                err.message?.trim()?.takeIf { it.isNotEmpty() }?.take(120) ?: err::class.java.simpleName
-            },
+            PlanetReadoutSnapshot(
+                x = initial.position.x,
+                y = initial.position.y,
+                z = initial.position.z,
+                grounded = initial.grounded,
+            ),
+        )
+    }
+    var showLeaveConfirm by remember(session) { mutableStateOf(false) }
+    var retryNonce by remember(session) { mutableIntStateOf(0) }
+    var rendererErrorDetail by remember(session) { mutableStateOf<String?>(null) }
+    var activeRenderer by remember { mutableStateOf<PlanetRenderSurface?>(null) }
+
+    val drawDistanceMeters by host.drawDistanceMeters.collectAsState()
+    val maxDrawnObjects by host.maxDrawnObjects.collectAsState()
+    val lodFactor by host.lodFactor.collectAsState()
+    val dynamicResolutionEnabled by host.dynamicResolutionEnabled.collectAsState()
+    val antiAliasingMode by host.antiAliasingMode.collectAsState()
+    val batterySaverEnabled by host.batterySaverEnabled.collectAsState()
+    val vsyncMode by host.vsyncMode.collectAsState()
+    val frameRateCap by host.frameRateCap.collectAsState()
+    val renderEngineBackend by host.renderEngineBackend.collectAsState()
+    val filamentGraphicsApi by host.filamentGraphicsApi.collectAsState()
+
+    val renderSettings = remember(
+        drawDistanceMeters,
+        maxDrawnObjects,
+        lodFactor,
+        dynamicResolutionEnabled,
+        antiAliasingMode,
+        batterySaverEnabled,
+        vsyncMode,
+        frameRateCap,
+        renderEngineBackend,
+        filamentGraphicsApi,
+    ) {
+        PlanetRenderSettings(
+            drawDistanceMeters = drawDistanceMeters,
+            maxDrawnObjects = maxDrawnObjects,
+            lodFactor = lodFactor,
+            dynamicResolutionEnabled = dynamicResolutionEnabled,
+            antiAliasingMode = antiAliasingMode,
+            batterySaverEnabled = batterySaverEnabled,
+            vsyncMode = vsyncMode,
+            frameRateCap = frameRateCap,
+            renderEngineBackend = renderEngineBackend,
+            filamentGraphicsApi = filamentGraphicsApi,
         )
     }
 
+    LaunchedEffect(activeRenderer, renderSettings, isInPip) {
+        activeRenderer?.updateSettings(renderSettings)
+        activeRenderer?.updatePictureInPictureMode(isInPip)
+    }
+
+    LaunchedEffect(renderEngineBackend, filamentGraphicsApi) {
+        rendererErrorDetail = null
+    }
+
+    LaunchedEffect(session, fly) {
+        inputController.setFly(fly)
+    }
+
     val latestShowLeaveConfirm by rememberUpdatedState(showLeaveConfirm)
+
+    fun requestViewportFocus(clearComposeFocus: Boolean = false) {
+        if (clearComposeFocus) {
+            focusManager.clearFocus()
+        }
+        hudControlFocused = false
+        val sv = surfaceViewRef ?: return
+        if (sv.isAttachedToWindow && sv.isVisible) {
+            sv.requestFocus()
+        }
+        sv.post {
+            if (sv.isAttachedToWindow && sv.isVisible && !hudControlFocused && !latestShowLeaveConfirm) {
+                sv.requestFocus()
+            }
+        }
+    }
 
     fun requestLeaveConfirm() {
         host.worldInput.clearHeld()
@@ -220,12 +382,38 @@ fun PlanetScreen(host: ViewerHost, session: WorldSession) {
         showLeaveConfirm = true
     }
 
-    BackHandler(enabled = !showLeaveConfirm) {
-        requestLeaveConfirm()
+    val planetBackPreviewState = rememberPredictiveBackPreviewState()
+    val planetReducedMotion = rememberReducedMotionEnabled()
+    PredictiveBackHandler(enabled = !showLeaveConfirm) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                planetBackPreviewState.onEvent(
+                    event = event,
+                    reducedMotion = planetReducedMotion,
+                )
+            }
+            planetBackPreviewState.onCompleted()
+            requestLeaveConfirm()
+        } catch (e: CancellationException) {
+            planetBackPreviewState.onCancelled(reducedMotion = planetReducedMotion)
+            throw e
+        }
     }
 
     LaunchedEffect(hudControlFocused) {
         host.worldInput.viewportFocused = !hudControlFocused
+    }
+
+    LaunchedEffect(showLeaveConfirm, surfaceViewRef, hudTouchRestoreNonce) {
+        if (shouldRestoreViewportFocusAfterOverlayClose(
+                isActive = true,
+                isTouchMode = inputModeManager.inputMode == InputMode.Touch,
+                anyOverlayOpen = showLeaveConfirm,
+                textInputFocused = host.worldInput.textInputFocused,
+            )
+        ) {
+            requestViewportFocus(clearComposeFocus = true)
+        }
     }
 
     LaunchedEffect(showLeaveConfirm) {
@@ -297,180 +485,489 @@ fun PlanetScreen(host: ViewerHost, session: WorldSession) {
 
     LaunchedEffect(host.worldInput, inputController) {
         host.worldInput.movementPulses.collect { action ->
-            if (action == WorldAction.JUMP_FLY_UP && !fly) {
+            if ((action == WorldAction.JUMP_FLY_UP || action == WorldAction.PRIMARY_FIRE) && !fly) {
                 inputController.triggerJump()
             }
+        }
+    }
+
+    fun releaseAllMovementAxes() {
+        host.worldInput.clearHeld()
+        inputController.releaseHeldAxes()
+    }
+
+    DisposableEffect(session) {
+        onDispose {
+            inputController.resetForPause()
+        }
+    }
+
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        if (!windowInfo.isWindowFocused) {
+            releaseAllMovementAxes()
         }
     }
 
     LaunchedEffect(session) {
         while (true) {
             val st = session.state
-            readout = "%.1f, %.1f, %.1f m · %s".format(
-                st.position.x,
-                st.position.y,
-                st.position.z,
-                if (st.grounded) "grounded" else "airborne",
+            readoutSnapshot = PlanetReadoutSnapshot(
+                x = st.position.x,
+                y = st.position.y,
+                z = st.position.z,
+                grounded = st.grounded,
             )
-            delay(250)
+            delay(READOUT_POLL_MS)
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    val viewportDescription = PlanetScreenAccessibility.viewportContentDescription(session.params.name)
+    val groundedLabel = stringResource(
+        if (readoutSnapshot.grounded) R.string.planet_readout_grounded else R.string.planet_readout_airborne,
+    )
+    val positionReadout = stringResource(
+        R.string.planet_readout_position,
+        readoutSnapshot.x,
+        readoutSnapshot.y,
+        readoutSnapshot.z,
+        groundedLabel,
+    )
+    val subtitleText = stringResource(
+        R.string.planet_status_subtitle,
+        session.displayName,
+        session.params.seed,
+        positionReadout,
+    )
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onFocusChanged { focusState ->
+                if (!focusState.hasFocus) {
+                    releaseAllMovementAxes()
+                }
+            }
+            .linkpointFocusable(),
+    ) {
         val initErrorDetail = rendererErrorDetail
         if (initErrorDetail != null) {
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                tonalElevation = 2.dp,
+            ThemedCard(
+                contentPadding = PaddingValues(20.dp),
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(horizontal = 24.dp)
                     .testTag("planet_renderer_unavailable"),
             ) {
-                Text(
-                    text = stringResource(R.string.render_fallback_filament_init_failed, initErrorDetail),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(16.dp),
-                )
-            }
-        } else {
-            AndroidView(
-                factory = { ctx ->
-                    SurfaceView(ctx).also { sv ->
-                        try {
-                            val renderer = PlanetRenderer(ctx, session) { inputController.consumeForTick() }
-                            sv.holder.addCallback(renderer)
-                            sv.tag = renderer
-                        } catch (t: Throwable) {
-                            val _ = host.bugReporter.captureException(
-                                throwable = t,
-                                severity = BugReportSeverity.RENDERER_ERROR,
-                                title = "PlanetRenderer init failed",
-                            )
-                            rendererErrorDetail = t.message?.trim()?.takeIf { it.isNotEmpty() }?.take(120)
-                                ?: t::class.java.simpleName
-                        }
-                    }
-                },
-                onRelease = { sv ->
-                    val renderer = sv.tag as? PlanetRenderer
-                    if (renderer != null) {
-                        sv.holder.removeCallback(renderer)
-                        sv.tag = null
-                        renderer.destroy()
-                    }
-                },
-                modifier = Modifier.fillMaxSize().testTag("planet_surface"),
-            )
-        }
-
-        Column(
-            Modifier
-                .fillMaxSize()
-                .systemBarsPadding()
-                .padding(12.dp)
-                .onFocusChanged { hudControlFocused = it.hasFocus },
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Surface(shape = MaterialTheme.shapes.medium, tonalElevation = 3.dp) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column {
-                        Text(session.params.name, style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "${session.displayName} · seed ${session.params.seed} · $readout",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    ThemedButton(
-                        onClick = { requestLeaveConfirm() },
-                        variant = ThemedButtonVariant.OUTLINED,
-                        modifier = Modifier.testTag("planet_leave"),
-                    ) { Text(stringResource(R.string.world_planet_leave)) }
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    // Left cluster: turn + strafe
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HoldPad("⟲", "Turn left", "planet_turn_left") { held ->
-                            inputController.setTurnLeft(held)
-                        }
-                        HoldPad("⟳", "Turn right", "planet_turn_right") { held ->
-                            inputController.setTurnRight(held)
-                        }
-                    }
-                    // Right cluster: look + jump/fly
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HoldPad("Look ↑", "Look up", "planet_look_up") { held ->
-                            inputController.setLookUp(held)
-                        }
-                        HoldPad("Look ↓", "Look down", "planet_look_down") { held ->
-                            inputController.setLookDown(held)
-                        }
-                    }
-                }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Bottom,
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HoldPad("◀", "Strafe left", "planet_strafe_left") { held ->
-                            inputController.setStrafeLeft(held)
-                        }
-                        HoldPad("▶", "Strafe right", "planet_strafe_right") { held ->
-                            inputController.setStrafeRight(held)
-                        }
-                    }
+                    Text(
+                        text = session.params.name,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = stringResource(R.string.render_fallback_filament_init_failed, initErrorDetail),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val jumpLabel = stringResource(if (fly) R.string.world_world_up else R.string.world_world_jump)
-                            if (fly) {
-                                HoldPad(jumpLabel, jumpLabel, "planet_jump") { held ->
-                                    inputController.setAscend(held)
-                                }
-                            } else {
-                                ThemedButton(
-                                    onClick = { inputController.triggerJump() },
-                                    modifier = Modifier.size(width = 76.dp, height = 56.dp).testTag("planet_jump"),
-                                ) { Text(jumpLabel) }
-                            }
-                            if (fly) {
-                                val descendLabel = stringResource(R.string.world_world_down)
-                                HoldPad(descendLabel, descendLabel, "planet_descend") { held ->
-                                    inputController.setDescend(held)
-                                }
-                            }
-                        }
                         ThemedButton(
                             onClick = {
-                                val nextFly = !fly
-                                fly = nextFly
-                                inputController.setFly(nextFly)
+                                rendererErrorDetail = null
+                                retryNonce += 1
                             },
+                            variant = ThemedButtonVariant.PRIMARY,
+                            modifier = Modifier.testTag("planet_retry"),
+                        ) { Text(stringResource(R.string.action_retry)) }
+                        ThemedButton(
+                            onClick = { requestLeaveConfirm() },
                             variant = ThemedButtonVariant.OUTLINED,
-                            modifier = Modifier.size(width = 76.dp, height = 56.dp).testTag("planet_fly"),
-                        ) { Text(if (fly) "Fly ✓" else "Fly") }
+                            modifier = Modifier.testTag("planet_fallback_leave"),
+                        ) { Text(stringResource(R.string.world_planet_leave)) }
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HoldPad("▲", "Move forward", "planet_forward") { held ->
-                            inputController.setForward(held)
+                }
+            }
+        } else {
+            key(session, renderEngineBackend, filamentGraphicsApi, retryNonce) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlanetSurfaceView(ctx).also { sv ->
+                            surfaceViewRef = sv
+                            sv.onViewportTouchDown = {
+                                requestViewportFocus(clearComposeFocus = true)
+                            }
+                            sv.contentDescription = viewportDescription
+                            sv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                            try {
+                                val preFlight = evaluatePlanetPreFlight(
+                                    context = ctx,
+                                    requestedBackend = renderSettings.renderEngineBackend,
+                                    filamentApiPreference = renderSettings.filamentGraphicsApi,
+                                    filamentInitError = null,
+                                )
+                                if (preFlight.isFilamentSupported) {
+                                    NativeGraphicsLoader.ensureInitialized(host.bugReporter)
+                                }
+                                val (renderer, _) = RenderBackendProbe.createPlanetRendererWithFallback(
+                                    context = ctx,
+                                    session = session,
+                                    settings = renderSettings,
+                                    deviceTier = host.deviceTier,
+                                ) { inputController.consumeForTick() }
+                                renderer.updatePictureInPictureMode(isInPip)
+                                host.registerActiveRenderEngine(renderer)
+                                sv.holder.addCallback(renderer)
+                                sv.tag = renderer
+                                activeRenderer = renderer
+                            } catch (t: Throwable) {
+                                val _ = host.bugReporter.captureException(
+                                    throwable = t,
+                                    severity = BugReportSeverity.RENDERER_ERROR,
+                                    title = "PlanetRenderer init failed",
+                                )
+                                rendererErrorDetail = t.message?.trim()?.takeIf { it.isNotEmpty() }?.take(120)
+                                    ?: t::class.java.simpleName
+                            }
                         }
-                        HoldPad("▼", "Move backward", "planet_back") { held ->
-                            inputController.setBackward(held)
+                    },
+                    update = { sv ->
+                        sv.contentDescription = viewportDescription
+                    },
+                    onRelease = { sv ->
+                        if (surfaceViewRef === sv) {
+                            surfaceViewRef = null
+                        }
+                        sv.onViewportTouchDown = null
+                        val renderer = sv.tag as? PlanetRenderSurface
+                        if (renderer != null) {
+                            if (activeRenderer === renderer) {
+                                activeRenderer = null
+                            }
+                            sv.holder.removeCallback(renderer)
+                            sv.tag = null
+                            host.unregisterActiveRenderEngine(renderer)
+                            renderer.destroy()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .semantics {
+                            contentDescription = viewportDescription
+                        }
+                        .testTag("planet_surface"),
+                )
+            }
+        }
+
+        if (!isInPip) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeAreaChromePadding()
+                    .padding(12.dp)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                            waitForUpOrCancellation(pass = PointerEventPass.Final)
+                            if (shouldRestoreViewportFocusAfterHudTouch(
+                                    isTouchMode = inputModeManager.inputMode == InputMode.Touch,
+                                    anyOverlayOpen = showLeaveConfirm,
+                                    textInputFocused = host.worldInput.textInputFocused,
+                                )
+                            ) {
+                                hudTouchRestoreNonce++
+                            }
+                        }
+                    }
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (keyEvent.type == KeyEventType.KeyDown &&
+                            keyEvent.key == Key.Escape &&
+                            hudControlFocused &&
+                            !showLeaveConfirm
+                        ) {
+                            requestViewportFocus(clearComposeFocus = true)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .onFocusChanged { hudControlFocused = it.hasFocus },
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                ThemedHudSurface(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Public,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = session.params.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = subtitleText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        ThemedButton(
+                            onClick = { requestLeaveConfirm() },
+                            variant = ThemedButtonVariant.OUTLINED,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("planet_leave"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.planet_action_leave),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
-                Spacer(Modifier.size(4.dp))
+
+                val flyStateDescription = stringResource(
+                    if (fly) R.string.planet_fly_state_on else R.string.planet_fly_state_off,
+                )
+                val pillBorder = BorderStroke(look.controlBorderWidth, look.outlinedButtonBorder)
+                val upperPillPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val largeTypeEnabled = LocalLargeTypeEnabled.current
+                    val effectiveScale = effectiveFontScale(LocalDensity.current.fontScale, largeTypeEnabled)
+                    val useTwoRowUpperDock = maxWidth < 400.dp && (fly || effectiveScale > 1.3f)
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val lookUpControl: @Composable (Modifier) -> Unit = { mod ->
+                            PlanetHoldAction(
+                                label = stringResource(R.string.planet_action_look_up),
+                                contentDescription = stringResource(R.string.planet_action_look_up_cd),
+                                tag = "planet_look_up",
+                                shape = look.buttonShape,
+                                border = pillBorder,
+                                textStyle = MaterialTheme.typography.labelLarge,
+                                contentPadding = upperPillPadding,
+                                modifier = mod.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) { held ->
+                                inputController.setLookUp(held)
+                            }
+                        }
+                        val lookDownControl: @Composable (Modifier) -> Unit = { mod ->
+                            PlanetHoldAction(
+                                label = stringResource(R.string.planet_action_look_down),
+                                contentDescription = stringResource(R.string.planet_action_look_down_cd),
+                                tag = "planet_look_down",
+                                shape = look.buttonShape,
+                                border = pillBorder,
+                                textStyle = MaterialTheme.typography.labelLarge,
+                                contentPadding = upperPillPadding,
+                                modifier = mod.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) { held ->
+                                inputController.setLookDown(held)
+                            }
+                        }
+                        val jumpControl: @Composable (Modifier) -> Unit = { mod ->
+                            val jumpLabel = stringResource(
+                                if (fly) R.string.world_world_up else R.string.planet_action_jump,
+                            )
+                            PlanetHoldAction(
+                                label = jumpLabel,
+                                contentDescription = jumpLabel,
+                                tag = "planet_jump",
+                                shape = look.buttonShape,
+                                border = pillBorder,
+                                textStyle = MaterialTheme.typography.labelLarge,
+                                contentPadding = upperPillPadding,
+                                modifier = mod.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) { held ->
+                                if (fly) {
+                                    inputController.setAscend(held)
+                                } else {
+                                    if (held) {
+                                        inputController.triggerJump()
+                                    }
+                                    inputController.setAscend(false)
+                                }
+                            }
+                        }
+                        val descendControl: @Composable (Modifier) -> Unit = { mod ->
+                            val descendLabel = stringResource(R.string.world_world_down)
+                            PlanetHoldAction(
+                                label = descendLabel,
+                                contentDescription = descendLabel,
+                                tag = "planet_descend",
+                                shape = look.buttonShape,
+                                border = pillBorder,
+                                textStyle = MaterialTheme.typography.labelLarge,
+                                contentPadding = upperPillPadding,
+                                modifier = mod.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) { held ->
+                                inputController.setDescend(held)
+                            }
+                        }
+                        val flyControl: @Composable (Modifier) -> Unit = { mod ->
+                            fun setFlyMode(nextFly: Boolean) {
+                                performHaptic(if (nextFly) HapticEffect.TOGGLE_ON else HapticEffect.TOGGLE_OFF)
+                                fly = nextFly
+                                inputController.setFly(nextFly)
+                            }
+                            ThemedButton(
+                                onClick = { setFlyMode(!fly) },
+                                variant = if (fly) ThemedButtonVariant.TONAL else ThemedButtonVariant.OUTLINED,
+                                contentPadding = upperPillPadding,
+                                modifier = mod
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        role = Role.Switch
+                                        stateDescription = flyStateDescription
+                                        toggleableState = ToggleableState(fly)
+                                    }
+                                    .testTag("planet_fly"),
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (fly) R.string.planet_action_fly_active else R.string.planet_action_fly,
+                                    ),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if (useTwoRowUpperDock) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                lookUpControl(Modifier.weight(1f))
+                                lookDownControl(Modifier.weight(1f))
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                jumpControl(Modifier.weight(1f))
+                                if (fly) {
+                                    descendControl(Modifier.weight(1f))
+                                }
+                                flyControl(Modifier.weight(1f))
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                lookUpControl(Modifier.weight(1f))
+                                lookDownControl(Modifier.weight(1f))
+                                jumpControl(Modifier.weight(1f))
+                                if (fly) {
+                                    descendControl(Modifier.weight(1f))
+                                }
+                                flyControl(Modifier.weight(1f))
+                            }
+                        }
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                // Left thumb cluster: 2x2 grid for Turn (top) and Strafe (bottom)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PlanetHoldAction(
+                                            label = "⟲",
+                                            contentDescription = stringResource(R.string.planet_action_turn_left_cd),
+                                            tag = "planet_turn_left",
+                                            shape = look.panelShape,
+                                            border = pillBorder,
+                                            modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 56.dp),
+                                        ) { held ->
+                                            inputController.setTurnLeft(held)
+                                        }
+                                        PlanetHoldAction(
+                                            label = "⟳",
+                                            contentDescription = stringResource(R.string.planet_action_turn_right_cd),
+                                            tag = "planet_turn_right",
+                                            shape = look.panelShape,
+                                            border = pillBorder,
+                                            modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 56.dp),
+                                        ) { held ->
+                                            inputController.setTurnRight(held)
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PlanetHoldAction(
+                                            label = "◀",
+                                            contentDescription = stringResource(R.string.planet_action_strafe_left_cd),
+                                            tag = "planet_strafe_left",
+                                            shape = look.panelShape,
+                                            border = pillBorder,
+                                            modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 56.dp),
+                                        ) { held ->
+                                            inputController.setStrafeLeft(held)
+                                        }
+                                        PlanetHoldAction(
+                                            label = "▶",
+                                            contentDescription = stringResource(R.string.planet_action_strafe_right_cd),
+                                            tag = "planet_strafe_right",
+                                            shape = look.panelShape,
+                                            border = pillBorder,
+                                            modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 56.dp),
+                                        ) { held ->
+                                            inputController.setStrafeRight(held)
+                                        }
+                                    }
+                                }
+
+                                // Right thumb cluster: vertical stack for Forward and Back
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PlanetHoldAction(
+                                        label = "▲",
+                                        contentDescription = stringResource(R.string.planet_action_forward_cd),
+                                        tag = "planet_forward",
+                                        shape = look.panelShape,
+                                        border = pillBorder,
+                                        modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 56.dp),
+                                    ) { held ->
+                                        inputController.setForward(held)
+                                    }
+                                    PlanetHoldAction(
+                                        label = "▼",
+                                        contentDescription = stringResource(R.string.planet_action_backward_cd),
+                                        tag = "planet_back",
+                                        shape = look.panelShape,
+                                        border = pillBorder,
+                                        modifier = Modifier.defaultMinSize(minWidth = 56.dp, minHeight = 56.dp),
+                                    ) { held ->
+                                        inputController.setBackward(held)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -491,25 +988,80 @@ fun PlanetScreen(host: ViewerHost, session: WorldSession) {
     }
 }
 
-private const val HOLD_PAD_TAP_PULSE_MS = 180L
+/**
+ * Focusable [SurfaceView] for [PlanetScreen] that restores 3D viewport focus on touch down
+ * while implementing [performClick] for Android accessibility compliance.
+ */
+internal class PlanetSurfaceView(
+    context: Context,
+) : SurfaceView(context) {
+    var onViewportTouchDown: (() -> Unit)? = null
 
-/** Press-and-hold pad: reports held state; plain tap and assistive activation also work (brief hold). */
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                onViewportTouchDown?.invoke()
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                performClick()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun performClick(): Boolean = super.performClick()
+}
+
+/**
+ * Accessible themed press-and-hold movement control backed by [ThemedHoldActionButton],
+ * with localized state descriptions, haptic feedback, and safe coroutine cleanup on disposal.
+ */
 @Composable
-private fun HoldPad(
+private fun PlanetHoldAction(
     label: String,
     contentDescription: String,
     tag: String,
+    shape: Shape,
+    border: BorderStroke?,
+    modifier: Modifier = Modifier,
+    textStyle: TextStyle = MaterialTheme.typography.titleMedium,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
     onHeld: (Boolean) -> Unit,
 ) {
+    val look = LocalLinkpointLook.current
     val scope = rememberCoroutineScope()
+    val performHaptic = rememberHapticPerformer()
     var held by remember { mutableStateOf(false) }
     var tapPulseJob by remember { mutableStateOf<Job?>(null) }
     val latestOnHeld by rememberUpdatedState(onHeld)
+    val stateDesc = stringResource(
+        if (held) R.string.planet_hold_state_held else R.string.planet_hold_state_released,
+    )
+
+    DisposableEffect(tag) {
+        onDispose {
+            tapPulseJob?.cancel()
+            tapPulseJob = null
+            if (held) {
+                held = false
+                latestOnHeld(false)
+            }
+        }
+    }
 
     ThemedHoldActionButton(
         active = held,
         onHoldStart = {
             tapPulseJob?.cancel()
+            performHaptic(HapticEffect.MOVEMENT_PRESS)
             held = true
             latestOnHeld(true)
         },
@@ -520,25 +1072,33 @@ private fun HoldPad(
         },
         onAccessibleActivate = {
             tapPulseJob?.cancel()
+            performHaptic(HapticEffect.MOVEMENT_PRESS)
             held = true
             latestOnHeld(true)
-            tapPulseJob =
-                scope.launch {
-                    try {
-                        delay(HOLD_PAD_TAP_PULSE_MS)
-                    } finally {
-                        held = false
-                        latestOnHeld(false)
-                    }
+            tapPulseJob = scope.launch {
+                try {
+                    delay(HOLD_PAD_TAP_PULSE_MS)
+                } finally {
+                    held = false
+                    latestOnHeld(false)
                 }
+            }
         },
         contentDescription = contentDescription,
-        stateDescription = if (held) "Held" else "Released",
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = 4.dp,
+        stateDescription = stateDesc,
+        shape = shape,
+        border = border,
+        tonalElevation = look.cardElevation,
         pointerInputKey = tag,
-        modifier = Modifier.size(width = 64.dp, height = 56.dp).testTag(tag),
+        modifier = modifier.testTag(tag),
     ) {
-        Text(label, style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = label,
+            style = textStyle,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(contentPadding),
+        )
     }
 }

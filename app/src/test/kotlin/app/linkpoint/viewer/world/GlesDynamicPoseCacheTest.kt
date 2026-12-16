@@ -4,6 +4,7 @@ import app.linkpoint.core.scene.AvatarBodyMesh
 import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.FlexibleParams
+import app.linkpoint.core.scene.LlMesh
 import app.linkpoint.core.scene.MeshSkinner
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PrimParams
@@ -18,11 +19,14 @@ import app.linkpoint.viewer.world.gles.GlesDynamicDrawnIndex
 import app.linkpoint.viewer.world.gles.GlesMeshBuffer
 import app.linkpoint.viewer.world.gles.GlesWorldRenderer
 import app.linkpoint.viewer.world.gles.RetainedGlesDrawCache
+import app.linkpoint.viewer.world.gles.computeGlesObjectSignature
 import app.linkpoint.viewer.world.gles.shouldInvalidateDrawCacheForTextures
+import app.linkpoint.viewer.world.gles.updateGlesObjectTransform
 import app.linkpoint.viewer.world.gles.updateGlesRiggedPoseInPlace
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -387,6 +391,42 @@ class GlesDynamicPoseCacheTest {
                 lastMaterialVersion = 3L,
             ),
         )
+
+        // 5. Newly completed legacy material while pending -> MUST invalidate.
+        assertTrue(
+            shouldInvalidateDrawCacheForTextures(
+                preUploadedCount = 0,
+                hasPendingDrawTextures = true,
+                materialVersion = 4L,
+                lastMaterialVersion = 4L,
+                legacyMaterialVersion = 2L,
+                lastLegacyMaterialVersion = 1L,
+            ),
+        )
+
+        // 6. Newly completed legacy material even when hasPendingDrawTextures is false (peek/isPending race) -> MUST invalidate.
+        assertTrue(
+            shouldInvalidateDrawCacheForTextures(
+                preUploadedCount = 0,
+                hasPendingDrawTextures = false,
+                materialVersion = 4L,
+                lastMaterialVersion = 4L,
+                legacyMaterialVersion = 3L,
+                lastLegacyMaterialVersion = 2L,
+            ),
+        )
+
+        // 7. Unchanged legacy material version (including null fetcher 0L == 0L) -> NO invalidation.
+        assertFalse(
+            shouldInvalidateDrawCacheForTextures(
+                preUploadedCount = 0,
+                hasPendingDrawTextures = true,
+                materialVersion = 4L,
+                lastMaterialVersion = 4L,
+                legacyMaterialVersion = 0L,
+                lastLegacyMaterialVersion = 0L,
+            ),
+        )
     }
 
     @Test
@@ -614,5 +654,201 @@ class GlesDynamicPoseCacheTest {
             "Optimized per-frame CPU time (${optimizedNanos}ns) must be faster than baseline (${baselineNanos}ns)",
             optimizedNanos < baselineNanos,
         )
+    }
+
+    @Test
+    fun updateGlesObjectTransformReturnsEarlyOnNullAttachmentAnchor() {
+        val scene = SceneStore()
+        val tracker = SharedAvatarPoseCoordinator()
+        val avatar = makeAvatarObject(localId = 10L, pos = Vec3(100f, 100f, 25f))
+        val attachRoot = SimObject(
+            localId = 20L,
+            fullId = UUID(0x3000L, 20L),
+            parentId = 10L,
+            pcode = PCode.PRIM,
+            attachmentPoint = 1,
+            position = Vec3(0.1f, 0f, 0f),
+        )
+        // Orphan child whose parentId points to a missing intermediate prim so
+        // scene.relativeTransform(child, attachRoot) returns null.
+        val orphanChild = SimObject(
+            localId = 21L,
+            fullId = UUID(0x3000L, 21L),
+            parentId = 9999L,
+            pcode = PCode.PRIM,
+            position = Vec3(0.2f, 0.3f, 0.4f),
+            scale = Vec3(0.5f, 0.5f, 0.5f),
+        )
+        scene.putForTest(avatar)
+        scene.putForTest(attachRoot)
+        scene.putForTest(orphanChild)
+
+        val drawnObj = GlesDrawnObject(
+            localId = orphanChild.localId,
+            signature = 1,
+            faces = listOf(makeBuffer()),
+            apps = listOf(null),
+            ownsFaces = false,
+            ownerAvatarLocalId = avatar.localId,
+            isBodyAttachment = true,
+            isRiggedAttachment = false,
+        )
+        val priorPos = Vec3(42f, 43f, 44f)
+        val priorRot = Quat.fromEulerDegrees(0f, 0f, 45f)
+        val priorScale = Vec3(2f, 2f, 2f)
+        drawnObj.worldCenterPos = priorPos
+        drawnObj.worldCenterRot = priorRot
+        drawnObj.appliedScale = priorScale
+
+        updateGlesObjectTransform(
+            d = drawnObj,
+            o = orphanChild,
+            pos = avatar.position,
+            rot = avatar.rotation,
+            ownerAv = avatar,
+            attachRoot = attachRoot,
+            avatarTracker = tracker,
+            scene = scene,
+        )
+
+        assertEquals(priorPos, drawnObj.worldCenterPos)
+        assertEquals(priorRot, drawnObj.worldCenterRot)
+        assertEquals(priorScale, drawnObj.appliedScale)
+    }
+
+    @Test
+    fun glesDynamicGeometryStepperDistanceGatesRiggedAttachmentReskinning() {
+        val scene = SceneStore()
+        val tracker = SharedAvatarPoseCoordinator()
+        val nearAvatar = makeAvatarObject(localId = 1L, pos = Vec3(10f, 0f, 25f))
+        val midAvatar = makeAvatarObject(localId = 2L, pos = Vec3(70f, 0f, 25f))
+        val farAvatar = makeAvatarObject(localId = 3L, pos = Vec3(120f, 0f, 25f))
+
+        val cpuNearAttach = SimObject(
+            localId = 101L,
+            fullId = UUID(0x4000L, 101L),
+            parentId = nearAvatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 1,
+        )
+        val cpuMidAttach = SimObject(
+            localId = 102L,
+            fullId = UUID(0x4000L, 102L),
+            parentId = midAvatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 1,
+        )
+        val gpuMidAttach = SimObject(
+            localId = 103L,
+            fullId = UUID(0x4000L, 103L),
+            parentId = midAvatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 5,
+        )
+        val gpuFarAttach = SimObject(
+            localId = 104L,
+            fullId = UUID(0x4000L, 104L),
+            parentId = farAvatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 5,
+        )
+
+        listOf(nearAvatar, midAvatar, farAvatar, cpuNearAttach, cpuMidAttach, gpuMidAttach, gpuFarAttach).forEach {
+            scene.putForTest(it)
+        }
+        tracker.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = null,
+            cameraPos = Vec3(0f, 0f, 25f),
+        )
+        listOf(nearAvatar, midAvatar, farAvatar).forEach { av ->
+            tracker.stateFor(av.localId)!!.poseRevision += 1L
+        }
+
+        val fakeDecoded = LlMesh.Decoded(
+            lod = "high_lod",
+            faces = AvatarBodyMesh.FACES,
+            hasSkin = true,
+            skin = AvatarBodyMesh.SKIN,
+        )
+        fun makeRiggedAttachDrawn(
+            localId: Long,
+            ownerId: Long,
+            isGpuSkinned: Boolean,
+        ): GlesDrawnObject = GlesDrawnObject(
+            localId = localId,
+            signature = 1,
+            faces = listOf(makeBuffer(isRigged = isGpuSkinned)),
+            apps = listOf(null),
+            ownsFaces = false,
+            ownerAvatarLocalId = ownerId,
+            isBodyAttachment = true,
+            isRiggedAttachment = true,
+            isGpuSkinned = isGpuSkinned,
+            riggedDecoded = fakeDecoded,
+        )
+
+        val dCpuNear = makeRiggedAttachDrawn(101L, nearAvatar.localId, isGpuSkinned = false)
+        val dCpuMid = makeRiggedAttachDrawn(102L, midAvatar.localId, isGpuSkinned = false)
+        val dGpuMid = makeRiggedAttachDrawn(103L, midAvatar.localId, isGpuSkinned = true)
+        val dGpuFar = makeRiggedAttachDrawn(104L, farAvatar.localId, isGpuSkinned = true)
+
+        val drawn = mapOf(
+            101L to dCpuNear,
+            102L to dCpuMid,
+            103L to dGpuMid,
+            104L to dGpuFar,
+        )
+        val reskinnedIds = mutableSetOf<Long>()
+
+        GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = drawn,
+            animatedDrawnIds = drawn.keys,
+            flexDrawnIds = emptySet(),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_016_000_000L,
+            elapsedSeconds = 0.016f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { d, _, _, _ ->
+                reskinnedIds += d.localId
+                false
+            },
+            updateStaticVertices = { _, _ -> },
+            camPos = floatArrayOf(0f, 0f, 25f),
+            maxSkinDistance = GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_SKIN_DISTANCE,
+            maxGpuSkinDistance = GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_GPU_SKIN_DISTANCE,
+        )
+
+        assertTrue("CPU-skinned attachment within 48m must reskin", 101L in reskinnedIds)
+        assertFalse("CPU-skinned attachment beyond 48m (70m) must skip reskin", 102L in reskinnedIds)
+        assertTrue("GPU-skinned attachment within 96m (70m) must reskin", 103L in reskinnedIds)
+        assertFalse("GPU-skinned attachment beyond 96m (120m) must skip reskin", 104L in reskinnedIds)
+    }
+
+    @Test
+    fun rendererObjectSignaturesInvalidateWhenAttachmentPointChanges() {
+        val obj = makeStaticPrim(localId = 500L)
+
+        val filamentChest = computeWorldObjectSignature(obj, meshLod = "high", ownerKey = 10L, attachmentPoint = 1)
+        val filamentChestSame = computeWorldObjectSignature(obj, meshLod = "high", ownerKey = 10L, attachmentPoint = 1)
+        val filamentLeftHand = computeWorldObjectSignature(obj, meshLod = "high", ownerKey = 10L, attachmentPoint = 5)
+        val filamentDetached = computeWorldObjectSignature(obj, meshLod = "high", ownerKey = 10L, attachmentPoint = 0)
+
+        assertEquals(filamentChest, filamentChestSame)
+        assertNotEquals(filamentChest, filamentLeftHand)
+        assertNotEquals(filamentChest, filamentDetached)
+
+        val glesChest = computeGlesObjectSignature(obj, lod = "high", ownerKey = 10L, attachmentPoint = 1)
+        val glesChestSame = computeGlesObjectSignature(obj, lod = "high", ownerKey = 10L, attachmentPoint = 1)
+        val glesLeftHand = computeGlesObjectSignature(obj, lod = "high", ownerKey = 10L, attachmentPoint = 5)
+        val glesDetached = computeGlesObjectSignature(obj, lod = "high", ownerKey = 10L, attachmentPoint = 0)
+
+        assertEquals(glesChest, glesChestSame)
+        assertNotEquals(glesChest, glesLeftHand)
+        assertNotEquals(glesChest, glesDetached)
     }
 }

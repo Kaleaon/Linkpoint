@@ -72,8 +72,7 @@ object ObjectMedia {
      * apply a fetched version only when it is strictly newer than the last one
      * fetched. An equal version is a re-delivery, not an update.
      */
-    fun isNewerVersion(fetched: MediaVersion?, lastFetched: MediaVersion?): Boolean =
-        fetched != null && (lastFetched == null || fetched.version > lastFetched.version)
+    fun isNewerVersion(fetched: MediaVersion?, lastFetched: MediaVersion?): Boolean = fetched != null && (lastFetched == null || fetched.version > lastFetched.version)
 
     private fun bool(v: Any?): Boolean = when (v) {
         is Boolean -> v
@@ -136,13 +135,14 @@ object ObjectMedia {
      * first time gets a fresh random id; a face with no media gets the null id.
      * The ids are viewer-local — no asset fetch ever runs for them.
      */
-    fun mediaTextureIdsFor(entries: List<MediaEntry?>, previous: List<UUID>): List<UUID> =
-        entries.mapIndexed { i, entry ->
-            if (entry == null) NULL_ID
-            else previous.getOrNull(i)?.takeUnless { it == NULL_ID } ?: UUID.randomUUID()
+    fun mediaTextureIdsFor(entries: List<MediaEntry?>, previous: List<UUID>): List<UUID> = entries.mapIndexed { i, entry ->
+        if (entry == null) {
+            NULL_ID
+        } else {
+            previous.getOrNull(i)?.takeUnless { it == NULL_ID } ?: UUID.randomUUID()
         }
+    }
 
     /** The RequestGet payload for the ObjectMedia cap: `{object_id, media_version}`. */
-    fun requestPayload(objectId: UUID, version: String): Map<String, Any?> =
-        mapOf("object_id" to objectId, "media_version" to version)
+    fun requestPayload(objectId: UUID, version: String): Map<String, Any?> = mapOf("object_id" to objectId, "media_version" to version)
 }

@@ -1,15 +1,17 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.net.*
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 class WireTest {
     @Test fun messageNumbersRoundTrip() {
         for (id in listOf(Msg.StartPingCheck, Msg.CoarseLocationUpdate, Msg.ChatFromSimulator, Msg.MapBlockReply, Msg.PacketAck)) {
             val p = PacketCodec.decode(PacketCodec.encode(7, PacketFlags.RELIABLE, id, byteArrayOf(1, 2, 3)))
-            assertEquals(id, p.messageId); assertEquals(7, p.sequence); assertTrue(p.reliable)
+            assertEquals(id, p.messageId)
+            assertEquals(7, p.sequence)
+            assertTrue(p.reliable)
             assertArrayEquals(byteArrayOf(1, 2, 3), p.body)
         }
     }
@@ -43,15 +45,21 @@ class WireTest {
         val id = UUID.randomUUID()
         val w = WireWriter().uuid(id).str1("Hello").str2("wörld").u32(0xFFFFFFFFL).f32(1.5f).u64(-2L)
         val r = WireReader(w.toByteArray())
-        assertEquals(id, r.uuid()); assertEquals("Hello", r.str1()); assertEquals("wörld", r.str2())
-        assertEquals(0xFFFFFFFFL, r.u32()); assertEquals(1.5f, r.f32(), 0f); assertEquals(-2L, r.u64())
+        assertEquals(id, r.uuid())
+        assertEquals("Hello", r.str1())
+        assertEquals("wörld", r.str2())
+        assertEquals(0xFFFFFFFFL, r.u32())
+        assertEquals(1.5f, r.f32(), 0f)
+        assertEquals(-2L, r.u64())
     }
 
     @Test fun chatFromSimulatorParses() {
         val src = UUID.randomUUID()
         val body = WireWriter().str1("Bob Resident").uuid(src).uuid(src).u8(1).u8(1).u8(1).vec3(1f, 2f, 3f).str2("hi there").toByteArray()
         val m = Messages.parse(Msg.ChatFromSimulator, body) as Incoming.ChatFromSimulator
-        assertEquals("Bob Resident", m.fromName); assertEquals("hi there", m.message); assertEquals(src, m.sourceId)
+        assertEquals("Bob Resident", m.fromName)
+        assertEquals("hi there", m.message)
+        assertEquals(src, m.sourceId)
     }
 
     @Test fun truncatedMessageIsUnhandledNotCrash() {
@@ -59,7 +67,8 @@ class WireTest {
     }
 
     @Test fun imSessionIdIsSymmetric() {
-        val a = UUID.randomUUID(); val b = UUID.randomUUID()
+        val a = UUID.randomUUID()
+        val b = UUID.randomUUID()
         assertEquals(Messages.imSessionId(a, b), Messages.imSessionId(b, a))
     }
 }

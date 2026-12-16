@@ -24,15 +24,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -50,23 +47,24 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,9 +80,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.net.toUri
+import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.ExperiencePermissionDecision
+import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.GroupNotice
 import app.linkpoint.core.model.LoadUrlValidationResult
 import app.linkpoint.core.model.LoadUrlValidator
@@ -100,14 +100,18 @@ import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AccessibleModalOverlayHost
 import app.linkpoint.viewer.ui.components.LinkifiedMessageText
+import app.linkpoint.viewer.ui.components.LinkpointUiAudio
 import app.linkpoint.viewer.ui.components.PredictiveBackDefaults
 import app.linkpoint.viewer.ui.components.PredictiveBackDrawerContainer
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFilledTonalIconButton
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSwitch
-import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.UiInteractionSound
 import app.linkpoint.viewer.ui.components.accessibleOverlayPane
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
@@ -116,8 +120,10 @@ import app.linkpoint.viewer.ui.components.linkpointHeading
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
 import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
-import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.util.UUID
+import androidx.compose.material.icons.outlined.Person as OutlinedPerson
 
 /** Filter tabs for [NotificationCenterDrawer], matching the approved Stitch layout. */
 enum class NotificationFilterTab(val label: String) {
@@ -170,7 +176,7 @@ fun NotificationBellButton(
             )
             if (badgeLabel != null) {
                 Surface(
-                    shape = CircleShape,
+                    shape = LocalLinkpointLook.current.badgeShape,
                     color = if (hasCaution) cs.error else cs.primaryContainer,
                     contentColor = if (hasCaution) cs.onError else cs.onPrimaryContainer,
                     modifier = Modifier
@@ -191,7 +197,7 @@ fun NotificationBellButton(
     }
 
     if (tonalFloating) {
-        FilledTonalIconButton(
+        ThemedFilledTonalIconButton(
             onClick = onClick,
             colors = IconButtonDefaults.filledTonalIconButtonColors(
                 containerColor = if (hasCaution) cs.errorContainer.copy(alpha = 0.9f) else cs.surface.copy(alpha = 0.78f),
@@ -204,7 +210,7 @@ fun NotificationBellButton(
             content = iconContent,
         )
     } else {
-        IconButton(
+        ThemedIconButton(
             onClick = onClick,
             modifier = modifier
                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -241,107 +247,107 @@ fun ScriptCautionModal(
         "This script requests elevated permissions ($permsLabel). Deny unless you trust the owner."
     }
 
-    Dialog(onDismissRequest = onDeny) {
-        Surface(
-            shape = MaterialTheme.shapes.large,
-            color = cs.errorContainer,
-            contentColor = cs.onErrorContainer,
-            border = BorderStroke(1.5.dp, cs.error),
-            tonalElevation = 8.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 440.dp)
-                .testTag("script_caution_modal"),
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+    val ownerSubtitle = stringResource(R.string.shell_notification_center_owner, objectLabel, ownerLabel)
+    val look = LocalLinkpointLook.current
+
+    ThemedDialog(
+        title = title,
+        subtitle = ownerSubtitle,
+        accentColor = cs.error,
+        onDismissRequest = onDeny,
+        equalWidthButtons = true,
+        maxWidth = 440.dp,
+        modifier = Modifier.testTag("script_caution_modal"),
+        dismissButton = {
+            ThemedButton(
+                onClick = onGrant,
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = "Grant $permsLabel to $objectLabel (Owner: $ownerLabel)"
+                    }
+                    .testTag("script_caution_grant"),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Text(stringResource(R.string.shell_notification_center_grant))
+            }
+        },
+        confirmButton = {
+            ThemedButton(
+                onClick = onDeny,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.error,
+                    contentColor = cs.onError,
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = "Deny $permsLabel for $objectLabel (Owner: $ownerLabel)"
+                    }
+                    .testTag("script_caution_deny"),
+            ) {
+                Text(stringResource(R.string.shell_notification_center_deny), fontWeight = FontWeight.Bold)
+            }
+        },
+    ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                shape = look.badgeShape,
+                color = cs.errorContainer.copy(alpha = 0.25f),
+                border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Filled.GppMaybe,
                         contentDescription = null,
                         tint = cs.error,
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(22.dp),
                     )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.onErrorContainer,
-                            modifier = Modifier.linkpointHeading(),
-                        )
-                        Text(
-                            text = stringResource(R.string.shell_notification_center_owner, objectLabel, ownerLabel),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onErrorContainer.copy(alpha = 0.85f),
-                        )
-                    }
                 }
-
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (permsLabel.isNotBlank()) {
+                    Text(
+                        text = permsLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.error,
+                        modifier = Modifier.linkpointHeading(),
+                    )
+                }
                 Text(
                     text = warningBody,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = cs.onErrorContainer,
+                    color = cs.onSurface,
                     modifier = Modifier.linkpointAssertiveAlert(
                         announcement = "$title from $objectLabel, owner $ownerLabel. $warningBody",
                     ),
                 )
-
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = cs.surface.copy(alpha = 0.35f),
-                    contentColor = cs.onErrorContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = stringResource(R.string.shell_notification_center_requested, permsLabel),
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    ThemedButton(
-                        onClick = onGrant,
-                        border = BorderStroke(1.dp, cs.onErrorContainer.copy(alpha = 0.55f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onErrorContainer),
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .semantics {
-                                contentDescription = "Grant $permsLabel to $objectLabel (Owner: $ownerLabel)"
-                            }
-                            .testTag("script_caution_grant"),
-                        variant = ThemedButtonVariant.OUTLINED,
-                    ) {
-                        Text(stringResource(R.string.shell_notification_center_grant))
-                    }
-                    ThemedButton(
-                        onClick = onDeny,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = cs.error,
-                            contentColor = cs.onError,
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .semantics {
-                                contentDescription = "Deny $permsLabel for $objectLabel (Owner: $ownerLabel)"
-                            }
-                            .testTag("script_caution_deny"),
-                    ) {
-                        Text(stringResource(R.string.shell_notification_center_deny), fontWeight = FontWeight.Bold)
-                    }
-                }
             }
+        }
+
+        Surface(
+            shape = look.cardShape,
+            color = cs.surfaceContainerLowest,
+            contentColor = cs.onSurface,
+            border = BorderStroke(1.dp, cs.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = stringResource(R.string.shell_notification_center_requested, permsLabel),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.error,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            )
         }
     }
 }
@@ -380,7 +386,7 @@ fun AlertToastHost(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .statusBarsPadding()
+            .safeTopBarPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp)
             .widthIn(max = 460.dp)
             .testTag("alert_toast_host"),
@@ -389,10 +395,26 @@ fun AlertToastHost(
     ) {
         toasts.forEach { item ->
             val isGroupNotice = item.kind == NotificationKind.GROUP_NOTICE
-            val toastClickLabel = if (isGroupNotice) {
-                stringResource(R.string.shell_notification_center_notifications)
+            val isFriendPresence = item.kind == NotificationKind.FRIEND_PRESENCE
+            val isFriendOnline = isFriendPresence && item.referenceId != NotificationRecord.FRIEND_PRESENCE_OFFLINE
+            val friendUuid = if (isFriendPresence) {
+                item.senderId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
             } else {
-                stringResource(R.string.shell_notification_center_dismiss)
+                null
+            }
+            val toastClickLabel = when {
+                isGroupNotice -> stringResource(R.string.shell_notification_center_notifications)
+                isFriendPresence && friendUuid != null -> stringResource(R.string.friend_presence_open_profile)
+                else -> stringResource(R.string.shell_notification_center_dismiss)
+            }
+            val toastIcon = when {
+                isGroupNotice -> Icons.Filled.Campaign
+                isFriendPresence -> if (isFriendOnline) Icons.Filled.Person else Icons.Outlined.OutlinedPerson
+                else -> Icons.Filled.Notifications
+            }
+            val toastIconTint = when {
+                isFriendPresence && !isFriendOnline -> cs.onSurfaceVariant
+                else -> cs.primary
             }
             Surface(
                 shape = MaterialTheme.shapes.medium,
@@ -408,11 +430,23 @@ fun AlertToastHost(
                             role = Role.Button,
                             onClickLabel = toastClickLabel,
                             onClick = {
-                                if (isGroupNotice) {
-                                    host.dismissAlertToast(item.id, markRead = false)
-                                    host.openNotificationDrawer()
-                                } else {
-                                    host.dismissAlertToast(item.id)
+                                when {
+                                    isGroupNotice -> {
+                                        host.dismissAlertToast(item.id, markRead = false)
+                                        host.openNotificationDrawer()
+                                    }
+
+                                    isFriendPresence -> {
+                                        host.dismissAlertToast(item.id, markRead = false)
+                                        if (friendUuid != null) {
+                                            host.openProfile(
+                                                friendUuid,
+                                                item.senderName?.takeIf { it.isNotBlank() } ?: item.title,
+                                            )
+                                        }
+                                    }
+
+                                    else -> host.dismissAlertToast(item.id)
                                 }
                             },
                         )
@@ -427,9 +461,9 @@ fun AlertToastHost(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Icon(
-                        imageVector = if (isGroupNotice) Icons.Filled.Campaign else Icons.Filled.Notifications,
+                        imageVector = toastIcon,
                         contentDescription = null,
-                        tint = cs.primary,
+                        tint = toastIconTint,
                         modifier = Modifier
                             .padding(top = 2.dp)
                             .size(20.dp),
@@ -467,7 +501,7 @@ fun AlertToastHost(
                             )
                         }
                     }
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { host.dismissAlertToast(item.id) },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -499,89 +533,66 @@ fun SimulatorAlertModalDialog(
     val item = active ?: return
     val cs = MaterialTheme.colorScheme
 
-    Dialog(
+    val subtitleText = if (item.subtitle.isNotBlank()) {
+        stringResource(R.string.shell_notification_center_from, item.subtitle)
+    } else {
+        null
+    }
+
+    ThemedDialog(
+        title = item.title,
+        subtitle = subtitleText,
+        accentColor = cs.primary,
         onDismissRequest = {},
+        showCloseButton = false,
+        maxWidth = 440.dp,
         properties = DialogProperties(
             dismissOnBackPress = false,
             dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false,
         ),
-    ) {
-        Surface(
-            shape = MaterialTheme.shapes.large,
-            color = cs.surfaceContainerHigh,
-            contentColor = cs.onSurface,
-            border = BorderStroke(1.dp, cs.outlineVariant),
-            tonalElevation = 8.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 440.dp)
-                .testTag("simulator_alert_modal_dialog"),
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.testTag("simulator_alert_modal_dialog"),
+        confirmButton = {
+            ThemedButton(
+                onClick = { host.acknowledgeModalAlert(item.id) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("simulator_alert_modal_ok"),
             ) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = cs.primaryContainer.copy(alpha = 0.18f),
-                        border = BorderStroke(1.dp, cs.primaryContainer.copy(alpha = 0.35f)),
-                        modifier = Modifier.size(40.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Filled.Notifications,
-                                contentDescription = null,
-                                tint = cs.primary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = item.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cs.onSurface,
-                        )
-                        if (item.subtitle.isNotBlank()) {
-                            Text(
-                                text = stringResource(R.string.shell_notification_center_from, item.subtitle),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-
-                if (item.body.isNotBlank()) {
-                    Text(
-                        text = item.body,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = cs.onSurface,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 280.dp)
-                            .verticalScroll(rememberScrollState())
-                            .testTag("simulator_alert_modal_body"),
+                Text(stringResource(R.string.shell_notification_center_ok))
+            }
+        },
+    ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Surface(
+                shape = LocalLinkpointLook.current.badgeShape,
+                color = cs.primaryContainer.copy(alpha = 0.18f),
+                border = BorderStroke(1.dp, cs.primaryContainer.copy(alpha = 0.35f)),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Filled.Notifications,
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(22.dp),
                     )
                 }
-
-                ThemedButton(
-                    onClick = { host.acknowledgeModalAlert(item.id) },
+            }
+            if (item.body.isNotBlank()) {
+                Text(
+                    text = item.body,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurface,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("simulator_alert_modal_ok"),
-                ) {
-                    Text(stringResource(R.string.shell_notification_center_ok))
-                }
+                        .weight(1f)
+                        .testTag("simulator_alert_modal_body"),
+                )
             }
         }
     }
@@ -604,203 +615,163 @@ fun LoadUrlCautionModal(
     var launchError by remember(item.id, item.url) { mutableStateOf<String?>(null) }
     var linkCopied by remember(item.id, item.url) { mutableStateOf(false) }
 
-    Dialog(onDismissRequest = { host.dismissWebLinkCaution(markRead = true) }) {
-        Surface(
-            shape = MaterialTheme.shapes.large,
-            color = cs.surfaceContainerHigh,
-            contentColor = cs.onSurface,
-            border = BorderStroke(1.dp, cs.outlineVariant),
-            tonalElevation = 8.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 440.dp)
-                .testTag("load_url_caution_modal"),
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+    val fromSubtitle = if (item.subtitle.isNotBlank()) {
+        stringResource(R.string.shell_notification_center_from, item.subtitle)
+    } else {
+        null
+    }
+
+    ThemedDialog(
+        title = stringResource(R.string.shell_notification_center_open_external_web_link),
+        subtitle = fromSubtitle,
+        accentColor = cs.primary,
+        onDismissRequest = { host.dismissWebLinkCaution(markRead = true) },
+        equalWidthButtons = true,
+        maxWidth = 440.dp,
+        modifier = Modifier.testTag("load_url_caution_modal"),
+        dismissButton = {
+            ThemedButton(
+                onClick = { host.dismissWebLinkCaution(markRead = true) },
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("load_url_cancel"),
+                variant = ThemedButtonVariant.OUTLINED,
             ) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                Text(stringResource(R.string.shell_login_cancel))
+            }
+        },
+        confirmButton = {
+            ThemedButton(
+                enabled = validation is LoadUrlValidationResult.Valid,
+                onClick = {
+                    val valid = validation as? LoadUrlValidationResult.Valid ?: return@ThemedButton
+                    launchError = null
+                    linkCopied = false
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, valid.url.toUri()).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }.onSuccess {
+                        host.session.markWebLinkOpened(item.id)
+                        host.dismissWebLinkCaution(markRead = false)
+                    }.onFailure { err ->
+                        launchError = when (err) {
+                            is ActivityNotFoundException -> "No browser app is available to open this link."
+
+                            else -> err.message?.takeIf { it.isNotBlank() }
+                                ?: "Could not open link in an external browser."
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("load_url_open"),
+            ) {
+                Text(stringResource(R.string.shell_notification_center_open_link))
+            }
+        },
+    ) {
+        if (item.body.isNotBlank()) {
+            Text(
+                text = item.body,
+                style = MaterialTheme.typography.bodyMedium,
+                color = cs.onSurfaceVariant,
+            )
+        }
+
+        when (validation) {
+            is LoadUrlValidationResult.Valid -> {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = cs.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, cs.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = cs.primaryContainer.copy(alpha = 0.18f),
-                        border = BorderStroke(1.dp, cs.primaryContainer.copy(alpha = 0.35f)),
-                        modifier = Modifier.size(40.dp),
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Filled.Link,
-                                contentDescription = null,
-                                tint = cs.primary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.shell_notification_center_open_external_web_link),
-                            style = MaterialTheme.typography.titleMedium,
+                            text = stringResource(R.string.shell_notification_center_destination_host, validation.host),
+                            style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
+                            color = cs.primary,
+                            modifier = Modifier.testTag("load_url_host"),
                         )
-                        if (item.subtitle.isNotBlank()) {
-                            Text(
-                                text = stringResource(R.string.shell_notification_center_from, item.subtitle),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-
-                if (item.body.isNotBlank()) {
-                    Text(
-                        text = item.body,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = cs.onSurfaceVariant,
-                    )
-                }
-
-                when (validation) {
-                    is LoadUrlValidationResult.Valid -> {
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = cs.surfaceContainerLowest,
-                            border = BorderStroke(1.dp, cs.outlineVariant),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.shell_notification_center_destination_host, validation.host),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = cs.primary,
-                                    modifier = Modifier.testTag("load_url_host"),
-                                )
-                                Text(
-                                    text = validation.url,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = cs.onSurfaceVariant,
-                                    modifier = Modifier.testTag("load_url_full"),
-                                )
-                            }
-                        }
                         Text(
-                            text = stringResource(R.string.shell_notification_center_this_link_will_open_in),
+                            text = validation.url,
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
+                            modifier = Modifier.testTag("load_url_full"),
                         )
                     }
-
-                    is LoadUrlValidationResult.Rejected -> {
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = cs.errorContainer,
-                            contentColor = cs.onErrorContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.shell_notification_center_blocked_unsafe_link, validation.reason),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier
-                                    .padding(12.dp)
-                                    .testTag("load_url_rejected_reason"),
-                            )
-                        }
-                    }
                 }
+                Text(
+                    text = stringResource(R.string.shell_notification_center_this_link_will_open_in),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                )
+            }
 
-                launchError?.let { errMsg ->
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = cs.errorContainer,
-                        contentColor = cs.onErrorContainer,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .linkpointPoliteStatus()
-                            .testTag("load_url_launch_error"),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = errMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            val validUrl = (validation as? LoadUrlValidationResult.Valid)?.url ?: item.url
-                            ThemedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("Web Link", validUrl))
-                                    linkCopied = true
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("load_url_copy_link"),
-                                variant = ThemedButtonVariant.OUTLINED,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.ContentCopy,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (linkCopied) "Link Copied" else "Copy Link")
-                            }
-                        }
-                    }
-                }
-
-                Row(
+            is LoadUrlValidationResult.Rejected -> {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = cs.errorContainer,
+                    contentColor = cs.onErrorContainer,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    ThemedButton(
-                        onClick = { host.dismissWebLinkCaution(markRead = true) },
+                    Text(
+                        text = stringResource(R.string.shell_notification_center_blocked_unsafe_link, validation.reason),
+                        style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("load_url_cancel"),
-                        variant = ThemedButtonVariant.OUTLINED,
-                    ) {
-                        Text(stringResource(R.string.shell_login_cancel))
-                    }
-                    ThemedButton(
-                        enabled = validation is LoadUrlValidationResult.Valid,
-                        onClick = {
-                            val valid = validation as? LoadUrlValidationResult.Valid ?: return@ThemedButton
-                            launchError = null
-                            linkCopied = false
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, valid.url.toUri()).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(intent)
-                            }.onSuccess {
-                                host.session.markWebLinkOpened(item.id)
-                                host.dismissWebLinkCaution(markRead = false)
-                            }.onFailure { err ->
-                                launchError = when (err) {
-                                    is ActivityNotFoundException -> "No browser app is available to open this link."
+                            .padding(12.dp)
+                            .testTag("load_url_rejected_reason"),
+                    )
+                }
+            }
+        }
 
-                                    else -> err.message?.takeIf { it.isNotBlank() }
-                                        ?: "Could not open link in an external browser."
-                                }
-                            }
+        launchError?.let { errMsg ->
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = cs.errorContainer,
+                contentColor = cs.onErrorContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .linkpointPoliteStatus()
+                    .testTag("load_url_launch_error"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = errMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    val validUrl = (validation as? LoadUrlValidationResult.Valid)?.url ?: item.url
+                    ThemedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Web Link", validUrl))
+                            linkCopied = true
                         },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .defaultMinSize(minHeight = 48.dp)
-                            .testTag("load_url_open"),
+                            .testTag("load_url_copy_link"),
+                        variant = ThemedButtonVariant.OUTLINED,
                     ) {
-                        Text(stringResource(R.string.shell_notification_center_open_link))
+                        Icon(
+                            imageVector = Icons.Filled.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (linkCopied) "Link Copied" else "Copy Link")
                     }
                 }
             }
@@ -822,14 +793,25 @@ fun NotificationCenterDrawer(
     onOpenNotificationSettings: (() -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
+    val performUiAudio = rememberUiAudioPerformer()
     val notifications by host.session.notifications.collectAsState()
     val unreadCount by host.session.unreadNotificationCount.collectAsState()
     val doNotDisturb by host.session.doNotDisturb.collectAsState()
     val livePermissions by host.session.scriptPermissions.collectAsState()
+    val liveExperiencePermissions by host.session.experiencePermissions.collectAsState()
     val liveOffers by host.session.offers.collectAsState()
     val liveDialogs by host.session.dialogs.collectAsState()
     val liveGroupNotices by host.session.groupNotices.collectAsState()
+    val subViewSelections by host.subViews.activeSubViews.collectAsState()
+    val activeNoticesSubView = subViewSelections[app.linkpoint.viewer.ScreenSubViewRegistry.SCREEN_NOTICES]
     var selectedFilter by rememberSaveable { mutableStateOf(NotificationFilterTab.ALL) }
+
+    androidx.compose.runtime.LaunchedEffect(activeNoticesSubView) {
+        when (activeNoticesSubView) {
+            "im" -> selectedFilter = NotificationFilterTab.ACTIONABLE
+            "system" -> selectedFilter = NotificationFilterTab.ALERTS
+        }
+    }
 
     val filtered = remember(notifications, selectedFilter) {
         when (selectedFilter) {
@@ -849,18 +831,16 @@ fun NotificationCenterDrawer(
         baseScrimAlpha = 0.55f,
         reducedMotion = reducedMotion,
     ).scrimAlpha
-    val performUiAudio = rememberUiAudioPerformer()
-
     AccessibleModalOverlayHost(
         paneTitle = drawerTitle,
         onDismiss = onDismiss,
         scrimColor = cs.scrim.copy(alpha = scrimAlpha),
         overlayTestTag = "notification_center_overlay",
         scrimTestTag = "notification_center_scrim",
-    ) { headerFocusRequester ->
+    ) { headerFocusRequester, dismissOverlay ->
         // Slide-over drawer panel
         PredictiveBackDrawerContainer(
-            onDismiss = onDismiss,
+            onDismiss = dismissOverlay,
             onProgressChanged = { backProgress = it },
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -876,7 +856,7 @@ fun NotificationCenterDrawer(
                 tonalElevation = 8.dp,
                 modifier = Modifier
                     .fillMaxSize()
-                    .systemBarsPadding()
+                    .safeAreaChromePadding()
                     .accessibleOverlayPane(drawerTitle)
                     .testTag("notification_center_drawer"),
             ) {
@@ -902,7 +882,7 @@ fun NotificationCenterDrawer(
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (onOpenNotificationSettings != null) {
-                                IconButton(
+                                ThemedIconButton(
                                     onClick = onOpenNotificationSettings,
                                     modifier = Modifier
                                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -914,14 +894,12 @@ fun NotificationCenterDrawer(
                                     )
                                 }
                             }
-                            IconButton(
-                                onClick = {
-                                    performUiAudio(UiInteractionSound.DRAWER_CLOSE)
-                                    onDismiss()
-                                },
+                            ThemedIconButton(
+                                onClick = dismissOverlay,
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .testTag("notification_drawer_close"),
+                                playInteractionSound = false,
                             ) {
                                 Icon(Icons.Filled.Close, contentDescription = "Close notifications")
                             }
@@ -937,7 +915,6 @@ fun NotificationCenterDrawer(
                         ThemedButton(
                             onClick = { host.session.markAllNotificationsRead() },
                             enabled = unreadCount > 0,
-                            shape = CircleShape,
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = cs.primaryContainer.copy(alpha = 0.18f),
                                 contentColor = cs.primary,
@@ -985,7 +962,10 @@ fun NotificationCenterDrawer(
                             .toggleable(
                                 value = doNotDisturb,
                                 role = Role.Switch,
-                                onValueChange = host.session::setDoNotDisturb,
+                                onValueChange = { next ->
+                                    host.session.setDoNotDisturb(next)
+                                    LinkpointUiAudio.performToggle(performUiAudio, next)
+                                },
                             )
                             .testTag("notification_dnd_row"),
                     ) {
@@ -1023,6 +1003,7 @@ fun NotificationCenterDrawer(
                     Spacer(Modifier.height(10.dp))
 
                     // Horizontal filter chips
+                    val filterTabShape = LocalLinkpointLook.current.badgeShape
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1033,7 +1014,7 @@ fun NotificationCenterDrawer(
                         NotificationFilterTab.entries.forEach { tab ->
                             val active = tab == selectedFilter
                             Surface(
-                                shape = CircleShape,
+                                shape = filterTabShape,
                                 color = if (active) cs.primaryContainer.copy(alpha = 0.4f) else cs.surfaceContainerHigh,
                                 border = BorderStroke(
                                     1.dp,
@@ -1041,8 +1022,13 @@ fun NotificationCenterDrawer(
                                 ),
                                 modifier = Modifier
                                     .defaultMinSize(minHeight = 48.dp)
-                                    .clip(CircleShape)
-                                    .clickable(role = Role.Tab) { selectedFilter = tab }
+                                    .clip(filterTabShape)
+                                    .clickable(role = Role.Tab) {
+                                        if (selectedFilter != tab) {
+                                            selectedFilter = tab
+                                            performUiAudio(UiInteractionSound.SELECTION_TICK)
+                                        }
+                                    }
                                     .testTag("notification_filter_${tab.name.lowercase()}"),
                             ) {
                                 Box(
@@ -1083,6 +1069,7 @@ fun NotificationCenterDrawer(
                                     host = host,
                                     item = item,
                                     livePermissions = livePermissions,
+                                    liveExperiencePermissions = liveExperiencePermissions,
                                     liveOffers = liveOffers,
                                     liveDialogs = liveDialogs,
                                     liveGroupNotices = liveGroupNotices,
@@ -1102,6 +1089,7 @@ private fun NotificationCard(
     host: ViewerHost,
     item: NotificationRecord,
     livePermissions: List<ScriptPermissionPrompt>,
+    liveExperiencePermissions: List<ExperiencePermissionPrompt>,
     liveOffers: List<PendingOffer>,
     liveDialogs: List<app.linkpoint.core.model.ScriptDialog>,
     liveGroupNotices: List<GroupNotice>,
@@ -1123,6 +1111,13 @@ private fun NotificationCard(
     val livePermission = remember(item.referenceId, livePermissions) {
         if (item.kind == NotificationKind.SCRIPT_PERMISSION && item.referenceId != null) {
             livePermissions.firstOrNull { host.session.scriptPermissionRefId(it) == item.referenceId }
+        } else {
+            null
+        }
+    }
+    val liveExperiencePermission = remember(item.referenceId, liveExperiencePermissions) {
+        if (item.kind == NotificationKind.EXPERIENCE_PERMISSION && item.referenceId != null) {
+            liveExperiencePermissions.firstOrNull { host.session.experiencePermissionRefId(it) == item.referenceId }
         } else {
             null
         }
@@ -1149,6 +1144,18 @@ private fun NotificationCard(
         }
     }
 
+    val sessionState by host.session.state.collectAsState()
+    val isConnected = sessionState == ConnectionState.CONNECTED
+    val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
+    var reconnectingNotice by remember { mutableStateOf<String?>(null) }
+    var experienceSubmitting by remember(item.id) { mutableStateOf(false) }
+    var experienceActionError by remember(item.id) { mutableStateOf<String?>(null) }
+    val cardScope = rememberCoroutineScope()
+    LaunchedEffect(isConnected) {
+        if (isConnected) reconnectingNotice = null
+    }
+    val onDisconnected: (String) -> Unit = { reconnectingNotice = it }
+
     val isUnread = item.status == NotificationStatus.UNREAD
     Surface(
         shape = MaterialTheme.shapes.medium,
@@ -1173,12 +1180,14 @@ private fun NotificationCard(
         ) {
             val icon = when (item.kind) {
                 NotificationKind.SCRIPT_PERMISSION -> if (item.requiresCaution) Icons.Filled.GppMaybe else Icons.Filled.Security
+                NotificationKind.EXPERIENCE_PERMISSION -> Icons.Filled.Security
                 NotificationKind.WEB_LINK -> Icons.Filled.Link
                 NotificationKind.OFFER -> offerNotificationIcon(liveOffer, item.offerSubtype)
                 NotificationKind.SCRIPT_DIALOG -> Icons.Filled.Menu
                 NotificationKind.SIMULATOR_ALERT -> Icons.Filled.Warning
                 NotificationKind.MISSED_VOICE_CALL -> Icons.AutoMirrored.Filled.PhoneMissed
                 NotificationKind.GROUP_NOTICE -> Icons.Filled.Campaign
+                NotificationKind.FRIEND_PRESENCE -> Icons.Filled.Person
             }
             val iconTint = when {
                 isCautionCard -> cs.error
@@ -1309,8 +1318,12 @@ private fun NotificationCard(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     ThemedButton(
-                                        onClick = { host.session.acceptGroupNoticeAttachment(liveGroupNotice) },
-                                        shape = CircleShape,
+                                        onClick = {
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.acceptGroupNoticeAttachment(liveGroupNotice)
+                                            }
+                                        },
+                                        enabled = isConnected,
                                         modifier = Modifier
                                             .weight(1f)
                                             .defaultMinSize(minHeight = 48.dp)
@@ -1323,8 +1336,12 @@ private fun NotificationCard(
                                         )
                                     }
                                     ThemedButton(
-                                        onClick = { host.session.declineGroupNoticeAttachment(liveGroupNotice) },
-                                        shape = CircleShape,
+                                        onClick = {
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.declineGroupNoticeAttachment(liveGroupNotice)
+                                            }
+                                        },
+                                        enabled = isConnected,
                                         variant = ThemedButtonVariant.OUTLINED,
                                         modifier = Modifier
                                             .weight(1f)
@@ -1373,6 +1390,28 @@ private fun NotificationCard(
 
                 // Interactive card actions when active
                 if (item.isActive) {
+                    if (!isConnected && (
+                            item.kind == NotificationKind.SCRIPT_PERMISSION ||
+                                item.kind == NotificationKind.EXPERIENCE_PERMISSION ||
+                                item.kind == NotificationKind.OFFER ||
+                                (item.kind == NotificationKind.SIMULATOR_ALERT && RegionRestartAlertDetector.isRegionRestartAlert(item))
+                            )
+                    ) {
+                        SimulatorReconnectingBanner(testTag = "notif_reconnecting_banner_${item.id}")
+                    } else if (!experienceActionError.isNullOrBlank() && item.kind == NotificationKind.EXPERIENCE_PERMISSION) {
+                        Text(
+                            text = experienceActionError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.error,
+                            modifier = Modifier.testTag("notif_experience_error_${item.id}"),
+                        )
+                    } else if (!reconnectingNotice.isNullOrBlank() && item.kind != NotificationKind.SCRIPT_DIALOG) {
+                        Text(
+                            text = reconnectingNotice.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.error,
+                        )
+                    }
                     when (item.kind) {
                         NotificationKind.SCRIPT_PERMISSION -> if (livePermission != null) {
                             Row(
@@ -1381,14 +1420,24 @@ private fun NotificationCard(
                             ) {
                                 if (isCautionCard) {
                                     ThemedButton(
-                                        onClick = { host.session.answerScriptPermission(livePermission, grant = true) },
+                                        onClick = {
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.answerScriptPermission(livePermission, grant = true)
+                                            }
+                                        },
+                                        enabled = isConnected,
                                         modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                                         variant = ThemedButtonVariant.OUTLINED,
                                     ) {
                                         Text(stringResource(R.string.shell_notification_center_grant))
                                     }
                                     ThemedButton(
-                                        onClick = { host.session.answerScriptPermission(livePermission, grant = false) },
+                                        onClick = {
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.answerScriptPermission(livePermission, grant = false)
+                                            }
+                                        },
+                                        enabled = isConnected,
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = cs.error,
                                             contentColor = cs.onError,
@@ -1399,18 +1448,118 @@ private fun NotificationCard(
                                     }
                                 } else {
                                     ThemedButton(
-                                        onClick = { host.session.answerScriptPermission(livePermission, grant = false) },
+                                        onClick = {
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.answerScriptPermission(livePermission, grant = false)
+                                            }
+                                        },
+                                        enabled = isConnected,
                                         modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                                         variant = ThemedButtonVariant.OUTLINED,
                                     ) {
                                         Text(stringResource(R.string.shell_notification_center_deny))
                                     }
                                     ThemedButton(
-                                        onClick = { host.session.answerScriptPermission(livePermission, grant = true) },
+                                        onClick = {
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.answerScriptPermission(livePermission, grant = true)
+                                            }
+                                        },
+                                        enabled = isConnected,
                                         modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                                     ) {
                                         Text(stringResource(R.string.shell_notification_center_grant))
                                     }
+                                }
+                            }
+                        } else {
+                            DismissActionRow { host.session.dismissNotification(item.id) }
+                        }
+
+                        NotificationKind.EXPERIENCE_PERMISSION -> if (liveExperiencePermission != null) {
+                            fun submitCardExperienceDecision(decision: ExperiencePermissionDecision) {
+                                if (experienceSubmitting) return
+                                if (decision != ExperiencePermissionDecision.IGNORE && !isConnected) {
+                                    experienceActionError = disconnectedMsg
+                                    onDisconnected(disconnectedMsg)
+                                    return
+                                }
+                                experienceSubmitting = true
+                                experienceActionError = null
+                                val _ = cardScope.launch {
+                                    try {
+                                        val result = host.session.answerExperiencePermission(liveExperiencePermission, decision)
+                                        val err = result.exceptionOrNull()
+                                        if (err != null) {
+                                            experienceActionError = err.message?.takeIf { it.isNotBlank() } ?: disconnectedMsg
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } finally {
+                                        experienceSubmitting = false
+                                    }
+                                }
+                            }
+                            val allowDescription = stringResource(
+                                R.string.system_dialog_experience_allow_cd,
+                                liveExperiencePermission.displayTitle,
+                                liveExperiencePermission.displayOwner,
+                            )
+                            val ignoreDescription = stringResource(
+                                R.string.system_dialog_experience_ignore_cd,
+                                liveExperiencePermission.displayTitle,
+                                liveExperiencePermission.displayOwner,
+                            )
+                            val blockDescription = stringResource(
+                                R.string.system_dialog_experience_block_cd,
+                                liveExperiencePermission.displayTitle,
+                                liveExperiencePermission.displayOwner,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ThemedButton(
+                                    onClick = { submitCardExperienceDecision(ExperiencePermissionDecision.ALLOW) },
+                                    enabled = isConnected && !experienceSubmitting,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .semantics {
+                                            contentDescription = allowDescription
+                                        }
+                                        .testTag("notif_experience_allow_${item.id}"),
+                                ) {
+                                    Text(stringResource(R.string.system_dialog_experience_allow))
+                                }
+                                ThemedButton(
+                                    onClick = { submitCardExperienceDecision(ExperiencePermissionDecision.IGNORE) },
+                                    enabled = !experienceSubmitting,
+                                    variant = ThemedButtonVariant.OUTLINED,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .semantics {
+                                            contentDescription = ignoreDescription
+                                        }
+                                        .testTag("notif_experience_ignore_${item.id}"),
+                                ) {
+                                    Text(stringResource(R.string.system_dialog_experience_ignore))
+                                }
+                                ThemedButton(
+                                    onClick = { submitCardExperienceDecision(ExperiencePermissionDecision.BLOCK) },
+                                    enabled = isConnected && !experienceSubmitting,
+                                    variant = ThemedButtonVariant.TEXT,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .semantics {
+                                            contentDescription = blockDescription
+                                        }
+                                        .testTag("notif_experience_block_${item.id}"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.system_dialog_experience_block),
+                                        color = cs.error,
+                                    )
                                 }
                             }
                         } else {
@@ -1453,18 +1602,26 @@ private fun NotificationCard(
                             ) {
                                 ThemedButton(
                                     onClick = {
-                                        host.session.acceptOffer(liveOffer)
-                                        if (liveOffer is PendingOffer.ConferenceInvitation) {
+                                        if (runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.acceptOffer(liveOffer)
+                                            } && liveOffer is PendingOffer.ConferenceInvitation
+                                        ) {
                                             host.conferenceTarget.value = liveOffer.sessionId to liveOffer.sessionName
                                             host.closeNotificationDrawer()
                                         }
                                     },
+                                    enabled = isConnected,
                                     modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                                 ) {
                                     Text(stringResource(R.string.shell_notification_center_accept), maxLines = 1)
                                 }
                                 ThemedButton(
-                                    onClick = { host.session.declineOffer(liveOffer) },
+                                    onClick = {
+                                        val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                            host.session.declineOffer(liveOffer)
+                                        }
+                                    },
+                                    enabled = isConnected,
                                     modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                                     variant = ThemedButtonVariant.OUTLINED,
                                 ) {
@@ -1474,13 +1631,16 @@ private fun NotificationCard(
                                     ThemedButton(
                                         onClick = {
                                             val blockType = offerBlockMuteType(liveOffer)
-                                            host.session.muteEntity(
-                                                blockableId,
-                                                liveOffer.fromName.ifBlank { if (blockType == MuteType.GROUP) "Group" else "Resident" },
-                                                muteType = blockType,
-                                            )
-                                            host.session.declineOffer(liveOffer)
+                                            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                host.session.muteEntity(
+                                                    blockableId,
+                                                    liveOffer.fromName.ifBlank { if (blockType == MuteType.GROUP) "Group" else "Resident" },
+                                                    muteType = blockType,
+                                                )
+                                                host.session.declineOffer(liveOffer)
+                                            }
                                         },
+                                        enabled = isConnected,
                                         border = BorderStroke(1.dp, cs.error.copy(alpha = 0.6f)),
                                         colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.error),
                                         modifier = Modifier.defaultMinSize(minHeight = 48.dp),
@@ -1495,51 +1655,38 @@ private fun NotificationCard(
                         }
 
                         NotificationKind.SCRIPT_DIALOG -> if (liveDialog != null) {
-                            if (liveDialog.isTextBox) {
-                                var typed by remember(liveDialog) { mutableStateOf("") }
-                                ThemedTextField(
-                                    value = typed,
-                                    onValueChange = { typed = it },
-                                    label = { Text(stringResource(R.string.shell_notification_center_response)) },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .worldTextInputFocus(host.worldInput),
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    ThemedButton(
-                                        enabled = typed.isNotEmpty(),
-                                        onClick = { if (host.session.answerDialogText(liveDialog, typed)) typed = "" },
-                                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
-                                    ) {
-                                        Text(stringResource(R.string.shell_notification_center_submit))
+                            ScriptDialogInteractionContent(
+                                dialog = liveDialog,
+                                worldInput = host.worldInput,
+                                isConnected = isConnected,
+                                reconnectingNotice = reconnectingNotice,
+                                onSelectButton = { wireIndex ->
+                                    val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                        val _ = host.session.answerDialog(liveDialog, wireIndex)
                                     }
-                                    ThemedButton(
-                                        onClick = { host.session.dismissDialog(liveDialog) },
-                                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
-                                        variant = ThemedButtonVariant.OUTLINED,
-                                    ) {
-                                        Text(stringResource(R.string.shell_notification_center_dismiss))
+                                },
+                                onSubmitText = { text ->
+                                    var sent = false
+                                    val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                        sent = host.session.answerDialogText(liveDialog, text)
                                     }
-                                }
-                            } else {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    liveDialog.visibleButtons.forEachIndexed { idx, label ->
+                                    sent
+                                },
+                                secondaryTextBoxAction = if (liveDialog.isTextBox) {
+                                    {
                                         ThemedButton(
-                                            onClick = { host.session.answerDialog(liveDialog, idx) },
-                                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                                            variant = ThemedButtonVariant.TONAL,
+                                            onClick = { host.session.dismissDialog(liveDialog) },
+                                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                                            variant = ThemedButtonVariant.OUTLINED,
                                         ) {
-                                            Text(label)
+                                            Text(stringResource(R.string.shell_notification_center_dismiss))
                                         }
                                     }
-                                }
+                                } else {
+                                    null
+                                },
+                            )
+                            if (!liveDialog.isTextBox) {
                                 DismissActionRow { host.session.dismissDialog(liveDialog) }
                             }
                         } else {
@@ -1555,9 +1702,14 @@ private fun NotificationCard(
                                 ) {
                                     ThemedButton(
                                         onClick = {
-                                            host.session.teleportHome()
-                                            host.session.dismissNotification(item.id)
+                                            if (runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                                                    host.session.teleportHome()
+                                                }
+                                            ) {
+                                                host.session.dismissNotification(item.id)
+                                            }
                                         },
+                                        enabled = isConnected,
                                         modifier = Modifier
                                             .defaultMinSize(minHeight = 48.dp)
                                             .testTag("notif_region_restart_teleport_home"),
@@ -1630,6 +1782,10 @@ private fun NotificationCard(
                             if (!showGroupAttachmentActions) {
                                 DismissActionRow { host.session.dismissNotification(item.id) }
                             }
+                        }
+
+                        NotificationKind.FRIEND_PRESENCE -> {
+                            DismissActionRow { host.session.dismissNotification(item.id) }
                         }
                     }
                 }

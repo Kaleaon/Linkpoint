@@ -19,12 +19,12 @@ import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.canRenderAsMask
 import app.linkpoint.core.scene.glowAlphaByte
 import app.linkpoint.core.scene.glowBlurDelta
-import app.linkpoint.core.scene.isGlowFace
 import app.linkpoint.core.scene.glowBlurPassCount
 import app.linkpoint.core.scene.glowBufferResolution
 import app.linkpoint.core.scene.glowExtractAlpha
 import app.linkpoint.core.scene.glowExtractLuminance
 import app.linkpoint.core.scene.glowExtractWarmth
+import app.linkpoint.core.scene.isGlowFace
 import app.linkpoint.core.scene.resolveGlowBloom
 import org.junit.Assert.*
 import org.junit.Test
@@ -42,8 +42,7 @@ import org.junit.Test
  * from a run.
  */
 class GlowTest {
-    private fun assertFloatEquals(expected: Float, actual: Float, delta: Float = 1e-6f) =
-        assertEquals(expected.toDouble(), actual.toDouble(), delta.toDouble())
+    private fun assertFloatEquals(expected: Float, actual: Float, delta: Float = 1e-6f) = assertEquals(expected.toDouble(), actual.toDouble(), delta.toDouble())
 
     // ---- viewer defaults ----
 

@@ -4,11 +4,38 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
+ * Semantic usage of a texture, controlling mipmap filtering math, normal-map encoding,
+ * and disk/GPU cache isolation when a single UUID is referenced in multiple material slots.
+ */
+enum class TextureUsage(
+    /** Short identifier embedded in compressed disk-cache keys. */
+    val cacheTag: String,
+    /** Stable wire ID passed across JNI and stored in [CompressedTextureCacheCodec] headers. */
+    val wireId: Byte,
+) {
+    /** sRGB color texture (lit base-color, emissive, spot-projector): sRGB-to-linear mip filtering. */
+    SRGB_COLOR(cacheTag = "srgb", wireId = 0),
+
+    /** Linear data or unlit color texture (metallic-roughness, HUD, unlit): fast linear box mips. */
+    LINEAR_DATA(cacheTag = "lin", wireId = 1),
+
+    /** Tangent-space normal map: renormalized mip vectors, routed to RG8 (opaque) or RGBA8 (alpha). */
+    TANGENT_NORMAL(cacheTag = "norm", wireId = 2),
+    ;
+
+    companion object {
+        fun fromWireId(wireId: Byte): TextureUsage? = entries.firstOrNull { it.wireId == wireId }
+    }
+}
+
+/**
  * Pixel/block storage format of [TextureData.levels].
  *
- * Uncompressed [RGBA8] stores 4 bytes/texel bottom-up (SL `v = 0` at row 0).
- * Hardware block-compressed formats store top-down 4x4 blocks ready for direct
- * Filament `Texture.setImage(..., CompressedType)` upload with a complete mip chain.
+ * Uncompressed [RGBA8] stores 4 bytes/texel (bottom-up for standard uploads, or top-down for
+ * pre-renormalized normal mip chains). [RG8] stores 2 bytes/texel top-down (X/Y tangent normal
+ * channels with Z reconstructed in the lit shader). Hardware block-compressed formats store
+ * top-down 4x4 blocks ready for direct Filament `Texture.setImage(..., CompressedType)` upload
+ * with a complete mip chain.
  */
 enum class TexturePixelFormat(
     /** Short identifier embedded in compressed disk-cache keys. */
@@ -26,6 +53,7 @@ enum class TexturePixelFormat(
     ASTC_4X4(cacheTag = "astc4x4", wireId = 1, blockBytes = 16, blockWidth = 4, blockHeight = 4),
     ETC2_EAC_RGBA8(cacheTag = "etc2rgba8", wireId = 2, blockBytes = 16, blockWidth = 4, blockHeight = 4),
     ETC2_RGB8(cacheTag = "etc2rgb8", wireId = 3, blockBytes = 8, blockWidth = 4, blockHeight = 4),
+    RG8(cacheTag = "rg8", wireId = 4, blockBytes = 0, blockWidth = 1, blockHeight = 1),
     ;
 
     val isCompressed: Boolean get() = blockBytes > 0
@@ -34,7 +62,10 @@ enum class TexturePixelFormat(
     fun mipLevelBytes(width: Int, height: Int): Long {
         val w = width.coerceAtLeast(1).toLong()
         val h = height.coerceAtLeast(1).toLong()
-        if (!isCompressed) return w * h * 4L
+        if (!isCompressed) {
+            val bytesPerPixel = if (this == RG8) 2L else 4L
+            return w * h * bytesPerPixel
+        }
         val blocksX = (w + blockWidth - 1L) / blockWidth
         val blocksY = (h + blockHeight - 1L) / blockHeight
         return blocksX * blocksY * blockBytes.toLong()
@@ -72,50 +103,61 @@ data class TextureCompressionProfile(
 
 /**
  * Pluggable block compressor (backed by native C++/NEON `liblinkpoint_texcomp.so` on Android)
- * that converts top-down RGBA8 level-0 pixels into a full compressed mip pyramid down to 1x1.
+ * that converts top-down RGBA8 level-0 pixels into a full mip pyramid down to 1x1 according
+ * to [TextureUsage].
  */
 fun interface TextureBlockCompressor {
     /**
-     * Compress top-down [rgbaTopDown] (`width * height * 4` bytes) into a complete mip pyramid
-     * (level 0 down to 1x1) in [format]. Returns `null` if [format] is unsupported or native
-     * compression is unavailable, allowing callers to fall back cleanly to uncompressed RGBA8.
+     * Compress or pack top-down [rgbaTopDown] (`width * height * 4` bytes) into a complete mip
+     * pyramid (level 0 down to 1x1) in [format] using [usage]-appropriate mipmap filtering.
+     * Returns `null` if [format] is unsupported or native compression is unavailable, allowing
+     * callers to fall back cleanly.
      */
     fun compressMipChain(
         rgbaTopDown: ByteArray,
         width: Int,
         height: Int,
         format: TexturePixelFormat,
+        usage: TextureUsage,
     ): List<ByteArray>?
 }
 
 /**
- * Versioned binary serializer for disk-cached compressed mip chains.
+ * Versioned binary serializer for disk-cached pre-built mip chains (block-compressed ASTC/ETC2
+ * and pre-renormalized RG8/RGBA8 tangent-space normal maps).
  *
  * Header layout (20 bytes, little-endian):
  * - `[0..3]` magic `"LPTC"` (`0x4354504C`)
  * - `[4..5]` format/encoder version (`FORMAT_VERSION`)
  * - `[6]` [TexturePixelFormat.wireId]
- * - `[7]`    flags (`bit 0 = hasAlpha`, `bit 1 = isFullyTransparent`, `bit 2 = isPreviewMip`)
+ * - `[7]`    flags (`bit 0 = hasAlpha`, `bit 1 = isFullyTransparent`, `bit 2 = isPreviewMip`,
+ *            `bits 3..5 = TextureUsage.wireId`)
  * - `[8..11]` width
  * - `[12..15]` height
  * - `[16..19]` mip level count
- * Followed by `levelCount` entries of `[4-byte byteLength][raw compressed block bytes]`.
+ * Followed by `levelCount` entries of `[4-byte byteLength][raw mip level bytes]`.
  */
 object CompressedTextureCacheCodec {
     /** Bump whenever encoder settings or binary layout change so old disk entries invalidate cleanly. */
-    const val FORMAT_VERSION: Short = 2
-    const val CACHE_VERSION_TAG: String = "v2"
+    const val FORMAT_VERSION: Short = 3
+    const val CACHE_VERSION_TAG: String = "v3"
 
     private const val MAGIC: Int = 0x4354504C // "LPTC"
     private const val HEADER_BYTES: Int = 20
     private const val FLAG_HAS_ALPHA: Int = 1 shl 0
     private const val FLAG_FULLY_TRANSPARENT: Int = 1 shl 1
     private const val FLAG_IS_PREVIEW_MIP: Int = 1 shl 2
+    private const val FLAG_USAGE_SHIFT: Int = 3
+    private const val FLAG_USAGE_MASK: Int = 0x07
     private const val MAX_DIMENSION: Int = 16384
     private const val MAX_LEVELS: Int = 16
 
+    fun isCacheableMipChain(data: TextureData): Boolean = data.pixelFormat.isCompressed ||
+        data.pixelFormat == TexturePixelFormat.RG8 ||
+        (data.usage == TextureUsage.TANGENT_NORMAL && data.isTopDown)
+
     fun encode(data: TextureData): ByteArray? {
-        if (!data.pixelFormat.isCompressed || data.levels.isEmpty()) return null
+        if (!isCacheableMipChain(data) || data.levels.isEmpty()) return null
         if (data.width <= 0 || data.height <= 0 || data.levels.size > MAX_LEVELS) return null
         var payloadBytes = HEADER_BYTES
         for (level in data.levels) {
@@ -130,6 +172,7 @@ object CompressedTextureCacheCodec {
         if (data.hasAlpha) flags = flags or FLAG_HAS_ALPHA
         if (data.isFullyTransparent) flags = flags or FLAG_FULLY_TRANSPARENT
         if (data.isPreviewMip) flags = flags or FLAG_IS_PREVIEW_MIP
+        flags = flags or ((data.usage.wireId.toInt() and FLAG_USAGE_MASK) shl FLAG_USAGE_SHIFT)
         buf.put(flags.toByte())
         buf.putInt(data.width)
         buf.putInt(data.height)
@@ -147,8 +190,13 @@ object CompressedTextureCacheCodec {
         if (buf.getInt() != MAGIC) return null
         if (buf.getShort() != FORMAT_VERSION) return null
         val format = TexturePixelFormat.fromWireId(buf.get()) ?: return null
-        if (!format.isCompressed) return null
         val flags = buf.get().toInt() and 0xFF
+        val usageWireId = ((flags ushr FLAG_USAGE_SHIFT) and FLAG_USAGE_MASK).toByte()
+        val usage = TextureUsage.fromWireId(usageWireId) ?: return null
+        val validFormatForCache = format.isCompressed ||
+            format == TexturePixelFormat.RG8 ||
+            (format == TexturePixelFormat.RGBA8 && usage == TextureUsage.TANGENT_NORMAL)
+        if (!validFormatForCache) return null
         val width = buf.getInt()
         val height = buf.getInt()
         val levelCount = buf.getInt()
@@ -180,6 +228,8 @@ object CompressedTextureCacheCodec {
             isPreviewMip = (flags and FLAG_IS_PREVIEW_MIP) != 0,
             targetMaxDimension = targetMaxDimension,
             pixelFormat = format,
+            usage = usage,
+            isTopDown = true,
         )
     }
 }

@@ -40,6 +40,7 @@ interface UdpInventoryPacketSender {
         itemId: UUID,
         targetFolderId: UUID,
         newName: String = "",
+        oldAgentId: UUID? = null,
     ): String? = null
 
     fun updateItem(item: InventoryItem) {}
@@ -113,11 +114,12 @@ class UdpInventoryDataSource(
         itemId: String,
         targetFolderId: String,
         newName: String = "",
+        oldAgentId: UUID? = null,
     ): String? {
         val suffix = if (newName.isNotEmpty()) ", newName=$newName" else ""
         operationLog.add("UDP:CopyInventoryItem(itemId=$itemId, targetFolderId=$targetFolderId$suffix)")
         val sender = packetSender ?: return null
-        return sender.copyItem(parseUuid(itemId), parseUuid(targetFolderId), newName)?.takeIf {
+        return sender.copyItem(parseUuid(itemId), parseUuid(targetFolderId), newName, oldAgentId)?.takeIf {
             it.isNotBlank() &&
                 !it.equals(itemId, ignoreCase = true) &&
                 !it.equals(targetFolderId, ignoreCase = true)

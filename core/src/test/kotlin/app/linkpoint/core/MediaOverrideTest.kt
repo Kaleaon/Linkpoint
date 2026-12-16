@@ -5,9 +5,9 @@ import app.linkpoint.core.scene.ResolvedPbr
 import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.effectiveBaseColorTexture
 import app.linkpoint.core.scene.effectiveSlotTexture
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Phase 4 PBR end-to-end, media rule (design §6): a media texture on a face

@@ -60,7 +60,7 @@ object ObjectDecoder {
             r.u32()
             val pcode = r.u8()
             r.u8()
-            r.u8()
+            val clickAction = r.u8()
             val scale = vec(r.vec3())
             val motion = r.bin1()
             val parent = r.u32()
@@ -111,7 +111,7 @@ object ObjectDecoder {
             val ex = parseExtra(extra)
             out += ObjectChange.Full(
                 SimObject(
-                    localId = localId, fullId = fullId, parentId = parent, attachmentPoint = AttachmentPoint.fromState(state), attachItemId = attachItemId, pcode = pcode, scale = scale,
+                    localId = localId, fullId = fullId, parentId = parent, attachmentPoint = AttachmentPoint.fromState(state), attachItemId = attachItemId, pcode = pcode, clickAction = clickAction, scale = scale,
                     position = m.position ?: Vec3.ZERO, rotation = m.rotation ?: Quat.IDENTITY,
                     velocity = m.velocity, acceleration = m.acceleration, angularVelocity = m.angularVelocity,
                     collisionPlane = m.collisionPlane,
@@ -124,6 +124,7 @@ object ObjectDecoder {
                         profileBegin * CUT, (50000 - profileEnd) * CUT, hollow * CUT,
                     ),
                     textures = TextureEntry.parse(te), materialIds = ex.materialIds, light = ex.light, lightImage = ex.lightImage,
+                    reflectionProbe = ex.reflectionProbe,
                     sculpt = ex.sculpt, hasFlexible = ex.flexible, flexible = ex.flexibleParams,
                     textureAnim = if (taBytes.isNotEmpty()) TextureAnimParams.parse(taBytes) else null,
                     isAnimesh = ex.isAnimesh,
@@ -201,7 +202,7 @@ object ObjectDecoder {
             val state = c.u8()
             c.skip(4)
             c.u8()
-            c.u8() // state, crc, material, click action
+            val clickAction = c.u8() // state, crc, material, click action
             val scale = Vec3(c.f32(), c.f32(), c.f32())
             val pos = Vec3(c.f32(), c.f32(), c.f32())
             val rot = Quat.fromPacked(c.f32(), c.f32(), c.f32())
@@ -268,7 +269,7 @@ object ObjectDecoder {
                 }
             }
             return SimObject(
-                localId = localId, fullId = fullId, parentId = parent, attachmentPoint = AttachmentPoint.fromState(state), attachItemId = attachItemId, pcode = pcode, scale = scale, position = pos, rotation = rot.normalized(),
+                localId = localId, fullId = fullId, parentId = parent, attachmentPoint = AttachmentPoint.fromState(state), attachItemId = attachItemId, pcode = pcode, clickAction = clickAction, scale = scale, position = pos, rotation = rot.normalized(),
                 angularVelocity = angVel,
                 params = PrimParams(
                     pathCurve, profileCurve, pathBegin * CUT, (50000 - pathEnd) * CUT,
@@ -276,6 +277,7 @@ object ObjectDecoder {
                     tx * 0.01f, ty * 0.01f, rev * 0.015f + 1f, sk * 0.01f, pb * CUT, (50000 - pe) * CUT, ph * CUT,
                 ),
                 textures = te, materialIds = ex.materialIds, light = ex.light, lightImage = ex.lightImage,
+                reflectionProbe = ex.reflectionProbe,
                 sculpt = ex.sculpt, hasFlexible = ex.flexible, flexible = ex.flexibleParams,
                 textureAnim = textureAnim, isAnimesh = ex.isAnimesh,
                 ownerId = ownerId.takeUnless { it.mostSignificantBits == 0L && it.leastSignificantBits == 0L },
@@ -348,6 +350,7 @@ object ObjectDecoder {
         val materialIds: List<UUID> = emptyList(),
         val light: LightParams? = null,
         val lightImage: LightImageParams? = null,
+        val reflectionProbe: ReflectionProbeParams? = null,
     )
 
     private fun parseExtra(b: ByteArray): Extra = if (b.isEmpty()) Extra(null, false) else parseExtraAt(Bytes(b))
@@ -360,6 +363,7 @@ object ObjectDecoder {
         var materialIds: List<UUID> = emptyList()
         var light: LightParams? = null
         var lightImage: LightImageParams? = null
+        var reflectionProbe: ReflectionProbeParams? = null
         val count = c.u8()
         repeat(count) {
             val type = c.u16()
@@ -394,10 +398,16 @@ object ObjectDecoder {
                         parseRenderMaterialParams(c.d.copyOfRange(c.pos, c.pos + len))
                     }.getOrDefault(emptyList())
                 }
+
+                PARAMS_REFLECTION_PROBE -> if (len >= REFLECTION_PROBE_PAYLOAD_SIZE && c.pos + len <= c.d.size) {
+                    reflectionProbe = ReflectionProbeParams.parse(
+                        c.d.copyOfRange(c.pos, c.pos + REFLECTION_PROBE_PAYLOAD_SIZE),
+                    )
+                }
             }
             c.skip(len)
         }
-        return Extra(sculpt, flexible, flexibleParams, isAnimesh, materialIds, light, lightImage)
+        return Extra(sculpt, flexible, flexibleParams, isAnimesh, materialIds, light, lightImage, reflectionProbe)
     }
 
     private data class MotionData(

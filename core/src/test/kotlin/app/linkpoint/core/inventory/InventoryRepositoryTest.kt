@@ -1,9 +1,17 @@
 package app.linkpoint.core.inventory
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class InventoryRepositoryTest {
 
@@ -134,7 +142,7 @@ class InventoryRepositoryTest {
             override fun moveItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String) {
                 sentPackets += "moveItem:$itemId:$targetFolderId:$newName"
             }
-            override suspend fun copyItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String): String {
+            override suspend fun copyItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String, oldAgentId: java.util.UUID?): String {
                 sentPackets += "copyItem:$itemId:$targetFolderId:$newName"
                 return "00000000-0000-4000-8000-000000000099"
             }
@@ -576,7 +584,7 @@ class InventoryRepositoryTest {
     @Test
     fun testAisClientCopyCategoryNeverEmulatesUdpMove() = runBlocking {
         val aisClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> throw AssertionError("copyCategory must not hit transport") },
+            FakeAisTransport { _, _, _, _ -> throw AssertionError("copyCategory must not hit transport") },
             "http://grid.example/ais",
         )
         val repository = InventoryRepository(aisClient, udpDataSource)
@@ -626,7 +634,7 @@ class InventoryRepositoryTest {
 
         // 3. AIS response omitting link ID throws AisHttpException rather than falling back to targetUuid.
         val aisClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(200, "{}") },
+            FakeAisTransport { _, _, _, _ -> AisHttpResponse(200, "{}") },
             "http://grid.example/ais",
         )
         val aisRepo = InventoryRepository(aisClient, UdpInventoryDataSource(packetSender = sender))
@@ -689,7 +697,7 @@ class InventoryRepositoryTest {
             ),
         )
         val aisClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> aisResponses.removeFirst() },
+            FakeAisTransport { _, _, _, _ -> aisResponses.removeFirst() },
             "http://grid.example/ais",
         )
         val aisRepo = InventoryRepository(aisClient, liveUdp)
@@ -1091,7 +1099,7 @@ class InventoryRepositoryTest {
             override fun removeFolder(folderId: java.util.UUID) = Unit
             override fun purgeFolder(folderId: java.util.UUID) = Unit
             override fun moveItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String) = Unit
-            override suspend fun copyItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String): String? = senderResults.removeFirst()
+            override suspend fun copyItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String, oldAgentId: java.util.UUID?): String? = senderResults.removeFirst()
             override fun removeItem(itemId: java.util.UUID) = Unit
         }
         val udpRepo = InventoryRepository(null, UdpInventoryDataSource(packetSender = sender))
@@ -1104,7 +1112,7 @@ class InventoryRepositoryTest {
         // and still enforces server-confirmed non-echoed copy UUIDs.
         var aisCalls = 0
         val aisClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ ->
+            FakeAisTransport { _, _, _, _ ->
                 aisCalls++
                 throw AssertionError("copyItem must not invoke AIS transport")
             },
@@ -1122,7 +1130,7 @@ class InventoryRepositoryTest {
             override fun removeFolder(folderId: java.util.UUID) = Unit
             override fun purgeFolder(folderId: java.util.UUID) = Unit
             override fun moveItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String) = Unit
-            override suspend fun copyItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String): String? = aisSenderResults.removeFirst()
+            override suspend fun copyItem(itemId: java.util.UUID, targetFolderId: java.util.UUID, newName: String, oldAgentId: java.util.UUID?): String? = aisSenderResults.removeFirst()
             override fun removeItem(itemId: java.util.UUID) = Unit
         }
         val aisRepo = InventoryRepository(aisClient, UdpInventoryDataSource(packetSender = aisUdpSender))
@@ -1131,5 +1139,391 @@ class InventoryRepositoryTest {
         }
         assertEquals(serverCopyUuid, aisRepo.copyItem(itemUuid, folderUuid))
         assertEquals(0, aisCalls)
+    }
+
+    @Test
+    fun testExhausted429And408FallBackToUdpWithoutTrippingUnsupportedOperations() = runBlocking {
+        for (status in listOf(429, 408)) {
+            var nowMs = 1_000L
+            var shouldFail = true
+            var aisCalls = 0
+            val localUdp = UdpInventoryDataSource()
+            val ais = object : AisOperations {
+                override suspend fun copyCategory(folderId: String, targetFolderId: String): String = folderId
+                override suspend fun moveCategory(folderId: String, targetFolderId: String): String = folderId
+                override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = parentId
+                override suspend fun deleteFolder(folderId: String): Boolean = true
+                override suspend fun deleteItem(itemId: String): Boolean = deleteItemWithVersions(itemId).value
+                override suspend fun deleteItemWithVersions(itemId: String): AisMutationResult<Boolean> {
+                    aisCalls++
+                    if (shouldFail) throw AisHttpException(status, "HTTP $status")
+                    return AisMutationResult(value = true, categoryVersions = mapOf("cof-1" to 9), usedAis = true)
+                }
+                override suspend fun postInventory(folderId: String, jsonPayload: String): String = folderId
+            }
+
+            val repo = InventoryRepository(
+                aisClient = ais,
+                udpDataSource = localUdp,
+                failureThreshold = 3,
+                cooldownMs = 10_000L,
+                clockMs = { nowMs },
+            )
+
+            // Exhausted 429/408 falls back to UDP instead of failing as fatal PROPAGATE
+            val fallbackRes = repo.deleteItemWithVersions("item-1", parentFolderId = "cof-1")
+            assertTrue("HTTP $status should fall back to UDP", fallbackRes.value)
+            assertFalse(fallbackRes.usedAis)
+            assertEquals(1, localUdp.operationLog.size)
+            assertFalse("Single HTTP $status must not disable AIS", repo.isAisDisabled)
+
+            // Subsequent call still tries AIS (not permanently marked unsupported)
+            shouldFail = false
+            val recoveredRes = repo.deleteItemWithVersions("item-2", parentFolderId = "cof-1")
+            assertTrue(recoveredRes.value)
+            assertTrue("DELETE_ITEM must remain enabled on AIS after HTTP $status", recoveredRes.usedAis)
+            assertEquals(mapOf("cof-1" to 9), recoveredRes.categoryVersions)
+            assertEquals(2, aisCalls)
+        }
+    }
+
+    @Test
+    fun testDeleteItemsWithVersionsPreservesPartialSuccessesAndCategoryVersionsOnError() = runBlocking {
+        val ais = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = parentId
+            override suspend fun deleteFolder(folderId: String): Boolean = true
+            override suspend fun deleteItem(itemId: String): Boolean = deleteItemWithVersions(itemId).value
+            override suspend fun deleteItemWithVersions(itemId: String): AisMutationResult<Boolean> = when (itemId) {
+                "item-1" -> AisMutationResult(true, mapOf("cof" to 11), usedAis = true)
+                "item-2" -> throw AisHttpException(403, "Forbidden")
+                "item-3" -> AisMutationResult(true, mapOf("cof" to 12, "extra" to 5), usedAis = true)
+                else -> AisMutationResult(true, emptyMap(), usedAis = true)
+            }
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = folderId
+        }
+
+        val repo = InventoryRepository(ais, udpDataSource)
+        try {
+            val _ = repo.deleteItemsWithVersions(
+                itemIds = listOf("item-1", "item-2", "item-3"),
+                maxConcurrency = 3,
+                parentFolderId = "cof",
+            )
+            fail("Expected PartialBatchDeleteException when item-2 fails with 403")
+        } catch (e: PartialBatchDeleteException) {
+            assertEquals(listOf(true, false, true), e.partialResult.value)
+            assertEquals(mapOf("cof" to 12, "extra" to 5), e.partialResult.updatedCategoryVersions)
+            assertEquals(setOf(1), e.failedIndices)
+            assertTrue(e.firstError is AisHttpException)
+            assertEquals(403, (e.firstError as AisHttpException).statusCode)
+        }
+        assertTrue("HTTP 403 must not fall back to UDP", udpDataSource.operationLog.isEmpty())
+    }
+
+    @Test
+    fun testCreateLinksWithVersionsPreservesEarlierChunkResultsOnLaterChunkFailure() = runBlocking {
+        var chunkIndex = 0
+        val aisClient = AisClient(
+            transport = FakeAisTransport { _, _, _, _ ->
+                chunkIndex++
+                if (chunkIndex == 1) {
+                    AisHttpResponse(
+                        201,
+                        """
+                        {
+                          "_embedded": {
+                            "links": [
+                              {"item_id": "link-1", "target_id": "target-1"},
+                              {"item_id": "link-2", "target_id": "target-2"}
+                            ]
+                          },
+                          "_updated_category_versions": {"cof-1": 20}
+                        }
+                        """.trimIndent(),
+                    )
+                } else {
+                    AisHttpResponse(403, "Forbidden")
+                }
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxLinksPerBatch = 2,
+        )
+
+        val repo = InventoryRepository(aisClient, udpDataSource)
+        val requests = listOf(
+            AisLinkRequest("target-1", name = "Item 1"),
+            AisLinkRequest("target-2", name = "Item 2"),
+            AisLinkRequest("target-3", name = "Item 3"),
+            AisLinkRequest("target-4", name = "Item 4"),
+        )
+
+        try {
+            val _ = repo.createLinksWithVersions("cof-1", requests)
+            fail("Expected PartialBatchCreateLinksException when chunk 2 fails with 403")
+        } catch (e: PartialBatchCreateLinksException) {
+            assertEquals(listOf("link-1", "link-2"), e.partialResult.value)
+            assertEquals(mapOf("cof-1" to 20), e.partialResult.updatedCategoryVersions)
+            assertEquals(setOf(2, 3), e.failedIndices)
+            assertTrue(e.firstError is AisHttpException)
+            assertEquals(403, (e.firstError as AisHttpException).statusCode)
+        }
+        assertTrue(udpDataSource.operationLog.isEmpty())
+    }
+
+    @Test
+    fun testHttp410ImmediatelyTripsCircuitBreakerFallsBackToUdpAndRecoversAfterCooldownProbe() = runBlocking {
+        var nowMs = 1_000L
+        var aisCalls = 0
+        var shouldReturn410 = true
+        val mutatedFolders = mutableListOf<String>()
+        val ais = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String {
+                aisCalls++
+                if (shouldReturn410) throw AisHttpException(410, "Gone")
+                return "ais-moved-$folderId"
+            }
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String {
+                aisCalls++
+                if (shouldReturn410) throw AisHttpException(410, "Gone")
+                return "ais-created-$name"
+            }
+            override suspend fun deleteFolder(folderId: String): Boolean {
+                aisCalls++
+                if (shouldReturn410) throw AisHttpException(410, "Gone")
+                return true
+            }
+            override suspend fun deleteItem(itemId: String): Boolean = deleteItemWithVersions(itemId).value
+            override suspend fun deleteItemWithVersions(itemId: String): AisMutationResult<Boolean> {
+                aisCalls++
+                if (shouldReturn410) throw AisHttpException(410, "Gone")
+                return AisMutationResult(value = true, categoryVersions = mapOf("cof-1" to 15), usedAis = true)
+            }
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = folderId
+        }
+
+        val repo = InventoryRepository(
+            aisClient = ais,
+            udpDataSource = udpDataSource,
+            onUdpFolderMutated = { mutatedFolders += it },
+            failureThreshold = 3,
+            cooldownMs = 10_000L,
+            clockMs = { nowMs },
+        )
+
+        // First HTTP 410 immediately falls back to UDP and opens the breaker despite failureThreshold = 3
+        assertEquals("folder-1", repo.moveCategory("folder-1", "folder-2"))
+        assertTrue("HTTP 410 must open circuit breaker immediately", repo.isAisDisabled)
+        assertEquals(1, aisCalls)
+        assertEquals(1, udpDataSource.operationLog.size)
+        assertEquals(listOf("folder-2"), mutatedFolders)
+
+        // Subsequent mutations during cooldown bypass AIS completely and route straight to UDP
+        nowMs += 5_000L
+        assertEquals("udp-folder-Sub-folder-1", repo.createFolder("folder-1", "Sub", -1))
+        val udpDeleteRes = repo.deleteItemWithVersions("item-1", parentFolderId = "cof-1")
+        assertTrue(udpDeleteRes.value)
+        assertFalse(udpDeleteRes.usedAis)
+        assertEquals("Calls during cooldown must not hit AIS", 1, aisCalls)
+        assertEquals(3, udpDataSource.operationLog.size)
+
+        // After cooldown expires, a half-open probe hitting HTTP 410 again falls back to UDP,
+        // clears probeInFlight, and restarts the cooldown window
+        nowMs += 5_000L
+        assertFalse("Cooldown expired so isAisDisabled should be false", repo.isAisDisabled)
+        assertEquals("udp-folder-ProbeFail-folder-1", repo.createFolder("folder-1", "ProbeFail", -1))
+        assertEquals("Half-open probe must attempt AIS once", 2, aisCalls)
+        assertTrue("HTTP 410 during probe must restart cooldown", repo.isAisDisabled)
+        assertEquals(4, udpDataSource.operationLog.size)
+
+        // Calls during restarted cooldown again bypass AIS
+        nowMs += 5_000L
+        assertTrue(repo.deleteFolder("folder-9"))
+        assertEquals(2, aisCalls)
+        assertEquals(6, udpDataSource.operationLog.size) // PurgeInventoryDescendents + RemoveInventoryFolder
+
+        // After restarted cooldown expires, a successful half-open probe re-enables AIS
+        nowMs += 5_000L
+        assertFalse(repo.isAisDisabled)
+        shouldReturn410 = false
+        assertEquals("ais-moved-folder-3", repo.moveCategory("folder-3", "folder-4"))
+        assertEquals(3, aisCalls)
+        assertFalse("Successful probe must close the circuit breaker", repo.isAisDisabled)
+
+        // Subsequent mutations continue using AIS normally
+        val recoveredDelete = repo.deleteItemWithVersions("item-2", parentFolderId = "cof-1")
+        assertTrue(recoveredDelete.value)
+        assertTrue(recoveredDelete.usedAis)
+        assertEquals(mapOf("cof-1" to 15), recoveredDelete.categoryVersions)
+        assertEquals(4, aisCalls)
+    }
+
+    @Test
+    fun testDeleteItemsWithVersionsFallsBackToUdpAndTripsBreakerImmediatelyOnHttp410() = runBlocking {
+        val aisAttempted = mutableListOf<String>()
+        val mutatedFolders = mutableListOf<String>()
+        val ais = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = parentId
+            override suspend fun deleteFolder(folderId: String): Boolean = true
+            override suspend fun deleteItem(itemId: String): Boolean = deleteItemWithVersions(itemId).value
+            override suspend fun deleteItemWithVersions(itemId: String): AisMutationResult<Boolean> {
+                aisAttempted += itemId
+                return when (itemId) {
+                    "item-1" -> AisMutationResult(
+                        value = true,
+                        categoryVersions = mapOf("cof-1" to 11),
+                        usedAis = true,
+                    )
+
+                    else -> throw AisHttpException(410, "Gone")
+                }
+            }
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = folderId
+        }
+
+        val repo = InventoryRepository(
+            aisClient = ais,
+            udpDataSource = udpDataSource,
+            onUdpFolderMutated = { mutatedFolders += it },
+            failureThreshold = 3,
+            cooldownMs = 10_000L,
+            clockMs = { 1_000L },
+        )
+
+        val result = repo.deleteItemsWithVersions(
+            itemIds = listOf("item-1", "item-2", "item-3", "item-4"),
+            maxConcurrency = 1,
+            parentFolderId = "cof-1",
+        )
+
+        assertEquals(listOf(true, true, true, true), result.value)
+        assertFalse(result.usedAis)
+        assertEquals(mapOf("cof-1" to 11), result.updatedCategoryVersions)
+        assertTrue("HTTP 410 during batch delete must open circuit breaker immediately", repo.isAisDisabled)
+        // item-1 succeeded on AIS, item-2 got HTTP 410 and opened breaker, so item-3 and item-4 bypassed AIS
+        assertEquals(listOf("item-1", "item-2"), aisAttempted)
+        assertEquals(
+            listOf(
+                "UDP:RemoveInventoryItem(itemId=item-2)",
+                "UDP:RemoveInventoryItem(itemId=item-3)",
+                "UDP:RemoveInventoryItem(itemId=item-4)",
+            ),
+            udpDataSource.operationLog,
+        )
+        assertEquals(listOf("cof-1", "cof-1", "cof-1"), mutatedFolders)
+    }
+
+    @Test
+    fun testCreateLinksWithVersionsFallsBackRemainingChunksToUdpAndTripsBreakerOnHttp410() = runBlocking {
+        var chunkCalls = 0
+        val mutatedFolders = mutableListOf<String>()
+        val aisClient = AisClient(
+            transport = FakeAisTransport { _, _, _, _ ->
+                chunkCalls++
+                if (chunkCalls == 1) {
+                    AisHttpResponse(
+                        201,
+                        """
+                        {
+                          "_embedded": {
+                            "links": [
+                              {"item_id": "link-1", "target_id": "target-1"},
+                              {"item_id": "link-2", "target_id": "target-2"}
+                            ]
+                          },
+                          "_updated_category_versions": {"cof-1": 31}
+                        }
+                        """.trimIndent(),
+                    )
+                } else {
+                    AisHttpResponse(410, "Gone")
+                }
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxLinksPerBatch = 2,
+        )
+
+        val repo = InventoryRepository(
+            aisClient = aisClient,
+            udpDataSource = udpDataSource,
+            onUdpFolderMutated = { mutatedFolders += it },
+            failureThreshold = 3,
+            cooldownMs = 10_000L,
+            clockMs = { 1_000L },
+        )
+
+        val requests = (1..6).map { i -> AisLinkRequest(targetId = "target-$i", name = "Item $i") }
+        val result = repo.createLinksWithVersions("cof-1", requests)
+
+        assertEquals("Chunk 3 must not hit AIS after chunk 2 returned HTTP 410", 2, chunkCalls)
+        assertTrue("HTTP 410 during createLinksWithVersions must open circuit breaker immediately", repo.isAisDisabled)
+        assertFalse(result.usedAis)
+        assertEquals(listOf("link-1", "link-2", null, null, null, null), result.value)
+        assertEquals(mapOf("cof-1" to 31), result.updatedCategoryVersions)
+        assertEquals(4, udpDataSource.operationLog.size)
+        assertTrue(udpDataSource.operationLog[0].contains("targetId=target-3"))
+        assertTrue(udpDataSource.operationLog[1].contains("targetId=target-4"))
+        assertTrue(udpDataSource.operationLog[2].contains("targetId=target-5"))
+        assertTrue(udpDataSource.operationLog[3].contains("targetId=target-6"))
+        assertEquals(List(4) { "cof-1" }, mutatedFolders)
+    }
+
+    @Test
+    fun testDeleteItemsPropagatesCancellationAndDoesNotStartQueuedItems(): Unit = runBlocking {
+        val itemCount = 18
+        val maxConcurrency = 6
+        val itemIds = List(itemCount) { idx -> "item-${idx + 1}" }
+        val startedCount = AtomicInteger(0)
+        val inFlight = AtomicInteger(0)
+        val peakInFlight = AtomicInteger(0)
+        val reachedConcurrency = CompletableDeferred<Unit>()
+        val ais = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = folderId
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = parentId
+            override suspend fun deleteFolder(folderId: String): Boolean = true
+            override suspend fun deleteItem(itemId: String): Boolean {
+                val _ = startedCount.incrementAndGet()
+                val cur = inFlight.incrementAndGet()
+                val _ = peakInFlight.accumulateAndGet(cur, ::maxOf)
+                if (cur >= maxConcurrency) {
+                    val _ = reachedConcurrency.complete(Unit)
+                }
+                return try {
+                    delay(5_000)
+                    true
+                } finally {
+                    val _ = inFlight.decrementAndGet()
+                }
+            }
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = folderId
+        }
+
+        val repository = InventoryRepository(ais, udpDataSource)
+        val cancelledObserved = AtomicBoolean(false)
+        val job = launch(Dispatchers.Default) {
+            try {
+                val _ = repository.deleteItems(itemIds = itemIds, maxConcurrency = maxConcurrency)
+            } catch (e: CancellationException) {
+                cancelledObserved.set(true)
+                throw e
+            }
+        }
+
+        reachedConcurrency.await()
+        job.cancelAndJoin()
+
+        assertTrue("Expected CancellationException to propagate", cancelledObserved.get())
+        assertEquals(maxConcurrency, peakInFlight.get())
+        assertEquals(
+            "Expected no queued deletes to start after cancellation",
+            maxConcurrency,
+            startedCount.get(),
+        )
+        assertTrue("Expected no UDP fallback after cancellation", udpDataSource.operationLog.isEmpty())
     }
 }

@@ -14,9 +14,9 @@ import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WaterPrim
 import app.linkpoint.core.scene.WaterPrimRender
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 
@@ -78,8 +78,12 @@ class WaterPrimRenderTest {
         assertNotNull(water.boxBounds)
         // Yaw-only box bounds are the scaled box, centred on the position.
         val b = water.boxBounds!!
-        assertEquals(9f, b[0], 1e-4f); assertEquals(18f, b[1], 1e-4f); assertEquals(29.5f, b[2], 1e-4f)
-        assertEquals(11f, b[3], 1e-4f); assertEquals(22f, b[4], 1e-4f); assertEquals(30.5f, b[5], 1e-4f)
+        assertEquals(9f, b[0], 1e-4f)
+        assertEquals(18f, b[1], 1e-4f)
+        assertEquals(29.5f, b[2], 1e-4f)
+        assertEquals(11f, b[3], 1e-4f)
+        assertEquals(22f, b[4], 1e-4f)
+        assertEquals(30.5f, b[5], 1e-4f)
         assertFalse(water.isFlexible)
     }
 
@@ -201,9 +205,12 @@ class WaterPrimRenderTest {
         val cut = WaterPrimRender.displacerCut(obj, WaterPrim.parseDescription("d xr k2.5"), mesh)!!
         assertEquals(DisplacerCut.REGION, cut.cut)
         assertEquals(2.5f, cut.wakeStrength, 1e-4f)
-        assertEquals(9f, cut.rect[0], 1e-4f); assertEquals(18f, cut.rect[1], 1e-4f)
-        assertEquals(11f, cut.rect[2], 1e-4f); assertEquals(22f, cut.rect[3], 1e-4f)
-        assertEquals(29.5f, cut.zMin, 1e-4f); assertEquals(30.5f, cut.zMax, 1e-4f)
+        assertEquals(9f, cut.rect[0], 1e-4f)
+        assertEquals(18f, cut.rect[1], 1e-4f)
+        assertEquals(11f, cut.rect[2], 1e-4f)
+        assertEquals(22f, cut.rect[3], 1e-4f)
+        assertEquals(29.5f, cut.zMin, 1e-4f)
+        assertEquals(30.5f, cut.zMax, 1e-4f)
     }
 
     @Test fun displacerCutDefaultsWakeZero() {
@@ -223,7 +230,8 @@ class WaterPrimRenderTest {
         assertEquals(20f - 3f / sqrt(2f), cut.rect[1], 1e-4f)
         assertEquals(10f + 3f / sqrt(2f), cut.rect[2], 1e-4f)
         assertEquals(20f + 3f / sqrt(2f), cut.rect[3], 1e-4f)
-        assertEquals(29.5f, cut.zMin, 1e-4f); assertEquals(30.5f, cut.zMax, 1e-4f)
+        assertEquals(29.5f, cut.zMin, 1e-4f)
+        assertEquals(30.5f, cut.zMax, 1e-4f)
     }
 
     @Test fun displacerCutNullWithoutBounds() {
@@ -233,8 +241,10 @@ class WaterPrimRenderTest {
 
     private fun cutAt(
         rect: FloatArray = floatArrayOf(0f, 0f, 2f, 2f),
-        zMin: Float = 29.5f, zMax: Float = 30.5f,
-        cut: DisplacerCut = DisplacerCut.BOTH, wake: Float = 0f,
+        zMin: Float = 29.5f,
+        zMax: Float = 30.5f,
+        cut: DisplacerCut = DisplacerCut.BOTH,
+        wake: Float = 0f,
     ) = WaterPrimRender.DisplacerCutGeometry(rect, zMin, zMax, cut, wake)
 
     @Test fun cutsForLevelNeedsStraddlingZ() {
@@ -327,8 +337,10 @@ class WaterPrimRenderTest {
         for (i in 0 until geo.indexCount) assertEquals(0f, p[i * 3 + 2], 0f)
         val xs = (0 until geo.indexCount).map { p[it * 3] }
         val ys = (0 until geo.indexCount).map { p[it * 3 + 1] }
-        assertEquals(9f, xs.min(), 1e-4f); assertEquals(11f, xs.max(), 1e-4f)
-        assertEquals(18f, ys.min(), 1e-4f); assertEquals(22f, ys.max(), 1e-4f)
+        assertEquals(9f, xs.min(), 1e-4f)
+        assertEquals(11f, xs.max(), 1e-4f)
+        assertEquals(18f, ys.min(), 1e-4f)
+        assertEquals(22f, ys.max(), 1e-4f)
     }
 
     @Test fun yawRotatedBoxFootprintRotates() {
@@ -340,8 +352,10 @@ class WaterPrimRenderTest {
         val p = geo.positions
         val xs = (0 until geo.indexCount).map { p[it * 3] }
         val ys = (0 until geo.indexCount).map { p[it * 3 + 1] }
-        assertEquals(8f, xs.min(), 1e-4f); assertEquals(12f, xs.max(), 1e-4f)
-        assertEquals(19f, ys.min(), 1e-4f); assertEquals(21f, ys.max(), 1e-4f)
+        assertEquals(8f, xs.min(), 1e-4f)
+        assertEquals(12f, xs.max(), 1e-4f)
+        assertEquals(19f, ys.min(), 1e-4f)
+        assertEquals(21f, ys.max(), 1e-4f)
     }
 
     // Side walls: the finite water box's four vertical faces, bottom to level.
@@ -362,8 +376,10 @@ class WaterPrimRenderTest {
         assertEquals(plan.waterLevel, zs.max(), 1e-4f)
         val xs = (0 until walls.indexCount).map { p[it * 3] }
         val ys = (0 until walls.indexCount).map { p[it * 3 + 1] }
-        assertEquals(9f, xs.min(), 1e-4f); assertEquals(11f, xs.max(), 1e-4f)
-        assertEquals(18f, ys.min(), 1e-4f); assertEquals(22f, ys.max(), 1e-4f)
+        assertEquals(9f, xs.min(), 1e-4f)
+        assertEquals(11f, xs.max(), 1e-4f)
+        assertEquals(18f, ys.min(), 1e-4f)
+        assertEquals(22f, ys.max(), 1e-4f)
         // Normals are outward, horizontal, unit; every wall's 6 vertices share one.
         for (i in 0 until walls.indexCount) {
             assertEquals(0f, walls.normals[i * 3 + 2], 0f)
@@ -382,8 +398,10 @@ class WaterPrimRenderTest {
         for (u in walls.uvs) assertTrue(u in 0f..1f)
         for (w in 0 until 4) {
             val u = walls.uvs
-            assertEquals(0f, u[w * 12], 0f); assertEquals(1f, u[w * 12 + 2], 0f)
-            assertEquals(0f, u[w * 12 + 1], 0f); assertEquals(1f, u[w * 12 + 5], 0f)
+            assertEquals(0f, u[w * 12], 0f)
+            assertEquals(1f, u[w * 12 + 2], 0f)
+            assertEquals(0f, u[w * 12 + 1], 0f)
+            assertEquals(1f, u[w * 12 + 5], 0f)
         }
     }
 
@@ -406,7 +424,8 @@ class WaterPrimRenderTest {
             assertTrue("vertex $i local=(${local.x}, ${local.y}) is not on the box boundary", onX || onY)
         }
         val zs = (0 until walls.indexCount).map { p[it * 3 + 2] }
-        assertEquals(29.5f, zs.min(), 1e-4f); assertEquals(30.5f, zs.max(), 1e-4f)
+        assertEquals(29.5f, zs.min(), 1e-4f)
+        assertEquals(30.5f, zs.max(), 1e-4f)
     }
 
     @Test fun pitchedBoxHasNoWalls() {
@@ -448,7 +467,10 @@ class WaterPrimRenderTest {
      */
     private fun singleFaceBoxMesh(): PrimMesh {
         val faces = PrimVolume.build(PrimParams()).faces
-        val pos = ArrayList<Float>(); val nor = ArrayList<Float>(); val uv = ArrayList<Float>(); val idx = ArrayList<Int>()
+        val pos = ArrayList<Float>()
+        val nor = ArrayList<Float>()
+        val uv = ArrayList<Float>()
+        val idx = ArrayList<Int>()
         for (f in faces) {
             val base = pos.size / 3
             for (v in f.positions) pos += v

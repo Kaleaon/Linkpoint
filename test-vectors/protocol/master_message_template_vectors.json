@@ -3238,6 +3238,65 @@
       ]
     },
     {
+      "name": "ScriptAnswerYes",
+      "ts_constant": "SCRIPT_ANSWER_YES",
+      "kotlin_constant": "ScriptAnswerYes",
+      "frequency": "Low",
+      "message_number": 132,
+      "wire_id": 4294901892,
+      "wire_id_hex": "0xffff0084",
+      "wire_id_bytes_hex": "ffff0084",
+      "trust": "NotTrusted",
+      "encoding": "Unencoded",
+      "flags": [],
+      "viewer_outbound_eligible": true,
+      "used_in": [
+        "src/linkpoint/sl-message-types.ts",
+        "android-kotlin/core/src/main/kotlin/app/linkpoint/core/net/Wire.kt"
+      ],
+      "blocks": [
+        {
+          "name": "AgentData",
+          "quantity": "Single",
+          "count": 1,
+          "fields": [
+            {
+              "name": "AgentID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            },
+            {
+              "name": "SessionID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            }
+          ]
+        },
+        {
+          "name": "Data",
+          "quantity": "Single",
+          "count": 1,
+          "fields": [
+            {
+              "name": "TaskID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            },
+            {
+              "name": "ItemID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            },
+            {
+              "name": "Questions",
+              "type": "S32",
+              "size_bytes": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "ChatFromSimulator",
       "ts_constant": "CHAT_FROM_SIMULATOR",
       "kotlin_constant": "ChatFromSimulator",
@@ -3837,6 +3896,48 @@
       ]
     },
     {
+      "name": "ScriptControlChange",
+      "ts_constant": "SCRIPT_CONTROL_CHANGE",
+      "kotlin_constant": "ScriptControlChange",
+      "frequency": "Low",
+      "message_number": 189,
+      "wire_id": 4294901949,
+      "wire_id_hex": "0xffff00bd",
+      "wire_id_bytes_hex": "ffff00bd",
+      "trust": "Trusted",
+      "encoding": "Unencoded",
+      "flags": [],
+      "viewer_outbound_eligible": false,
+      "used_in": [
+        "src/linkpoint/sl-message-types.ts",
+        "android-kotlin/core/src/main/kotlin/app/linkpoint/core/net/Wire.kt"
+      ],
+      "blocks": [
+        {
+          "name": "Data",
+          "quantity": "Variable",
+          "count": null,
+          "fields": [
+            {
+              "name": "TakeControls",
+              "type": "BOOL",
+              "size_bytes": 1
+            },
+            {
+              "name": "Controls",
+              "type": "U32",
+              "size_bytes": 4
+            },
+            {
+              "name": "PassToAgent",
+              "type": "BOOL",
+              "size_bytes": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "ScriptDialog",
       "ts_constant": "SCRIPT_DIALOG",
       "kotlin_constant": "ScriptDialog",
@@ -3981,6 +4082,60 @@
               "name": "ButtonLabel",
               "type": "Variable 1",
               "size_bytes": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "RevokePermissions",
+      "ts_constant": "REVOKE_PERMISSIONS",
+      "kotlin_constant": "RevokePermissions",
+      "frequency": "Low",
+      "message_number": 193,
+      "wire_id": 4294901953,
+      "wire_id_hex": "0xffff00c1",
+      "wire_id_bytes_hex": "ffff00c1",
+      "trust": "NotTrusted",
+      "encoding": "Unencoded",
+      "flags": [],
+      "viewer_outbound_eligible": true,
+      "used_in": [
+        "src/linkpoint/sl-message-types.ts",
+        "android-kotlin/core/src/main/kotlin/app/linkpoint/core/net/Wire.kt"
+      ],
+      "blocks": [
+        {
+          "name": "AgentData",
+          "quantity": "Single",
+          "count": 1,
+          "fields": [
+            {
+              "name": "AgentID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            },
+            {
+              "name": "SessionID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            }
+          ]
+        },
+        {
+          "name": "Data",
+          "quantity": "Single",
+          "count": 1,
+          "fields": [
+            {
+              "name": "ObjectID",
+              "type": "LLUUID",
+              "size_bytes": 16
+            },
+            {
+              "name": "ObjectPermissions",
+              "type": "U32",
+              "size_bytes": 4
             }
           ]
         }

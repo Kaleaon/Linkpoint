@@ -9,11 +9,24 @@ import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.classifyDeviceTier
 
 /**
- * Android hardware capability probe executed once during application startup to classify the
- * device into a [DeviceTier] before [app.linkpoint.viewer.data.Prefs] and
- * [app.linkpoint.viewer.ViewerHost] initialize.
+ * Android startup hardware capability probe backed by the canonical [DeviceHardwareProfile]
+ * and [DeviceTier] classifier in `core`.
+ *
+ * Reads only [ActivityManager], [Runtime], and [RenderBackendProbe] cached metadata without
+ * touching EGL, OpenGL ES, or Vulkan driver initialization on the main thread.
  */
 object DeviceCapabilityProbe {
+    const val BYTES_PER_MIB: Long = 1024L * 1024L
+    const val BYTES_PER_GIB: Long = 1024L * 1024L * 1024L
+
+    /** Probe physical RAM (`totalMemBytes`) and `ActivityManager.isLowRamDevice` safely. */
+    fun probeMemory(context: Context): Pair<Long, Boolean> = runCatching {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (am == null) return@runCatching 0L to false
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        memInfo.totalMem.coerceAtLeast(0L) to am.isLowRamDevice
+    }.getOrDefault(0L to false)
 
     fun probeHardwareProfile(context: Context): DeviceHardwareProfile {
         val am = runCatching {
@@ -37,6 +50,12 @@ object DeviceCapabilityProbe {
         } else {
             0
         }
+        val (glesMajor, glesMinor) = runCatching {
+            RenderBackendProbe.detectDeviceGlEsVersion(context)
+        }.getOrDefault(0 to 0)
+        val vulkanCapability = runCatching {
+            RenderBackendProbe.detectDeviceVulkanCapability(context, allowEglProbe = false)
+        }.getOrNull()
         return DeviceHardwareProfile(
             isLowRamDevice = isLowRamDevice,
             totalRamBytes = totalRamBytes,
@@ -44,6 +63,12 @@ object DeviceCapabilityProbe {
             largeMemoryClassMb = largeMemoryClassMb,
             maxHeapBytes = maxHeapBytes,
             mediaPerformanceClass = mediaPerformanceClass,
+            glesMajor = glesMajor.coerceAtLeast(0),
+            glesMinor = glesMinor.coerceAtLeast(0),
+            vulkanSupported = vulkanCapability?.supported == true,
+            vulkanMajor = (vulkanCapability?.major ?: 0).coerceAtLeast(0),
+            vulkanMinor = (vulkanCapability?.minor ?: 0).coerceAtLeast(0),
+            gpuRenderer = vulkanCapability?.gpuRenderer.orEmpty(),
         )
     }
 

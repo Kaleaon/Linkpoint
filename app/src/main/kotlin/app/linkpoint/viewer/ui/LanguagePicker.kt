@@ -23,7 +23,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -39,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -47,9 +47,10 @@ import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.locale.AppLanguages
+import app.linkpoint.viewer.locale.AppLocaleController
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
-import java.util.Locale
 
 /**
  * Reusable searchable language picker rendered inside a [ThemedBottomSheet], shared between
@@ -69,11 +70,10 @@ fun LanguagePickerSheet(
     var query by rememberSaveable { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val cs = MaterialTheme.colorScheme
+    val context = LocalContext.current
     val configuration = LocalConfiguration.current
-    val systemLocale = if (configuration.locales.isEmpty) {
-        Locale.getDefault()
-    } else {
-        configuration.locales[0]
+    val systemLocale = remember(context, configuration) {
+        AppLocaleController.resolveSystemLocale(context)
     }
     val systemDefaultLabel = stringResource(R.string.settings_language_system_default)
     val systemNativeName = remember(systemLocale) { AppLanguages.systemDefaultNativeName(systemLocale) }
@@ -116,7 +116,7 @@ fun LanguagePickerSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                IconButton(
+                ThemedIconButton(
                     onClick = onDismiss,
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -142,7 +142,7 @@ fun LanguagePickerSheet(
                 },
                 trailingIcon = if (query.isNotEmpty()) {
                     {
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { query = "" },
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)

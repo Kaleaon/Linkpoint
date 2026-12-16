@@ -50,6 +50,7 @@ object ObjectPermissionsLogic {
                         sanitized = sanitized or PERM_COPY
                     }
                 }
+
                 PERM_TRANSFER -> {
                     if (ownerCanCopy) {
                         sanitized = sanitized or PERM_COPY
@@ -57,6 +58,7 @@ object ObjectPermissionsLogic {
                         sanitized = sanitized or PERM_TRANSFER
                     }
                 }
+
                 else -> {
                     if (ownerCanTransfer) {
                         sanitized = sanitized or PERM_TRANSFER

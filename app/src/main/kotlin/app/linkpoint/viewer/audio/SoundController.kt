@@ -11,14 +11,21 @@ import app.linkpoint.core.audio.ActiveSoundInfo
 import app.linkpoint.core.audio.Listener
 import app.linkpoint.core.audio.SoundFetcher
 import app.linkpoint.core.audio.SoundScene
+import app.linkpoint.core.cache.PurgeResult
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.RegionInfo
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.voice.SlData
 import app.linkpoint.core.voice.VoiceSessionState
+import app.linkpoint.viewer.voice.VoiceAudioRoutingState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,10 +35,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Connects the session to the speakers: feeds simulator sound events to a [SoundScene], re-places
@@ -46,11 +57,16 @@ class SoundController(
     private val settings: StateFlow<AudioSettings>,
     soundStageDir: File? = null,
     private val powerProfile: StateFlow<BackgroundPowerProfile> = session.powerProfile,
+    maxPcmCacheBytes: Long = AndroidSoundBackend.DEFAULT_MAX_PCM_CACHE_BYTES,
+    private val headTrackingHub: HeadTrackingHub? = null,
+    private val voiceAudioRoutingState: StateFlow<VoiceAudioRoutingState>? = null,
 ) {
     private val backend = AndroidSoundBackend(
         context = context,
         sounds = sounds,
         cacheDir = soundStageDir ?: File(context.cacheDir, "sounds"),
+        maxPcmCacheBytes = maxPcmCacheBytes,
+        headTrackingHub = headTrackingHub,
     )
     private val scene = SoundScene(
         backend = backend,
@@ -75,6 +91,23 @@ class SoundController(
     @Volatile private var cameraForward: Vec3? = null
 
     @Volatile private var avatarPos: Vec3? = null
+
+    @Volatile private var headDeltaQx: Float = 0f
+
+    @Volatile private var headDeltaQy: Float = 0f
+
+    @Volatile private var headDeltaQz: Float = 0f
+
+    @Volatile private var headDeltaQw: Float = 1f
+
+    private val stereoPanTestJob = AtomicReference<Job?>(null)
+
+    private val headTrackingListener: (Float, Float, Float, Float) -> Unit = { qx, qy, qz, qw ->
+        headDeltaQx = qx
+        headDeltaQy = qy
+        headDeltaQz = qz
+        headDeltaQw = qw
+    }
 
     fun trimMemory(aggressive: Boolean) {
         backend.trimMemory(aggressive)
@@ -101,13 +134,39 @@ class SoundController(
     }
 
     init {
-        backend.onFinished = scene::onChannelFinished
+        backend.onFinished = { channel ->
+            scene.onChannelFinished(channel)
+        }
+        headTrackingHub?.addListener(headTrackingListener)
         scope.launch { session.soundEvents.collect { scene.onEvent(it) } }
         scope.launch {
             settings.collect { cfg ->
                 scene.enabled = cfg.effectiveSoundOn
                 scene.masterVolume = cfg.effectiveSoundVolume
                 backend.setSpatialAudioEnabled(cfg.headTrackedSpatialAudio)
+            }
+        }
+        if (headTrackingHub != null) {
+            val headsetRouteFlow = (voiceAudioRoutingState ?: MutableStateFlow(VoiceAudioRoutingState()))
+                .map { it.isHeadsetActive }
+                .distinctUntilChanged()
+            scope.launch {
+                combine(
+                    settings.map { it.headTrackedSpatialAudio }.distinctUntilChanged(),
+                    session.voice.state,
+                    session.voice.isSpatialChannel,
+                    headsetRouteFlow,
+                ) { headTrackEnabled, voiceState, spatialChannel, isHeadset ->
+                    headTrackEnabled &&
+                        voiceState == VoiceSessionState.CONNECTED &&
+                        spatialChannel &&
+                        isHeadset
+                }.distinctUntilChanged().collect { wantVoiceHeadTracking ->
+                    headTrackingHub.setConsumerActive(
+                        HeadTrackingHub.CONSUMER_SPATIAL_VOICE,
+                        wantVoiceHeadTracking,
+                    )
+                }
             }
         }
         // New region, new sounds: nothing from the old one should keep playing or fire late.
@@ -122,6 +181,17 @@ class SoundController(
                 powerProfile = powerProfile,
                 voiceState = session.voice.state,
                 isSpatialChannel = session.voice.isSpatialChannel,
+                onSuspend = {
+                    cancelStereoPanTest()
+                    scene.pause()
+                    backend.suspend()
+                    _playing.value = 0
+                    _activeSources.value = emptyList()
+                },
+                onResume = {
+                    backend.resume()
+                    scene.resume()
+                },
                 onFullTick = {
                     try {
                         val region = session.region.value
@@ -161,7 +231,7 @@ class SoundController(
         }
     }
 
-    private fun pushVoiceSpatial(region: RegionInfo, speakerPos: Vec3) {
+    internal fun pushVoiceSpatial(region: RegionInfo, speakerPos: Vec3) {
         if (session.voice.state.value != VoiceSessionState.CONNECTED || !session.voice.isSpatialChannel.value) {
             return
         }
@@ -171,14 +241,27 @@ class SoundController(
         val camEye = cameraPos
         val camFwd = cameraForward
         val lp: SlData.GlobalPos
-        val lh: SlData.Heading
+        val baseLh: SlData.Heading
         if (useCam && camEye != null && camFwd != null) {
             lp = SlData.GlobalPos.fromRegionHandle(region.handle, camEye.x, camEye.y, camEye.z)
-            lh = SlData.Heading.fromForward(camFwd.x, camFwd.y, camFwd.z)
+            baseLh = SlData.Heading.fromForward(camFwd.x, camFwd.y, camFwd.z)
         } else {
             lp = sp
-            lh = sh
+            baseLh = sh
         }
+        val applyHeadTracking = shouldApplyVoiceHeadTracking(
+            headTrackedSpatialAudioEnabled = settings.value.headTrackedSpatialAudio,
+            headTrackerSensorActive = headTrackingHub?.status?.value?.sensorAvailable == true,
+            voiceRouteIsHeadset = voiceAudioRoutingState?.value?.isHeadsetActive == true,
+        )
+        val lh = composeListenerHeading(
+            baseHeading = baseLh,
+            headQx = headDeltaQx,
+            headQy = headDeltaQy,
+            headQz = headDeltaQz,
+            headQw = headDeltaQw,
+            applyHeadTracking = applyHeadTracking,
+        )
         session.voice.updateSpatial(sp, sh, lp, lh)
     }
 
@@ -199,10 +282,19 @@ class SoundController(
      * scaled by [AudioSettings.effectiveSoundVolume].
      */
     fun playStereoPanTest() {
-        playStereoPanTest(settings.value, scope, ::playStereoPcmMedia)
+        val _ = playStereoPanTest(
+            cfg = settings.value,
+            scope = scope,
+            activeJob = stereoPanTestJob,
+            playPcm = ::playStereoPcmMedia,
+        )
     }
 
-    private fun playStereoPcmMedia(pcm: ShortArray) {
+    private fun cancelStereoPanTest() {
+        cancelStereoPanTest(stereoPanTestJob)
+    }
+
+    private suspend fun playStereoPcmMedia(pcm: ShortArray) = withContext(Dispatchers.IO) {
         val byteLen = pcm.size * 2
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -223,14 +315,22 @@ class SoundController(
             val _ = track.write(pcm, 0, pcm.size)
             track.play()
             val durationMs = (pcm.size / 2) * 1000L / STEREO_TEST_SAMPLE_RATE
-            Thread.sleep(durationMs + 80L)
+            delay(durationMs + 80L)
         } finally {
             val _ = runCatching { track.stop() }
             val _ = runCatching { track.release() }
         }
     }
 
-    /** Switch staged sound directory and flush in-memory SoundPool samples when changing grids. */
+    /** Total bytes currently occupied by staged `.ogg` files on disk. */
+    fun stagedBytesUsed(): Long = backend.stagedBytesUsed()
+
+    internal fun currentCacheDirectory(): File = backend.currentCacheDir()
+
+    /** Reclaim oldest inactive staged `.ogg` files until at least [bytesToFree] bytes are freed. */
+    fun reclaimStagedBytes(bytesToFree: Long): PurgeResult = backend.reclaimStagedBytes(bytesToFree)
+
+    /** Switch staged sound directory and flush in-memory SoundPool samples while preserving previous grid staged files. */
     fun switchCacheDirectory(newDir: File) {
         scene.stopAll()
         _playing.value = 0
@@ -247,6 +347,9 @@ class SoundController(
     }
 
     fun release() {
+        cancelStereoPanTest()
+        headTrackingHub?.setConsumerActive(HeadTrackingHub.CONSUMER_SPATIAL_VOICE, false)
+        headTrackingHub?.removeListener(headTrackingListener)
         scene.stopAll()
         backend.release()
     }
@@ -255,6 +358,57 @@ class SoundController(
         const val TAG = "SoundController"
         const val TICK_MS = 100L
         const val STEREO_TEST_SAMPLE_RATE = 44_100
+
+        internal fun shouldApplyVoiceHeadTracking(
+            headTrackedSpatialAudioEnabled: Boolean,
+            headTrackerSensorActive: Boolean,
+            voiceRouteIsHeadset: Boolean,
+        ): Boolean = headTrackedSpatialAudioEnabled && headTrackerSensorActive && voiceRouteIsHeadset
+
+        internal fun composeListenerHeading(
+            baseHeading: SlData.Heading,
+            headQx: Float,
+            headQy: Float,
+            headQz: Float,
+            headQw: Float,
+            applyHeadTracking: Boolean,
+        ): SlData.Heading {
+            if (!applyHeadTracking) return baseHeading
+            if (!headQx.isFinite() || !headQy.isFinite() || !headQz.isFinite() || !headQw.isFinite()) {
+                return baseHeading
+            }
+            val hNorm = sqrt(headQx * headQx + headQy * headQy + headQz * headQz + headQw * headQw)
+            if (hNorm <= 1e-5f) return baseHeading
+            val hx = headQx / hNorm
+            val hy = headQy / hNorm
+            val hz = headQz / hNorm
+            val hw = headQw / hNorm
+
+            val bx = baseHeading.x / 100f
+            val by = baseHeading.y / 100f
+            val bz = baseHeading.z / 100f
+            val bw = baseHeading.w / 100f
+            val bNorm = sqrt(bx * bx + by * by + bz * bz + bw * bw)
+            if (bNorm <= 1e-5f) return baseHeading
+            val nbx = bx / bNorm
+            val nby = by / bNorm
+            val nbz = bz / bNorm
+            val nbw = bw / bNorm
+
+            // Hamilton product q_world = q_base * q_head_delta
+            val rx = nbw * hx + nbx * hw + nby * hz - nbz * hy
+            val ry = nbw * hy - nbx * hz + nby * hw + nbz * hx
+            val rz = nbw * hz + nbx * hy - nby * hx + nbz * hw
+            val rw = nbw * hw - nbx * hx - nby * hy - nbz * hz
+            val rNorm = sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+            if (rNorm <= 1e-5f) return baseHeading
+            return SlData.Heading(
+                x = ((rx / rNorm) * 100f).roundToInt(),
+                y = ((ry / rNorm) * 100f).roundToInt(),
+                z = ((rz / rNorm) * 100f).roundToInt(),
+                w = ((rw / rNorm) * 100f).roundToInt(),
+            )
+        }
 
         /**
          * Power-aware tick loop for 3D audio and spatial voice:
@@ -269,14 +423,24 @@ class SoundController(
             voiceState: StateFlow<VoiceSessionState>,
             isSpatialChannel: StateFlow<Boolean>,
             foregroundTickMs: Long = TICK_MS,
+            onSuspend: () -> Unit = {},
+            onResume: () -> Unit = {},
             onFullTick: () -> Unit,
             onVoiceSpatialTick: () -> Unit,
         ) {
             val activeGate = combine(powerProfile, voiceState, isSpatialChannel) { profile, vs, spatial ->
                 profile.spatialAudioTickEnabled || (vs == VoiceSessionState.CONNECTED && spatial)
             }
+            var suspended = false
             while (currentCoroutineContext().isActive) {
                 val profile = powerProfile.value
+                if (!profile.spatialAudioTickEnabled && !suspended) {
+                    suspended = true
+                    onSuspend()
+                } else if (profile.spatialAudioTickEnabled && suspended) {
+                    suspended = false
+                    onResume()
+                }
                 val spatialVoice = voiceState.value == VoiceSessionState.CONNECTED && isSpatialChannel.value
                 when {
                     profile.spatialAudioTickEnabled -> {
@@ -304,21 +468,40 @@ class SoundController(
             }
         }
 
+        internal fun cancelStereoPanTest(activeJob: AtomicReference<Job?>) {
+            activeJob.getAndSet(null)?.cancel()
+        }
+
         internal fun playStereoPanTest(
             cfg: AudioSettings,
             scope: CoroutineScope,
-            playPcm: (ShortArray) -> Unit,
-        ) {
+            activeJob: AtomicReference<Job?>? = null,
+            dispatcher: CoroutineDispatcher = Dispatchers.Default,
+            playPcm: suspend (ShortArray) -> Unit,
+        ): Job? {
             val vol = cfg.effectiveSoundVolume
-            if (!cfg.effectiveSoundOn || vol <= 0.001f) return
-            val _ = scope.launch(Dispatchers.Default) {
-                val _ = runCatching {
+            if (!cfg.effectiveSoundOn || vol <= 0.001f) {
+                activeJob?.getAndSet(null)?.cancel()
+                return null
+            }
+            val job = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
+                try {
                     val pcm = synthesizeStereoPanTest(vol)
                     playPcm(pcm)
-                }.onFailure { err ->
-                    Log.w(TAG, "Stereo pan test failed: ${err.message}")
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    val _ = Log.w(TAG, "Stereo pan test failed: ${err.message}")
                 }
             }
+            if (activeJob != null) {
+                val _ = job.invokeOnCompletion {
+                    val _ = activeJob.compareAndSet(job, null)
+                }
+                activeJob.getAndSet(job)?.cancel()
+            }
+            val _ = job.start()
+            return job
         }
 
         internal fun synthesizeStereoPanTest(volume: Float): ShortArray {

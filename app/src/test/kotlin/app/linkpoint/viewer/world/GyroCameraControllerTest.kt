@@ -1,6 +1,8 @@
 package app.linkpoint.viewer.world
 
 import android.view.Surface
+import app.linkpoint.core.scene.CameraMode
+import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.Quat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,6 +113,60 @@ class GyroCameraControllerTest {
             Surface.ROTATION_0,
         )
         assertEquals("Re-baselining sample after recenter must not emit a jump", countAfterRecenter, deltas.size)
+    }
+
+    @Test
+    fun recenterInvokesOnRecenterCallbackAfterClearingRelativeOrientation() {
+        val controller = createTestController(displayRotation = { Surface.ROTATION_0 })
+        val rig = CameraRig().apply {
+            mode = CameraMode.ORBIT
+            distance = 9.5f
+            fovDegrees = 68f
+            yaw = 0.6f
+            pitch = CameraRig.DEFAULT_PITCH
+            lockedYawOffset = 0f
+        }
+        controller.onGyroDelta = { dy, dp -> rig.applyGyroDelta(dy, dp) }
+        controller.startTracking()
+
+        // Feed baseline and a turned pose so relativeOrientation != IDENTITY and CameraRig accumulates drift
+        controller.processRotationMatrix(
+            buildDeviceMatrixForDisplayRotation(0f, 0f, Surface.ROTATION_0),
+            Surface.ROTATION_0,
+        )
+        controller.processRotationMatrix(
+            buildDeviceMatrixForDisplayRotation(0.35f, 0.20f, Surface.ROTATION_0),
+            Surface.ROTATION_0,
+        )
+        assertTrue("Relative orientation should move away from identity before recenter", abs(controller.relativeOrientation.w) < 0.999f)
+        assertTrue("CameraRig yaw should drift before recenter", abs(rig.yaw - 0.6f) > 0.05f)
+
+        var recenterCalls = 0
+        var relativeAtCallback: Quat? = null
+        controller.onRecenter = {
+            recenterCalls++
+            relativeAtCallback = controller.relativeOrientation
+            rig.recenterGyro(avatarYaw = 0.6f)
+        }
+
+        controller.recenter()
+
+        assertEquals("recenter() must invoke onRecenter once", 1, recenterCalls)
+        val observedRelative = requireNotNull(relativeAtCallback)
+        assertEquals(Quat.IDENTITY.x, observedRelative.x, 1e-5f)
+        assertEquals(Quat.IDENTITY.y, observedRelative.y, 1e-5f)
+        assertEquals(Quat.IDENTITY.z, observedRelative.z, 1e-5f)
+        assertEquals(Quat.IDENTITY.w, observedRelative.w, 1e-5f)
+        assertEquals(0.6f, rig.yaw, 1e-5f)
+        assertEquals(0f, rig.lockedYawOffset, 1e-6f)
+        assertEquals(CameraRig.DEFAULT_PITCH, rig.pitch, 1e-5f)
+        assertEquals(9.5f, rig.distance, 1e-5f)
+        assertEquals(68f, rig.fovDegrees, 1e-5f)
+
+        // Calling recenter() with no callback wired must remain a safe no-op
+        controller.onRecenter = null
+        controller.recenter()
+        assertEquals(1, recenterCalls)
     }
 
     @Test
@@ -237,6 +293,12 @@ class GyroCameraControllerTest {
         assertTrue(
             "WorldScreen DisposableEffect must key on shouldTrackHandheldGyro to stop and resume tracking cleanly",
             gateSection.contains("DisposableEffect(gyroController, renderer, owner, shouldTrackHandheldGyro)"),
+        )
+        assertTrue(
+            "WorldScreen DisposableEffect must wire gyroController.onRecenter to CameraRig.recenterGyro and clear it onDispose",
+            "gyroController.onRecenter = {" in gateSection &&
+                "renderer.cameraRig.recenterGyro(host.session.bodyYawRadians)" in gateSection &&
+                "gyroController.onRecenter = null" in gateSection,
         )
     }
 

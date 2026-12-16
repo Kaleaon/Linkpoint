@@ -649,11 +649,40 @@ inline void encode_etc2_eac_rgba8_block(const uint8_t block[64], uint8_t out[16]
     encode_etc2_rgb8_block(block, out + 8);
 }
 
+constexpr int32_t kLinearLutMax = 8191;
+
+struct SrgbLuts {
+    uint16_t to_linear[256];
+    uint8_t to_srgb[kLinearLutMax + 1];
+
+    SrgbLuts() {
+        for (int i = 0; i < 256; ++i) {
+            const double c = static_cast<double>(i) / 255.0;
+            const double lin = (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+            const int32_t q = static_cast<int32_t>(std::lround(lin * static_cast<double>(kLinearLutMax)));
+            to_linear[i] = static_cast<uint16_t>(clamp_i32(q, 0, kLinearLutMax));
+        }
+        for (int i = 0; i <= kLinearLutMax; ++i) {
+            const double lin = static_cast<double>(i) / static_cast<double>(kLinearLutMax);
+            const double s = (lin <= 0.0031308) ? (lin * 12.92) : (1.055 * std::pow(lin, 1.0 / 2.4) - 0.055);
+            const int32_t q = static_cast<int32_t>(std::lround(s * 255.0));
+            to_srgb[i] = clamp_u8(q);
+        }
+    }
+};
+
+const SrgbLuts& srgb_luts() {
+    static const SrgbLuts kLuts;
+    return kLuts;
+}
+
 }  // namespace
 
 size_t compressed_level_bytes(int32_t width, int32_t height, Format format) {
     const size_t w = static_cast<size_t>(width > 0 ? width : 1);
     const size_t h = static_cast<size_t>(height > 0 ? height : 1);
+    if (format == Format::kRgba8) return w * h * 4;
+    if (format == Format::kRg8) return w * h * 2;
     const size_t bx = (w + 3) / 4;
     const size_t by = (h + 3) / 4;
     const size_t block_bytes = (format == Format::kEtc2Rgb8) ? 8 : 16;
@@ -675,11 +704,80 @@ void downsample_rgba_2x2(
     const uint8_t* src_rgba,
     int32_t src_w,
     int32_t src_h,
-    uint8_t* dst_rgba) {
+    uint8_t* dst_rgba,
+    Usage usage) {
     const int32_t dst_w = std::max(1, src_w / 2);
     const int32_t dst_h = std::max(1, src_h / 2);
     const size_t src_stride = static_cast<size_t>(src_w) * 4;
     const size_t dst_stride = static_cast<size_t>(dst_w) * 4;
+
+    if (usage == Usage::kSrgbColor) {
+        const SrgbLuts& luts = srgb_luts();
+        for (int32_t y = 0; y < dst_h; ++y) {
+            const int32_t y0 = std::min(y * 2, src_h - 1);
+            const int32_t y1 = std::min(y * 2 + 1, src_h - 1);
+            const uint8_t* row0 = src_rgba + static_cast<size_t>(y0) * src_stride;
+            const uint8_t* row1 = src_rgba + static_cast<size_t>(y1) * src_stride;
+            uint8_t* out = dst_rgba + static_cast<size_t>(y) * dst_stride;
+            for (int32_t x = 0; x < dst_w; ++x) {
+                const int32_t x0 = std::min(x * 2, src_w - 1);
+                const int32_t x1 = std::min(x * 2 + 1, src_w - 1);
+                const uint8_t* p00 = row0 + static_cast<size_t>(x0) * 4;
+                const uint8_t* p10 = row0 + static_cast<size_t>(x1) * 4;
+                const uint8_t* p01 = row1 + static_cast<size_t>(x0) * 4;
+                const uint8_t* p11 = row1 + static_cast<size_t>(x1) * 4;
+                uint8_t* d = out + static_cast<size_t>(x) * 4;
+                for (int c = 0; c < 3; ++c) {
+                    const int32_t avg_lin = (static_cast<int32_t>(luts.to_linear[p00[c]]) +
+                                             luts.to_linear[p10[c]] +
+                                             luts.to_linear[p01[c]] +
+                                             luts.to_linear[p11[c]] + 2) >> 2;
+                    d[c] = luts.to_srgb[clamp_i32(avg_lin, 0, kLinearLutMax)];
+                }
+                d[3] = clamp_u8((static_cast<int32_t>(p00[3]) + p10[3] + p01[3] + p11[3] + 2) >> 2);
+            }
+        }
+        return;
+    }
+
+    if (usage == Usage::kTangentNormal) {
+        constexpr float kScaleToSigned = 2.0f / 255.0f;
+        for (int32_t y = 0; y < dst_h; ++y) {
+            const int32_t y0 = std::min(y * 2, src_h - 1);
+            const int32_t y1 = std::min(y * 2 + 1, src_h - 1);
+            const uint8_t* row0 = src_rgba + static_cast<size_t>(y0) * src_stride;
+            const uint8_t* row1 = src_rgba + static_cast<size_t>(y1) * src_stride;
+            uint8_t* out = dst_rgba + static_cast<size_t>(y) * dst_stride;
+            for (int32_t x = 0; x < dst_w; ++x) {
+                const int32_t x0 = std::min(x * 2, src_w - 1);
+                const int32_t x1 = std::min(x * 2 + 1, src_w - 1);
+                const uint8_t* p00 = row0 + static_cast<size_t>(x0) * 4;
+                const uint8_t* p10 = row0 + static_cast<size_t>(x1) * 4;
+                const uint8_t* p01 = row1 + static_cast<size_t>(x0) * 4;
+                const uint8_t* p11 = row1 + static_cast<size_t>(x1) * 4;
+                float nx = (static_cast<float>(static_cast<int32_t>(p00[0]) + p10[0] + p01[0] + p11[0]) * kScaleToSigned - 4.0f) * 0.25f;
+                float ny = (static_cast<float>(static_cast<int32_t>(p00[1]) + p10[1] + p01[1] + p11[1]) * kScaleToSigned - 4.0f) * 0.25f;
+                float nz = (static_cast<float>(static_cast<int32_t>(p00[2]) + p10[2] + p01[2] + p11[2]) * kScaleToSigned - 4.0f) * 0.25f;
+                const float len_sq = nx * nx + ny * ny + nz * nz;
+                if (len_sq < 1e-4f) {
+                    nx = 0.0f;
+                    ny = 0.0f;
+                    nz = 1.0f;
+                } else {
+                    const float inv_len = 1.0f / std::sqrt(len_sq);
+                    nx *= inv_len;
+                    ny *= inv_len;
+                    nz *= inv_len;
+                }
+                uint8_t* d = out + static_cast<size_t>(x) * 4;
+                d[0] = clamp_u8(static_cast<int32_t>(std::lround((nx * 0.5f + 0.5f) * 255.0f)));
+                d[1] = clamp_u8(static_cast<int32_t>(std::lround((ny * 0.5f + 0.5f) * 255.0f)));
+                d[2] = clamp_u8(static_cast<int32_t>(std::lround((nz * 0.5f + 0.5f) * 255.0f)));
+                d[3] = clamp_u8((static_cast<int32_t>(p00[3]) + p10[3] + p01[3] + p11[3] + 2) >> 2);
+            }
+        }
+        return;
+    }
 
     for (int32_t y = 0; y < dst_h; ++y) {
         const int32_t y0 = std::min(y * 2, src_h - 1);
@@ -737,6 +835,19 @@ bool compress_level_rgba(
         return false;
     }
 
+    if (format == Format::kRgba8) {
+        std::memcpy(out_blocks, rgba_top_down, required);
+        return true;
+    }
+    if (format == Format::kRg8) {
+        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t i = 0; i < pixels; ++i) {
+            out_blocks[i * 2 + 0] = rgba_top_down[i * 4 + 0];
+            out_blocks[i * 2 + 1] = rgba_top_down[i * 4 + 1];
+        }
+        return true;
+    }
+
     const int32_t bx_count = (width + 3) / 4;
     const int32_t by_count = (height + 3) / 4;
     const size_t block_bytes = (format == Format::kEtc2Rgb8) ? 8 : 16;
@@ -756,6 +867,9 @@ bool compress_level_rgba(
                 case Format::kEtc2Rgb8:
                     encode_etc2_rgb8_block(block, dst);
                     break;
+                case Format::kRgba8:
+                case Format::kRg8:
+                    return false;
             }
             dst += block_bytes;
         }

@@ -24,6 +24,7 @@ import kotlin.math.sqrt
 internal class AndroidHeadTracker(
     private val context: Context,
     private val onDeltaQuaternion: (qx: Float, qy: Float, qz: Float, qw: Float) -> Unit,
+    private val onSensorActiveChanged: (Boolean) -> Unit = {},
 ) : AndroidSoundBackend.HeadTrackerHandle {
 
     private var activeDelegate: Api33HeadTracker? = null
@@ -31,7 +32,7 @@ internal class AndroidHeadTracker(
     override fun start() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (activeDelegate != null) return
-        val delegate = Api33HeadTracker(context, onDeltaQuaternion)
+        val delegate = Api33HeadTracker(context, onDeltaQuaternion, onSensorActiveChanged)
         if (delegate.start()) {
             activeDelegate = delegate
         }
@@ -48,12 +49,14 @@ internal class AndroidHeadTracker(
             activeDelegate?.stop()
         }
         activeDelegate = null
+        onSensorActiveChanged(false)
     }
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private class Api33HeadTracker(
         context: Context,
         private val onDeltaQuaternion: (qx: Float, qy: Float, qz: Float, qw: Float) -> Unit,
+        private val onSensorActiveChanged: (Boolean) -> Unit,
     ) : SensorEventListener {
         private val sensorManager = context.getSystemService(SensorManager::class.java)
         private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -93,6 +96,7 @@ internal class AndroidHeadTracker(
                             sm.unregisterListener(this@Api33HeadTracker, disconnected)
                             registeredSensor = null
                             hasReference = false
+                            onSensorActiveChanged(false)
                             onDeltaQuaternion(0f, 0f, 0f, 1f)
                         }
                     }
@@ -111,6 +115,7 @@ internal class AndroidHeadTracker(
             }.getOrDefault(false)
             if (ok) {
                 registeredSensor = sensor
+                onSensorActiveChanged(true)
             }
         }
 
@@ -130,6 +135,7 @@ internal class AndroidHeadTracker(
                 dynamicCallback = null
             }
             hasReference = false
+            onSensorActiveChanged(false)
             onDeltaQuaternion(0f, 0f, 0f, 1f)
         }
 

@@ -153,7 +153,7 @@ class InventoryPermissionsAndPropertiesTest {
     @Test
     fun aisClientPatchItemPropertiesAndRepositoryFallbackToUdp() = runBlocking {
         val calls = mutableListOf<Triple<String, String, Pair<String?, Map<String, String>>>>()
-        val transport = OkHttpAisTransport { method, url, body, headers ->
+        val transport = FakeAisTransport { method, url, body, headers ->
             calls += Triple(method, url, body to headers)
             AisHttpResponse(200, """{"item_id":"$itemId"}""")
         }
@@ -224,7 +224,7 @@ class InventoryPermissionsAndPropertiesTest {
 
         // Fallback to UDP when AISv3 returns 405 without disabling AISv3 for later calls
         val fallbackAis = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(405, "Method Not Allowed") },
+            FakeAisTransport { _, _, _, _ -> AisHttpResponse(405, "Method Not Allowed") },
             "http://grid.example/ais",
         )
         val fallbackRepo = InventoryRepository(fallbackAis, udpSource)

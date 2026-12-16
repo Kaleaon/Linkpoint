@@ -30,7 +30,7 @@ class PlanetRendererLifecycleTest {
     fun `planetScreen onRelease removes SurfaceHolder callback and clears tag before destroy`() {
         val src = readAppKotlinFile("ui/PlanetScreen.kt")
         val onReleaseStart = src.indexOf("onRelease = {")
-        val modifierAfter = src.indexOf("modifier = Modifier.fillMaxSize().testTag(\"planet_surface\")", onReleaseStart)
+        val modifierAfter = src.indexOf("modifier = Modifier", onReleaseStart)
         assertTrue("onRelease block located in PlanetScreen.kt", onReleaseStart in 0 until modifierAfter)
 
         val onReleaseBody = src.substring(onReleaseStart, modifierAfter)
@@ -104,13 +104,25 @@ class PlanetRendererLifecycleTest {
 
         val surfaceFlushAt = surfaceDestroyedBody.indexOf("engine.flushAndWait()")
         val surfaceDestroySwapChainAt = surfaceDestroyedBody.indexOf("engine.destroySwapChain(")
+        val surfacePostDestroyFlushAt = surfaceDestroyedBody.indexOf("engine.flushAndWait(", startIndex = surfaceDestroySwapChainAt)
         assertTrue(
             "surfaceDestroyed calls engine.flushAndWait() before engine.destroySwapChain()",
             surfaceFlushAt in 0 until surfaceDestroySwapChainAt,
         )
+        assertTrue(
+            "surfaceDestroyed calls engine.flushAndWait(...) after engine.destroySwapChain() so eglDestroySurface completes before returning",
+            surfacePostDestroyFlushAt > surfaceDestroySwapChainAt,
+        )
 
         val destroyStart = src.indexOf("fun destroy()")
         assertTrue("destroy() located", destroyStart >= 0)
+        val doFrameBody = src.substring(doFrameStart, destroyStart)
+        val doFrameSurfaceGuardAt = doFrameBody.indexOf("attachedHolder?.surface?.isValid != true || width <= 0 || height <= 0")
+        val doFrameBeginAt = doFrameBody.indexOf("renderer.beginFrame(sc, frameTimeNs)")
+        assertTrue(
+            "doFrame verifies attachedHolder surface validity and positive dimensions before renderer.beginFrame(sc, frameTimeNs)",
+            doFrameSurfaceGuardAt in 0 until doFrameBeginAt,
+        )
         val destroyBody = src.substring(destroyStart)
 
         val idempotentGuardAt = destroyBody.indexOf("if (destroyed) return")

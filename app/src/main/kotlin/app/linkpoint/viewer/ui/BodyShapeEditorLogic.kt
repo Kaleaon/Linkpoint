@@ -5,6 +5,7 @@ import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.scene.ShapeSliderSpec
 import app.linkpoint.core.scene.VisualParams
 import app.linkpoint.viewer.R
+import java.util.UUID
 
 /** Pending navigation or reset action paused by the unsaved-changes confirmation dialog. */
 sealed class PendingShapeLeaveAction {
@@ -97,6 +98,31 @@ object BodyShapeEditorLogic {
         hasRequiredCap &&
         !saving &&
         !syncActive
+
+    /** True when the Appearance editor's wearable parameter sliders and shape reset should be enabled. */
+    internal fun canEditWearableSliders(
+        loadState: WearableLoadState?,
+        hasActiveWearable: Boolean,
+        saving: Boolean,
+        syncActive: Boolean,
+    ): Boolean = loadState is WearableLoadState.Loaded &&
+        hasActiveWearable &&
+        !saving &&
+        !syncActive
+
+    /**
+     * True when [AppearanceEditorTab]'s fetch effect can skip reloading [slot]/[itemId] because
+     * the slot already has a loaded, active dirty draft. A dirty slot whose previous load was
+     * cancelled (still [WearableLoadState.Loading]), failed, or lacks an active wearable must
+     * still fetch so sliders and reset do not remain permanently locked.
+     */
+    internal fun shouldSkipWearableFetch(
+        state: BodyShapeEditorState,
+        slot: WearableType,
+        itemId: UUID? = null,
+    ): Boolean = state.isSlotDirty(slot, itemId) &&
+        state.loadStateFor(slot, itemId) is WearableLoadState.Loaded &&
+        state.activeWearableFor(slot, itemId) != null
 
     /** Localized caption indicating which sex-specific sliders are currently shown. */
     @StringRes

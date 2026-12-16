@@ -175,7 +175,7 @@ class WorldBackgroundRetentionTest {
 
         assertTrue(Regex("""val worldViewport\s*=\s*remember\(host\)""").containsMatchIn(rootSrc))
         assertTrue(rootSrc.contains("movableContentOf"))
-        assertTrue(rootSrc.contains("if (currentTab != Tab.WORLD && keepWorldReady)"))
+        assertTrue(rootSrc.contains("if (currentDestination != NavDestination.WORLD && mountWorldViewport)"))
         assertTrue(rootSrc.contains("worldViewport(false, false, toggleZen)"))
 
         assertTrue(worldSrc.contains("isActive: Boolean = true"))

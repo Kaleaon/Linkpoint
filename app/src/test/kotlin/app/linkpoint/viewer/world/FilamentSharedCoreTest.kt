@@ -1,7 +1,12 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.awaitIdle
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.image.TextureData
+import app.linkpoint.core.llsd.Llsd
+import app.linkpoint.core.llsd.LlsdBinary
+import app.linkpoint.core.net.Http
+import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.AvatarComplexity
 import app.linkpoint.core.scene.AvatarPoseState
 import app.linkpoint.core.scene.AvatarPoser
@@ -10,8 +15,11 @@ import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.BoneRotationDeg
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.FaceAppearance
+import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.GltfMaterial
+import app.linkpoint.core.scene.LegacyMaterialCodec
+import app.linkpoint.core.scene.LegacyMaterialFetcher
 import app.linkpoint.core.scene.MaterialOverride
 import app.linkpoint.core.scene.OverridePayload
 import app.linkpoint.core.scene.PCode
@@ -28,6 +36,13 @@ import app.linkpoint.viewer.world.shared.LocalLightBudgeter
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
 import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
 import app.linkpoint.viewer.world.shared.SharedSceneCuller
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -176,9 +191,15 @@ class FilamentSharedCoreTest {
         val unlitDoubleSided = UnlitMaterialKey.of(faceA, textureNative = 42L, blend = false, doubleSided = true)
         val unlitLinear = UnlitMaterialKey.of(faceA, textureNative = 42L, blend = false, outputLinear = true)
         val unlitHud = UnlitMaterialKey.of(faceA, textureNative = 42L, blend = false, outputLinear = false)
+        val unlitHudFlag = UnlitMaterialKey.of(faceA, textureNative = 42L, blend = false, outputLinear = false, hud = true)
+        val unlitHudBlend = UnlitMaterialKey.of(faceA, textureNative = 42L, blend = true, outputLinear = false, hud = true)
         assertEquals(unlitA.hashCode(), unlitB.hashCode())
         assertEquals(unlitA, unlitLinear)
         assertNotEquals(unlitLinear, unlitHud)
+        assertNotEquals(unlitHud, unlitHudFlag)
+        assertNotEquals(unlitBlend, unlitHudBlend)
+        assertFalse(unlitA.hud)
+        assertTrue(unlitHudFlag.hud)
         assertNotEquals(unlitA, unlitBlend)
         assertNotEquals(unlitA, unlitGlow)
         assertNotEquals(unlitA, unlitDoubleSided)
@@ -186,6 +207,54 @@ class FilamentSharedCoreTest {
         val pbr = ResolvedPbr.resolve(null, null)
         val xform = TextureTransform()
         val shiftedXform = TextureTransform(offsetU = 0.25f)
+        val unlitDefaultPbr = UnlitMaterialKey.of(faceA, textureNative = 42L, blend = false, pbr = pbr, khrBase = xform)
+        val unlitTintedR = UnlitMaterialKey.of(
+            faceA,
+            textureNative = 42L,
+            blend = false,
+            pbr = pbr.copy(baseColor = floatArrayOf(0.5f, 1f, 1f, 1f)),
+        )
+        val unlitTintedG = UnlitMaterialKey.of(
+            faceA,
+            textureNative = 42L,
+            blend = false,
+            pbr = pbr.copy(baseColor = floatArrayOf(1f, 0.5f, 1f, 1f)),
+        )
+        val unlitTintedB = UnlitMaterialKey.of(
+            faceA,
+            textureNative = 42L,
+            blend = false,
+            pbr = pbr.copy(baseColor = floatArrayOf(1f, 1f, 0.5f, 1f)),
+        )
+        val unlitTintedA = UnlitMaterialKey.of(
+            faceA,
+            textureNative = 42L,
+            blend = true,
+            pbr = pbr.copy(baseColor = floatArrayOf(1f, 1f, 1f, 0.4f)),
+        )
+        val unlitKhrShifted = UnlitMaterialKey.of(
+            faceA,
+            textureNative = 42L,
+            blend = false,
+            pbr = pbr,
+            khrBase = shiftedXform,
+        )
+        val unlitKhrRotated = UnlitMaterialKey.of(
+            faceA,
+            textureNative = 42L,
+            blend = false,
+            pbr = pbr,
+            khrBase = TextureTransform(rotation = 0.75f),
+        )
+        assertEquals(unlitA, unlitDefaultPbr)
+        assertEquals(unlitA.hashCode(), unlitDefaultPbr.hashCode())
+        assertNotEquals(unlitA, unlitTintedR)
+        assertNotEquals(unlitA, unlitTintedG)
+        assertNotEquals(unlitA, unlitTintedB)
+        assertNotEquals(unlitBlend, unlitTintedA)
+        assertNotEquals(unlitA, unlitKhrShifted)
+        assertNotEquals(unlitA, unlitKhrRotated)
+        assertNotEquals(unlitKhrShifted, unlitKhrRotated)
         val opaqueA = LitMaterialKey.ofOpaque(faceA, 10L, pbr, xform, 0L, xform, 0L, xform, 0L, xform)
         val opaqueB = LitMaterialKey.ofOpaque(faceB, 10L, pbr, xform, 0L, xform, 0L, xform, 0L, xform)
         val opaqueShifted = LitMaterialKey.ofOpaque(faceA, 10L, pbr, shiftedXform, 0L, xform, 0L, xform, 0L, xform)
@@ -1192,5 +1261,185 @@ class FilamentSharedCoreTest {
         assertSame(morphAfterVp2, st.shapeMorph)
         assertSame(scene.avatarAppearance(avatarId)!!.visualParams, st.cachedVisualParams)
         assertEquals(revAfterVp2, st.poseRevision)
+    }
+
+    @Test
+    fun hudMaterialsAreIsolatedFromWorldLightingAndWaterFog() {
+        val materialsSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/Materials.kt")
+        val worldRendererSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt")
+
+        // Materials.face accepts hud flag, forces fullbright, initializes neutral lighting, and disables blend water fog.
+        val faceBody = materialsSrc.substringAfter("fun face(").substringBefore("fun faceLit(")
+        assertTrue("Materials.face must accept hud: Boolean = false", faceBody.contains("hud: Boolean = false"))
+        assertTrue("Materials.face must pass hud to UnlitMaterialKey.of", faceBody.contains("hud = hud"))
+        assertTrue("Materials.face must force uFullbright = 1f for HUDs", faceBody.contains("if (hud || app.fullbright) 1f else 0f"))
+        assertTrue("Materials.face must initialize neutral lighting for HUDs", faceBody.contains("applyLight(mi, if (hud) HUD_NEUTRAL_LIGHTING else light)"))
+        assertTrue("Materials.face must disable water fog for blended HUDs", faceBody.contains("applyPrimWaterFog(mi, HUD_NO_FOG_COLOR, 0f, 1f, NO_WATER_FOG_HEIGHT)"))
+        assertTrue("Materials must use -1e6f sentinel for disabled HUD water fog", materialsSrc.contains("NO_WATER_FOG_HEIGHT: Float = -1e6f"))
+
+        // Materials.relight and Materials.refog must skip HUD keys.
+        val relightBody = materialsSrc.substringAfter("fun relight(l: Lighting)").substringBefore("private fun applyCachedLitGlobals(")
+        assertTrue("Materials.relight must skip key.hud entries", relightBody.contains("if (!key.hud) applyLight(mi, l)"))
+
+        val refogBody = materialsSrc.substringAfter("fun refog(l: Lighting)").substringBefore("private fun applyFogParams(")
+        assertTrue("Materials.refog must skip key.hud entries", refogBody.contains("if (key.blend && !key.hud) applyFogParams(mi, l)"))
+
+        // Materials.retireFromCache must still add HUD instances to retiredInstances for reclamation,
+        // while excluding them from retiredUnlitInstances and retiredUnlitBlendInstances.
+        val retireBody = materialsSrc.substringAfter("private fun retireFromCache(").substringBefore("fun retireIsolated(")
+        assertTrue("retireFromCache must keep HUD instances in retiredInstances", retireBody.contains("retiredInstances.add(mi)"))
+        assertTrue(
+            "retireFromCache must exclude key.hud from retiredUnlitInstances and retiredUnlitBlendInstances",
+            retireBody.contains("if (key is UnlitMaterialKey && !key.hud)"),
+        )
+
+        // WorldRenderer must pass hud = true for invisible HUD faces and hud = hud for UNLIT_BLEND / UNLIT_OPAQUE.
+        val invisibleHudCall = "materials.face(INVISIBLE_APPEARANCE, null, blend = true, lighting, outputLinear = false, hud = true)"
+        val invisibleHudCount = worldRendererSrc.split(invisibleHudCall).size - 1
+        assertEquals("WorldRenderer must pass hud = true at both invisible HUD material calls", 2, invisibleHudCount)
+
+        val unlitBlendBlock = worldRendererSrc
+            .substringAfter("WorldRenderOptimization.FilamentFaceShader.UNLIT_BLEND ->")
+            .substringBefore("WorldRenderOptimization.FilamentFaceShader.UNLIT_OPAQUE ->")
+        assertTrue("UNLIT_BLEND must pass hud = hud to materials.face", unlitBlendBlock.contains("hud = hud"))
+
+        val unlitOpaqueBlock = worldRendererSrc
+            .substringAfter("WorldRenderOptimization.FilamentFaceShader.UNLIT_OPAQUE ->")
+            .substringBefore("private fun resolveLegacyMaterial(")
+        assertTrue("UNLIT_OPAQUE must pass hud = hud to materials.face", unlitOpaqueBlock.contains("hud = hud"))
+    }
+
+    @Test
+    fun filamentSyncTriggersTrackLegacyMaterialCompletionsAndPendingStreams() = runBlocking {
+        // Null fetcher produces stable version 0L, zero pending streams, and no spurious sync.
+        assertEquals(0L, resolveLegacyMaterialCompletionVersion(null))
+        assertFalse(hasPendingLegacyMaterials(null))
+        assertFalse(
+            FilamentRenderPolicy.shouldRunSceneSync(
+                nowMs = 1_000L,
+                lastSyncMs = 1_000L,
+                sceneVersionChanged = false,
+                forceSync = resolveLegacyMaterialCompletionVersion(null) != 0L,
+                gpuOverloaded = false,
+                batterySaver = false,
+            ),
+        )
+
+        val matId = UUID.fromString("70000000-0000-0000-0000-000000000001")
+        val releaseBatch = CompletableDeferred<Unit>()
+        val batchStarted = CompletableDeferred<Unit>()
+        val http = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse {
+                batchStarted.complete(Unit)
+                releaseBatch.await()
+                val rawBinary = LlsdBinary.encode(
+                    listOf(
+                        mapOf(
+                            "ID" to LegacyMaterialCodec.uuidToBytes(matId),
+                            "Material" to mapOf("DiffuseAlphaMode" to 2, "AlphaMaskCutoff" to 128),
+                        ),
+                    ),
+                )
+                val deflater = java.util.zip.Deflater()
+                val zipped = try {
+                    deflater.setInput(rawBinary)
+                    deflater.finish()
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(1024)
+                    while (!deflater.finished()) {
+                        val n = deflater.deflate(buf)
+                        if (n > 0) out.write(buf, 0, n) else break
+                    }
+                    out.toByteArray()
+                } finally {
+                    deflater.end()
+                }
+                return HttpResponse(200, Llsd.toXml(mapOf("Zipped" to zipped)).toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = LegacyMaterialFetcher(
+                http = http,
+                scope = scope,
+                capability = { "https://sim.example/cap/render_materials" },
+                batchDelayMs = 0L,
+            )
+            var lastLegacyVersion = resolveLegacyMaterialCompletionVersion(fetcher)
+            assertEquals(0L, lastLegacyVersion)
+            assertFalse(hasPendingLegacyMaterials(fetcher))
+
+            // Requesting a legacy material marks streams as pending (shorter streaming sync interval).
+            fetcher.request(matId)
+            assertTrue(hasPendingLegacyMaterials(fetcher))
+            assertTrue(
+                WorldRenderOptimization.syncIntervalNanos(hasPendingLegacyMaterials(fetcher)) <
+                    WorldRenderOptimization.syncIntervalNanos(false),
+            )
+            withTimeout(5_000L) { batchStarted.await() }
+
+            // Completing the batch advances completionVersion and immediately forces a Filament sync.
+            val _ = releaseBatch.complete(Unit)
+            scope.awaitIdle(timeoutMs = 5_000L, what = "legacy material batch completion")
+            val currentLegacyVersion = resolveLegacyMaterialCompletionVersion(fetcher)
+            assertNotEquals(lastLegacyVersion, currentLegacyVersion)
+            assertFalse(hasPendingLegacyMaterials(fetcher))
+            assertTrue(
+                FilamentRenderPolicy.shouldRunSceneSync(
+                    nowMs = 1_000L,
+                    lastSyncMs = 1_000L,
+                    sceneVersionChanged = false,
+                    forceSync = currentLegacyVersion != lastLegacyVersion,
+                    gpuOverloaded = true,
+                    batterySaver = true,
+                ),
+            )
+            lastLegacyVersion = currentLegacyVersion
+
+            // Subsequent idle frame with unchanged version does not force a sync.
+            assertFalse(
+                FilamentRenderPolicy.shouldRunSceneSync(
+                    nowMs = 1_016L,
+                    lastSyncMs = 1_000L,
+                    sceneVersionChanged = false,
+                    forceSync = resolveLegacyMaterialCompletionVersion(fetcher) != lastLegacyVersion,
+                    gpuOverloaded = false,
+                    batterySaver = false,
+                ),
+            )
+
+            // clear() bumps completionVersion and triggers an immediate sync.
+            fetcher.clear()
+            val afterClearVersion = resolveLegacyMaterialCompletionVersion(fetcher)
+            assertNotEquals(lastLegacyVersion, afterClearVersion)
+            assertFalse(hasPendingLegacyMaterials(fetcher))
+            assertTrue(
+                FilamentRenderPolicy.shouldRunSceneSync(
+                    nowMs = 1_016L,
+                    lastSyncMs = 1_016L,
+                    sceneVersionChanged = false,
+                    forceSync = afterClearVersion != lastLegacyVersion,
+                    gpuOverloaded = false,
+                    batterySaver = false,
+                ),
+            )
+        } finally {
+            scope.cancel()
+        }
     }
 }

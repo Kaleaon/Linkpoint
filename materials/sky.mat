@@ -12,6 +12,7 @@ material {
     depthWrite : false,
     depthCulling : true,
     vertexDomain : world,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
     variables : [
         direction
     ],
@@ -160,5 +161,6 @@ fragment {
             }
         }
         material.baseColor = vec4(toneMapSky(color), 1.0);
+        material.baseColor.rgb *= getExposure();
     }
 }

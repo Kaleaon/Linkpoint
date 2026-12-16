@@ -3,11 +3,13 @@ package app.linkpoint.core.scene
 import app.linkpoint.core.cache.DiskByteCache
 import app.linkpoint.core.net.CapabilityAssetCache
 import app.linkpoint.core.net.Http
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.sin
@@ -43,7 +45,9 @@ data class KeyframeAnim(
         val priority: Int,
         val rotations: List<RotKey>,
         val positions: List<PosKey>,
-    )
+    ) {
+        val jointIndex: Int = AvatarRig.JOINT_INDEX[name] ?: -1
+    }
 
     data class AnimConstraint(
         val chainLength: Int,
@@ -120,6 +124,105 @@ data class KeyframeAnim(
         )
     }
 
+    /**
+     * Sample interpolated local rotation for [track] at timeline time [t] directly into
+     * `out[offset..offset+3]` (`x, y, z, w`). Returns `false` if [track] has no rotation keys.
+     */
+    fun sampleRotationInto(track: JointTrack, t: Float, out: FloatArray, offset: Int): Boolean {
+        val keys = track.rotations
+        val size = keys.size
+        if (size == 0) return false
+        val first = keys[0]
+        if (size == 1 || t <= first.time) {
+            val q = first.rotation
+            out[offset] = q.x
+            out[offset + 1] = q.y
+            out[offset + 2] = q.z
+            out[offset + 3] = q.w
+            return true
+        }
+        val last = keys[size - 1]
+        if (t >= last.time) {
+            val q = last.rotation
+            out[offset] = q.x
+            out[offset + 1] = q.y
+            out[offset + 2] = q.z
+            out[offset + 3] = q.w
+            return true
+        }
+        var lo = 0
+        var hi = size - 1
+        while (lo + 1 < hi) {
+            val mid = (lo + hi) ushr 1
+            if (keys[mid].time <= t) lo = mid else hi = mid
+        }
+        val a = keys[lo]
+        val b = keys[hi]
+        val span = b.time - a.time
+        if (span <= 1e-6f) {
+            val q = b.rotation
+            out[offset] = q.x
+            out[offset + 1] = q.y
+            out[offset + 2] = q.z
+            out[offset + 3] = q.w
+            return true
+        }
+        val alpha = ((t - a.time) / span).coerceIn(0f, 1f)
+        val qa = a.rotation
+        val qb = b.rotation
+        slerpQuatInto(qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w, alpha, out, offset)
+        return true
+    }
+
+    /**
+     * Sample interpolated local position offset for [track] at timeline time [t] directly into
+     * `out[offset..offset+2]` (`x, y, z`). Returns `false` if [track] has no position keys.
+     */
+    fun samplePositionInto(track: JointTrack, t: Float, out: FloatArray, offset: Int): Boolean {
+        val keys = track.positions
+        val size = keys.size
+        if (size == 0) return false
+        val first = keys[0]
+        if (size == 1 || t <= first.time) {
+            val p = first.position
+            out[offset] = p.x
+            out[offset + 1] = p.y
+            out[offset + 2] = p.z
+            return true
+        }
+        val last = keys[size - 1]
+        if (t >= last.time) {
+            val p = last.position
+            out[offset] = p.x
+            out[offset + 1] = p.y
+            out[offset + 2] = p.z
+            return true
+        }
+        var lo = 0
+        var hi = size - 1
+        while (lo + 1 < hi) {
+            val mid = (lo + hi) ushr 1
+            if (keys[mid].time <= t) lo = mid else hi = mid
+        }
+        val a = keys[lo]
+        val b = keys[hi]
+        val span = b.time - a.time
+        if (span <= 1e-6f) {
+            val p = b.position
+            out[offset] = p.x
+            out[offset + 1] = p.y
+            out[offset + 2] = p.z
+            return true
+        }
+        val alpha = ((t - a.time) / span).coerceIn(0f, 1f)
+        val pa = a.position
+        val pb = b.position
+        out[offset] = pa.x + (pb.x - pa.x) * alpha
+        out[offset + 1] = pa.y + (pb.y - pa.y) * alpha
+        out[offset + 2] = pa.z + (pb.z - pa.z) * alpha
+        return true
+    }
+
     companion object {
         const val MAX_ANIM_POS_EXTENT = 5.0f
 
@@ -160,6 +263,67 @@ data class KeyframeAnim(
                 a.z * w0 + bz * w1,
                 a.w * w0 + bw * w1,
             )
+        }
+
+        /**
+         * Allocation-free spherical linear interpolation between unit quaternions
+         * `(ax, ay, az, aw)` and `(bxIn, byIn, bzIn, bwIn)`, writing `(x, y, z, w)`
+         * into `out[offset..offset+3]`. Matches [slerpQuat] exactly.
+         */
+        internal fun slerpQuatInto(
+            ax: Float,
+            ay: Float,
+            az: Float,
+            aw: Float,
+            bxIn: Float,
+            byIn: Float,
+            bzIn: Float,
+            bwIn: Float,
+            t: Float,
+            out: FloatArray,
+            offset: Int,
+        ) {
+            var bx = bxIn
+            var by = byIn
+            var bz = bzIn
+            var bw = bwIn
+            var dot = ax * bx + ay * by + az * bz + aw * bw
+            if (dot < 0f) {
+                bx = -bx
+                by = -by
+                bz = -bz
+                bw = -bw
+                dot = -dot
+            }
+            if (dot > 1f - 1e-6f) {
+                val omt = 1f - t
+                val x = ax * omt + bx * t
+                val y = ay * omt + by * t
+                val z = az * omt + bz * t
+                val w = aw * omt + bw * t
+                val len = sqrt(x * x + y * y + z * z + w * w)
+                if (len > 1e-6f) {
+                    val inv = 1f / len
+                    out[offset] = x * inv
+                    out[offset + 1] = y * inv
+                    out[offset + 2] = z * inv
+                    out[offset + 3] = w * inv
+                } else {
+                    out[offset] = 0f
+                    out[offset + 1] = 0f
+                    out[offset + 2] = 0f
+                    out[offset + 3] = 1f
+                }
+                return
+            }
+            val theta = acos(dot.coerceIn(-1f, 1f))
+            val sinTheta = sin(theta)
+            val w0 = sin((1f - t) * theta) / sinTheta
+            val w1 = sin(t * theta) / sinTheta
+            out[offset] = ax * w0 + bx * w1
+            out[offset + 1] = ay * w0 + by * w1
+            out[offset + 2] = az * w0 + bz * w1
+            out[offset + 3] = aw * w0 + bw * w1
         }
 
         /**
@@ -399,42 +563,91 @@ class AnimFetcher(
     http: Http,
     scope: CoroutineScope,
     capability: () -> String?,
-    maxConcurrent: Int = 4,
+    maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     diskCache: DiskByteCache? = null,
     maxCachedBytes: Long = DEFAULT_MAX_ANIM_CACHE_BYTES,
+    maxPriorityConcurrent: Int = (maxConcurrent / 2).coerceAtLeast(2),
+    maxResponseBytes: Int = Http.DEFAULT_MAX_RESPONSE_BYTES,
 ) {
+    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
+    val maxPriorityConcurrent: Int = maxPriorityConcurrent.coerceAtLeast(1)
+    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
+
+    private val bundledCache = ConcurrentHashMap<UUID, KeyframeAnim>()
+
     private val cache = CapabilityAssetCache(
         http = http,
         scope = scope,
         capability = capability,
         queryParam = "animation_id",
         label = "Animation",
-        maxConcurrent = maxConcurrent,
+        maxConcurrent = this.maxConcurrent,
         headers = emptyMap(),
         timeoutMs = 30_000,
+        maxResponseBytes = this.maxResponseBytes,
         diskCache = diskCache,
         cacheKeyPrefix = "anim",
         maxCachedBytes = maxCachedBytes,
         sizeOf = ::estimateAnimBytes,
+        maxPriorityConcurrent = this.maxPriorityConcurrent,
         decode = AnimDecoder::decode,
     )
 
-    fun peek(id: UUID): KeyframeAnim? = cache.peek(id)
+    private fun resolveBundled(id: UUID): KeyframeAnim? {
+        if (!BundledAnims.contains(id)) return null
+        return bundledCache.computeIfAbsent(id) { key ->
+            BundledAnims.decode(key)
+                ?: throw IllegalStateException("Missing bundled animation resource for $key")
+        }
+    }
 
-    fun request(id: UUID): Deferred<Result<KeyframeAnim>>? = cache.request(id)
+    fun peek(id: UUID): KeyframeAnim? = resolveBundled(id) ?: cache.peek(id)
 
-    fun failure(id: UUID): Throwable? = cache.failure(id)
+    fun request(id: UUID): Deferred<Result<KeyframeAnim>>? {
+        if (BundledAnims.contains(id)) {
+            val result = runCatching {
+                resolveBundled(id)
+                    ?: throw IllegalStateException("Missing bundled animation resource for $id")
+            }
+            return CompletableDeferred(result)
+        }
+        return cache.request(id)
+    }
+
+    fun failure(id: UUID): Throwable? = if (BundledAnims.contains(id)) null else cache.failure(id)
 
     fun trimMemory() {
         cache.trimMemory()
     }
 
     fun clear() {
+        bundledCache.clear()
         cache.clear()
     }
 
     companion object {
+        const val DEFAULT_MAX_CONCURRENT: Int = 4
+        const val DEFAULT_MAX_PRIORITY_CONCURRENT: Int = 2
         const val DEFAULT_MAX_ANIM_CACHE_BYTES: Long = 8L * 1024 * 1024
+
+        /** Construct an [AnimFetcher] configured with the limits of [tier]. */
+        fun forStreamingTier(
+            tier: AssetStreamingTier,
+            http: Http,
+            scope: CoroutineScope,
+            capability: () -> String?,
+            diskCache: DiskByteCache? = null,
+            maxCachedBytes: Long = DEFAULT_MAX_ANIM_CACHE_BYTES,
+        ): AnimFetcher = AnimFetcher(
+            http = http,
+            scope = scope,
+            capability = capability,
+            maxConcurrent = tier.animMaxConcurrent,
+            diskCache = diskCache,
+            maxCachedBytes = maxCachedBytes,
+            maxPriorityConcurrent = tier.animMaxPriorityConcurrent,
+            maxResponseBytes = tier.animMaxResponseBytes,
+        )
 
         internal fun estimateAnimBytes(anim: KeyframeAnim): Long {
             val baseOverhead = 128L + anim.emoteName.length * 2L

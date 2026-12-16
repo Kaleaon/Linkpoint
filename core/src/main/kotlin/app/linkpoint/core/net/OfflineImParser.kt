@@ -84,21 +84,29 @@ object OfflineImParser {
 
     private fun parseOffline(v: Any?): Int = when (v) {
         is Boolean -> if (v) 1 else 0
+
         is Number -> v.toInt()
+
         is String -> v.trim().let {
             it.toIntOrNull() ?: if (it.equals("true", ignoreCase = true)) 1 else 0
         }
+
         else -> 1
     }
 
     private fun parseTimestamp(v: Any?): Long = when (v) {
         is Int -> v.toLong() and 0xFFFFFFFFL
+
         is Long -> v
+
         is Number -> v.toLong()
+
         is LlsdDate -> runCatching { Instant.parse(v.iso).epochSecond }.getOrDefault(0L)
+
         is String -> v.trim().let { s ->
             s.toLongOrNull() ?: runCatching { Instant.parse(s).epochSecond }.getOrDefault(0L)
         }
+
         else -> 0L
     }
 
@@ -110,16 +118,19 @@ object OfflineImParser {
                 val z = (v[2] as? Number)?.toFloat() ?: 0f
                 return floatArrayOf(x, y, z)
             }
+
             is Map<*, *> -> {
                 val x = ((v["x"] ?: v["X"]) as? Number)?.toFloat() ?: 0f
                 val y = ((v["y"] ?: v["Y"]) as? Number)?.toFloat() ?: 0f
                 val z = ((v["z"] ?: v["Z"]) as? Number)?.toFloat() ?: 0f
                 return floatArrayOf(x, y, z)
             }
+
             is ByteArray -> if (v.size >= 12) {
                 val bb = ByteBuffer.wrap(v, 0, 12).order(ByteOrder.LITTLE_ENDIAN)
                 return floatArrayOf(bb.float, bb.float, bb.float)
             }
+
             is String -> {
                 val parts = v.trim().trim('(', ')', '<', '>', '[', ']').split(',')
                 if (parts.size >= 3) {

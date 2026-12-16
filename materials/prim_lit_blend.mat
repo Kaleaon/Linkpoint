@@ -1,7 +1,7 @@
 // Second Life prim, mesh, and GPU-skinned avatar faces, LIT BLEND
 // (Filament metallic-roughness, transparent blending, depthWrite : false).
-// Default vertexDomain : object without variantFilter so matc compiles GPU
-// skinning variants automatically. Renders translucent PBR faces (glass,
+// Default vertexDomain : object; variantFilter strips only unused vsm and ste
+// variants so GPU skinning remains enabled. Renders translucent PBR faces (glass,
 // tinted windows, translucent hair) with IBL reflections, normal maps,
 // metallic-roughness maps, TE uGlow, spot-light projector, analytic amblit,
 // and underwater fog using premultiplied alpha.
@@ -11,7 +11,9 @@ material {
     blending : transparent,
     depthWrite : false,
     transparency : default,
+    doubleSided : false,
     postLightingBlending : add,
+    variantFilter : [ vsm, stereo ],
     parameters : [
 //!include pbr_water_fog_params.glsl
 //!include pbr_lit_params.glsl
@@ -33,7 +35,7 @@ fragment {
         if (materialParams.uEmissiveMask > 0.5) {
             emissive += c.rgb * tex.a;
         }
-        material.emissive = vec4(emissive, 0.0);
+        material.emissive = vec4(emissive, 1.0);
         // Water fog for translucent PBR: scale diffuse baseColor, emissive,
         // and dielectric reflectance by transmittance D before lighting so
         // translucent alpha stays intact, then add premultiplied fog in-scatter
@@ -46,10 +48,10 @@ fragment {
 //!include pbr_water_fog.glsl
             material.baseColor.rgb *= D;
             material.emissive.rgb *= D;
-            material.reflectance = 0.5 * sqrt(D);
+            material.reflectance *= sqrt(D);
             waterFogAdd = srgbToLinear(materialParams.uWaterFogColor) * L * c.a;
         }
 //!include pbr_lit_normal_and_post.glsl
-        material.postLightingColor = vec4(postAdd + waterFogAdd, 0.0);
+        material.postLightingColor = vec4((postAdd + waterFogAdd) * getExposure(), 0.0);
     }
 }

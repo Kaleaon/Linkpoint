@@ -13,7 +13,7 @@ import kotlin.random.Random
  * star direction `at`: `left = at × (0,0,1)`, `up = at × left`, edge scale
  * `sc = 16 + ll_frand()*20` world units at radius 15000, vertices
  * `p, p+up, p+left+up, p, p+left+up, p+left` with texcoords
- * `(1,0),(1,1),(0,1),(1,0),(0,1),(0,0)`. Colours are R/B `0.75–1.0`, G `1.0`, A `1.0`.
+ * `(1,0), (1,1), (0,1), (1,0), (0,1), (0,0)`. Colours are R/B `0.75–1.0`, G `1.0`, A `1.0`.
  *
  * Trunk differences, all deliberate and documented:
  * - The viewer uses unseeded `ll_frand()` — a fresh random sky every launch. The trunk
@@ -33,11 +33,14 @@ import kotlin.random.Random
 object StarField {
     /** Star count (`LLVOWLSky::getStarsNumVerts`, llvowlsky.cpp:61-64). */
     const val STAR_COUNT = 1000
+
     /** Dome radius (`LLSettingsSky::DOME_RADIUS`, indra/llinventory/llsettingssky.cpp:140-141). */
     const val DOME_RADIUS = 15000.0
+
     /** Billboard edge scale range in world units at [DOME_RADIUS] (updateStarGeometry). */
     const val QUAD_MIN = 16.0
     const val QUAD_SPAN = 20.0
+
     /** Fixed seed: the field is stable across launches (see the header note). */
     const val SEED = 0x53544152L
 
@@ -77,11 +80,17 @@ object StarField {
         val uvs = FloatArray(stars.size * 6 * 2)
         val indices = IntArray(stars.size * 6) { it }
         val tex = arrayOf(
-            1.0f to 0.0f, 1.0f to 1.0f, 0.0f to 1.0f,
-            1.0f to 0.0f, 0.0f to 1.0f, 0.0f to 0.0f,
+            1.0f to 0.0f,
+            1.0f to 1.0f,
+            0.0f to 1.0f,
+            1.0f to 0.0f,
+            0.0f to 1.0f,
+            0.0f to 0.0f,
         )
         fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(
-            a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
         )
         fun unit(v: DoubleArray): DoubleArray {
             val n = sqrt(v.sumOf { it * it })

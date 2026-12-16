@@ -236,4 +236,111 @@ class TextureTest {
         assertTrue(f.hasTexture)
         assertFalse(FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f).hasTexture)
     }
+
+    @Test fun updateMaxDimensionClampsAndReconcilesCachesWithoutExtraHttp() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("linkpoint-tex-cap-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val diskCache = app.linkpoint.core.cache.DiskByteCache(tempDir, initialMaxBytes = 4L * 1024 * 1024)
+            val checker128 = javaClass.getResourceAsStream("/mock/checker.j2k")!!.readBytes()
+            val id = UUID.randomUUID()
+            var httpCalls = 0
+            val http = FakeHttp { _, _ ->
+                httpCalls++
+                HttpResponse(200, checker128)
+            }
+            val fetcher = TextureFetcher(
+                http = http,
+                scope = scope,
+                capability = { "https://sim/gettexture" },
+                maxDimension = 64,
+                diskCache = diskCache,
+            )
+
+            // Clamping bounds: [32, min(1024, hardwareMaxDimension)]
+            fetcher.updateMaxDimension(8)
+            assertEquals(32, fetcher.maxDimension)
+            fetcher.updateMaxDimension(4096)
+            assertEquals(1024, fetcher.maxDimension)
+            fetcher.updateHardwareMaxDimension(256)
+            assertEquals(256, fetcher.maxDimension)
+            fetcher.updateMaxDimension(1024)
+            assertEquals(256, fetcher.maxDimension)
+            fetcher.updateHardwareMaxDimension(2048)
+            assertEquals(1024, fetcher.maxDimension)
+
+            // Decode at 64px first, then raise to 128px and verify upgrade from disk cache with 0 extra HTTP calls.
+            fetcher.updateMaxDimension(64)
+            assertTrue(fetcher.request(id))
+            scope.awaitIdle(timeoutMs = 5_000L, what = "initial 64px decode")
+            val first = fetcher.peek(id)!!
+            assertTrue("Expected <= 64px, got ${first.width}x${first.height}", maxOf(first.width, first.height) <= 64)
+            assertEquals(1, httpCalls)
+
+            fetcher.updateMaxDimension(128)
+            assertNull("requestedTargets below raised cap must be cleared", fetcher.requestedTargetDimension(id))
+            assertTrue(fetcher.request(id))
+            scope.awaitIdle(timeoutMs = 5_000L, what = "upgraded 128px decode")
+            val upgraded = fetcher.peek(id)!!
+            assertEquals(128, maxOf(upgraded.width, upgraded.height))
+            assertEquals("Upgrading from cached J2K must not issue extra HTTP calls", 1, httpCalls)
+
+            // Lowering cap evicts oversized fullCache entry and allows re-decoding at lower cap with 0 extra HTTP calls.
+            fetcher.updateMaxDimension(32)
+            assertNull("Oversized entry must be evicted when cap is lowered", fetcher.peek(id))
+            assertTrue(fetcher.request(id))
+            scope.awaitIdle(timeoutMs = 5_000L, what = "lowered 32px decode")
+            val lowered = fetcher.peek(id)!!
+            assertTrue("Expected <= 32px, got ${lowered.width}x${lowered.height}", maxOf(lowered.width, lowered.height) <= 32)
+            assertEquals("Re-decoding at lowered cap from disk cache must not hit HTTP", 1, httpCalls)
+        } finally {
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test fun capIncreaseReDecodesCompletedFullCacheEntryFromDiskCache() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("linkpoint-tex-cap-upgrade-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val diskCache = app.linkpoint.core.cache.DiskByteCache(tempDir, initialMaxBytes = 4L * 1024 * 1024)
+            val checker128 = javaClass.getResourceAsStream("/mock/checker.j2k")!!.readBytes()
+            val id = UUID.randomUUID()
+            var httpCalls = 0
+            val http = FakeHttp { _, _ ->
+                httpCalls++
+                HttpResponse(200, checker128)
+            }
+            val fetcher = TextureFetcher(
+                http = http,
+                scope = scope,
+                capability = { "https://sim/gettexture" },
+                maxDimension = 64,
+                diskCache = diskCache,
+            )
+
+            // Decode at the initial 64px cap: completes as a non-preview fullCache entry with targetMaxDimension=64.
+            assertTrue(fetcher.requestForDistance(id, targetMaxDimension = 64))
+            scope.awaitIdle(timeoutMs = 5_000L, what = "initial 64px fullCache decode")
+            val initial = fetcher.peek(id)!!
+            assertFalse("Initial decode at active cap must not be marked as preview mip", initial.isPreviewMip)
+            assertEquals(64, initial.targetMaxDimension)
+            assertEquals(64, maxOf(initial.width, initial.height))
+            assertEquals(1, httpCalls)
+
+            // Raise the cap to 128px: reconcileCachesForCapChange() retains the 64px fullCache entry,
+            // so requestForDistance() must still re-decode from cached raw J2K bytes without extra HTTP.
+            fetcher.updateMaxDimension(128)
+            assertTrue(fetcher.requestForDistance(id, targetMaxDimension = 128))
+            scope.awaitIdle(timeoutMs = 5_000L, what = "cap-increase 128px re-decode")
+            val upgraded = fetcher.peek(id)!!
+            assertFalse(upgraded.isPreviewMip)
+            assertEquals(128, upgraded.targetMaxDimension)
+            assertEquals(128, maxOf(upgraded.width, upgraded.height))
+            assertEquals("Cap-increase re-decode must reuse cached raw J2K bytes", 1, httpCalls)
+        } finally {
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
 }

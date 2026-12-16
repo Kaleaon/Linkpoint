@@ -1,8 +1,6 @@
 package app.linkpoint.viewer.ui.components
 
-import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
-import android.graphics.Shader
 import android.os.Build
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -12,7 +10,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -38,15 +35,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.linkpoint.viewer.theme.LocalDecorativeMotionAllowed
 import app.linkpoint.viewer.theme.LocalGlassEffectsEnabled
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import kotlin.math.PI
@@ -142,24 +135,6 @@ object LiquidGlassShaderSources {
             return half4(clamp(rgb, 0.0, 1.0), uBase.a);
         }
     """
-}
-
-/**
- * Applies a hardware frosted blur [RenderEffect] to a **backdrop-only** layer on Android 12+ (API 31+)
- * when [enabled] is true. Never attach directly to text-bearing nodes—apply only to background planes!
- */
-fun Modifier.frostedBackdropBlur(
-    radiusDp: Dp = 14.dp,
-    enabled: Boolean = true,
-): Modifier = if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-    graphicsLayer {
-        val px = radiusDp.toPx().coerceAtLeast(1f)
-        renderEffect = RenderEffect
-            .createBlurEffect(px, px, Shader.TileMode.CLAMP)
-            .asComposeRenderEffect()
-    }
-} else {
-    this
 }
 
 /**
@@ -507,10 +482,12 @@ fun XmbSilkWaveBackdrop(
 ) {
     val cs = MaterialTheme.colorScheme
     val reducedMotion = rememberReducedMotionEnabled()
+    val decorativeMotionAllowed = LocalDecorativeMotionAllowed.current
     val shouldAnimate =
         AccessibleControlsDefaults.shouldRunDecorativeAnimation(
             requested = animate,
             reducedMotion = reducedMotion,
+            decorativeMotionAllowed = decorativeMotionAllowed,
         )
     val phase = if (shouldAnimate) {
         val transition = rememberInfiniteTransition(label = "xmb_wave")
@@ -527,6 +504,24 @@ fun XmbSilkWaveBackdrop(
     } else {
         0.65f
     }
+    val backdropBrush = remember(cs.background, cs.surfaceContainerLow) {
+        Brush.verticalGradient(
+            listOf(
+                cs.background,
+                cs.surfaceContainerLow.copy(alpha = 0.82f),
+                cs.background,
+            ),
+        )
+    }
+    val ribbons = remember(cs.primary, cs.secondary, cs.tertiary) {
+        listOf(
+            Triple(0.32f, cs.primary.copy(alpha = 0.16f), 1.0f),
+            Triple(0.46f, cs.secondary.copy(alpha = 0.13f), 1.35f),
+            Triple(0.60f, cs.tertiary.copy(alpha = 0.10f), 0.78f),
+        )
+    }
+    val ribbonPaths = remember { List(3) { Path() } }
+    val crestPaths = remember { List(3) { Path() } }
 
     Canvas(
         modifier = modifier
@@ -538,24 +533,13 @@ fun XmbSilkWaveBackdrop(
         if (w <= 1f || h <= 1f) return@Canvas
 
         // Rich atmospheric vertical backdrop sheen
-        drawRect(
-            brush = Brush.verticalGradient(
-                listOf(
-                    cs.background,
-                    cs.surfaceContainerLow.copy(alpha = 0.82f),
-                    cs.background,
-                ),
-            ),
-        )
+        drawRect(brush = backdropBrush)
 
-        val ribbons = listOf(
-            Triple(0.32f, cs.primary.copy(alpha = 0.16f), 1.0f),
-            Triple(0.46f, cs.secondary.copy(alpha = 0.13f), 1.35f),
-            Triple(0.60f, cs.tertiary.copy(alpha = 0.10f), 0.78f),
-        )
         val steps = 36
+        val crestStroke = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round)
         ribbons.forEachIndexed { idx, (yCenterFrac, ribbonColor, freq) ->
-            val path = Path()
+            val path = ribbonPaths[idx]
+            path.rewind()
             val bandHeight = h * (0.09f + idx * 0.02f)
             val baseY = h * yCenterFrac
             for (i in 0..steps) {
@@ -576,7 +560,8 @@ fun XmbSilkWaveBackdrop(
             drawPath(path = path, color = ribbonColor)
 
             // Crisp luminous silk top crest hairline
-            val crest = Path()
+            val crest = crestPaths[idx]
+            crest.rewind()
             for (i in 0..steps) {
                 val t = i.toFloat() / steps
                 val x = t * w
@@ -587,7 +572,7 @@ fun XmbSilkWaveBackdrop(
             drawPath(
                 path = crest,
                 color = ribbonColor.copy(alpha = (ribbonColor.alpha * 2.4f).coerceAtMost(0.45f)),
-                style = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round),
+                style = crestStroke,
             )
         }
     }
@@ -608,10 +593,12 @@ fun WinampEqVisualizer(
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val reducedMotion = rememberReducedMotionEnabled()
+    val decorativeMotionAllowed = LocalDecorativeMotionAllowed.current
     val shouldAnimate =
         AccessibleControlsDefaults.shouldRunDecorativeAnimation(
             requested = active,
             reducedMotion = reducedMotion,
+            decorativeMotionAllowed = decorativeMotionAllowed,
         )
     val tick = if (shouldAnimate) {
         val transition = rememberInfiniteTransition(label = "winamp_eq")
@@ -666,40 +653,27 @@ fun WinampEqVisualizer(
 }
 
 /**
- * Classic Mac OS X Aqua left-aligned translucent traffic-light window gel dots
+ * Classic Mac OS X Aqua left-aligned decorative translucent traffic-light window gel dots
  * derived purely from semantic `error`, `warn`, and `ok` theme tokens.
  */
 @Composable
 fun MacAquaTrafficLights(
     modifier: Modifier = Modifier,
-    onClose: (() -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
-    val dots = listOf(
-        Triple(cs.error, "Close window", onClose),
-        Triple(lp.warn, "Minimize window", null),
-        Triple(lp.ok, "Zoom window", null),
-    )
+    val dotColors = listOf(cs.error, lp.warn, lp.ok)
     Row(
         modifier = modifier.testTag("mac_aqua_traffic_lights"),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        dots.forEach { (color, desc, action) ->
-            val dotMod = Modifier
-                .size(12.dp)
-                .clip(CircleShape)
-                .macAquaGel(base = color, highlight = Color.White, cornerRadius = 6.dp)
-                .then(
-                    if (action != null) {
-                        Modifier
-                            .clickable(role = Role.Button, onClick = action)
-                            .semantics { contentDescription = desc }
-                    } else {
-                        Modifier
-                    },
-                )
-            Box(modifier = dotMod)
+        dotColors.forEach { color ->
+            Box(
+                modifier = Modifier
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .macAquaGel(base = color, highlight = Color.White, cornerRadius = 6.dp),
+            )
         }
     }
 }

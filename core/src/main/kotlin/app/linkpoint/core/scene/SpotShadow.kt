@@ -1,6 +1,6 @@
 package app.linkpoint.core.scene
 
-/**
+/*
  * Spot shadow-map assignment (design §6, E-3 spot shadows; pinned official
  * viewer cf58687 — spec-capture browser-task:f45bf288, 02:42–03:16 CST).
  *

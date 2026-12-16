@@ -45,6 +45,7 @@ class CapsHostDeduplicationTest {
             val extra = "ExtraCap${capMap.size}"
             capMap[extra] = "https://cdn.example.org/cap/$extra"
         }
+        val expectedValidCount = capMap.size
 
         // Inject disallowed local IP literals and malformed URLs on the allowed seed host
         capMap["LocalIpv4"] = "http://127.0.0.1:9000/local"
@@ -66,7 +67,7 @@ class CapsHostDeduplicationTest {
         )
 
         assertTrue("Expected at most 2 hostResolver calls, got ${lookupCount.get()}", lookupCount.get() <= 2)
-        assertEquals(35, result.caps.size)
+        assertEquals(expectedValidCount, result.caps.size)
         assertNull(result.caps["LocalIpv4"])
         assertNull(result.caps["LocalPrivate"])
         assertNull(result.caps["LocalIpv6"])

@@ -112,6 +112,7 @@ fun linkpointLogoColours(): LinkpointLogoColours {
 enum class LinkpointLogoVariant(val logicalHeight: Float) {
     /** Mark + LINKPOINT / SECONDLIFE COMMUNICATOR lockup, 512×580. */
     Full(580f),
+
     /** Mark only, 512×512 — icons, splash, headers. */
     Mark(512f),
 }
@@ -119,6 +120,7 @@ enum class LinkpointLogoVariant(val logicalHeight: Float) {
 object LinkpointLogoSpec {
     const val WIDTH = 512f
     const val CYCLE_MS = 6000L
+
     /** Bounded decorative intro duration (< 4.5s) satisfying WCAG 2.2 SC 2.2.2 (< 5.0s). */
     const val BOUNDED_DURATION_MS = 4_200
     const val DEFAULT_CONTENT_DESCRIPTION = "Linkpoint logo"
@@ -127,8 +129,7 @@ object LinkpointLogoSpec {
     const val LOCKUP_SUBTITLE = "SECONDLIFE COMMUNICATOR"
 
     /** Pure reduced-motion gate: false when [animated] is false or system animator scale is 0. */
-    fun shouldAnimate(animated: Boolean, animatorDurationScale: Float): Boolean =
-        animated && animatorDurationScale > 0f
+    fun shouldAnimate(animated: Boolean, animatorDurationScale: Float): Boolean = animated && animatorDurationScale > 0f
 
     /**
      * Resolves accessible description for [variant]:
@@ -183,8 +184,7 @@ object LinkpointLogoSpec {
     }
 
     /** Effective pixel height of lockup text for a given `.sp` size, [density], and [fontScale]. */
-    fun scaledTextPx(sizeSp: Float, density: Float, fontScale: Float): Float =
-        sizeSp * density * fontScale
+    fun scaledTextPx(sizeSp: Float, density: Float, fontScale: Float): Float = sizeSp * density * fontScale
 
     fun buildImageSemantics(resolvedDescription: String): SemanticsPropertyReceiver.() -> Unit = {
         role = Role.Image
@@ -208,10 +208,24 @@ object LinkpointLogoSpec {
         val cycle = timeMs / CYCLE_MS
         var cycleRotation = 0.0
         when {
-            t <= 0.15 -> cycleRotation = 0.0 // dead stop
-            t <= 0.35 -> { val tau = t - 0.15; cycleRotation = 5 * Math.PI * tau * tau }
-            t <= 0.65 -> { val tau = t - 0.35; cycleRotation = 0.2 * Math.PI + 2 * Math.PI * tau }
-            t <= 0.85 -> { val tau = t - 0.65; cycleRotation = 0.8 * Math.PI + 2 * Math.PI * tau - 5 * Math.PI * tau * tau }
+            t <= 0.15 -> cycleRotation = 0.0
+
+            // dead stop
+            t <= 0.35 -> {
+                val tau = t - 0.15
+                cycleRotation = 5 * Math.PI * tau * tau
+            }
+
+            t <= 0.65 -> {
+                val tau = t - 0.35
+                cycleRotation = 0.2 * Math.PI + 2 * Math.PI * tau
+            }
+
+            t <= 0.85 -> {
+                val tau = t - 0.65
+                cycleRotation = 0.8 * Math.PI + 2 * Math.PI * tau - 5 * Math.PI * tau * tau
+            }
+
             else -> cycleRotation = Math.PI // dead stop, exactly 180°
         }
         val totalRotation = cycle * Math.PI + cycleRotation
@@ -228,10 +242,29 @@ object LinkpointLogoSpec {
         var coreOpacity = 0.8
         var coreRot = 0.0
         when {
-            t <= 0.25 -> Unit // rest
-            t <= 0.35 -> { val e = ease((t - 0.25) / 0.1); coreScale = 1 - 0.4 * e; coreOpacity = 0.8 + 0.2 * e; coreRot = Math.PI * e }
-            t <= 0.65 -> { coreScale = 0.6; coreOpacity = 1.0; coreRot = Math.PI }
-            t <= 0.75 -> { val e = ease((t - 0.65) / 0.1); coreScale = 0.6 + 0.4 * e; coreOpacity = 1.0 - 0.2 * e; coreRot = Math.PI + Math.PI * e }
+            t <= 0.25 -> Unit
+
+            // rest
+            t <= 0.35 -> {
+                val e = ease((t - 0.25) / 0.1)
+                coreScale = 1 - 0.4 * e
+                coreOpacity = 0.8 + 0.2 * e
+                coreRot = Math.PI * e
+            }
+
+            t <= 0.65 -> {
+                coreScale = 0.6
+                coreOpacity = 1.0
+                coreRot = Math.PI
+            }
+
+            t <= 0.75 -> {
+                val e = ease((t - 0.65) / 0.1)
+                coreScale = 0.6 + 0.4 * e
+                coreOpacity = 1.0 - 0.2 * e
+                coreRot = Math.PI + Math.PI * e
+            }
+
             else -> coreRot = Math.PI * 2
         }
         return CycleState(totalRotation, -totalRotation, gap, coreScale, coreOpacity, coreRot)
@@ -270,7 +303,8 @@ private fun DrawScope.drawPolyline(points: List<Offset>, stroke: Color, width: F
     p.moveTo(points[0].x, points[0].y)
     for (i in 1 until points.size) p.lineTo(points[i].x, points[i].y)
     drawPath(
-        p, stroke.copy(alpha = alpha),
+        p,
+        stroke.copy(alpha = alpha),
         style = Stroke(width = width, join = StrokeJoin.Round, cap = StrokeCap.Round, pathEffect = dash?.let { PathEffect.dashPathEffect(it, 0f) }),
     )
 }
@@ -316,7 +350,8 @@ private fun DrawScope.drawPyramid(isTop: Boolean, gap: Double, rotation: Double,
     // Base cap — the inner floor visible while the halves are separated.
     drawPath(polygonPath(baseVerts), v.surf)
     drawPath(
-        polygonPath(baseVerts), (if (isTop) v.pri else v.sec).copy(alpha = 0.6f),
+        polygonPath(baseVerts),
+        (if (isTop) v.pri else v.sec).copy(alpha = 0.6f),
         style = Stroke(width = 1.5f, join = StrokeJoin.Round, cap = StrokeCap.Round),
     )
 
@@ -360,7 +395,8 @@ private fun DrawScope.drawLogoMark(v: LinkpointLogoColours, timeMs: Long, plate:
             val depthAlpha = max(0.1, (y - (256 - m.radiusY)) / m.radiusY)
             drawCircle(
                 (if (m.usePri) v.pri else v.sec2).copy(alpha = (depthAlpha * 0.6).toFloat()),
-                radius = m.size.toFloat(), center = Offset(x.toFloat(), y.toFloat()),
+                radius = m.size.toFloat(),
+                center = Offset(x.toFloat(), y.toFloat()),
             )
         }
     }
@@ -389,9 +425,11 @@ private fun DrawScope.drawLogoMark(v: LinkpointLogoColours, timeMs: Long, plate:
             drawCircle(
                 Brush.radialGradient(
                     colorStops = arrayOf(0f to v.pri.copy(alpha = (0.30f * st.coreOpacity).toFloat()), 1f to v.pri.copy(alpha = 0f)),
-                    center = Offset.Zero, radius = (45 + blur).toFloat(),
+                    center = Offset.Zero,
+                    radius = (45 + blur).toFloat(),
                 ),
-                radius = (45 + blur).toFloat(), center = Offset.Zero,
+                radius = (45 + blur).toFloat(),
+                center = Offset.Zero,
             )
         }
         drawCircle(
@@ -401,13 +439,16 @@ private fun DrawScope.drawLogoMark(v: LinkpointLogoColours, timeMs: Long, plate:
                     0.35f to v.pri.copy(alpha = (0.9 * st.coreOpacity).toFloat()),
                     1f to v.sec.copy(alpha = 0f),
                 ),
-                center = Offset.Zero, radius = 45f,
+                center = Offset.Zero,
+                radius = 45f,
             ),
-            radius = 45f, center = Offset.Zero,
+            radius = 45f,
+            center = Offset.Zero,
         )
         drawPolygon(
             listOf(Offset(-14f, 0f), Offset(0f, -14f), Offset(14f, 0f), Offset(0f, 14f)),
-            fill = v.ink.copy(alpha = st.coreOpacity.toFloat()), stroke = null,
+            fill = v.ink.copy(alpha = st.coreOpacity.toFloat()),
+            stroke = null,
         )
     }
 

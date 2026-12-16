@@ -3,12 +3,12 @@ package app.linkpoint.core
 import app.linkpoint.core.scene.AnimationPlayer
 import app.linkpoint.core.scene.KeyframeAnim
 import app.linkpoint.core.scene.Quat
-import java.util.UUID
-import kotlin.math.sqrt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
+import kotlin.math.sqrt
 
 /**
  * Pins spherical linear interpolation (slerp) for `.anim` rotation keys and
@@ -23,8 +23,7 @@ class AnimationSlerpTest {
     /** 90 degrees about Z. */
     private val rot90 = Quat(0f, 0f, 0.70710677f, 0.70710677f)
 
-    private fun quatLen(q: Quat): Float =
-        sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    private fun quatLen(q: Quat): Float = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
 
     private fun animWithOneRotKey(
         rot: Quat,

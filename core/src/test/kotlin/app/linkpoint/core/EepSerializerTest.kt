@@ -10,8 +10,6 @@ import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
-import java.util.UUID
-import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +22,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
+import kotlin.math.abs
 
 class EepSerializerTest {
 
@@ -68,10 +68,8 @@ class EepSerializerTest {
     @Test fun applyEnvironmentToGridClearsLocalOverrideAndPublishesUpdatedEnvironment() = runBlocking {
         var putUrl: String? = null
         val fakeHttp = object : Http {
-            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) =
-                HttpResponse(404, ByteArray(0))
-            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) =
-                HttpResponse(404, ByteArray(0))
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
             override suspend fun put(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse {
                 putUrl = url
                 return HttpResponse(200, ByteArray(0))

@@ -28,6 +28,12 @@ val liveTest =
         runtimeClasspath += sourceSets.main.get().output
     }
 
+val benchmarkTest =
+    sourceSets.create("benchmarkTest") {
+        compileClasspath += sourceSets.main.get().output
+        runtimeClasspath += sourceSets.main.get().output
+    }
+
 configurations.named(liveTest.implementationConfigurationName) {
     extendsFrom(configurations.implementation.get())
 }
@@ -36,7 +42,19 @@ configurations.named(liveTest.runtimeOnlyConfigurationName) {
     extendsFrom(configurations.runtimeOnly.get())
 }
 
+configurations.named(benchmarkTest.implementationConfigurationName) {
+    extendsFrom(configurations.implementation.get())
+}
+
+configurations.named(benchmarkTest.runtimeOnlyConfigurationName) {
+    extendsFrom(configurations.runtimeOnly.get())
+}
+
 kotlin.target.compilations.getByName("liveTest").associateWith(
+    kotlin.target.compilations.getByName("main"),
+)
+
+kotlin.target.compilations.getByName("benchmarkTest").associateWith(
     kotlin.target.compilations.getByName("main"),
 )
 
@@ -50,6 +68,9 @@ dependencies {
     "liveTestImplementation"(testFixtures(project(":core")))
     "liveTestImplementation"(libs.junit)
     "liveTestImplementation"(libs.kotlinx.coroutines.test)
+    "benchmarkTestImplementation"(testFixtures(project(":core")))
+    "benchmarkTestImplementation"(libs.junit)
+    "benchmarkTestImplementation"(libs.kotlinx.coroutines.test)
 }
 
 val coreTestMaxParallelForks =
@@ -85,6 +106,24 @@ tasks.register<Test>("liveTest") {
     // so parallel forks collide with LoginFailure.
     maxParallelForks = 1
     timeout.set(Duration.ofMinutes(20))
+    testLogging {
+        events(TestLogEvent.FAILED, TestLogEvent.SKIPPED)
+        exceptionFormat = TestExceptionFormat.FULL
+        showExceptions = true
+        showCauses = true
+        showStackTraces = true
+    }
+}
+
+tasks.register<Test>("benchmarkTest") {
+    description = "Runs opt-in wall-clock microbenchmark tests for :core in isolation."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    testClassesDirs = benchmarkTest.output.classesDirs
+    classpath = benchmarkTest.runtimeClasspath
+    useJUnit()
+    maxHeapSize = "2g"
+    maxParallelForks = 1
+    timeout.set(Duration.ofMinutes(10))
     testLogging {
         events(TestLogEvent.FAILED, TestLogEvent.SKIPPED)
         exceptionFormat = TestExceptionFormat.FULL

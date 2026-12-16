@@ -62,12 +62,22 @@ class NotificationPresentationCoordinator(
                 }
             }
 
-            NotificationKind.GROUP_NOTICE -> enqueueAlertToast(record)
+            NotificationKind.GROUP_NOTICE,
+            NotificationKind.FRIEND_PRESENCE,
+            -> enqueueAlertToast(record)
 
             NotificationKind.WEB_LINK -> enqueueWebLink(record)
 
             else -> Unit
         }
+    }
+
+    /**
+     * Enqueues a non-modal floating toast for a live radar presence alert without triggering
+     * [onPlayAlertSound] (radar chime playback is routed independently via [ForegroundAlertRouter]).
+     */
+    fun enqueueRadarAlertToast(record: NotificationRecord) {
+        enqueueAlertToast(record, playSound = false)
     }
 
     private fun enqueueModalAlert(record: NotificationRecord) {
@@ -100,7 +110,7 @@ class NotificationPresentationCoordinator(
         }
     }
 
-    private fun enqueueAlertToast(record: NotificationRecord) {
+    private fun enqueueAlertToast(record: NotificationRecord, playSound: Boolean = true) {
         if (isDoNotDisturb()) return
         val key = coalesceKey(record)
         val shouldPlaySound = synchronized(lock) {
@@ -131,7 +141,7 @@ class NotificationPresentationCoordinator(
             toastKeyById[record.id] = key
             _activeAlertToasts.value = current
             scheduleToastAutoDismissLocked(record.id)
-            true
+            playSound
         }
         if (shouldPlaySound) {
             onPlayAlertSound(record)
@@ -285,7 +295,12 @@ class NotificationPresentationCoordinator(
         }
     }
 
-    private fun coalesceKey(record: NotificationRecord): String = "${record.title.trim()}\u0000${record.subtitle.trim()}\u0000${record.body.trim()}"
+    private fun coalesceKey(record: NotificationRecord): String = if (record.kind == NotificationKind.FRIEND_PRESENCE) {
+        val friendKey = record.senderId?.trim()?.takeIf { it.isNotEmpty() } ?: record.title.trim()
+        "friend_presence\u0000$friendKey"
+    } else {
+        "${record.title.trim()}\u0000${record.subtitle.trim()}\u0000${record.body.trim()}"
+    }
 
     companion object {
         const val MAX_VISIBLE_TOASTS = 2

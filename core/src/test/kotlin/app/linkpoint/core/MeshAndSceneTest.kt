@@ -9,6 +9,9 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.zip.Deflater
+import kotlin.math.PI
+import kotlin.math.acos
+import kotlin.math.sqrt
 
 /** Minimal binary-LLSD writer for building fixtures. */
 private class B {
@@ -350,7 +353,10 @@ class MeshAndSceneTest {
         val (pos, _) = store.worldTransform(store.get(2)!!)!!
         assertEquals(101f, pos.x, 1e-4f)
         store.process(Received(Msg.KillObject, WireWriter().u8(1).u32(1).toByteArray()))
-        assertNull(store.worldTransform(store.get(2)!!)) // orphan: parent unknown
+        assertNull(store.get(1))
+        assertNull(store.get(2)) // descendant child prim is cleaned up on root kill
+        store.process(Received(Msg.ObjectUpdate, fullUpdate(3, 1f, 0f, 0f, parent = 999)))
+        assertNull(store.worldTransform(store.get(3)!!)) // orphan: parent unknown
     }
 
     // ---- particles ---------------------------------------------------------------------------------
@@ -399,6 +405,151 @@ class MeshAndSceneTest {
         assertTrue(e.count <= 400)
         // Particles live 1 s and bursts come every 0.5 s: at steady state about 6 are alive.
         assertTrue("alive=${e.count}", e.count in 3..9)
+    }
+
+    private fun coneParticleParams(
+        pattern: Int,
+        innerAngle: Float,
+        outerAngle: Float,
+        burstPartCount: Int = 64,
+    ): ParticleParams = ParticleParams(
+        partFlags = 0L,
+        pattern = pattern,
+        maxAge = 0f,
+        startAge = 0f,
+        innerAngle = innerAngle,
+        outerAngle = outerAngle,
+        burstRate = 0.5f,
+        burstRadius = 0f,
+        burstSpeedMin = 1f,
+        burstSpeedMax = 1f,
+        burstPartCount = burstPartCount,
+        angularVelocity = Vec3.ZERO,
+        partAcceleration = Vec3.ZERO,
+        textureId = UUID(0L, 0L),
+        targetId = UUID(0L, 0L),
+        dataFlags = 0L,
+        partMaxAge = 2f,
+        startColor = floatArrayOf(1f, 1f, 1f, 1f),
+        endColor = floatArrayOf(1f, 1f, 1f, 1f),
+        startScaleX = 1f,
+        startScaleY = 1f,
+        endScaleX = 1f,
+        endScaleY = 1f,
+    )
+
+    private fun polarAnglesFromZ(sprites: List<ParticleSprite>): List<Float> = sprites.map { s ->
+        val len = sqrt(s.x * s.x + s.y * s.y + s.z * s.z)
+        assertTrue("expected non-zero displacement, got $len", len > 1e-4f)
+        acos((s.z / len).coerceIn(-1f, 1f))
+    }
+
+    @Test fun coneEmitterSamplesRadianAnglesForAngleAndAngleConePatterns() {
+        for (pattern in listOf(ParticleParams.PATTERN_ANGLE, ParticleParams.PATTERN_ANGLE_CONE)) {
+            val emitter = ParticleEmitter(
+                coneParticleParams(pattern = pattern, innerAngle = 0.25f, outerAngle = 0.75f),
+                seed = 42L,
+            )
+            emitter.step(0.5f, Vec3.ZERO, Quat.IDENTITY)
+            val angles = polarAnglesFromZ(emitter.sprites())
+            assertEquals(64, angles.size)
+            for (theta in angles) {
+                assertTrue("pattern=$pattern theta=$theta outside [0.25, 0.75]", theta in 0.25f - 1e-4f..0.75f + 1e-4f)
+            }
+            assertTrue("pattern=$pattern expected angle spread", angles.max() - angles.min() > 0.2f)
+        }
+    }
+
+    @Test fun coneEmitterNormalizesInvertedAngleBounds() {
+        val emitter = ParticleEmitter(
+            coneParticleParams(
+                pattern = ParticleParams.PATTERN_ANGLE_CONE,
+                innerAngle = 0.9f,
+                outerAngle = 0.3f,
+            ),
+            seed = 7L,
+        )
+        emitter.step(0.5f, Vec3.ZERO, Quat.IDENTITY)
+        val angles = polarAnglesFromZ(emitter.sprites())
+        assertEquals(64, angles.size)
+        for (theta in angles) {
+            assertTrue("theta=$theta outside [0.3, 0.9]", theta in 0.3f - 1e-4f..0.9f + 1e-4f)
+        }
+        assertTrue("inverted bounds should not collapse to a single ring", angles.max() - angles.min() > 0.2f)
+    }
+
+    @Test fun coneEmitterHandlesEqualBoundsAndClampsAnglesAbovePi() {
+        // Equal non-zero bounds emit on a single ring at theta = 0.5 rad.
+        val ringEmitter = ParticleEmitter(
+            coneParticleParams(
+                pattern = ParticleParams.PATTERN_ANGLE_CONE,
+                innerAngle = 0.5f,
+                outerAngle = 0.5f,
+                burstPartCount = 32,
+            ),
+            seed = 11L,
+        )
+        ringEmitter.step(0.5f, Vec3.ZERO, Quat.IDENTITY)
+        val ringAngles = polarAnglesFromZ(ringEmitter.sprites())
+        assertEquals(32, ringAngles.size)
+        for (theta in ringAngles) {
+            assertEquals(0.5f, theta, 1e-4f)
+        }
+
+        // Equal zero bounds emit strictly along +Z.
+        val axisEmitter = ParticleEmitter(
+            coneParticleParams(
+                pattern = ParticleParams.PATTERN_ANGLE,
+                innerAngle = 0f,
+                outerAngle = 0f,
+                burstPartCount = 16,
+            ),
+            seed = 13L,
+        )
+        axisEmitter.step(0.5f, Vec3.ZERO, Quat.IDENTITY)
+        val axisSprites = axisEmitter.sprites()
+        assertEquals(16, axisSprites.size)
+        for (s in axisSprites) {
+            assertEquals(0f, s.x, 1e-5f)
+            assertEquals(0f, s.y, 1e-5f)
+            assertEquals(0.5f, s.z, 1e-5f)
+        }
+
+        // Angles above PI clamp to PI without wrapping past -Z.
+        val pi = PI.toFloat()
+        val partialClampEmitter = ParticleEmitter(
+            coneParticleParams(
+                pattern = ParticleParams.PATTERN_ANGLE_CONE,
+                innerAngle = 2.5f,
+                outerAngle = 5.0f,
+            ),
+            seed = 17L,
+        )
+        partialClampEmitter.step(0.5f, Vec3.ZERO, Quat.IDENTITY)
+        val partialAngles = polarAnglesFromZ(partialClampEmitter.sprites())
+        assertEquals(64, partialAngles.size)
+        for (theta in partialAngles) {
+            assertTrue("theta=$theta outside [2.5, PI]", theta in 2.5f - 1e-4f..pi + 1e-4f)
+        }
+        assertTrue("expected spread in [2.5, PI]", partialAngles.max() - partialAngles.min() > 0.2f)
+
+        val fullClampEmitter = ParticleEmitter(
+            coneParticleParams(
+                pattern = ParticleParams.PATTERN_ANGLE_CONE,
+                innerAngle = 4.0f,
+                outerAngle = 6.0f,
+                burstPartCount = 16,
+            ),
+            seed = 19L,
+        )
+        fullClampEmitter.step(0.5f, Vec3.ZERO, Quat.IDENTITY)
+        val fullClampSprites = fullClampEmitter.sprites()
+        assertEquals(16, fullClampSprites.size)
+        for (s in fullClampSprites) {
+            assertEquals(0f, s.x, 1e-4f)
+            assertEquals(0f, s.y, 1e-4f)
+            assertEquals(-0.5f, s.z, 1e-4f)
+        }
     }
 
     @Test fun particleParamsEqualsAndHashCodeUseColorArrayContents() {

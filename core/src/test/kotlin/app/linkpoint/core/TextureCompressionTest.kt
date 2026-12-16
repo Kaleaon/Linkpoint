@@ -6,14 +6,19 @@ import app.linkpoint.core.image.J2kEncoder
 import app.linkpoint.core.image.TextureBlockCompressor
 import app.linkpoint.core.image.TextureCompressionProfile
 import app.linkpoint.core.image.TextureData
+import app.linkpoint.core.image.TextureEviction
 import app.linkpoint.core.image.TextureFetcher
 import app.linkpoint.core.image.TexturePixelFormat
+import app.linkpoint.core.image.TextureUsage
 import app.linkpoint.core.net.HttpResponse
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -24,15 +29,18 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 class TextureCompressionTest {
-    private val fakeCompressor = TextureBlockCompressor { _, width, height, format ->
-        if (!format.isCompressed) return@TextureBlockCompressor null
+    private val fakeCompressor = TextureBlockCompressor { _, width, height, format, usage ->
+        if (usage == TextureUsage.TANGENT_NORMAL && format.isCompressed) return@TextureBlockCompressor null
+        if (!format.isCompressed && format != TexturePixelFormat.RG8 && usage != TextureUsage.TANGENT_NORMAL) {
+            return@TextureBlockCompressor null
+        }
         val out = ArrayList<ByteArray>()
         var w = width.coerceAtLeast(1)
         var h = height.coerceAtLeast(1)
         var level = 0
         while (true) {
             val size = format.mipLevelBytes(w, h).toInt()
-            val bytes = ByteArray(size) { ((it + level + format.wireId.toInt()) and 0xFF).toByte() }
+            val bytes = ByteArray(size) { ((it + level + format.wireId.toInt() + usage.wireId.toInt()) and 0xFF).toByte() }
             out += bytes
             if (w <= 1 && h <= 1) break
             w = (w / 2).coerceAtLeast(1)
@@ -44,7 +52,7 @@ class TextureCompressionTest {
 
     @Test
     fun codecRoundTripPreservesMetadataAndMipBytes() {
-        val levels = fakeCompressor.compressMipChain(ByteArray(16 * 16 * 4), 16, 16, TexturePixelFormat.ASTC_4X4)!!
+        val levels = fakeCompressor.compressMipChain(ByteArray(16 * 16 * 4), 16, 16, TexturePixelFormat.ASTC_4X4, TextureUsage.SRGB_COLOR)!!
         val original = TextureData(
             width = 16,
             height = 16,
@@ -54,6 +62,8 @@ class TextureCompressionTest {
             isPreviewMip = true,
             targetMaxDimension = 64,
             pixelFormat = TexturePixelFormat.ASTC_4X4,
+            usage = TextureUsage.SRGB_COLOR,
+            isTopDown = true,
         )
         val encoded = CompressedTextureCacheCodec.encode(original)
         assertNotNull(encoded)
@@ -66,6 +76,8 @@ class TextureCompressionTest {
         assertEquals(false, decoded.isFullyTransparent)
         assertEquals(true, decoded.isPreviewMip)
         assertEquals(TexturePixelFormat.ASTC_4X4, decoded.pixelFormat)
+        assertEquals(TextureUsage.SRGB_COLOR, decoded.usage)
+        assertEquals(true, decoded.isTopDown)
         assertEquals(levels.size, decoded.levels.size)
         for (i in levels.indices) {
             assertArrayEquals(levels[i], decoded.levels[i])
@@ -74,18 +86,23 @@ class TextureCompressionTest {
 
     @Test
     fun codecInvalidatesWrongVersionOrCorruptedPayload() {
-        assertEquals(2.toShort(), CompressedTextureCacheCodec.FORMAT_VERSION)
-        assertEquals("v2", CompressedTextureCacheCodec.CACHE_VERSION_TAG)
+        assertEquals(3.toShort(), CompressedTextureCacheCodec.FORMAT_VERSION)
+        assertEquals("v3", CompressedTextureCacheCodec.CACHE_VERSION_TAG)
 
-        val levels = fakeCompressor.compressMipChain(ByteArray(8 * 8 * 4), 8, 8, TexturePixelFormat.ETC2_RGB8)!!
-        val original = TextureData(8, 8, false, levels, pixelFormat = TexturePixelFormat.ETC2_RGB8)
+        val levels = fakeCompressor.compressMipChain(ByteArray(8 * 8 * 4), 8, 8, TexturePixelFormat.ETC2_RGB8, TextureUsage.LINEAR_DATA)!!
+        val original = TextureData(8, 8, false, levels, pixelFormat = TexturePixelFormat.ETC2_RGB8, usage = TextureUsage.LINEAR_DATA, isTopDown = true)
         val encoded = CompressedTextureCacheCodec.encode(original)!!
 
-        // Version-1 blobs must be rejected after bumping to version 2.
+        // Version-1 and version-2 blobs must be rejected after bumping to version 3.
         val version1 = encoded.copyOf()
         version1[4] = 1
         version1[5] = 0
         assertNull(CompressedTextureCacheCodec.decode(version1, 8))
+
+        val version2 = encoded.copyOf()
+        version2[4] = 2
+        version2[5] = 0
+        assertNull(CompressedTextureCacheCodec.decode(version2, 8))
 
         // Corrupt version field (bytes 4..5) -> must reject cleanly.
         val wrongVersion = encoded.copyOf()
@@ -118,9 +135,9 @@ class TextureCompressionTest {
             )
             val httpCalls = AtomicInteger(0)
             val compressCalls = AtomicInteger(0)
-            val countingCompressor = TextureBlockCompressor { rgba, w, h, fmt ->
+            val countingCompressor = TextureBlockCompressor { rgba, w, h, fmt, usage ->
                 compressCalls.incrementAndGet()
-                fakeCompressor.compressMipChain(rgba, w, h, fmt)
+                fakeCompressor.compressMipChain(rgba, w, h, fmt, usage)
             }
             val http = FakeHttp { _, _ ->
                 httpCalls.incrementAndGet()
@@ -281,5 +298,204 @@ class TextureCompressionTest {
         assertEquals(61, fullData.width)
         assertEquals(37, fullData.height)
         assertEquals("Promotion must reuse retained raw bytes without re-fetching", 1, httpCalls.get())
+    }
+
+    @Test
+    fun compressedCacheKeySeparatesTextureUsageForSameUuid() = runBlocking {
+        val id = UUID.randomUUID()
+        val fetcher = TextureFetcher(
+            http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) },
+            scope = this,
+            capability = { null },
+        )
+        val profile = TextureCompressionProfile(
+            opaqueFormat = TexturePixelFormat.ASTC_4X4,
+            alphaFormat = TexturePixelFormat.ASTC_4X4,
+        )
+        val srgbKey = fetcher.compressedCacheKeyFor(id, 512, isPreview = false, profile = profile, usage = TextureUsage.SRGB_COLOR)
+        val linearKey = fetcher.compressedCacheKeyFor(id, 512, isPreview = false, profile = profile, usage = TextureUsage.LINEAR_DATA)
+        val normalKey = fetcher.compressedCacheKeyFor(id, 512, isPreview = false, profile = profile, usage = TextureUsage.TANGENT_NORMAL)
+
+        assertNotEquals(srgbKey, linearKey)
+        assertNotEquals(srgbKey, normalKey)
+        assertNotEquals(linearKey, normalKey)
+        assertTrue(srgbKey.contains("v3"))
+        assertTrue(srgbKey.contains("srgb"))
+        assertTrue(linearKey.contains("lin"))
+        assertTrue(normalKey.contains("norm"))
+    }
+
+    @Test
+    fun rg8MemoryAccountingIsHalfOfRgba8() {
+        assertEquals(2L * 16L * 16L, TexturePixelFormat.RG8.mipLevelBytes(16, 16))
+        val rg8Levels = fakeCompressor.compressMipChain(ByteArray(16 * 16 * 4), 16, 16, TexturePixelFormat.RG8, TextureUsage.TANGENT_NORMAL)!!
+        val rgbaLevels = fakeCompressor.compressMipChain(ByteArray(16 * 16 * 4), 16, 16, TexturePixelFormat.RGBA8, TextureUsage.TANGENT_NORMAL)!!
+        val rg8Data = TextureData(16, 16, false, rg8Levels, pixelFormat = TexturePixelFormat.RG8, usage = TextureUsage.TANGENT_NORMAL, isTopDown = true)
+        val rgbaData = TextureData(16, 16, true, rgbaLevels, pixelFormat = TexturePixelFormat.RGBA8, usage = TextureUsage.TANGENT_NORMAL, isTopDown = true)
+
+        assertEquals(TextureEviction.gpuBytes(rgbaData) / 2L, TextureEviction.gpuBytes(rg8Data))
+        // RG8 and top-down TANGENT_NORMAL RGBA8 must round-trip cleanly through CompressedTextureCacheCodec.
+        val rg8Decoded = CompressedTextureCacheCodec.decode(CompressedTextureCacheCodec.encode(rg8Data)!!, 16)!!
+        assertEquals(TexturePixelFormat.RG8, rg8Decoded.pixelFormat)
+        assertEquals(TextureUsage.TANGENT_NORMAL, rg8Decoded.usage)
+        assertTrue(rg8Decoded.isTopDown)
+        val rgbaNormalDecoded = CompressedTextureCacheCodec.decode(CompressedTextureCacheCodec.encode(rgbaData)!!, 16)!!
+        assertEquals(TexturePixelFormat.RGBA8, rgbaNormalDecoded.pixelFormat)
+        assertEquals(TextureUsage.TANGENT_NORMAL, rgbaNormalDecoded.usage)
+        assertTrue(rgbaNormalDecoded.isTopDown)
+    }
+
+    @Test
+    fun tangentNormalRoutesOpaqueToRg8AndAlphaToRgba8WithoutBlockCompression() = runBlocking {
+        val opaqueId = UUID.randomUUID()
+        val alphaId = UUID.randomUUID()
+        val opaquePixels = ByteArray(16 * 16 * 4) { i ->
+            when (i % 4) {
+                0 -> 128.toByte()
+                1 -> 128.toByte()
+                2 -> 255.toByte()
+                else -> 255.toByte()
+            }
+        }
+        val alphaPixels = opaquePixels.copyOf().also { it[3] = 120.toByte() }
+        val opaqueJ2k = J2kEncoder.encodeCodestream(opaquePixels, 16, 16, components = 4)
+        val alphaJ2k = J2kEncoder.encodeCodestream(alphaPixels, 16, 16, components = 4)
+
+        val blockCompressedFormatsSeen = ArrayList<TexturePixelFormat>()
+        val recordingCompressor = TextureBlockCompressor { rgba, w, h, fmt, usage ->
+            if (fmt.isCompressed) blockCompressedFormatsSeen += fmt
+            fakeCompressor.compressMipChain(rgba, w, h, fmt, usage)
+        }
+        val http = FakeHttp { url, _ ->
+            val bytes = if (url.contains(alphaId.toString())) alphaJ2k else opaqueJ2k
+            HttpResponse(200, bytes)
+        }
+        val profile = TextureCompressionProfile(
+            opaqueFormat = TexturePixelFormat.ASTC_4X4,
+            alphaFormat = TexturePixelFormat.ASTC_4X4,
+        )
+        val fetcher = TextureFetcher(
+            http = http,
+            scope = this,
+            capability = { "https://sim.test/GetTexture" },
+            maxDimension = 64,
+            diskCache = null,
+            generateCpuMipChain = false,
+            blockCompressor = recordingCompressor,
+            initialCompressionProfile = profile,
+        )
+
+        val opaqueReady = CompletableDeferred<TextureData>()
+        val alphaReady = CompletableDeferred<TextureData>()
+        assertTrue(
+            fetcher.observeFullAsync(
+                id = opaqueId,
+                usage = TextureUsage.TANGENT_NORMAL,
+                onReady = { val _ = opaqueReady.complete(it) },
+                onFailed = { val _ = opaqueReady.completeExceptionally(AssertionError("opaque normal decode failed")) },
+            ),
+        )
+        assertTrue(
+            fetcher.observeFullAsync(
+                id = alphaId,
+                usage = TextureUsage.TANGENT_NORMAL,
+                onReady = { val _ = alphaReady.complete(it) },
+                onFailed = { val _ = alphaReady.completeExceptionally(AssertionError("alpha normal decode failed")) },
+            ),
+        )
+        val opaque = withTimeout(5_000L) { opaqueReady.await() }
+        val alpha = withTimeout(5_000L) { alphaReady.await() }
+        assertEquals(TexturePixelFormat.RG8, opaque.pixelFormat)
+        assertEquals(TextureUsage.TANGENT_NORMAL, opaque.usage)
+        assertTrue(opaque.isTopDown)
+        assertEquals(5, opaque.levels.size)
+
+        assertEquals(TexturePixelFormat.RGBA8, alpha.pixelFormat)
+        assertEquals(TextureUsage.TANGENT_NORMAL, alpha.usage)
+        assertTrue(alpha.hasAlpha)
+        assertTrue(alpha.isTopDown)
+        assertEquals(5, alpha.levels.size)
+
+        assertTrue("TANGENT_NORMAL must never invoke ASTC/ETC2 block compression", blockCompressedFormatsSeen.isEmpty())
+
+        // Requesting the same opaqueId as SRGB_COLOR must coexist cleanly in TextureFetcher's cache.
+        val srgbReady = CompletableDeferred<TextureData>()
+        assertTrue(
+            fetcher.observeFullAsync(
+                id = opaqueId,
+                usage = TextureUsage.SRGB_COLOR,
+                onReady = { val _ = srgbReady.complete(it) },
+                onFailed = { val _ = srgbReady.completeExceptionally(AssertionError("srgb decode failed")) },
+            ),
+        )
+        val srgb = withTimeout(5_000L) { srgbReady.await() }
+        assertEquals(TexturePixelFormat.ASTC_4X4, srgb.pixelFormat)
+        assertEquals(TextureUsage.SRGB_COLOR, srgb.usage)
+        assertEquals(TexturePixelFormat.RG8, fetcher.peek(opaqueId, TextureUsage.TANGENT_NORMAL)?.pixelFormat)
+    }
+
+    @Test
+    fun requestAvatarProgressiveAndRedundantUpgradesCoalesceCompressionPasses() = runBlocking {
+        val id = UUID.randomUUID()
+        val j2kBytes = J2kEncoder.encodeCodestream(
+            pixels = ByteArray(64 * 64 * 4) { i -> if (i % 4 == 3) 255.toByte() else (i and 0xFF).toByte() },
+            width = 64,
+            height = 64,
+            components = 4,
+        )
+        val compressCalls = AtomicInteger(0)
+        val countingCompressor = TextureBlockCompressor { rgba, w, h, fmt, usage ->
+            compressCalls.incrementAndGet()
+            fakeCompressor.compressMipChain(rgba, w, h, fmt, usage)
+        }
+        val http = FakeHttp { _, _ -> HttpResponse(200, j2kBytes) }
+        val profile = TextureCompressionProfile(
+            opaqueFormat = TexturePixelFormat.ETC2_RGB8,
+            alphaFormat = TexturePixelFormat.ETC2_EAC_RGBA8,
+        )
+        val fetcher = TextureFetcher(
+            http = http,
+            scope = this,
+            capability = { "https://sim.test/GetTexture" },
+            maxDimension = 512,
+            diskCache = null,
+            generateCpuMipChain = false,
+            blockCompressor = countingCompressor,
+            initialCompressionProfile = profile,
+        )
+
+        // Coalesced requestAvatarProgressive must perform only one decode/compress pass.
+        val ready = CompletableDeferred<TextureData>()
+        assertTrue(fetcher.requestAvatarProgressive(id, targetMaxDimension = 128))
+        assertTrue(
+            fetcher.observeFullAsync(
+                id = id,
+                targetMaxDimension = 128,
+                highPriority = true,
+                onReady = { val _ = ready.complete(it) },
+                onFailed = { val _ = ready.completeExceptionally(it) },
+            ),
+        )
+        val first = ready.await()
+        assertEquals(64, first.width)
+        assertEquals(64, first.height)
+        assertFalse(first.isPreviewMip)
+        assertEquals(1, compressCalls.get())
+
+        // Subsequent distance upgrade to 512 on an already full-resolution 64x64 texture must not re-compress.
+        val upgraded = CompletableDeferred<TextureData>()
+        assertTrue(
+            fetcher.observeFullAsync(
+                id = id,
+                targetMaxDimension = 512,
+                highPriority = true,
+                onReady = { val _ = upgraded.complete(it) },
+                onFailed = { val _ = upgraded.completeExceptionally(it) },
+            ),
+        )
+        val second = upgraded.await()
+        assertEquals(64, second.width)
+        assertEquals(64, second.height)
+        assertEquals("Full-res texture must not re-run compressMipChain on higher targetDim", 1, compressCalls.get())
     }
 }

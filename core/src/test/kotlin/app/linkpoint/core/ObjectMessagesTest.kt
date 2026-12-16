@@ -6,9 +6,9 @@ import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.scene.PARAMS_RENDER_MATERIAL
 import app.linkpoint.core.scene.parseRenderMaterialParams
 import app.linkpoint.core.scene.renderMaterialPayload
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Byte-exact encoding of the object-edit builders (message_template.msg:
@@ -51,12 +51,20 @@ class ObjectMessagesTest {
         assertEquals(100, r.u16()) // ProfileEnd: full
         assertEquals(0, r.u16()) // ProfileHollow
         assertEquals(1, r.u8()) // BypassRaycast
-        assertEquals(0f, r.f32(), 0f); assertEquals(0f, r.f32(), 0f); assertEquals(0f, r.f32(), 0f) // RayStart
-        assertEquals(130f, r.f32(), 0f); assertEquals(128f, r.f32(), 0f); assertEquals(25f, r.f32(), 0f) // RayEnd
+        assertEquals(0f, r.f32(), 0f)
+        assertEquals(0f, r.f32(), 0f)
+        assertEquals(0f, r.f32(), 0f) // RayStart
+        assertEquals(130f, r.f32(), 0f)
+        assertEquals(128f, r.f32(), 0f)
+        assertEquals(25f, r.f32(), 0f) // RayEnd
         assertEquals(nullUuid, r.uuid()) // RayTargetID
         assertEquals(0, r.u8()) // RayEndIsIntersection
-        assertEquals(0.5f, r.f32(), 0f); assertEquals(0.5f, r.f32(), 0f); assertEquals(0.5f, r.f32(), 0f) // Scale
-        assertEquals(0f, r.f32(), 0f); assertEquals(0f, r.f32(), 0f); assertEquals(0f, r.f32(), 0f) // Rotation
+        assertEquals(0.5f, r.f32(), 0f)
+        assertEquals(0.5f, r.f32(), 0f)
+        assertEquals(0.5f, r.f32(), 0f) // Scale
+        assertEquals(0f, r.f32(), 0f)
+        assertEquals(0f, r.f32(), 0f)
+        assertEquals(0f, r.f32(), 0f) // Rotation
         assertEquals(0, r.u8()) // State
         assertEquals(0, r.remaining)
     }

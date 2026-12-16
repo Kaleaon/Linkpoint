@@ -4,7 +4,7 @@ import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
-import app.linkpoint.viewer.ui.Tab
+import app.linkpoint.viewer.ui.NavDestination
 import app.linkpoint.viewer.world.AdaptiveVSyncController
 import app.linkpoint.viewer.world.DevicePowerState
 import app.linkpoint.viewer.world.VSyncMode
@@ -22,7 +22,7 @@ import java.io.File
 
 /**
  * Unit and wiring contract tests for Android Picture-in-Picture (PiP) mode:
- * - PiP eligibility (logged in on [Tab.WORLD], setting enabled, device supported)
+ * - PiP eligibility (logged in on [NavDestination.WORLD], setting enabled, device supported)
  * - Viewport render lifecycle preservation across `ON_PAUSE` while in PiP
  * - Foreground / `AgentPause` suppression while PiP is visible
  * - 30 FPS V-Sync cap and 0.65x render scale cap in PiP
@@ -58,7 +58,7 @@ class PictureInPictureModeTest {
         assertTrue(
             PictureInPicturePolicy.isEligible(
                 connectionState = ConnectionState.CONNECTED,
-                activeAppTab = Tab.WORLD.name,
+                activeAppTab = NavDestination.WORLD.name,
                 settingEnabled = true,
                 deviceSupported = true,
             ),
@@ -76,7 +76,7 @@ class PictureInPictureModeTest {
         assertFalse(
             PictureInPicturePolicy.isEligible(
                 connectionState = ConnectionState.CONNECTED,
-                activeAppTab = Tab.WORLD.name,
+                activeAppTab = NavDestination.WORLD.name,
                 settingEnabled = false,
                 deviceSupported = true,
             ),
@@ -86,19 +86,19 @@ class PictureInPictureModeTest {
         assertFalse(
             PictureInPicturePolicy.isEligible(
                 connectionState = ConnectionState.CONNECTED,
-                activeAppTab = Tab.WORLD.name,
+                activeAppTab = NavDestination.WORLD.name,
                 settingEnabled = true,
                 deviceSupported = false,
             ),
         )
 
-        // Non-WORLD tabs are ineligible
-        for (tab in Tab.entries.filter { it != Tab.WORLD }) {
+        // Non-WORLD destinations are ineligible
+        for (dest in NavDestination.entries.filter { it != NavDestination.WORLD }) {
             assertFalse(
-                "Tab ${tab.name} must not trigger PiP",
+                "Destination ${dest.name} must not trigger PiP",
                 PictureInPicturePolicy.isEligible(
                     connectionState = ConnectionState.CONNECTED,
-                    activeAppTab = tab.name,
+                    activeAppTab = dest.toTelemetryTabName(),
                     settingEnabled = true,
                     deviceSupported = true,
                 ),
@@ -111,7 +111,7 @@ class PictureInPictureModeTest {
                 "State $state must not trigger PiP",
                 PictureInPicturePolicy.isEligible(
                     connectionState = state,
-                    activeAppTab = Tab.WORLD.name,
+                    activeAppTab = NavDestination.WORLD.name,
                     settingEnabled = true,
                     deviceSupported = true,
                 ),
@@ -274,7 +274,7 @@ class PictureInPictureModeTest {
         assertTrue(
             "Root must observe host.isInPictureInPictureMode and render chrome-free worldViewport",
             root.contains("host.isInPictureInPictureMode.collectAsState()") &&
-                root.contains("if (isInPictureInPictureMode && tab == Tab.WORLD)"),
+                root.contains("if (isInPictureInPictureMode && destination == NavDestination.WORLD)"),
         )
         assertTrue(
             "WorldScreen must sync renderer.pictureInPictureMode and pause HUD overlays in PiP",

@@ -41,8 +41,7 @@ package app.linkpoint.core.env
  */
 object ParcelEnvironment {
     /** The ExtEnvironment request URL for a parcel: `?parcelid=<id>` only for a valid parcel LocalID (>= 0); the region default otherwise (no query — the viewer omits it). */
-    fun environmentUrl(base: String, parcelLocalId: Int?): String =
-        if (parcelLocalId != null && parcelLocalId >= 0) "$base?parcelid=$parcelLocalId" else base
+    fun environmentUrl(base: String, parcelLocalId: Int?): String = if (parcelLocalId != null && parcelLocalId >= 0) "$base?parcelid=$parcelLocalId" else base
 }
 
 /**

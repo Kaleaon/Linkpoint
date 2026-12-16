@@ -107,4 +107,63 @@ class DevicePowerDisplayMonitorTest {
         }
         assertEquals(0, providerCalls)
     }
+
+    @Test
+    fun `GameModeBridge guards GameManager getGameMode behind API 31 and maps all platform modes`() {
+        var providerCalls = 0
+        for (api in 29..30) {
+            val bridge = GameModeBridge(
+                sdkInt = api,
+                platformModeProvider = {
+                    providerCalls++
+                    AndroidGameMode.PLATFORM_MODE_PERFORMANCE
+                },
+                platformStateReporter = { _, _ -> },
+            )
+            assertEquals(AndroidGameMode.UNSUPPORTED, bridge.queryGameMode())
+        }
+        assertEquals(0, providerCalls)
+
+        var platformMode = AndroidGameMode.PLATFORM_MODE_STANDARD
+        val bridgeApi31 = GameModeBridge(
+            sdkInt = Build.VERSION_CODES.S,
+            platformModeProvider = { platformMode },
+            platformStateReporter = { _, _ -> },
+        )
+        assertEquals(AndroidGameMode.STANDARD, bridgeApi31.queryGameMode())
+
+        platformMode = AndroidGameMode.PLATFORM_MODE_BATTERY
+        assertEquals(AndroidGameMode.BATTERY, bridgeApi31.queryGameMode())
+
+        platformMode = AndroidGameMode.PLATFORM_MODE_PERFORMANCE
+        assertEquals(AndroidGameMode.PERFORMANCE, bridgeApi31.queryGameMode())
+
+        platformMode = AndroidGameMode.PLATFORM_MODE_CUSTOM
+        assertEquals(AndroidGameMode.CUSTOM, bridgeApi31.queryGameMode())
+    }
+
+    @Test
+    fun `GameModeBridge guards GameState reporting behind API 33 and deduplicates unchanged transitions`() {
+        val reported = mutableListOf<Pair<Boolean, Boolean>>()
+        val bridgeApi32 = GameModeBridge(
+            sdkInt = Build.VERSION_CODES.S_V2,
+            platformModeProvider = { AndroidGameMode.PLATFORM_MODE_STANDARD },
+            platformStateReporter = { loading, interactive -> reported += loading to interactive },
+        )
+        assertEquals(false, bridgeApi32.reportGameState(isLoading = true, interactive = false))
+        assertEquals(0, reported.size)
+
+        val bridgeApi33 = GameModeBridge(
+            sdkInt = Build.VERSION_CODES.TIRAMISU,
+            platformModeProvider = { AndroidGameMode.PLATFORM_MODE_PERFORMANCE },
+            platformStateReporter = { loading, interactive -> reported += loading to interactive },
+        )
+        // Login / teleport loading -> dispatched once
+        assertEquals(true, bridgeApi33.reportGameState(isLoading = true, interactive = false))
+        assertEquals(false, bridgeApi33.reportGameState(isLoading = true, interactive = false))
+        // Interactive connected -> dispatched once
+        assertEquals(true, bridgeApi33.reportGameState(isLoading = false, interactive = true))
+        assertEquals(false, bridgeApi33.reportGameState(isLoading = false, interactive = true))
+        assertEquals(listOf(true to false, false to true), reported)
+    }
 }

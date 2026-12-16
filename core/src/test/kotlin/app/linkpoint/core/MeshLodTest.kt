@@ -109,4 +109,35 @@ class MeshLodTest {
         lod = MeshLod.selectLodName(20.0f, 1f, currentLod = lod) // tan 0.050 < 0.054 -> steps down
         assertEquals("low_lod", lod)
     }
+
+    @Test fun primAndSculptDetailTierMappingsCoverAllFourLevels() {
+        assertArrayEquals(intArrayOf(6, 10, 16, 24), MeshLod.PRIM_DETAIL_STEPS)
+        assertArrayEquals(intArrayOf(6, 8, 16, 32), MeshLod.SCULPT_GRID_STEPS)
+
+        assertEquals(6, MeshLod.primDetailForTier(0))
+        assertEquals(10, MeshLod.primDetailForTier(1))
+        assertEquals(16, MeshLod.primDetailForTier(2))
+        assertEquals(24, MeshLod.primDetailForTier(3))
+        assertEquals(6, MeshLod.primDetailForTier(-5))
+        assertEquals(24, MeshLod.primDetailForTier(99))
+
+        assertEquals(6, MeshLod.primDetailForLodName("lowest_lod"))
+        assertEquals(10, MeshLod.primDetailForLodName("low_lod"))
+        assertEquals(16, MeshLod.primDetailForLodName("medium_lod"))
+        assertEquals(24, MeshLod.primDetailForLodName("high_lod"))
+        assertEquals(24, MeshLod.primDetailForLodName(null))
+
+        assertEquals(6, MeshLod.sculptGridForTier(0))
+        assertEquals(8, MeshLod.sculptGridForTier(1))
+        assertEquals(16, MeshLod.sculptGridForTier(2))
+        assertEquals(32, MeshLod.sculptGridForTier(3))
+        assertEquals(6, MeshLod.sculptGridForTier(-5))
+        assertEquals(32, MeshLod.sculptGridForTier(99))
+
+        assertEquals(6, MeshLod.sculptGridForLodName("lowest_lod"))
+        assertEquals(8, MeshLod.sculptGridForLodName("low_lod"))
+        assertEquals(16, MeshLod.sculptGridForLodName("medium_lod"))
+        assertEquals(32, MeshLod.sculptGridForLodName("high_lod"))
+        assertEquals(32, MeshLod.sculptGridForLodName(null))
+    }
 }

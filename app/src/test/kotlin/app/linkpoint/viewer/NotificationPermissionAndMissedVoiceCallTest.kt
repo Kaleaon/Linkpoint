@@ -146,8 +146,41 @@ class NotificationPermissionAndMissedVoiceCallTest {
         assertFalse(shouldShowIncomingVoiceCallNotification(null, doNotDisturb = false))
         assertFalse(shouldShowIncomingVoiceCallNotification(null, doNotDisturb = true))
 
-        assertTrue(shouldPostMissedVoiceCallNotification(doNotDisturb = false))
-        assertFalse(shouldPostMissedVoiceCallNotification(doNotDisturb = true))
+        assertTrue(
+            shouldPostMissedVoiceCallNotification(
+                doNotDisturb = false,
+                notifyIncomingVoiceCalls = true,
+                appInForeground = false,
+            ),
+        )
+        assertFalse(
+            shouldPostMissedVoiceCallNotification(
+                doNotDisturb = true,
+                notifyIncomingVoiceCalls = true,
+                appInForeground = false,
+            ),
+        )
+        assertFalse(
+            shouldPostMissedVoiceCallNotification(
+                doNotDisturb = false,
+                notifyIncomingVoiceCalls = false,
+                appInForeground = false,
+            ),
+        )
+        assertFalse(
+            shouldPostMissedVoiceCallNotification(
+                doNotDisturb = false,
+                notifyIncomingVoiceCalls = true,
+                appInForeground = true,
+            ),
+        )
+        assertFalse(
+            shouldPostMissedVoiceCallNotification(
+                doNotDisturb = true,
+                notifyIncomingVoiceCalls = false,
+                appInForeground = true,
+            ),
+        )
     }
 
     @Test
@@ -199,8 +232,10 @@ class NotificationPermissionAndMissedVoiceCallTest {
         val mainActivity = readAppSource("src/main/kotlin/app/linkpoint/viewer/MainActivity.kt")
         assertTrue(mainActivity.contains("host.onNotificationPermissionResult(granted)"))
         assertTrue(mainActivity.contains("shouldAutoRequestNotificationPermission("))
-        assertTrue(mainActivity.contains("VoiceCallNotifications.ACTION_CALL_BACK_MISSED_CALL"))
-        assertTrue(mainActivity.contains("host.callBackMissedVoiceCall("))
+
+        val voiceTrampoline = readAppSource("src/main/kotlin/app/linkpoint/viewer/VoiceCallAcceptActivity.kt")
+        assertTrue(voiceTrampoline.contains("VoiceCallNotifications.ACTION_CALL_BACK_MISSED_CALL"))
+        assertTrue(voiceTrampoline.contains("host.callBackMissedVoiceCall("))
 
         val settingsPanel = readAppSource(
             "src/main/kotlin/app/linkpoint/viewer/ui/NotificationsAndConnectionSettingsSection.kt",

@@ -60,6 +60,8 @@ interface ViewerUriRouteTarget {
 
     fun onConfirmTeleport(destination: SlurlDestination)
 
+    fun onOpenWorldMap(destination: SlurlDestination)
+
     fun onOpenProfile(agentId: UUID)
 
     fun onOpenIm(agentId: UUID)
@@ -112,7 +114,7 @@ class ViewerUriRouter(
             }
 
             is ViewerUriAction.WorldMap -> {
-                routeLocation(action.destination)
+                routeWorldMap(action.destination)
             }
 
             is ViewerUriAction.Agent -> {
@@ -164,6 +166,17 @@ class ViewerUriRouter(
             target.onDisconnectedTeleport(destination, resolvedGridKey)
         } else {
             target.onConfirmTeleport(destination)
+        }
+        return true
+    }
+
+    private fun routeWorldMap(destination: SlurlDestination): Boolean {
+        target.onRecordBreadcrumb("slurl", "World map SLurl received: ${destination.toDisplayLabel()}")
+        if (!target.isConnected) {
+            val resolvedGridKey = SlurlParser.resolveGridKey(destination.gridHost, target.customGrids)
+            target.onDisconnectedTeleport(destination, resolvedGridKey)
+        } else {
+            target.onOpenWorldMap(destination)
         }
         return true
     }

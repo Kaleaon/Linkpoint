@@ -179,8 +179,10 @@ object AuroraAtmosphere {
         val auroraPhase = ((timeSeconds * 0.18f) % (2.0 * PI).toFloat()).let { if (it < 0f) it + (2.0 * PI).toFloat() else it }
 
         // Atmospheric distance + height fog parameters.
-        val hazeBase = (sky.hazeDensity.toFloat().coerceIn(0.05f, 2.5f) * 0.0042f +
-            sky.hazeHorizon.toFloat().coerceIn(0f, 1.5f) * 0.0018f)
+        val hazeBase = (
+            sky.hazeDensity.toFloat().coerceIn(0.05f, 2.5f) * 0.0042f +
+                sky.hazeHorizon.toFloat().coerceIn(0f, 1.5f) * 0.0018f
+            )
         val fogDensity = if (underwater) {
             val w = sample.water
             WaterFog.modifiedWaterFogDensity(w.fogDensity, w.fogMod, true).toFloat().coerceIn(0.02f, 4.0f)

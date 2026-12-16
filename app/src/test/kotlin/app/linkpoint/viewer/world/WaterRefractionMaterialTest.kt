@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -273,10 +274,18 @@ class WaterRefractionMaterialTest {
             r.contains("view.isPostProcessingEnabled = false"),
         )
         assertTrue(
-            "RefractionPass allocates R11F_G11F_B10F when supported with RGBA8 fallback",
-            r.contains("Texture.isTextureFormatSupported(engine, Texture.InternalFormat.R11F_G11F_B10F)") &&
+            "RefractionPass checks color renderability via isTextureFormatMipmappable before choosing R11F_G11F_B10F with RGBA8 fallback",
+            r.contains("Texture.isTextureFormatMipmappable(engine, Texture.InternalFormat.R11F_G11F_B10F)") &&
                 r.contains("Texture.InternalFormat.R11F_G11F_B10F") &&
-                r.contains("Texture.InternalFormat.RGBA8"),
+                r.contains("Texture.InternalFormat.RGBA8") &&
+                r.contains("resolvedColorFormat = Texture.InternalFormat.RGBA8"),
+        )
+        assertTrue(
+            "RefractionPass cleans up partial target resources and resets dimensions on allocation failure",
+            r.contains("color?.let { engine.destroyTexture(it) }") &&
+                r.contains("depth?.let { engine.destroyTexture(it) }") &&
+                r.contains("targetWidth = 0") &&
+                r.contains("targetHeight = 0"),
         )
     }
 
@@ -378,6 +387,44 @@ class WaterRefractionMaterialTest {
             "WorldRenderer binds null refraction map when culled or in battery saver and restores refractionPass.texture when visible",
             r.contains("bindWaterRefractionMap(null)") &&
                 r.contains("bindWaterRefractionMap(refractionPass.texture)"),
+        )
+    }
+
+    @Test fun refractionPassAllocatesLazilyAndReleasesTargetsAfterUnbind() {
+        val passSrc = renderer("RefractionPass.kt")
+        val resizeStart = passSrc.indexOf("fun resize(")
+        val ensureStart = passSrc.indexOf("private fun ensureTarget()")
+        val renderStart = passSrc.indexOf("fun render(")
+        val releaseStart = passSrc.indexOf("fun releaseTarget()")
+        assertTrue(
+            "RefractionPass defines resize(), ensureTarget(), render(), and releaseTarget()",
+            resizeStart in 0 until ensureStart && ensureStart < renderStart && renderStart < releaseStart,
+        )
+        val resizeBody = passSrc.substring(resizeStart, ensureStart)
+        assertFalse(
+            "RefractionPass.resize() must not eagerly build Texture or RenderTarget handles",
+            resizeBody.contains("Texture.Builder()") || resizeBody.contains("RenderTarget.Builder()"),
+        )
+        val renderBody = passSrc.substring(renderStart, releaseStart)
+        assertTrue(
+            "RefractionPass.render() lazily allocates targets via ensureTarget()",
+            renderBody.contains("ensureTarget()"),
+        )
+
+        val worldSrc = renderer("WorldRenderer.kt")
+        val releaseFnStart = worldSrc.indexOf("private fun releaseRefractionTargets()")
+        val releaseFnEnd = worldSrc.indexOf("private val currentVSyncDecision:", startIndex = releaseFnStart)
+        assertTrue("WorldRenderer defines releaseRefractionTargets()", releaseFnStart in 0 until releaseFnEnd)
+        val releaseFnBody = worldSrc.substring(releaseFnStart, releaseFnEnd)
+        val unbindIdx = releaseFnBody.indexOf("bindWaterRefractionMap(null)")
+        val releaseMonoIdx = releaseFnBody.indexOf("refractionPass.releaseTarget()")
+        assertTrue(
+            "releaseRefractionTargets() must unbind uRefractionMap before calling releaseTarget()",
+            unbindIdx in 0 until releaseMonoIdx,
+        )
+        assertTrue(
+            "WorldRenderer checks shouldReleaseRefractionTarget when refraction is inactive",
+            worldSrc.contains("FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail, powerPolicy)"),
         )
     }
 

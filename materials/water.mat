@@ -12,6 +12,7 @@ material {
     culling : none,
     depthWrite : false,
     depthCulling : true,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
     variables : [
         world
     ],
@@ -362,6 +363,7 @@ fragment {
         // preview renders its own per-eye refraction pass and binds that
         // eye's texture before each eye's main render, so each half
         // samples the scene from its own eye.
+        float cameraExposure = getExposure();
         bool refractionActive = false;
         if (materialParams.uUseRefraction > 0.5) {
             refractionActive = true;
@@ -380,6 +382,7 @@ fragment {
             sampled.r = texture(materialParams_uRefractionMap, uvR).r;
             sampled.g = texture(materialParams_uRefractionMap, uvG).g;
             sampled.b = texture(materialParams_uRefractionMap, uvB).b;
+            sampled /= max(cameraExposure, 1e-4);
             float refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * max(materialParams.uRefractionDepth, 0.01));
             refracted = mix(sampled, refracted, refractFog);
         }
@@ -431,6 +434,7 @@ fragment {
         vec3 specTerm = fresnel * (attL * attV) * distr / (4.0 * nDotL * nDotV);
         vec3 punctual = clamp(nDotL * specTerm, vec3(0.0), vec3(10.0)) * materialParams.uLightColor;
         vec3 color = mix(refracted, skyReflection * radianceScale, reflectance) + punctual;
+        color *= cameraExposure;
         // opacity from the fog density along the view path; reflections stay opaque.
         // When screen-space refraction is active, refracted already holds the behind-water
         // scene colour, so unit alpha overwrites the live framebuffer completely under

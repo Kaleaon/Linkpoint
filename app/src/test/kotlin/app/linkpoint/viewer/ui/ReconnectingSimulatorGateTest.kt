@@ -10,6 +10,11 @@ import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.UrlConnectionHttp
+import app.linkpoint.core.scene.ClickAction
+import app.linkpoint.core.scene.PickHit
+import app.linkpoint.core.scene.SceneStore
+import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.sim.LocalGridServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -398,13 +403,13 @@ class ReconnectingSimulatorGateTest {
         )
         assertTrue(
             "ChatScreen IM composer must preserve draft unless runConnectedSessionAction succeeds",
-            chat.contains("host.session.sendInstantMessage(id, text, peerName = openName)") &&
-                chat.contains("imError = null\n                text = \"\""),
+            chat.contains("host.session.sendInstantMessage(id, payload, peerName = openName)") &&
+                chat.contains("imError = null\n                        host.chatDrafts.clear(imDraftKey)"),
         )
         assertTrue(
             "ChatScreen Group composer must preserve draft unless runConnectedSessionAction succeeds",
-            chat.contains("host.session.sendGroupChat(gid, text)") &&
-                chat.contains("groupError = null\n                    text = \"\""),
+            chat.contains("host.session.sendGroupChat(gid, payload)") &&
+                chat.contains("groupError = null\n                            host.chatDrafts.clear(groupDraftKey)"),
         )
         assertTrue(
             "ChatScreen must gate group session startup on isConnected",
@@ -665,5 +670,117 @@ class ReconnectingSimulatorGateTest {
             "ViewerHost.copyTaskItemToInventory must not swallow failures with runCatching",
             copyFn.contains("runCatching"),
         )
+    }
+
+    @Test
+    fun runConnectedSessionActionGuardsTouchObjectWhileDisconnected() {
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val session = ViewerSession(
+                http = http,
+                scope = scope,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            assertFalse(session.isConnected())
+
+            val msg = "Reconnecting to simulator. Please wait until connected."
+            var reported: String? = null
+            val ok = runConnectedSessionAction(session, msg, { reported = it }) {
+                val _ = session.touchObject(42L, 0, Vec3.ZERO, Vec3.ZERO, Vec3.ZERO)
+            }
+            assertFalse(ok)
+            assertEquals(msg, reported)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun dispatchQuickTouchSurfacesReconnectingNoticeInsteadOfRlvaBlockedWhenDisconnected() {
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val session = ViewerSession(
+                http = http,
+                scope = scope,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            val scene = SceneStore()
+            val obj = SimObject(
+                localId = 77L,
+                fullId = UUID.randomUUID(),
+                clickAction = ClickAction.TOUCH,
+                position = Vec3(10f, 10f, 20f),
+            )
+            scene.putForTest(obj)
+            val hit = PickHit(
+                obj = obj,
+                distance = 2.0f,
+                worldPoint = obj.position,
+                localPoint = Vec3.ZERO,
+                faceIndex = 1,
+                uv = Vec3(0.5f, 0.5f, 0f),
+                isAvatar = false,
+                fullId = obj.fullId,
+            )
+
+            val disconnectedMsg = "Reconnecting to simulator. Please wait until connected."
+            var disconnectedBanner: String? = null
+            val outcome = dispatchQuickTouch(
+                hit = hit,
+                liveObj = obj,
+                scene = scene,
+                label = "Door",
+                rlvaEnabled = false,
+                maxTouchDistanceMeters = null,
+                canSit = true,
+                isSeated = false,
+                canUnsit = true,
+                onSit = { _, _ -> false },
+                onTouch = {
+                    var touched = false
+                    val _ = runConnectedSessionAction(
+                        session = session,
+                        disconnectedMessage = disconnectedMsg,
+                        onDisconnected = { disconnectedBanner = it },
+                    ) {
+                        touched = session.touchObject(
+                            hit.obj.localId,
+                            hit.faceIndex,
+                            hit.worldPoint,
+                            hit.uv,
+                            hit.st,
+                            hit.normal,
+                            hit.binormal,
+                        )
+                    }
+                    touched
+                },
+                disconnectedBannerProvider = { disconnectedBanner },
+            )
+            assertEquals(disconnectedMsg, outcome.bannerMessage)
+            assertFalse(outcome.performHaptic)
+
+            // Verify connected RLVa false return still shows "Touch blocked by RLVa".
+            val rlvaOutcome = dispatchQuickTouch(
+                hit = hit,
+                liveObj = obj,
+                scene = scene,
+                label = "Door",
+                rlvaEnabled = true,
+                maxTouchDistanceMeters = null,
+                canSit = true,
+                isSeated = false,
+                canUnsit = true,
+                onSit = { _, _ -> false },
+                onTouch = { false },
+                disconnectedBannerProvider = { null },
+            )
+            assertEquals("Touch blocked by RLVa", rlvaOutcome.bannerMessage)
+            assertTrue(rlvaOutcome.performHaptic)
+        } finally {
+            scope.cancel()
+        }
     }
 }

@@ -80,4 +80,61 @@ class HudOverlayLayoutSettingsTest {
         assertEquals(0.16f, t1.paddingBottom, 1e-4f)
         assertEquals(0.08f, t2.paddingH, 1e-4f)
     }
+
+    @Test
+    fun repeatedBackendRestoreCyclesPreserveGlobalAndPerHudEffectiveScale() {
+        val worn = listOf(201L, 202L)
+        for (globalScale in listOf(1.5f, 0.6f)) {
+            val settings = HudOverlayLayoutSettings(
+                globalScale = globalScale,
+                horizontalPadding = 0.08f,
+                topPadding = 0.12f,
+                bottomPadding = 0.10f,
+            ).normalized()
+
+            var state = MultiHudState()
+            assertTrue(
+                state.setGlobalLayout(
+                    globalScale = settings.globalScale,
+                    paddingH = settings.horizontalPadding,
+                    paddingTop = settings.topPadding,
+                    paddingBottom = settings.bottomPadding,
+                ),
+            )
+            assertTrue(state.reconcileWornHuds(worn))
+            state.focusForEdit(201L)
+            assertEquals(0.85f, state.adjustScale(-0.15f)!!.first, 1e-4f) // raw 0.85f
+            state.focusForEdit(202L) // raw default 1.0f
+
+            val expectedCustom = 0.85f * settings.globalScale
+            val expectedDefault = 1.00f * settings.globalScale
+
+            repeat(3) {
+                val restored = MultiHudState()
+                assertTrue(
+                    restored.setGlobalLayout(
+                        globalScale = settings.globalScale,
+                        paddingH = settings.horizontalPadding,
+                        paddingTop = settings.topPadding,
+                        paddingBottom = settings.bottomPadding,
+                    ),
+                )
+                val snapshots = state.layoutSnapshots()
+                val rawActive = state.displayedHudId?.let(snapshots::get) ?: HudLayoutTransform()
+                restored.restore(
+                    displayedHudId = state.displayedHudId,
+                    scaleFactor = rawActive.scaleFactor,
+                    offsetX = rawActive.offsetX,
+                    offsetY = rawActive.offsetY,
+                    visibleIds = state.visibleHudIds,
+                    savedLayouts = snapshots,
+                    knownWornIds = worn,
+                )
+                assertEquals(expectedCustom, restored.transformFor(201L).scaleFactor, 1e-4f)
+                assertEquals(expectedDefault, restored.transformFor(202L).scaleFactor, 1e-4f)
+                assertEquals(expectedDefault, restored.activeTransform().scaleFactor, 1e-4f)
+                state = restored
+            }
+        }
+    }
 }

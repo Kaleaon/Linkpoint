@@ -22,9 +22,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.world.shared.ProjectedWorldLabel
 import app.linkpoint.viewer.world.shared.ProjectedWorldLabelKind
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -58,8 +60,6 @@ fun ProjectedWorldLabelOverlay(
         textAlign = TextAlign.Center,
     )
     val nameplateSubStyle = MaterialTheme.typography.labelSmall.copy(
-        fontSize = 10.5.sp,
-        lineHeight = 13.sp,
         fontWeight = FontWeight.Medium,
         textAlign = TextAlign.Center,
     )
@@ -71,7 +71,7 @@ fun ProjectedWorldLabelOverlay(
     )
 
     val nameplateFill = cs.surfaceContainer.copy(alpha = 0.78f)
-    val hoverFill = cs.surfaceContainer.copy(alpha = 0.82f)
+    val hoverFill = cs.surfaceContainer.copy(alpha = HOVER_TEXT_PILL_ALPHA)
     val pillBorderColor = cs.outlineVariant.copy(alpha = 0.45f)
     val nameplateTextColor = cs.onSurface
     val nameplateDistanceColor = cs.onSurfaceVariant
@@ -161,7 +161,7 @@ fun ProjectedWorldLabelOverlay(
             } else {
                 val alphaByte = (label.textColorArgb ushr 24) and 0xFF
                 if (alphaByte == 0) continue
-                val textColor = Color(label.textColorArgb)
+                val textColor = resolveHoverTextColor(label.textColorArgb, hoverFill)
                 val hoverLayout = textMeasurer.measure(
                     text = AnnotatedString(label.text),
                     style = hoverTextStyle,
@@ -206,4 +206,75 @@ fun ProjectedWorldLabelOverlay(
             }
         }
     }
+}
+
+internal const val HOVER_TEXT_PILL_ALPHA: Float = 0.82f
+
+/**
+ * Resolves an LSL/HUD hover text ARGB color so that it achieves at least
+ * [ColorContrast.WCAG_AA_TEXT] (4.5:1) contrast against [pillFill] even under
+ * worst-case 3D scene bleed-through (pure black or pure white behind the pill),
+ * preserving the original hue and translucency whenever legible.
+ *
+ * Zero-alpha inputs remain [Color.Transparent] so scripts that hide hover text
+ * via `alpha == 0` stay hidden.
+ */
+internal fun resolveHoverTextColor(
+    textColorArgb: Int,
+    pillFill: Color,
+): Color {
+    val alphaByte = (textColorArgb ushr 24) and 0xFF
+    if (alphaByte == 0) return Color.Transparent
+
+    val raw = Color(textColorArgb)
+    val darkBackdrop = Color(red = 0f, green = 0f, blue = 0f, alpha = 1f)
+    val brightBackdrop = Color(red = 1f, green = 1f, blue = 1f, alpha = 1f)
+    val bgOverBlack = compositeOverOpaque(pillFill, darkBackdrop)
+    val bgOverWhite = compositeOverOpaque(pillFill, brightBackdrop)
+
+    val adjustedOpaque = ColorContrast.ensureMinContrastAgainstBoth(
+        fg = raw,
+        bg1 = bgOverBlack,
+        bg2 = bgOverWhite,
+        minRatio = ColorContrast.WCAG_AA_TEXT,
+    )
+
+    fun meetsContrastAt(alpha: Float): Boolean {
+        val overBlack = compositeOverOpaque(adjustedOpaque, bgOverBlack, alpha)
+        val overWhite = compositeOverOpaque(adjustedOpaque, bgOverWhite, alpha)
+        return ColorContrast.contrastRatio(overBlack, bgOverBlack) >= ColorContrast.WCAG_AA_TEXT &&
+            ColorContrast.contrastRatio(overWhite, bgOverWhite) >= ColorContrast.WCAG_AA_TEXT
+    }
+
+    val rawAlpha = raw.alpha.coerceIn(0f, 1f)
+    if (meetsContrastAt(rawAlpha)) {
+        return adjustedOpaque.copy(alpha = rawAlpha)
+    }
+    if (!meetsContrastAt(1f)) {
+        return adjustedOpaque.copy(alpha = 1f)
+    }
+
+    var lo = rawAlpha
+    var hi = 1f
+    repeat(16) {
+        val mid = (lo + hi) * 0.5f
+        if (meetsContrastAt(mid)) hi = mid else lo = mid
+    }
+    val quantizedAlpha = (ceil(hi * 255f) / 255f).coerceIn(rawAlpha, 1f)
+    return adjustedOpaque.copy(alpha = quantizedAlpha)
+}
+
+private fun compositeOverOpaque(
+    fg: Color,
+    bg: Color,
+    alpha: Float = fg.alpha,
+): Color {
+    val a = alpha.coerceIn(0f, 1f)
+    val inv = 1f - a
+    return Color(
+        red = fg.red * a + bg.red * inv,
+        green = fg.green * a + bg.green * inv,
+        blue = fg.blue * a + bg.blue * inv,
+        alpha = 1f,
+    )
 }

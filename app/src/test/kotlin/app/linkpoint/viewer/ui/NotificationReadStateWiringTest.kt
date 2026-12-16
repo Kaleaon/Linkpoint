@@ -1,20 +1,30 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.closeNotificationDrawerIfOpen
+import app.linkpoint.viewer.theme.LinkpointTheme
+import app.linkpoint.viewer.theme.Palettes
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
-import java.io.File
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class)
 class NotificationReadStateWiringTest {
 
-    private fun resolveAppFile(relativePath: String): File {
-        val direct = File(relativePath)
-        if (direct.exists()) return direct
-        return File("app/$relativePath")
-    }
+    @get:Rule
+    val composeRule = createComposeRule()
 
     @Test
     fun closeNotificationDrawerIfOpenMarksReadOnlyOnOpenToClosedTransition() {
@@ -44,41 +54,38 @@ class NotificationReadStateWiringTest {
     }
 
     @Test
-    fun viewerHostCloseNotificationDrawerDelegatesToGuardedMarkAllRead() {
-        val hostSource = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt").readText()
-        val openFn = hostSource.substringAfter("fun openNotificationDrawer()").substringBefore("fun closeNotificationDrawer()")
-        val closeFn = hostSource.substringAfter("fun closeNotificationDrawer()").substringBefore("fun openWebLinkCaution(")
+    fun viewerHostOpenAndCloseNotificationDrawerTogglesDrawerState() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
 
-        assertTrue(openFn.contains("notificationDrawerOpen.value = true"))
-        assertFalse("openNotificationDrawer must preserve UNREAD styling while scanning", openFn.contains("markAllNotificationsRead"))
-        assertTrue(closeFn.contains("closeNotificationDrawerIfOpen(notificationDrawerOpen, session::markAllNotificationsRead)"))
+        assertFalse(host.notificationDrawerOpen.value)
+        host.openNotificationDrawer()
+        assertTrue(host.notificationDrawerOpen.value)
+
+        host.closeNotificationDrawer()
+        assertFalse(host.notificationDrawerOpen.value)
+
+        // Closing again while already closed is a safe no-op.
+        host.closeNotificationDrawer()
+        assertFalse(host.notificationDrawerOpen.value)
     }
 
     @Test
-    fun notificationDrawerAndCardsWireMarkAllReadCardTapAndOpenLinkReadState() {
-        val uiSource = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/NotificationCenterUi.kt").readText()
-        val stringsSource = resolveAppFile("src/main/res/values/strings_shell.xml").readText()
+    fun notificationCenterDrawerRendersUtilityActionsAndDisablesMarkAllReadWhenEmpty() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
 
-        assertTrue(stringsSource.contains("""<string name="shell_notification_center_mark_all_read">Mark All Read</string>"""))
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                NotificationCenterDrawer(
+                    host = app.host,
+                    onDismiss = {},
+                )
+            }
+        }
 
-        // Drawer collects unread count and wires Mark All Read + Clear Read utility row.
-        assertTrue(uiSource.contains("val unreadCount by host.session.unreadNotificationCount.collectAsState()"))
-        assertTrue(uiSource.contains("testTag(\"notification_mark_all_read\")"))
-        assertTrue(uiSource.contains("enabled = unreadCount > 0"))
-        assertTrue(uiSource.contains("onClick = { host.session.markAllNotificationsRead() }"))
-        assertTrue(uiSource.contains("R.string.shell_notification_center_mark_all_read"))
-        assertTrue(uiSource.contains("testTag(\"notification_clear_read\")"))
-        assertTrue(uiSource.contains("onClick = { host.session.clearReadNotifications() }"))
-
-        // Unread NotificationCard surface is clickable and marks the notification read.
-        val cardSource = uiSource.substringAfter("private fun NotificationCard(")
-        assertTrue(cardSource.contains("val isUnread = item.status == NotificationStatus.UNREAD"))
-        assertTrue(cardSource.contains("Modifier.clickable(role = Role.Button) { host.session.markNotificationRead(item.id) }"))
-
-        // Open Link button marks the notification read before opening the caution modal.
-        val actionsSection = cardSource.substringAfter("// Interactive card actions when active")
-        val webLinkSection = actionsSection.substringAfter("NotificationKind.WEB_LINK ->").substringBefore("NotificationKind.OFFER ->")
-        assertTrue(webLinkSection.contains("host.session.markNotificationRead(item.id)"))
-        assertTrue(webLinkSection.contains("host.openWebLinkCaution(item)"))
+        val _ = composeRule.onNodeWithTag("notification_mark_all_read")
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+        val _ = composeRule.onNodeWithTag("notification_clear_read").assertIsDisplayed()
     }
 }

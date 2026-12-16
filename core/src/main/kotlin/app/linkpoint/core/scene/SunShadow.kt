@@ -5,7 +5,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
-/**
+/*
  * Sun shadow-map splits (design §6, E-7 sun shadows; pinned official viewer
  * cf58687 — spec-capture browser-task:2ddade9a, 11:20–12:36 CST, + the
  * session's own raw read of `settings.xml` at the same commit, 12:37 CST).
@@ -125,8 +125,7 @@ fun resolveSunShadowSplits(
  * to avoid a stripe in the horizontal shadow blur". [x] is the render-target
  * dimension, [scale] is `RenderShadowResolutionScale` (1.0 at default).
  */
-fun blurHappySize(x: Int, scale: Float): Int =
-    ((x * scale + 16f).toInt() and -16)
+fun blurHappySize(x: Int, scale: Float): Int = ((x * scale + 16f).toInt() and -16)
 
 /** Sun shadows run iff `RenderShadowDetail` ≥ 1 (guard, `pipeline.cpp:9915`). */
 fun sunShadowsEnabled(shadowDetail: Int): Boolean = shadowDetail >= SUN_SHADOW_DETAIL_MIN
@@ -183,8 +182,7 @@ fun resolveSunShadowOptions(
     leftAxis: Vec3,
     resolutionScale: Float = SHADOW_RESOLUTION_SCALE_DEFAULT,
 ): SunShadowOptions {
-    val splits = resolveSunShadowSplits(
-        nearClip, farClip, cameraFar, splitExponent, lightDir, up, leftAxis)
+    val splits = resolveSunShadowSplits(nearClip, farClip, cameraFar, splitExponent, lightDir, up, leftAxis)
     val mapSize = max(
         blurHappySize(viewportWidth, resolutionScale),
         blurHappySize(viewportHeight, resolutionScale),

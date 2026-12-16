@@ -215,27 +215,56 @@ class ThemedModalChromeContractTest {
         val sheetSrc = File(uiDir, "components/ThemedBottomSheet.kt").readText()
         val confirmSrc = File(uiDir, "components/ConfirmDestructiveDialog.kt").readText()
 
+        fun assertAllPresent(source: String, requirements: List<Pair<String, String>>) {
+            for ((needle, message) in requirements) {
+                assertTrue(message, source.contains(needle))
+            }
+        }
+
         // ThemedDialog contracts
-        assertTrue("ThemedDialog must read LocalLinkpointLook", dialogSrc.contains("LocalLinkpointLook.current"))
-        assertTrue("ThemedDialog must compute modalChromeTokens", dialogSrc.contains("modalChromeTokens("))
-        assertTrue("ThemedDialog must expose TalkBack paneTitle", dialogSrc.contains("paneTitle ="))
-        assertTrue("ThemedDialog must mark title as heading()", dialogSrc.contains("heading()"))
-        assertTrue("ThemedDialog must preserve imePadding()", dialogSrc.contains(".imePadding()"))
+        assertAllPresent(
+            dialogSrc,
+            listOf(
+                "LocalLinkpointLook.current" to "ThemedDialog must read LocalLinkpointLook",
+                "modalChromeTokens(" to "ThemedDialog must compute modalChromeTokens",
+                "accessibleOverlayPane(" to "ThemedDialog must apply accessibleOverlayPane",
+                "NonModalPanelFocusEffect(" to "ThemedDialog must run NonModalPanelFocusEffect",
+                "linkpointFocusableHeader(" to "ThemedDialog must bind linkpointFocusableHeader",
+                "shouldDismissOverlayOnKeyEvent(" to "ThemedDialog must handle Escape via shouldDismissOverlayOnKeyEvent",
+                "ThemedFlowActionRow(" to "ThemedDialog must use ThemedFlowActionRow for wrapping footers",
+                ".imePadding()" to "ThemedDialog must preserve imePadding()",
+            ),
+        )
 
         // ThemedBottomSheet contracts
-        assertTrue("ThemedBottomSheet must make outer M3 sheet container transparent", sheetSrc.contains("containerColor = Color.Transparent"))
-        assertTrue("ThemedBottomSheet must replace stock M3 dragHandle with null", sheetSrc.contains("dragHandle = null"))
-        assertTrue("ThemedBottomSheet must render ThemedSheetDragHandle", sheetSrc.contains("ThemedSheetDragHandle("))
-        assertTrue("ThemedBottomSheet must delegate titled chrome to ThemedToolPanel", sheetSrc.contains("ThemedToolPanel("))
-        assertTrue("ThemedBottomSheet must preserve navigationBarsPadding()", sheetSrc.contains(".navigationBarsPadding()"))
-        assertTrue("ThemedBottomSheet must preserve imePadding()", sheetSrc.contains(".imePadding()"))
-        assertTrue("ThemedBottomSheet must expose TalkBack paneTitle", sheetSrc.contains("paneTitle ="))
+        assertAllPresent(
+            sheetSrc,
+            listOf(
+                "containerColor = Color.Transparent" to "ThemedBottomSheet must make outer M3 sheet container transparent",
+                "dragHandle = null" to "ThemedBottomSheet must replace stock M3 dragHandle with null",
+                "ThemedSheetDragHandle(" to "ThemedBottomSheet must render ThemedSheetDragHandle",
+                "ThemedToolPanel(" to "ThemedBottomSheet must delegate titled chrome to ThemedToolPanel",
+                ".navigationBarsPadding()" to "ThemedBottomSheet must preserve navigationBarsPadding()",
+                ".imePadding()" to "ThemedBottomSheet must preserve imePadding()",
+                "accessibleOverlayPane(" to "ThemedBottomSheet must apply accessibleOverlayPane",
+                "isTraversalGroup = true" to "ThemedBottomSheet must set isTraversalGroup = true when paneTitleText is blank",
+                "NonModalPanelFocusEffect(" to "ThemedBottomSheet must run NonModalPanelFocusEffect",
+                "shouldDismissOverlayOnKeyEvent(" to "ThemedBottomSheet must handle Escape via shouldDismissOverlayOnKeyEvent",
+                "LocalPanelHeaderFocusRequester" to "ThemedBottomSheet must provide LocalPanelHeaderFocusRequester when title is null",
+            ),
+        )
 
         // ConfirmDestructiveDialog contracts
-        assertTrue("ConfirmDestructiveDialog must wrap ThemedDialog", confirmSrc.contains("ThemedDialog("))
-        assertTrue("ConfirmDestructiveDialog must use ThemedButton", confirmSrc.contains("ThemedButton("))
-        assertTrue("ConfirmDestructiveDialog must preserve 48.dp min touch height", confirmSrc.contains("48.dp"))
+        assertAllPresent(
+            confirmSrc,
+            listOf(
+                "ThemedDialog(" to "ConfirmDestructiveDialog must wrap ThemedDialog",
+                "ThemedButton(" to "ConfirmDestructiveDialog must use ThemedButton",
+                "48.dp" to "ConfirmDestructiveDialog must preserve 48.dp min touch height",
+            ),
+        )
         assertFalse("ConfirmDestructiveDialog must not use raw AlertDialog", confirmSrc.contains("AlertDialog("))
+        assertFalse("ConfirmDestructiveDialog must not pin footer buttons with .weight(1f)", confirmSrc.contains(".weight(1f)"))
         assertFalse(
             "ConfirmDestructiveDialog must not use raw Material 3 TextButton",
             Regex("""\bTextButton\s*\(""").containsMatchIn(confirmSrc),

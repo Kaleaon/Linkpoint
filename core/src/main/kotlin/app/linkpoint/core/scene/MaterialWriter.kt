@@ -16,8 +16,10 @@ import java.util.UUID
 sealed interface MaterialUpdate {
     val objectId: UUID
     val side: Int
+
     /** Full glTF JSON for the face — the override/modify form ([MaterialWriter.queueModify]). */
     data class Modify(override val objectId: UUID, override val side: Int, val gltfJson: String) : MaterialUpdate
+
     /**
      * Base material asset to apply ([MaterialWriter.queueApply]). A null UUID is
      * the viewer's blank form ("blank out most override data on the server",
@@ -82,6 +84,11 @@ class MaterialWriter(
     /** Queue applying a base material asset to a face (queueApply, :340-391). False when the update is invalid — nothing is queued. */
     fun queueApply(objectId: UUID, side: Int, assetId: UUID): Boolean = queue(MaterialUpdate.Apply(objectId, side, assetId))
 
+    /** Drop all queued updates without sending an HTTP request (e.g. on disconnect or grid switch). */
+    fun clear() {
+        pending.clear()
+    }
+
     private fun queue(update: MaterialUpdate): Boolean {
         if (!isValid(update)) return false
         pending += update
@@ -94,12 +101,14 @@ class MaterialWriter(
      * `object_id`/`side` plus `gltf_json` (modify, non-empty JSON) or `asset_id`
      * (apply) — never both (flushUpdatesOnce, llgltfmateriallist.cpp:435-466).
      */
-    fun buildRequest(updates: List<MaterialUpdate>): String = Llsd.toXml(updates.map { u ->
-        when (u) {
-            is MaterialUpdate.Modify -> mapOf<String, Any?>("object_id" to u.objectId, "side" to u.side, "gltf_json" to u.gltfJson)
-            is MaterialUpdate.Apply -> mapOf<String, Any?>("object_id" to u.objectId, "side" to u.side, "asset_id" to u.assetId)
-        }
-    })
+    fun buildRequest(updates: List<MaterialUpdate>): String = Llsd.toXml(
+        updates.map { u ->
+            when (u) {
+                is MaterialUpdate.Modify -> mapOf<String, Any?>("object_id" to u.objectId, "side" to u.side, "gltf_json" to u.gltfJson)
+                is MaterialUpdate.Apply -> mapOf<String, Any?>("object_id" to u.objectId, "side" to u.side, "asset_id" to u.assetId)
+            }
+        },
+    )
 
     /**
      * Flush everything pending: POST the LLSD array to the ModifyMaterialParams

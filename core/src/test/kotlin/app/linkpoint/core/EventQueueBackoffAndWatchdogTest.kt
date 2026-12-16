@@ -1016,4 +1016,171 @@ class EventQueueBackoffAndWatchdogTest {
             sc.cancel()
         }
     }
+
+    @Test
+    fun rebindActiveTransportEvictsIdleHttpConnectionsBeforeRestartingEventQueue(): Unit = runBlocking {
+        FakeSim("RebindEvictSim", 1000, 1001).use { sim ->
+            val sc = scope()
+            val seedFetches = AtomicInteger(0)
+            val eqPolls = AtomicInteger(0)
+            val events = CopyOnWriteArrayList<String>()
+            val firstPollStarted = CompletableDeferred<Unit>()
+            val secondPollStarted = CompletableDeferred<Unit>()
+
+            val http = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when {
+                    url.endsWith("/seed") -> {
+                        if (seedFetches.incrementAndGet() == 1) {
+                            HttpResponse(200, Llsd.toXml(mapOf("EventQueueGet" to "http://caps.test/eq")).toByteArray())
+                        } else {
+                            HttpResponse(404, ByteArray(0))
+                        }
+                    }
+
+                    url.endsWith("/eq") -> {
+                        val n = eqPolls.incrementAndGet()
+                        val _ = events.add("eq_poll_$n")
+                        if (n == 1) {
+                            val _ = firstPollStarted.complete(Unit)
+                        } else if (n == 2) {
+                            val _ = secondPollStarted.complete(Unit)
+                        }
+                        awaitCancellation()
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+
+                override fun evictIdleConnections() {
+                    val _ = events.add("evict")
+                }
+            }
+
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val recovery = ErrorRecoveryManager(monitor, sc)
+            val s = ViewerSession(
+                http = http,
+                scope = sc,
+                networkMonitor = monitor,
+                errorRecoveryManager = recovery,
+                eventQueueBaseBackoffMs = 5L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                s.connect(login(sim, "http://caps.test/seed"))
+                withTimeout(5_000L) { firstPollStarted.await() }
+
+                assertTrue("rebindActiveTransport must succeed", s.rebindActiveTransport())
+                withTimeout(5_000L) { secondPollStarted.await() }
+
+                val evictIndex = events.indexOf("evict")
+                val secondPollIndex = events.indexOf("eq_poll_2")
+                assertTrue("Expected evictIdleConnections() to be called on rebind: $events", evictIndex >= 0)
+                assertTrue(
+                    "evictIdleConnections() must run before restarted EventQueueGet poll: $events",
+                    evictIndex < secondPollIndex,
+                )
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun watchdogEvictsIdleHttpConnectionsBeforeRestartingStalledEventQueue(): Unit = runBlocking {
+        FakeSim("WatchdogEvictSim", 1000, 1001).use { sim ->
+            val sc = scope()
+            val seedFetches = AtomicInteger(0)
+            val eqPolls = AtomicInteger(0)
+            val events = CopyOnWriteArrayList<String>()
+            val firstPollStarted = CompletableDeferred<Unit>()
+            val restartedPollStarted = CompletableDeferred<Unit>()
+
+            val http = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when {
+                    url.endsWith("/seed") -> {
+                        if (seedFetches.incrementAndGet() == 1) {
+                            HttpResponse(200, Llsd.toXml(mapOf("EventQueueGet" to "http://caps.test/eq")).toByteArray())
+                        } else {
+                            HttpResponse(404, ByteArray(0))
+                        }
+                    }
+
+                    url.endsWith("/eq") -> {
+                        val n = eqPolls.incrementAndGet()
+                        val _ = events.add("eq_poll_$n")
+                        when (n) {
+                            1 -> {
+                                val _ = firstPollStarted.complete(Unit)
+                                delay(60_000L)
+                                HttpResponse(499, ByteArray(0))
+                            }
+
+                            2 -> {
+                                val _ = restartedPollStarted.complete(Unit)
+                                HttpResponse(200, Llsd.toXml(mapOf("id" to 1, "events" to emptyList<Any>())).toByteArray())
+                            }
+
+                            else -> awaitCancellation()
+                        }
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+
+                override fun evictIdleConnections() {
+                    val _ = events.add("evict")
+                }
+            }
+
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val recovery = ErrorRecoveryManager(monitor, sc)
+            val s = ViewerSession(
+                http = http,
+                scope = sc,
+                watchdogIntervalMs = 50L,
+                networkMonitor = monitor,
+                errorRecoveryManager = recovery,
+                eventQueueBaseBackoffMs = 5L,
+                eventQueueStaleTimeoutMs = 180L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                s.connect(login(sim, "http://caps.test/seed"))
+                withTimeout(5_000L) { firstPollStarted.await() }
+                withTimeout(5_000L) { restartedPollStarted.await() }
+
+                val firstPollIndex = events.indexOf("eq_poll_1")
+                val evictIndex = events.indexOf("evict")
+                val restartedPollIndex = events.indexOf("eq_poll_2")
+                assertTrue("Expected evictIdleConnections() on watchdog restart: $events", evictIndex > firstPollIndex)
+                assertTrue(
+                    "evictIdleConnections() must run before watchdog restarts EventQueueGet: $events",
+                    evictIndex < restartedPollIndex,
+                )
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
 }

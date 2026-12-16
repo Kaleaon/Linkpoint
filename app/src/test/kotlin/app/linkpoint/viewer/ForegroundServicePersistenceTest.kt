@@ -101,14 +101,20 @@ class ForegroundServicePersistenceTest {
             api33,
         )
 
-        // Pre-Q (API 26-28) uses 0 / empty capabilities.
-        val api28 = resolveForegroundServiceCapabilities(
-            sdkInt = Build.VERSION_CODES.P,
+        // Android 10 (API 29) uses DATA_SYNC + MEDIA_PLAYBACK without MICROPHONE (API 30+).
+        val api29 = resolveForegroundServiceCapabilities(
+            sdkInt = Build.VERSION_CODES.Q,
             voiceActive = true,
             mediaActive = true,
             hasRecordAudioPermission = true,
         )
-        assertTrue(api28.isEmpty())
+        assertEquals(
+            setOf(
+                ForegroundServiceCapability.DATA_SYNC,
+                ForegroundServiceCapability.MEDIA_PLAYBACK,
+            ),
+            api29,
+        )
     }
 
     @Test
@@ -233,12 +239,12 @@ class ForegroundServicePersistenceTest {
             clockMs = { nowMs },
         )
 
-        // WifiLock not acquired when disconnected even if keep_wifi_on = true.
-        manager.syncWifiLock(keepWifiOn = true, sessionActive = false)
+        // WifiLock not acquired when disconnected even if keep_wifi_on = true or voiceContinuityActive = true.
+        manager.syncWifiLock(keepWifiOn = true, sessionActive = false, voiceContinuityActive = true)
         assertFalse(manager.isWifiLockHeld)
         assertEquals(0, fakeWifi.acquireCalls)
 
-        // Acquired when keep_wifi_on = true, session is active, and not agentPaused.
+        // Acquired when keep_wifi_on = true and session is active.
         manager.syncWifiLock(keepWifiOn = true, sessionActive = true)
         assertTrue(manager.isWifiLockHeld)
         assertEquals(1, fakeWifi.acquireCalls)
@@ -247,26 +253,30 @@ class ForegroundServicePersistenceTest {
         manager.syncWifiLock(keepWifiOn = true, sessionActive = true)
         assertEquals(1, fakeWifi.acquireCalls)
 
-        // Entering idle background AgentPause releases Wi-Fi lock immediately.
+        // Entering idle background AgentPause keeps Wi-Fi lock held while keep_wifi_on = true.
         manager.syncWifiLock(keepWifiOn = true, sessionActive = true, agentPaused = true)
+        assertTrue(manager.isWifiLockHeld)
+        assertEquals(0, fakeWifi.releaseCalls)
+
+        // Disabling keep_wifi_on while voiceContinuityActive = true still keeps Wi-Fi lock held (even when agentPaused = true).
+        manager.syncWifiLock(keepWifiOn = false, sessionActive = true, agentPaused = true, voiceContinuityActive = true)
+        assertTrue(manager.isWifiLockHeld)
+        assertEquals(0, fakeWifi.releaseCalls)
+
+        // Ending voice continuity while keep_wifi_on = false releases Wi-Fi lock immediately.
+        manager.syncWifiLock(keepWifiOn = false, sessionActive = true, agentPaused = true, voiceContinuityActive = false)
         assertFalse(manager.isWifiLockHeld)
         assertEquals(1, fakeWifi.releaseCalls)
 
-        // Resuming from AgentPause re-acquires Wi-Fi lock.
-        manager.syncWifiLock(keepWifiOn = true, sessionActive = true, agentPaused = false)
+        // Starting voice continuity while keep_wifi_on = false acquires Wi-Fi lock even when agentPaused = true.
+        manager.syncWifiLock(keepWifiOn = false, sessionActive = true, agentPaused = true, voiceContinuityActive = true)
         assertTrue(manager.isWifiLockHeld)
         assertEquals(2, fakeWifi.acquireCalls)
 
-        // Disabling keep_wifi_on releases immediately.
-        manager.syncWifiLock(keepWifiOn = false, sessionActive = true)
+        // Disconnecting releases Wi-Fi lock even if both keep_wifi_on and voiceContinuityActive are true.
+        manager.syncWifiLock(keepWifiOn = true, sessionActive = false, agentPaused = false, voiceContinuityActive = true)
         assertFalse(manager.isWifiLockHeld)
         assertEquals(2, fakeWifi.releaseCalls)
-
-        // Re-enabling acquires again; disconnecting releases.
-        manager.syncWifiLock(keepWifiOn = true, sessionActive = true)
-        assertTrue(manager.isWifiLockHeld)
-        manager.syncWifiLock(keepWifiOn = true, sessionActive = false)
-        assertFalse(manager.isWifiLockHeld)
 
         // WakeLock timeout is strictly bounded and a shorter overlapping acquire does NOT
         // overwrite a longer active deadline.

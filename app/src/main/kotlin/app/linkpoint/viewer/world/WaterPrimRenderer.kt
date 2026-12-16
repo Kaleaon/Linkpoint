@@ -120,6 +120,12 @@ class WaterPrimRenderer(
         var worldBounds: WaterAabb,
         /** Raw ray-parity eye-inside-volume flag (independent of `U0` underwaterEffect). */
         var eyeInsideVolume: Boolean,
+        /** Latest resolved `S` time scale for per-frame `WaterPrimWind.scaledTime`. */
+        var timeScale: Float?,
+        /** Latest water surface Z level for per-frame refraction side checks. */
+        var waterLevel: Float,
+        /** Whether `U` underwater effect is enabled for this prim (`underwaterEffect != false`). */
+        var underwaterEffectEnabled: Boolean,
     )
 
     /**
@@ -141,6 +147,7 @@ class WaterPrimRenderer(
     )
 
     private val prims = HashMap<UUID, PrimWater>()
+    private val activePrims = ArrayList<PrimWater>()
     private var cachedWaterPrimBounds: List<WaterAabb> = emptyList()
     private var cachedEyeInsideAnyWaterPrim: Boolean = false
 
@@ -261,12 +268,16 @@ class WaterPrimRenderer(
                 }
                 pw.worldBounds = computeWorldAabb(entry.geometry.positions, entry.plan.waterLevel, entry.walls.positions)
                 pw.eyeInsideVolume = entry.underwater
+                pw.timeScale = entry.plan.params.timeScale
+                pw.waterLevel = entry.plan.waterLevel
+                pw.underwaterEffectEnabled = entry.plan.params.underwaterEffect != false
             }
             updateUniforms(pw, entry, displacers, sample, camera, timeSeconds, pixelAngle)
             syncWall(pw, entry, light)
         }
         val stale = prims.keys.filter { it !in keep }
         for (id in stale) destroyPrim(prims.remove(id)!!)
+        activePrims.clear()
         if (prims.isEmpty()) {
             cachedWaterPrimBounds = emptyList()
             cachedEyeInsideAnyWaterPrim = false
@@ -274,11 +285,33 @@ class WaterPrimRenderer(
             val boundsList = ArrayList<WaterAabb>(prims.size)
             var eyeInside = false
             for (pw in prims.values) {
+                activePrims.add(pw)
                 boundsList.add(pw.worldBounds)
                 if (pw.eyeInsideVolume) eyeInside = true
             }
             cachedWaterPrimBounds = boundsList
             cachedEyeInsideAnyWaterPrim = eyeInside
+        }
+    }
+
+    /**
+     * Lightweight per-frame uniform tick for active Killer Frost water prims:
+     * updates `uCameraPos` and scaled `uTime` every frame without running full
+     * mesh reconciliation in [sync]. Allocates nothing on the heap.
+     */
+    fun updateFrame(camera: FloatArray, timeSeconds: Float) {
+        val count = activePrims.size
+        for (i in 0 until count) {
+            val pw = activePrims[i]
+            val scaledTime = WaterPrimWind.scaledTime(timeSeconds, pw.timeScale)
+            val wantUnderwater = pw.eyeInsideVolume && pw.underwaterEffectEnabled
+            pw.water.updateFrame(
+                entity = pw.entity,
+                camera = camera,
+                timeSeconds = scaledTime,
+                waterHeight = pw.waterLevel,
+                wantUnderwater = wantUnderwater,
+            )
         }
     }
 
@@ -334,11 +367,14 @@ class WaterPrimRenderer(
         val mi = materials.primBlend.createInstance()
         val c = p.colour
         mi.setParameter("uColor", c.r, c.g, c.b, p.wallAlpha)
+        mi.setParameter("uBaseColorFactor", 1f, 1f, 1f, 1f)
         mi.setParameter("uGlow", 0f)
         mi.setParameter("uFullbright", 0f)
         mi.setParameter("uUseTexture", 0f)
         mi.setParameter("uUvXform", 1f, 1f, 0f, 0f)
         mi.setParameter("uRotation", 0f)
+        mi.setParameter("uKhrXform", 0f, 0f, 1f, 1f)
+        mi.setParameter("uKhrRotation", 0f)
         mi.setParameter("uTexture", materials.white, materials.sampler)
         materials.applyLight(mi, light)
         val gpuFace = uploadWalls(entry.walls)
@@ -403,7 +439,20 @@ class WaterPrimRenderer(
             .build(engine, entity)
         scene.addEntity(entity)
         val worldBounds = computeWorldAabb(entry.geometry.positions, entry.plan.waterLevel, entry.walls.positions)
-        return PrimWater(id, entity, vb, ib, water, entry.geometry.positions, null, worldBounds, entry.underwater)
+        return PrimWater(
+            objectId = id,
+            entity = entity,
+            vb = vb,
+            ib = ib,
+            water = water,
+            positions = entry.geometry.positions,
+            wall = null,
+            worldBounds = worldBounds,
+            eyeInsideVolume = entry.underwater,
+            timeScale = entry.plan.params.timeScale,
+            waterLevel = entry.plan.waterLevel,
+            underwaterEffectEnabled = entry.plan.params.underwaterEffect != false,
+        )
     }
 
     private fun rebuildGeometry(pw: PrimWater, geometry: WaterPrimRender.SurfaceGeometry) {
@@ -589,6 +638,20 @@ class WaterPrimRenderer(
         pw.water.destroy()
     }
 
+    /** Record all texture UUIDs currently bound to active prim-water normal-map samplers. */
+    fun collectActiveTextures(out: MutableSet<UUID>) {
+        for (pw in prims.values) {
+            pw.water.collectActiveTextures(out)
+        }
+    }
+
+    /** Rebind normal-map samplers on all active water prims after [Materials.sampler] anisotropy changes. */
+    fun rebindWaterSamplers() {
+        for (pw in prims.values) {
+            pw.water.rebindNormalMapSamplers()
+        }
+    }
+
     /** Rebind or unbind any prim-water normal-map sampler referencing [oldTexture] before destruction. */
     fun onBeforeDestroyTexture(oldTexture: Texture, replacement: Texture?) {
         for (pw in prims.values) {
@@ -599,6 +662,7 @@ class WaterPrimRenderer(
     fun destroy() {
         for (pw in prims.values) destroyPrim(pw)
         prims.clear()
+        activePrims.clear()
         cachedWaterPrimBounds = emptyList()
         cachedEyeInsideAnyWaterPrim = false
     }

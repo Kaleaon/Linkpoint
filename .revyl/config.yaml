@@ -1,0 +1,35 @@
+project:
+    id: b86b48c8-d0ac-41ec-96b8-0ae1fbd27a31
+session:
+    idle_timeout_seconds: 1800
+build:
+    framework: android
+    profiles:
+        preview:
+            android:
+                app_id: 48e14e87-a570-47ec-8f88-ceb1dc6126f5
+                setup_commands:
+                    - >-
+                      SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}";
+                      SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)";
+                      if [ -n "$SDKMANAGER" ]; then
+                      yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true;
+                      "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358";
+                      else echo "sdkmanager not found under $SDK_DIR; relying on the runner image SDK"; fi
+                build_commands:
+                    - ./gradlew :app:assembleDebug --dependency-verification=strict --no-daemon --stacktrace
+                output_path: app/build/outputs/apk/debug/app-debug.apk
+                timeout_seconds: 3600
+pr_review:
+    enabled: true
+    build:
+        kind: revyl
+        profile: preview
+    proof_of_changes:
+        enabled: true
+        harness:
+            kind: revyl
+        system_prompt: >-
+            Linkpoint opens signed out at the Second Life grid sign-in screen; there is no test
+            account or auth bypass, so prove what is reachable signed out. If an "Update
+            available" dialog appears, tap "Later" to dismiss it and never tap "Update now".

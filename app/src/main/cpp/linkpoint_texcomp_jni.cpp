@@ -8,9 +8,13 @@
 namespace {
 
 using linkpoint::texcomp::Format;
+using linkpoint::texcomp::Usage;
 
 bool parse_format(jint wire_id, Format* out_format) {
     switch (wire_id) {
+        case 0:
+            *out_format = Format::kRgba8;
+            return true;
         case 1:
             *out_format = Format::kAstc4x4;
             return true;
@@ -20,9 +24,34 @@ bool parse_format(jint wire_id, Format* out_format) {
         case 3:
             *out_format = Format::kEtc2Rgb8;
             return true;
+        case 4:
+            *out_format = Format::kRg8;
+            return true;
         default:
             return false;
     }
+}
+
+bool parse_usage(jint wire_id, Usage* out_usage) {
+    switch (wire_id) {
+        case 0:
+            *out_usage = Usage::kSrgbColor;
+            return true;
+        case 1:
+            *out_usage = Usage::kLinearData;
+            return true;
+        case 2:
+            *out_usage = Usage::kTangentNormal;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_block_compressed(Format format) {
+    return format == Format::kAstc4x4 ||
+           format == Format::kEtc2EacRgba8 ||
+           format == Format::kEtc2Rgb8;
 }
 
 }  // namespace
@@ -43,12 +72,21 @@ Java_app_linkpoint_viewer_world_NativeTextureCompressor_nativeCompressMipChain(
     jbyteArray rgba_top_down,
     jint width,
     jint height,
-    jint format_wire_id) {
+    jint format_wire_id,
+    jint usage_wire_id) {
     if (rgba_top_down == nullptr || width <= 0 || height <= 0) {
         return nullptr;
     }
     Format format = Format::kAstc4x4;
     if (!parse_format(format_wire_id, &format)) {
+        return nullptr;
+    }
+    Usage usage = Usage::kLinearData;
+    if (!parse_usage(usage_wire_id, &usage)) {
+        return nullptr;
+    }
+    // Never pass tangent-space normal maps through lossy 3-bit RGB block encoders.
+    if (usage == Usage::kTangentNormal && is_block_compressed(format)) {
         return nullptr;
     }
 
@@ -111,7 +149,7 @@ Java_app_linkpoint_viewer_world_NativeTextureCompressor_nativeCompressMipChain(
             const int32_t nw = std::max(1, cw / 2);
             const int32_t nh = std::max(1, ch / 2);
             next_rgba.resize(static_cast<size_t>(nw) * static_cast<size_t>(nh) * 4);
-            linkpoint::texcomp::downsample_rgba_2x2(cur_rgba.data(), cw, ch, next_rgba.data());
+            linkpoint::texcomp::downsample_rgba_2x2(cur_rgba.data(), cw, ch, next_rgba.data(), usage);
             cur_rgba.swap(next_rgba);
             cw = nw;
             ch = nh;

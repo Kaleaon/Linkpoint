@@ -19,9 +19,8 @@ enum class DisplayNameFormat(val key: String) {
     companion object {
         val DEFAULT: DisplayNameFormat = DISPLAY_NAME_WITH_USERNAME
 
-        fun fromKey(raw: String?): DisplayNameFormat =
-            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) || it.name.equals(raw?.trim(), ignoreCase = true) }
-                ?: DEFAULT
+        fun fromKey(raw: String?): DisplayNameFormat = entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) || it.name.equals(raw?.trim(), ignoreCase = true) }
+            ?: DEFAULT
     }
 }
 
@@ -77,6 +76,7 @@ data class AvatarName(
         val user = canonicalUsername
         return when (mode) {
             DisplayNameFormat.DISPLAY_NAME_ONLY -> cleanDisplay.ifEmpty { legacy }
+
             DisplayNameFormat.DISPLAY_NAME_WITH_USERNAME -> {
                 val base = cleanDisplay.ifEmpty { legacy }
                 if (isDisplayNameDefault || user.isEmpty() || base.equals(user, ignoreCase = true)) {
@@ -85,6 +85,7 @@ data class AvatarName(
                     "$base ($user)"
                 }
             }
+
             DisplayNameFormat.LEGACY_ONLY -> legacy.ifEmpty { cleanDisplay }
         }
     }

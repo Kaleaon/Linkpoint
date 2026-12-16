@@ -166,6 +166,8 @@ class Heightmap {
         return snapshot
     }
 
+    @Synchronized fun snapshotHeights(): FloatArray = heights.copyOf()
+
     @Synchronized fun snapshotHeightsAndConsumeDirty(): Pair<FloatArray, BooleanArray> {
         val heightsCopy = heights.copyOf()
         val dirtyCopy = dirtyPatches.copyOf()

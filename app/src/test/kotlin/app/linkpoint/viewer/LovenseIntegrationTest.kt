@@ -2,12 +2,12 @@ package app.linkpoint.viewer
 
 import android.content.SharedPreferences
 import app.linkpoint.viewer.data.Prefs
-import java.io.File
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.util.UUID
 
 class LovenseIntegrationTest {
 
@@ -124,7 +124,7 @@ class LovenseIntegrationTest {
     fun uiScreensExposeLovenseSettingsHudBadgeAndPanicStopSheet() {
         val root = repoRoot()
         val worldScreen = File(root, "app/src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt").readText()
-        val moreScreens = File(root, "app/src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt").readText()
+        val moreScreens = File(root, "app/src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt").readText()
         val socialUi = File(root, "app/src/main/kotlin/app/linkpoint/viewer/ui/SocialAndRlvaUi.kt").readText()
 
         assertTrue(worldScreen.contains("LOVENSE_CONTROL"))

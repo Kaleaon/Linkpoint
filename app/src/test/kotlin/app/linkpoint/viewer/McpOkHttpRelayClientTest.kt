@@ -33,15 +33,16 @@ class McpOkHttpRelayClientTest {
             return McpExecutionResult(text = """{"ok":true,"tool":"$toolName"}""")
         }
 
-        override suspend fun readResource(uri: String): McpExecutionResult =
-            McpExecutionResult(text = """{"uri":"$uri"}""")
+        override suspend fun readResource(uri: String): McpExecutionResult = McpExecutionResult(text = """{"uri":"$uri"}""")
 
         override fun onKillSwitchTriggered() = Unit
     }
 
     private class FakeWebSocket(private val req: Request) : WebSocket {
         val sentMessages = CopyOnWriteArrayList<String>()
+
         @Volatile var lastMessageLatch: CountDownLatch? = null
+
         @Volatile var closed = false
 
         override fun request(): Request = req
@@ -63,7 +64,9 @@ class McpOkHttpRelayClientTest {
 
     private class RecordingWebSocketFactory : WebSocket.Factory {
         @Volatile var capturedRequest: Request? = null
+
         @Volatile var capturedListener: WebSocketListener? = null
+
         @Volatile var activeSocket: FakeWebSocket? = null
 
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {

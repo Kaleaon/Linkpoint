@@ -4,11 +4,11 @@ import app.linkpoint.core.model.ObjectPropertiesInfo
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.SculptInfo
 import app.linkpoint.core.scene.SimObject
-import java.io.File
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.util.UUID
 
 class WorldObjectSheetLogicTest {
 

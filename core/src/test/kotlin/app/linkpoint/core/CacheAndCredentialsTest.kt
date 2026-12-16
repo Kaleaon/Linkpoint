@@ -43,6 +43,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -102,7 +103,7 @@ class CacheAndCredentialsTest {
 
         val sumLimits = CacheBucket.entries.sumOf { manager.bucketLimitBytes(it) }
         assertEquals(manager.totalLimitBytes().toDouble(), sumLimits.toDouble(), 1024.0)
-        assertEquals("100 GB", AssetCacheManager.formatMbBudget(AssetCacheManager.MAX_TOTAL_CACHE_MB))
+        assertEquals("100 GB", AssetCacheManager.formatMbBudget(AssetCacheManager.MAX_TOTAL_CACHE_MB, Locale.US))
     }
 
     @Test
@@ -844,6 +845,170 @@ class CacheAndCredentialsTest {
         // Detaching hooks clears onBytesWritten.
         for ((_, cache) in manager.allDiskCaches()) {
             assertNull(cache.onBytesWritten)
+        }
+    }
+
+    @Test
+    fun `BackgroundAssetCacheEngine enforces configurable maxPendingWriteBytes while preserving 12 MiB default`() = runBlocking {
+        val manager = AssetCacheManager(
+            initialRootDir = File(tempRoot, "bg-pending-limit"),
+            initialTotalLimitBytes = 32L * AssetCacheManager.BYTES_PER_MIB,
+            freeSpaceProvider = { 4L * AssetCacheManager.BYTES_PER_GIB },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val defaultEngine = BackgroundAssetCacheEngine(cacheManager = manager, scope = scope)
+        assertEquals(BackgroundAssetCacheEngine.MAX_PENDING_WRITE_BYTES, defaultEngine.maxPendingWriteBytes)
+
+        val customCap = 64L * 1024L
+        val boundedEngine = BackgroundAssetCacheEngine(
+            cacheManager = manager,
+            scope = scope,
+            sweepIntervalMs = 600_000L,
+            maxPendingWriteBytes = customCap,
+        )
+        assertEquals(customCap, boundedEngine.maxPendingWriteBytes)
+        try {
+            boundedEngine.start()
+            withTimeout(10_000) {
+                boundedEngine.awaitIndexed()
+            }
+
+            // Payload larger than customCap (64 KiB) must bypass async queue and fall back to synchronous disk write.
+            val oversized = ByteArray(96 * 1024) { 0x2A }
+            manager.textures.put("oversized_payload", oversized)
+            boundedEngine.flushPendingWrites()
+            assertEquals(0L, boundedEngine.telemetry.value.completedWrites)
+            assertArrayEquals(oversized, manager.textures.get("oversized_payload"))
+
+            // Payload within customCap must enqueue and complete via background writer.
+            val small = ByteArray(16 * 1024) { 0x4B }
+            manager.textures.put("small_payload", small)
+            boundedEngine.flushPendingWrites()
+            assertEquals(1L, boundedEngine.telemetry.value.completedWrites)
+            assertArrayEquals(small, manager.textures.get("small_payload"))
+        } finally {
+            boundedEngine.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun assetCacheManagerInvokesOnStreamingDirDeletedBeforeRemovingStreamingDirectories() {
+        val deletedCalls = mutableListOf<Pair<File, Boolean>>()
+        val initialRoot = File(tempRoot, "streaming-cb-initial")
+        val manager = AssetCacheManager(
+            initialRootDir = initialRoot,
+            initialTotalLimitBytes = 512L * 1024L,
+            initialPolicy = DiskSpacePolicy(
+                minFreeDiskBytes = 24L * 1024L,
+                autoPurgeEnabled = true,
+            ),
+            freeSpaceProvider = { 4L * 1024L }, // Low disk for inactive auto-purge check below
+            initialGridKey = Grid.AGNI.key,
+            onStreamingDirDeleted = { dir ->
+                val uidExists = File(dir, "0001.uid").exists()
+                deletedCalls += dir.canonicalFile to uidExists
+            },
+        )
+
+        fun seedStreamingDir(dir: File, payloadBytes: Int = 1024): File {
+            dir.mkdirs()
+            File(dir, "0001.uid").writeBytes(ByteArray(16) { 0x01 })
+            File(dir, "segment.exo").writeBytes(ByteArray(payloadBytes) { 0x02 })
+            return dir
+        }
+
+        // 1. clearGrid on inactive grid invokes callback before removing streaming dir.
+        val osgridStreaming = seedStreamingDir(File(manager.gridDirectory(Grid.OSGRID.key), CacheBucket.STREAMING.dirName))
+        manager.clearGrid(Grid.OSGRID.key)
+        assertEquals(1, deletedCalls.size)
+        assertEquals(osgridStreaming.canonicalFile, deletedCalls[0].first)
+        assertTrue("onStreamingDirDeleted must run before clearGrid removes files", deletedCalls[0].second)
+        assertFalse(osgridStreaming.exists())
+
+        // 2. clearAllGrids invokes callback for inactive grids and legacy un-namespaced streaming dir before deletion.
+        deletedCalls.clear()
+        val aditiStreaming = seedStreamingDir(File(manager.gridDirectory(Grid.ADITI.key), CacheBucket.STREAMING.dirName))
+        val legacyStreaming = seedStreamingDir(File(initialRoot, CacheBucket.STREAMING.dirName))
+        manager.clearAllGrids()
+        assertEquals(
+            setOf(aditiStreaming.canonicalFile to true, legacyStreaming.canonicalFile to true),
+            deletedCalls.toSet(),
+        )
+        assertFalse(aditiStreaming.exists())
+        assertFalse(legacyStreaming.exists())
+
+        // 3. cleanupLegacyUnnamespacedCaches invokes callback before deletion.
+        deletedCalls.clear()
+        val legacyStreaming2 = seedStreamingDir(File(initialRoot, CacheBucket.STREAMING.dirName))
+        manager.cleanupLegacyUnnamespacedCaches()
+        assertEquals(listOf(legacyStreaming2.canonicalFile to true), deletedCalls)
+        assertFalse(legacyStreaming2.exists())
+
+        // 4. deleteInactiveUnit during auto-purge invokes callback before deleting inactive streaming dir.
+        deletedCalls.clear()
+        val purgeStreaming = seedStreamingDir(
+            File(manager.gridDirectory(Grid.OSGRID.key), CacheBucket.STREAMING.dirName),
+            payloadBytes = 32 * 1024,
+        )
+        val purgeSummary = manager.autoPurgeIfNeeded(nowMs = 1_000_000L)
+        assertTrue("Auto-purge must reclaim inactive streaming dir", purgeSummary.bytesFreed >= 32L * 1024L)
+        assertEquals(listOf(purgeStreaming.canonicalFile to true), deletedCalls)
+        assertFalse(purgeStreaming.exists())
+
+        // 5. configureLocation with clearOldLocation=true invokes callback for all streaming dirs under old root.
+        deletedCalls.clear()
+        val oldAgniStreaming = seedStreamingDir(File(manager.gridDirectory(Grid.AGNI.key), CacheBucket.STREAMING.dirName))
+        val oldAditiStreaming = seedStreamingDir(File(manager.gridDirectory(Grid.ADITI.key), CacheBucket.STREAMING.dirName))
+        val oldLegacyStreaming = seedStreamingDir(File(initialRoot, CacheBucket.STREAMING.dirName))
+        val relocatedRoot = File(tempRoot, "streaming-cb-relocated")
+        manager.configureLocation(relocatedRoot, isExternal = true, clearOldLocation = true)
+        assertEquals(
+            setOf(
+                oldAgniStreaming.canonicalFile to true,
+                oldAditiStreaming.canonicalFile to true,
+                oldLegacyStreaming.canonicalFile to true,
+            ),
+            deletedCalls.toSet(),
+        )
+        assertFalse(initialRoot.exists())
+    }
+
+    @Test
+    fun formatBytesAndFormatMbBudgetRespectLocaleAcrossGermanFrenchAndArabic() {
+        val arLocale = Locale.forLanguageTag("ar")
+        val arEgLocale = Locale.forLanguageTag("ar-EG")
+        val oneAndHalfGiB = AssetCacheManager.BYTES_PER_GIB + (AssetCacheManager.BYTES_PER_GIB / 2L)
+        val oneAndHalfMiB = AssetCacheManager.BYTES_PER_MIB + (AssetCacheManager.BYTES_PER_MIB / 2L)
+
+        assertEquals("1.50 GB", AssetCacheManager.formatBytes(oneAndHalfGiB, Locale.US))
+        assertEquals("1,50 GB", AssetCacheManager.formatBytes(oneAndHalfGiB, Locale.GERMANY))
+        assertEquals("1,50 GB", AssetCacheManager.formatBytes(oneAndHalfGiB, Locale.FRANCE))
+        assertEquals("1,5 MB", AssetCacheManager.formatBytes(oneAndHalfMiB, Locale.GERMANY))
+        assertEquals("1,5 MB", AssetCacheManager.formatBytes(oneAndHalfMiB, Locale.FRANCE))
+        assertEquals("2 KB", AssetCacheManager.formatBytes(2048L, Locale.GERMANY))
+        assertEquals("512 B", AssetCacheManager.formatBytes(512L, Locale.GERMANY))
+        assertEquals(String.format(arLocale, "%.2f GB", 1.5), AssetCacheManager.formatBytes(oneAndHalfGiB, arLocale))
+        assertEquals(String.format(arEgLocale, "%.1f MB", 1.5), AssetCacheManager.formatBytes(oneAndHalfMiB, arEgLocale))
+
+        assertEquals("1.5 GB", AssetCacheManager.formatMbBudget(1536, Locale.US))
+        assertEquals("1,5 GB", AssetCacheManager.formatMbBudget(1536, Locale.GERMANY))
+        assertEquals("1,5 GB", AssetCacheManager.formatMbBudget(1536, Locale.FRANCE))
+        assertEquals("2 GB", AssetCacheManager.formatMbBudget(2048, Locale.GERMANY))
+        assertEquals("512 MB", AssetCacheManager.formatMbBudget(512, Locale.FRANCE))
+        assertEquals(String.format(arLocale, "%.1f GB", 1.5), AssetCacheManager.formatMbBudget(1536, arLocale))
+        assertEquals(String.format(arEgLocale, "%d GB", 2), AssetCacheManager.formatMbBudget(2048, arEgLocale))
+
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("1,50 GB", AssetCacheManager.formatBytes(oneAndHalfGiB))
+            assertEquals("1,5 GB", AssetCacheManager.formatMbBudget(1536))
+            Locale.setDefault(Locale.FRANCE)
+            assertEquals("1,5 MB", AssetCacheManager.formatBytes(oneAndHalfMiB))
+            assertEquals("1,5 GB", AssetCacheManager.formatMbBudget(1536))
+        } finally {
+            Locale.setDefault(previous)
         }
     }
 

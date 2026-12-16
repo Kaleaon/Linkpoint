@@ -124,6 +124,7 @@ object TextureEviction {
     /**
      * Exact GPU bytes of a full mipmap pyramid from [width] x [height] down to 1x1 in [format]:
      * - [TexturePixelFormat.RGBA8]: 4.0 B/px
+     * - [TexturePixelFormat.RG8]: 2.0 B/px
      * - [TexturePixelFormat.ASTC_4X4]: 1.0 B/px (16 bytes per 4x4 block)
      * - [TexturePixelFormat.ETC2_EAC_RGBA8]: 1.0 B/px (16 bytes per 4x4 block)
      * - [TexturePixelFormat.ETC2_RGB8]: 0.5 B/px (8 bytes per 4x4 block)
@@ -166,7 +167,8 @@ open class KeyedTextureLruTracker<K : Any> {
     )
 
     private val nodes = HashMap<K, Node<K>>()
-    private val usedThisFrame = HashSet<K>()
+    private var usedThisFrame = HashSet<K>()
+    private var usedLastFrame = HashSet<K>()
     private var head: Node<K>? = null
     private var tail: Node<K>? = null
     private var frame: Long = 0L
@@ -183,9 +185,15 @@ open class KeyedTextureLruTracker<K : Any> {
     internal var lastEvictInspectedNodes: Int = 0
         private set
 
-    /** Clear per-frame protection flags and advance the monotonic frame counter. */
+    /**
+     * Rotate per-frame protection sets (moving [usedThisFrame] into [usedLastFrame] and clearing
+     * the new [usedThisFrame]) and advance the monotonic frame counter.
+     */
     fun beginFrame() {
-        usedThisFrame.clear()
+        val previous = usedLastFrame
+        previous.clear()
+        usedLastFrame = usedThisFrame
+        usedThisFrame = previous
         frame++
     }
 
@@ -254,6 +262,7 @@ open class KeyedTextureLruTracker<K : Any> {
         val node = nodes.remove(id) ?: return
         unlink(node)
         usedThisFrame -= id
+        usedLastFrame -= id
         bytesUsed = (bytesUsed - node.bytes).coerceAtLeast(0L)
     }
 
@@ -261,6 +270,7 @@ open class KeyedTextureLruTracker<K : Any> {
     fun clear() {
         nodes.clear()
         usedThisFrame.clear()
+        usedLastFrame.clear()
         head = null
         tail = null
         bytesUsed = 0L
@@ -270,12 +280,14 @@ open class KeyedTextureLruTracker<K : Any> {
      * Evict oldest eligible entries from the LRU head until `bytesUsed + incomingBytes <= budgetBytes`
      * or no eligible entries remain. Returns immediately in O(1) when already within budget.
      *
-     * Entries marked used in the current frame are never evicted. Each victim is removed from the
-     * tracker and its bytes subtracted before [onEvict] is invoked.
+     * Entries marked used in the current or previous frame, or matching [isProtected], are never
+     * evicted. Each victim is removed from the tracker and its bytes subtracted before [onEvict]
+     * is invoked.
      */
     fun evictFor(
         incomingBytes: Long,
         budgetBytes: Long,
+        isProtected: ((K) -> Boolean)? = null,
         onEvict: (K) -> Unit,
     ) {
         lastEvictInspectedNodes = 0
@@ -284,8 +296,8 @@ open class KeyedTextureLruTracker<K : Any> {
         while (cursor != null && bytesUsed + incomingBytes > budgetBytes) {
             val next = cursor.next
             lastEvictInspectedNodes++
-            if (cursor.id !in usedThisFrame) {
-                val victimId = cursor.id
+            val victimId = cursor.id
+            if (victimId !in usedThisFrame && victimId !in usedLastFrame && isProtected?.invoke(victimId) != true) {
                 val _ = nodes.remove(victimId)
                 unlink(cursor)
                 bytesUsed = (bytesUsed - cursor.bytes).coerceAtLeast(0L)
@@ -299,13 +311,15 @@ open class KeyedTextureLruTracker<K : Any> {
      * Evict oldest eligible entries from the LRU head until `bytesUsed <= targetBytes`
      * or no eligible entries remain.
      *
-     * When [allowEvictUsedThisFrame] is `false`, entries marked used in the current frame
-     * are preserved. When `true` (e.g. aggressive trim while backgrounded and stopped),
-     * even entries touched in the last rendered frame are eligible for eviction.
+     * When [allowEvictUsedThisFrame] is `false`, entries marked used in the current or previous
+     * frame, or matching [isProtected], are preserved. When `true` (e.g. aggressive trim while
+     * backgrounded and stopped), all protection checks are bypassed so every resident entry is
+     * eligible for eviction.
      */
     fun evictToBudget(
         targetBytes: Long,
         allowEvictUsedThisFrame: Boolean = false,
+        isProtected: ((K) -> Boolean)? = null,
         onEvict: (K) -> Unit,
     ) {
         val safeTarget = targetBytes.coerceAtLeast(0L)
@@ -315,11 +329,14 @@ open class KeyedTextureLruTracker<K : Any> {
         while (cursor != null && bytesUsed > safeTarget) {
             val next = cursor.next
             lastEvictInspectedNodes++
-            if (allowEvictUsedThisFrame || cursor.id !in usedThisFrame) {
-                val victimId = cursor.id
+            val victimId = cursor.id
+            val protected = !allowEvictUsedThisFrame &&
+                (victimId in usedThisFrame || victimId in usedLastFrame || isProtected?.invoke(victimId) == true)
+            if (!protected) {
                 val _ = nodes.remove(victimId)
                 unlink(cursor)
                 usedThisFrame -= victimId
+                usedLastFrame -= victimId
                 bytesUsed = (bytesUsed - cursor.bytes).coerceAtLeast(0L)
                 onEvict(victimId)
             }

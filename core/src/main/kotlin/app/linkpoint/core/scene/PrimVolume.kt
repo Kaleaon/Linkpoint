@@ -1,5 +1,6 @@
 package app.linkpoint.core.scene
 
+import java.util.EnumMap
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -103,19 +104,63 @@ class PrimMesh(val faces: List<MeshFace>) {
 /**
  * Builds prim geometry the way Second Life defines it: a 2D profile (circle, square, triangle,
  * half circle) swept along a path (line or circle), with cuts, hollow, twist, taper, top size,
- * shear and revolutions. Faces are numbered 0 top, 1..m outer sides, m+1 bottom, then inner side
- * and profile cuts.
+ * shear and revolutions. Face indices follow Second Life `LLVolume` contiguous numbering:
+ * linear paths emit path end, outer sides, path begin, inner side, and profile cuts; circular
+ * paths emit outer sides, inner side, profile cuts, path end, and path begin.
  *
- * The circular-path hole-size mapping remains an approximation. Profile cuts on a half-circle
- * (sphere) profile still do not get their own end faces.
+ * The circular-path hole-size mapping remains an approximation.
  */
 object PrimVolume {
+    private enum class FaceRole {
+        PATH_END,
+        OUTER_SIDE_0,
+        OUTER_SIDE_1,
+        OUTER_SIDE_2,
+        OUTER_SIDE_3,
+        PATH_BEGIN,
+        INNER_SIDE,
+        PROFILE_CUT_A,
+        PROFILE_CUT_B,
+    }
+
+    private val LINEAR_FACE_ORDER = listOf(
+        FaceRole.PATH_END,
+        FaceRole.OUTER_SIDE_0,
+        FaceRole.OUTER_SIDE_1,
+        FaceRole.OUTER_SIDE_2,
+        FaceRole.OUTER_SIDE_3,
+        FaceRole.PATH_BEGIN,
+        FaceRole.INNER_SIDE,
+        FaceRole.PROFILE_CUT_A,
+        FaceRole.PROFILE_CUT_B,
+    )
+
+    private val CIRCULAR_FACE_ORDER = listOf(
+        FaceRole.OUTER_SIDE_0,
+        FaceRole.OUTER_SIDE_1,
+        FaceRole.OUTER_SIDE_2,
+        FaceRole.OUTER_SIDE_3,
+        FaceRole.INNER_SIDE,
+        FaceRole.PROFILE_CUT_A,
+        FaceRole.PROFILE_CUT_B,
+        FaceRole.PATH_END,
+        FaceRole.PATH_BEGIN,
+    )
+
+    private fun outerSideRole(edgeIndex: Int): FaceRole = when (edgeIndex) {
+        0 -> FaceRole.OUTER_SIDE_0
+        1 -> FaceRole.OUTER_SIDE_1
+        2 -> FaceRole.OUTER_SIDE_2
+        3 -> FaceRole.OUTER_SIDE_3
+        else -> error("Unsupported outer side index: $edgeIndex")
+    }
+
     private class V2(val x: Float, val y: Float)
 
     private class Loop(
         val pts: List<V2>,
-        /** Face index of the segment leaving point j (towards j+1, wrapping for closed loops). */
-        val face: IntArray,
+        /** Face role of the segment leaving point j (towards j+1, wrapping for closed loops). */
+        val face: Array<FaceRole>,
         /** Whether point j blends smoothly between its two segments. */
         val smooth: BooleanArray,
         val closed: Boolean,
@@ -181,7 +226,7 @@ object PrimVolume {
 
     // ---- profile loops ----------------------------------------------------------------------------
 
-    private class Profile(val loops: List<Loop>, val outerFaces: Int, val hollow: Boolean, val open: Boolean, val halfCircle: Boolean)
+    private class Profile(val loops: List<Loop>, val hollow: Boolean, val open: Boolean, val halfCircle: Boolean)
 
     private fun profile(p: PrimParams, detail: Int): Profile {
         val kind = p.profileCurve and 0x0F
@@ -194,16 +239,68 @@ object PrimVolume {
         val b = p.profileBegin.coerceIn(0f, 0.99f)
         val e = p.profileEnd.coerceIn(b + 0.01f, 1f)
         val poly = polygon(kind)
-        val m = poly?.size ?: 1
         val full = b <= 1e-4f && e >= 0.9999f
+        val hollowAmt = if (p.profileHollow > 0.001f) p.profileHollow.coerceIn(0f, 0.95f) else 0f
 
         if (kind == 5) {
             val n = max(3, ceil(detail / 2.0 * (e - b)).toInt() + 1)
             val pts = (0 until n).map { pointAt(5, b + (e - b) * it / (n - 1)) }
-            return Profile(listOf(Loop(pts, IntArray(n) { 1 }, BooleanArray(n) { it in 1 until n - 1 }, false)), 1, false, true, true)
+            val outerLoop = Loop(
+                pts,
+                Array(n) { FaceRole.OUTER_SIDE_0 },
+                BooleanArray(n) { it in 1 until n - 1 },
+                false,
+            )
+            val cutBegin = b > 1e-4f
+            val cutEnd = e < 0.9999f
+            val loops = ArrayList<Loop>(4)
+            loops += outerLoop
+            if (hollowAmt <= 0f) {
+                if (cutBegin) {
+                    loops += Loop(
+                        listOf(V2(0f, 0f), pts.first()),
+                        Array(2) { FaceRole.PROFILE_CUT_A },
+                        booleanArrayOf(false, false),
+                        false,
+                    )
+                }
+                if (cutEnd) {
+                    loops += Loop(
+                        listOf(pts.last(), V2(0f, 0f)),
+                        Array(2) { FaceRole.PROFILE_CUT_B },
+                        booleanArrayOf(false, false),
+                        false,
+                    )
+                }
+                return Profile(loops, false, true, true)
+            }
+            val innerPts = pts.asReversed().map { V2(it.x * hollowAmt, it.y * hollowAmt) }
+            val innerLoop = Loop(
+                innerPts,
+                Array(n) { FaceRole.INNER_SIDE },
+                BooleanArray(n) { it in 1 until n - 1 },
+                false,
+            )
+            loops += innerLoop
+            if (cutBegin) {
+                loops += Loop(
+                    listOf(innerPts.last(), pts.first()),
+                    Array(2) { FaceRole.PROFILE_CUT_A },
+                    booleanArrayOf(false, false),
+                    false,
+                )
+            }
+            if (cutEnd) {
+                loops += Loop(
+                    listOf(pts.last(), innerPts.first()),
+                    Array(2) { FaceRole.PROFILE_CUT_B },
+                    booleanArrayOf(false, false),
+                    false,
+                )
+            }
+            return Profile(loops, true, true, true)
         }
 
-        val hollowAmt = if (p.profileHollow > 0.001f) p.profileHollow.coerceIn(0f, 0.95f) else 0f
         // Sample parameters along the perimeter: ends, corners of either shape, and arc samples for circles.
         val ss = sortedSetOf(b, e)
         for (c in corners(kind)) if (c > b + 1e-5f && c < e - 1e-5f) ss += c
@@ -217,31 +314,32 @@ object PrimVolume {
 
         val outer = sList.map { pointAt(kind, it) }
         val outerCorners = corners(kind)
-        fun edgeFace(s0: Float, s1: Float) = 1 + (if (poly == null) 0 else edgeAt(kind, (s0 + s1) / 2f))
+        fun edgeFace(s0: Float, s1: Float) = outerSideRole(if (poly == null) 0 else edgeAt(kind, (s0 + s1) / 2f))
         val nSeg = if (full) sList.size else sList.size - 1
-        val outerFace = IntArray(sList.size) { j ->
-            if (j < nSeg) edgeFace(sList[j], if (j + 1 < sList.size) sList[j + 1] else e) else 0
+        val outerFace = Array(sList.size) { j ->
+            if (j < nSeg) edgeFace(sList[j], if (j + 1 < sList.size) sList[j + 1] else e) else FaceRole.OUTER_SIDE_0
         }
         fun smoothOuter(j: Int): Boolean {
             val s = sList[j]
             if (!full && (j == 0 || j == sList.size - 1)) return false
             return poly == null || outerCorners.none { abs(it - s) < 1e-5f }
         }
-        val innerFaceId = m + 2
-        val cutA = m + 3
-        val cutB = m + 4
 
         if (hollowAmt <= 0f) {
             if (full) {
-                return Profile(listOf(Loop(outer, outerFace, BooleanArray(outer.size) { smoothOuter(it) }, true)), m, false, false, false)
+                return Profile(listOf(Loop(outer, outerFace, BooleanArray(outer.size) { smoothOuter(it) }, true)), false, false, false)
             }
             // Pie: centre point plus the arc, closed through the centre; the two straight edges are the cut faces.
             val pts = listOf(V2(0f, 0f)) + outer
-            val face = IntArray(pts.size)
-            face[0] = cutA
-            for (j in outer.indices) face[j + 1] = if (j < outer.size - 1) outerFace[j] else cutB
+            val face = Array(pts.size) { j ->
+                when {
+                    j == 0 -> FaceRole.PROFILE_CUT_A
+                    j < outer.size -> outerFace[j - 1]
+                    else -> FaceRole.PROFILE_CUT_B
+                }
+            }
             val smooth = BooleanArray(pts.size) { it != 0 && smoothOuter(it - 1) }
-            return Profile(listOf(Loop(pts, face, smooth, true)), m, false, true, false)
+            return Profile(listOf(Loop(pts, face, smooth, true)), false, true, false)
         }
 
         val holeSc = hollowAmt
@@ -252,9 +350,8 @@ object PrimVolume {
             return Profile(
                 listOf(
                     Loop(outer, outerFace, BooleanArray(outer.size) { smoothOuter(it) }, true),
-                    Loop(rev, IntArray(rev.size) { innerFaceId }, BooleanArray(rev.size) { smoothInner(rev.size - 1 - it) }, true),
+                    Loop(rev, Array(rev.size) { FaceRole.INNER_SIDE }, BooleanArray(rev.size) { smoothInner(rev.size - 1 - it) }, true),
                 ),
-                m,
                 true,
                 false,
                 false,
@@ -263,13 +360,16 @@ object PrimVolume {
         // Open and hollow: outer arc forward, a cut edge, inner arc backward, a cut edge back to the start.
         val pts = outer + inner.reversed()
         val k = outer.size
-        val face = IntArray(pts.size)
-        for (j in 0 until k - 1) face[j] = outerFace[j]
-        face[k - 1] = cutB
-        for (j in k until pts.size - 1) face[j] = innerFaceId
-        face[pts.size - 1] = cutA
+        val face = Array(pts.size) { j ->
+            when {
+                j < k - 1 -> outerFace[j]
+                j == k - 1 -> FaceRole.PROFILE_CUT_B
+                j < pts.size - 1 -> FaceRole.INNER_SIDE
+                else -> FaceRole.PROFILE_CUT_A
+            }
+        }
         val smooth = BooleanArray(pts.size) { j -> if (j < k) smoothOuter(j) else smoothInner(pts.size - 1 - j) }
-        return Profile(listOf(Loop(pts, face, smooth, true)), m, true, true, false)
+        return Profile(listOf(Loop(pts, face, smooth, true)), true, true, false)
     }
 
     // ---- paths ------------------------------------------------------------------------------------
@@ -383,8 +483,8 @@ object PrimVolume {
         val prof = profile(params, detail)
         val (steps, closedRing, isCirclePath) = path(params, params.profileCurve and 0x0F, prof.halfCircle, detail)
         val rows = steps.size
-        val faces = HashMap<Int, Builder>()
-        fun face(i: Int) = faces.getOrPut(i) { Builder() }
+        val faces = EnumMap<FaceRole, Builder>(FaceRole::class.java)
+        fun face(role: FaceRole) = faces.getOrPut(role) { Builder() }
 
         for (loop in prof.loops) {
             val n = loop.pts.size
@@ -436,10 +536,9 @@ object PrimVolume {
 
         // Close open path ends, including cut half-circle profiles.
         if (!closedRing) {
-            val m = prof.outerFaces
-            for ((faceIdx, k, up) in listOf(Triple(0, rows - 1, true), Triple(m + 1, 0, false))) {
+            for ((faceRole, k, up) in listOf(Triple(FaceRole.PATH_END, rows - 1, true), Triple(FaceRole.PATH_BEGIN, 0, false))) {
                 val outwardUp = if (isCirclePath) !up else up
-                val fb = face(faceIdx)
+                val fb = face(faceRole)
                 val step = steps[k]
                 val ring = prof.loops[0]
                 fun addPt(pt: V2): Int {
@@ -470,6 +569,18 @@ object PrimVolume {
                             fb.tri(o[i], inn[i], inn[i2])
                         }
                     }
+                } else if (prof.halfCircle) {
+                    val o = prof.loops[0].pts.map { addPt(it) }
+                    val inn = prof.loops[1].pts.reversed().map { addPt(it) }
+                    for (i in 0 until o.size - 1) {
+                        if (outwardUp) {
+                            fb.tri(o[i], o[i + 1], inn[i + 1])
+                            fb.tri(o[i], inn[i + 1], inn[i])
+                        } else {
+                            fb.tri(o[i], inn[i + 1], o[i + 1])
+                            fb.tri(o[i], inn[i], inn[i + 1])
+                        }
+                    }
                 } else {
                     val all = ring.pts
                     val half = all.size / 2
@@ -488,8 +599,16 @@ object PrimVolume {
             }
         }
 
-        // Close the seam of a full circular smooth face so lighting is continuous there.
-        val out = faces.toSortedMap().map { (i, b) -> b.build(i) }.filter { it.indices.isNotEmpty() }
+        // Emit faces with contiguous Second Life LLVolume face indices ordered by path topology.
+        val faceOrder = if (isCirclePath) CIRCULAR_FACE_ORDER else LINEAR_FACE_ORDER
+        val out = ArrayList<MeshFace>(faces.size)
+        var nextFaceIndex = 0
+        for (role in faceOrder) {
+            val builder = faces[role] ?: continue
+            if (builder.idx.isNotEmpty()) {
+                out += builder.build(nextFaceIndex++)
+            }
+        }
         return PrimMesh(out)
     }
 }

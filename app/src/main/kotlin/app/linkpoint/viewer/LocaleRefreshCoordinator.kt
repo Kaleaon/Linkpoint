@@ -11,53 +11,67 @@ import app.linkpoint.viewer.widgets.PresenceGlanceWidget
  * the in-app language changes or the system configuration locale updates.
  */
 object LocaleRefreshCoordinator {
+    @Volatile
+    internal var refreshObserverForTest: ((Context) -> Unit)? = null
+
     /**
      * Re-registers notification channels for [BackgroundNotificationManager],
      * [VoiceCallNotifications], [ViewerService], [LocalGridService], and [McpBridgeService],
-     * refreshes any active foreground notifications, pushes an update to [PresenceGlanceWidget],
-     * requests a refresh for Quick Settings tiles, and re-publishes dynamic launcher shortcuts.
+     * refreshes any active foreground and parcel audio media notifications, restarts active
+     * on-device voice live caption sessions with the updated app locale, pushes an update to
+     * [PresenceGlanceWidget], requests a refresh for Quick Settings tiles, and re-publishes
+     * dynamic launcher shortcuts.
      */
     fun refresh(context: Context) {
+        refreshObserverForTest?.invoke(context)
         val appContext = context.applicationContext ?: context
         val app = appContext as? LinkpointApp
         refreshInternal(
             refreshBackgroundNotifications = {
                 val manager = app?.let { runCatching { it.host.backgroundNotifications }.getOrNull() }
                 if (manager != null) {
-                    manager.ensureChannelsRegistered()
+                    manager.ensureChannelsRegistered(context)
                 } else {
-                    AndroidBackgroundNotificationPoster(appContext).ensureChannelsRegistered()
+                    AndroidBackgroundNotificationPoster(context).ensureChannelsRegistered()
                 }
             },
             refreshVoiceCallNotifications = {
-                val nm = appContext.getSystemService(NotificationManager::class.java)
+                val nm = context.getSystemService(NotificationManager::class.java)
                 if (nm != null) {
-                    VoiceCallNotifications.ensureChannels(appContext, nm)
+                    VoiceCallNotifications.ensureChannels(context, nm)
                 }
             },
             refreshViewerService = {
-                ViewerService.ensureNotificationChannel(appContext)
-                ViewerService.refreshActiveNotification(appContext)
+                ViewerService.ensureNotificationChannel(context)
+                ViewerService.refreshActiveNotification(context)
+            },
+            refreshParcelAudioMedia = {
+                val host = app?.let { runCatching { it.host }.getOrNull() }
+                host?.refreshParcelAudioLocale()
+            },
+            refreshVoiceLiveCaptions = {
+                val host = app?.let { runCatching { it.host }.getOrNull() }
+                host?.refreshVoiceLiveCaptionsLocale()
             },
             refreshLocalGridService = {
-                LocalGridService.ensureNotificationChannel(appContext)
-                LocalGridService.refreshActiveNotification(appContext)
+                LocalGridService.ensureNotificationChannel(context)
+                LocalGridService.refreshActiveNotification(context)
             },
             refreshMcpBridgeService = {
-                McpBridgeService.ensureNotificationChannel(appContext)
-                McpBridgeService.refreshActiveNotification(appContext)
+                McpBridgeService.ensureNotificationChannel(context)
+                McpBridgeService.refreshActiveNotification(context)
             },
             refreshPresenceWidget = {
-                PresenceGlanceWidget.pushUpdate(appContext)
+                PresenceGlanceWidget.pushUpdate(context)
             },
             refreshQuickSettingsTiles = {
-                requestQuickSettingsTilesRefresh(appContext)
+                requestQuickSettingsTilesRefresh(context)
             },
             refreshLauncherShortcuts = {
                 val host = app?.let { runCatching { it.host }.getOrNull() }
                 if (host != null) {
                     LauncherShortcutPublisher.publish(
-                        context = appContext,
+                        context = context,
                         savedAccounts = host.savedAccounts.value,
                         favoriteLandmarks = host.session.favoriteLandmarks.value,
                     )
@@ -70,6 +84,8 @@ object LocaleRefreshCoordinator {
         refreshBackgroundNotifications: () -> Unit,
         refreshVoiceCallNotifications: () -> Unit = {},
         refreshViewerService: () -> Unit,
+        refreshParcelAudioMedia: () -> Unit = {},
+        refreshVoiceLiveCaptions: () -> Unit = {},
         refreshLocalGridService: () -> Unit,
         refreshMcpBridgeService: () -> Unit,
         refreshPresenceWidget: () -> Unit,
@@ -79,6 +95,8 @@ object LocaleRefreshCoordinator {
         val _ = runCatching { refreshBackgroundNotifications() }
         val _ = runCatching { refreshVoiceCallNotifications() }
         val _ = runCatching { refreshViewerService() }
+        val _ = runCatching { refreshParcelAudioMedia() }
+        val _ = runCatching { refreshVoiceLiveCaptions() }
         val _ = runCatching { refreshLocalGridService() }
         val _ = runCatching { refreshMcpBridgeService() }
         val _ = runCatching { refreshPresenceWidget() }

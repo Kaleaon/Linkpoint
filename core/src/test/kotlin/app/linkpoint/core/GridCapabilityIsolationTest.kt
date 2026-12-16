@@ -18,12 +18,6 @@ import app.linkpoint.core.scene.MaterialFetcher
 import app.linkpoint.core.voice.IceServerConfig
 import app.linkpoint.core.voice.VoiceAvailability
 import app.linkpoint.core.voice.VoiceController
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.nio.file.Files
-import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +34,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 
 class GridCapabilityIsolationTest {
     private lateinit var tempRoot: File
@@ -224,10 +224,8 @@ class GridCapabilityIsolationTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val http = object : Http {
-                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse =
-                    HttpResponse(404, ByteArray(0))
-                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse =
-                    HttpResponse(404, ByteArray(0))
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
+                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
             }
             val voice = VoiceController(http, scope) { emptyMap() }
             voice.gridKey = Grid.AGNI.key
@@ -297,15 +295,19 @@ class GridCapabilityIsolationTest {
                             releaseAgni.await()
                             HttpResponse(200, matAgniBytes)
                         }
+
                         url.startsWith("http://osgrid.example/cap/viewer-asset") && "material_id=" in url ->
                             HttpResponse(200, matOsgridBytes)
+
                         url.startsWith("https://agni.example/cap/viewer-asset") && "sound_id=" in url -> {
                             soundAgniStarted.complete(Unit)
                             releaseSoundAgni.await()
                             HttpResponse(200, oggAgniBytes)
                         }
+
                         url.startsWith("http://osgrid.example/cap/viewer-asset") && "sound_id=" in url ->
                             HttpResponse(200, oggOsgridBytes)
+
                         else -> HttpResponse(404, ByteArray(0))
                     }
                 }
@@ -318,8 +320,10 @@ class GridCapabilityIsolationTest {
                             releaseLegacyAgni.await()
                             HttpResponse(200, legacyAgniBody)
                         }
+
                         url.startsWith("http://osgrid.example/cap/render-materials") ->
                             HttpResponse(200, legacyOsgridBody)
+
                         else -> HttpResponse(404, ByteArray(0))
                     }
                 }
@@ -409,8 +413,7 @@ class GridCapabilityIsolationTest {
                     }
                     return HttpResponse(404, ByteArray(0))
                 }
-                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse =
-                    HttpResponse(404, ByteArray(0))
+                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
             }
 
             val textures = TextureFetcher(http, scope, { activeCap.get() }, diskCache = caches.textures)
@@ -436,10 +439,8 @@ class GridCapabilityIsolationTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val http = object : Http {
-                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse =
-                    HttpResponse(404, ByteArray(0))
-                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse =
-                    HttpResponse(404, ByteArray(0))
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
+                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
             }
             val session = ViewerSession(http, scope)
 

@@ -1,14 +1,27 @@
 package app.linkpoint.viewer.audio
 
+import app.linkpoint.core.BackgroundPowerProfile
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.voice.VoiceSessionState
 import app.linkpoint.viewer.ConnectionNotificationInfo
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -113,9 +126,9 @@ class AudioBusDecouplingTest {
             val soundDisabled = AudioSettings(masterMuted = false, soundOn = false, soundVolume = 0.8f)
             val zeroVolume = AudioSettings(masterMuted = false, soundOn = true, soundVolume = 0.0f)
 
-            SoundController.playStereoPanTest(mutedWorld, scope) { invocations.incrementAndGet() }
-            SoundController.playStereoPanTest(soundDisabled, scope) { invocations.incrementAndGet() }
-            SoundController.playStereoPanTest(zeroVolume, scope) { invocations.incrementAndGet() }
+            assertNull(SoundController.playStereoPanTest(mutedWorld, scope) { val _ = invocations.incrementAndGet() })
+            assertNull(SoundController.playStereoPanTest(soundDisabled, scope) { val _ = invocations.incrementAndGet() })
+            assertNull(SoundController.playStereoPanTest(zeroVolume, scope) { val _ = invocations.incrementAndGet() })
 
             Thread.sleep(100L)
             assertEquals(0, invocations.get())
@@ -132,10 +145,12 @@ class AudioBusDecouplingTest {
             val captured = AtomicReference<ShortArray?>()
             val cfg = AudioSettings(masterMuted = false, masterVolume = 1.0f, soundOn = true, soundVolume = 0.8f)
 
-            SoundController.playStereoPanTest(cfg, scope) { pcm ->
-                captured.set(pcm)
-                latch.countDown()
-            }
+            assertNotNull(
+                SoundController.playStereoPanTest(cfg, scope) { pcm ->
+                    captured.set(pcm)
+                    latch.countDown()
+                },
+            )
 
             assertTrue("Expected stereo pan test to invoke playback", latch.await(3, TimeUnit.SECONDS))
             val pcm = captured.get()
@@ -226,5 +241,115 @@ class AudioBusDecouplingTest {
         val shellStringsXml = resolveAppFile("src/main/res/values/strings_shell.xml").readText()
         assertTrue(shellStringsXml.contains("""<string name="service_action_unmute_audio">Unmute world audio</string>"""))
         assertTrue(shellStringsXml.contains("""<string name="service_action_mute_audio">Mute world audio</string>"""))
+    }
+
+    @Test
+    fun soundControllerStereoPanTestIsSingleFlightOnRapidCalls() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val activeJob = AtomicReference<Job?>(null)
+        val cfg = AudioSettings(masterMuted = false, masterVolume = 1.0f, soundOn = true, soundVolume = 0.8f)
+        try {
+            val firstStarted = CountDownLatch(1)
+            val firstCancelled = CountDownLatch(1)
+            val firstGate = CompletableDeferred<Unit>()
+            val secondCompleted = CountDownLatch(1)
+
+            val job1 = SoundController.playStereoPanTest(cfg, scope, activeJob) {
+                firstStarted.countDown()
+                try {
+                    firstGate.await()
+                } finally {
+                    firstCancelled.countDown()
+                }
+            }
+            assertNotNull(job1)
+            assertTrue("First stereo pan test should start", firstStarted.await(3, TimeUnit.SECONDS))
+
+            val job2 = SoundController.playStereoPanTest(cfg, scope, activeJob) {
+                secondCompleted.countDown()
+            }
+            assertNotNull(job2)
+            assertTrue("Rapid second call must cancel prior stereo pan test", firstCancelled.await(3, TimeUnit.SECONDS))
+            assertTrue("Second stereo pan test must complete", secondCompleted.await(3, TimeUnit.SECONDS))
+            job1!!.join()
+            job2!!.join()
+            assertTrue(job1.isCancelled)
+            assertNull(activeJob.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun soundControllerStereoPanTestCancelsOnReleaseAndBackgroundSuspend() {
+        val cfg = AudioSettings(masterMuted = false, masterVolume = 1.0f, soundOn = true, soundVolume = 0.8f)
+
+        // 1. Release cancellation stops active playback and clears the tracked job.
+        val releaseScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val releaseActiveJob = AtomicReference<Job?>(null)
+        try {
+            val started = CountDownLatch(1)
+            val cleanedUp = CountDownLatch(1)
+            val job = SoundController.playStereoPanTest(cfg, releaseScope, releaseActiveJob) {
+                started.countDown()
+                try {
+                    awaitCancellation()
+                } finally {
+                    cleanedUp.countDown()
+                }
+            }
+            assertNotNull(job)
+            assertTrue("Stereo pan test should start", started.await(3, TimeUnit.SECONDS))
+
+            SoundController.cancelStereoPanTest(releaseActiveJob)
+            assertTrue("Release cancellation must run cleanup finally block", cleanedUp.await(3, TimeUnit.SECONDS))
+            assertNull(releaseActiveJob.get())
+        } finally {
+            releaseScope.cancel()
+        }
+
+        // 2. Background power-profile transition triggers onSuspend cancellation.
+        val dispatcher = StandardTestDispatcher()
+        val testScope = TestScope(dispatcher)
+        val suspendActiveJob = AtomicReference<Job?>(null)
+        val powerProfile = MutableStateFlow(BackgroundPowerProfile.FOREGROUND)
+        var suspendCleanedUp = false
+        val tickJob = testScope.launch {
+            SoundController.runTickLoop(
+                powerProfile = powerProfile,
+                voiceState = MutableStateFlow(VoiceSessionState.IDLE),
+                isSpatialChannel = MutableStateFlow(false),
+                onSuspend = { SoundController.cancelStereoPanTest(suspendActiveJob) },
+                onFullTick = {},
+                onVoiceSpatialTick = {},
+            )
+        }
+        try {
+            val job = SoundController.playStereoPanTest(
+                cfg = cfg,
+                scope = testScope,
+                activeJob = suspendActiveJob,
+                dispatcher = dispatcher,
+            ) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    suspendCleanedUp = true
+                }
+            }
+            assertNotNull(job)
+            testScope.runCurrent()
+            assertTrue(job!!.isActive)
+            assertFalse(suspendCleanedUp)
+
+            powerProfile.value = BackgroundPowerProfile.BACKGROUND_PAUSED
+            testScope.runCurrent()
+            assertTrue("Background suspension must cancel active stereo pan test", suspendCleanedUp)
+            assertTrue(job.isCancelled)
+            assertNull(suspendActiveJob.get())
+        } finally {
+            tickJob.cancel()
+        }
     }
 }

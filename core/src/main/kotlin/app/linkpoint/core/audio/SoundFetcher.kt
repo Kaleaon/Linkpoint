@@ -2,8 +2,7 @@ package app.linkpoint.core.audio
 
 import app.linkpoint.core.cache.DiskByteCache
 import app.linkpoint.core.net.Http
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
+import app.linkpoint.core.scene.AssetStreamingTier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +11,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /** A downloaded sound: the Ogg Vorbis file itself (for the platform's decoder) and what we learned from its headers. */
 class Sound(val id: UUID, val bytes: ByteArray, val info: OggInfo)
@@ -25,14 +26,15 @@ class SoundFetcher(
     private val http: Http,
     private val scope: CoroutineScope,
     private val capability: () -> String?,
-    private val maxCacheBytes: Long = 24L * 1024 * 1024,
-    private val maxBytesPerSound: Int = 4 * 1024 * 1024,
+    private val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    val maxBytesPerSound: Int = DEFAULT_MAX_BYTES_PER_SOUND,
     private val retryAfterMs: Long = 30_000,
     private val clock: () -> Long = System::currentTimeMillis,
-    maxConcurrent: Int = 4,
+    maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     private val diskCache: DiskByteCache? = null,
 ) : SoundAssets {
-    private val gate = Semaphore(maxConcurrent)
+    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
+    private val gate = Semaphore(this.maxConcurrent)
     private val lock = Any()
     private val generation = AtomicLong(0L)
     private class Entry(val result: CompletableDeferred<Result<Sound>>, var at: Long = 0L, var job: Job? = null)
@@ -49,9 +51,30 @@ class SoundFetcher(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun request(soundId: UUID) {
+        val _ = requestEntry(soundId, forceRetry = false)
+    }
+
+    /**
+     * Fetches and returns [Sound] (with parsed [OggInfo] duration metadata), awaiting any in-flight download.
+     * When [forceRetry] is true, bypasses the [retryAfterMs] failure cooldown to start a fresh download.
+     */
+    suspend fun fetch(soundId: UUID, forceRetry: Boolean = false): Result<Sound> {
+        val entry = requestEntry(soundId, forceRetry = forceRetry)
+            ?: return Result.failure(java.io.IOException("No ViewerAsset capability for sound $soundId"))
+        return try {
+            entry.result.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun requestEntry(soundId: UUID, forceRetry: Boolean): Entry? {
         val cacheKey = "sound_$soundId"
         val cap = capability()
-        if (cap == null && diskCache?.contains(cacheKey) != true) return
+        if (cap == null && diskCache?.contains(cacheKey) != true) return null
         val reqGen = generation.get()
         val mine = CompletableDeferred<Result<Sound>>()
         val entry: Entry
@@ -60,7 +83,9 @@ class SoundFetcher(
             if (existing != null) {
                 val done = existing.result.isCompleted
                 val failed = done && existing.result.getCompleted().isFailure
-                if (!failed || clock() - existing.at < retryAfterMs) return // cached, in flight, or failed too recently to retry
+                if (!failed || (!forceRetry && clock() - existing.at < retryAfterMs)) {
+                    return existing
+                }
             }
             entry = Entry(mine, clock())
             entries[soundId] = entry
@@ -75,6 +100,7 @@ class SoundFetcher(
                         if (cached != null) {
                             Sound(soundId, cached, OggInfo.parse(cached))
                         } else {
+                            val expectedDirGen = diskCache?.dirGeneration()
                             val activeCap = cap ?: capability() ?: throw java.io.IOException("No ViewerAsset capability for sound $soundId")
                             val sep = if (activeCap.contains('?')) '&' else '?'
                             val r = http.get(
@@ -89,7 +115,7 @@ class SoundFetcher(
                             if (!r.ok) throw java.io.IOException("Sound $soundId: HTTP ${r.status}")
                             if (r.body.size > maxBytesPerSound) throw java.io.IOException("Sound $soundId is ${r.body.size} bytes, more than the $maxBytesPerSound limit")
                             val parsed = OggInfo.parse(r.body)
-                            diskCache?.put(cacheKey, r.body)
+                            diskCache?.put(cacheKey, r.body, expectedDirGeneration = expectedDirGen)
                             Sound(soundId, r.body, parsed)
                         }
                     }
@@ -98,7 +124,10 @@ class SoundFetcher(
             synchronized(lock) {
                 if (generation.get() == reqGen && entries[soundId] === entry) {
                     entry.at = clock()
-                    result.getOrNull()?.let { cachedBytes += it.bytes.size; evict(keep = soundId) }
+                    result.getOrNull()?.let {
+                        cachedBytes += it.bytes.size
+                        evict(keep = soundId)
+                    }
                 }
             }
             mine.complete(result)
@@ -110,6 +139,7 @@ class SoundFetcher(
                 job.cancel()
             }
         }
+        return entry
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -119,7 +149,10 @@ class SoundFetcher(
             val (id, e) = it.next()
             if (id == keep || !e.result.isCompleted) continue
             val s = e.result.getCompleted().getOrNull()
-            if (s != null) { cachedBytes -= s.bytes.size; it.remove() }
+            if (s != null) {
+                cachedBytes -= s.bytes.size
+                it.remove()
+            }
         }
     }
 
@@ -150,5 +183,33 @@ class SoundFetcher(
             cachedBytes = 0
         }
         for (j in jobsToCancel) j.cancel()
+    }
+
+    companion object {
+        const val DEFAULT_MAX_CACHE_BYTES: Long = 24L * 1024 * 1024
+        const val DEFAULT_MAX_BYTES_PER_SOUND: Int = 4 * 1024 * 1024
+        const val DEFAULT_MAX_CONCURRENT: Int = 4
+
+        /** Construct a [SoundFetcher] configured with the limits of [tier]. */
+        fun forStreamingTier(
+            tier: AssetStreamingTier,
+            http: Http,
+            scope: CoroutineScope,
+            capability: () -> String?,
+            maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+            retryAfterMs: Long = 30_000,
+            clock: () -> Long = System::currentTimeMillis,
+            diskCache: DiskByteCache? = null,
+        ): SoundFetcher = SoundFetcher(
+            http = http,
+            scope = scope,
+            capability = capability,
+            maxCacheBytes = maxCacheBytes,
+            maxBytesPerSound = tier.soundMaxBytesPerSound,
+            retryAfterMs = retryAfterMs,
+            clock = clock,
+            maxConcurrent = tier.soundMaxConcurrent,
+            diskCache = diskCache,
+        )
     }
 }

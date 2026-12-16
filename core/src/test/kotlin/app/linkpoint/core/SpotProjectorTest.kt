@@ -15,10 +15,10 @@ import app.linkpoint.core.scene.projectorLod
 import app.linkpoint.core.scene.projectorOrigin
 import app.linkpoint.core.scene.projectorRange
 import app.linkpoint.core.scene.resolveSpotProjector
-import java.util.UUID
-import kotlin.math.PI
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
+import kotlin.math.PI
 
 /**
  * Hand-computed vectors for the spot projector (design §6, E-3), derived

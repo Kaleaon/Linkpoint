@@ -2,9 +2,9 @@ package app.linkpoint.core
 
 import app.linkpoint.core.env.CloudBind
 import app.linkpoint.core.env.resolveCloudBind
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Cloud noise-texture fetch + bind (design §6, clouds; session 207). Pins the

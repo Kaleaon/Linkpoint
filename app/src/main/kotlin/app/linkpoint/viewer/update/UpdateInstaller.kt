@@ -20,8 +20,7 @@ object UpdateInstaller {
      * Since API 26 the grant is per-app; without it the installer intent is
      * refused and the user must be routed to Settings first.
      */
-    fun canRequestInstall(ctx: Context): Boolean =
-        ctx.packageManager.canRequestPackageInstalls()
+    fun canRequestInstall(ctx: Context): Boolean = ctx.packageManager.canRequestPackageInstalls()
 
     fun installIntent(ctx: Context, apk: File): Intent {
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", apk)
@@ -36,9 +35,8 @@ object UpdateInstaller {
     }
 
     /** The per-app "Install unknown apps" settings screen for this package. */
-    fun unknownSourcesSettingsIntent(ctx: Context): Intent =
-        Intent(
-            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            "package:${ctx.packageName}".toUri(),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun unknownSourcesSettingsIntent(ctx: Context): Intent = Intent(
+        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+        "package:${ctx.packageName}".toUri(),
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 }

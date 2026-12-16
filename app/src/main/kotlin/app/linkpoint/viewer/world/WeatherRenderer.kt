@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.env.WeatherFrame
+import app.linkpoint.core.scene.WaterRenderLayers
 import com.google.android.filament.Box
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
@@ -29,6 +30,7 @@ internal class WeatherRenderer(
     private var ib: IndexBuffer? = null
     private var matInstance: MaterialInstance? = null
     private var inScene: Boolean = false
+    private var appliedDropCount: Int = DROP_COUNT
 
     /** True once GPU buffers and entity have been lazily allocated for active precipitation. */
     internal val isGpuInitialized: Boolean
@@ -110,12 +112,14 @@ internal class WeatherRenderer(
             .castShadows(false)
             .receiveShadows(false)
             .priority(6)
+            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
             .build(engine, ent)
 
         vb = vertexBuffer
         ib = indexBuffer
         matInstance = inst
         entity = ent
+        appliedDropCount = DROP_COUNT
         return true
     }
 
@@ -124,8 +128,10 @@ internal class WeatherRenderer(
         cameraPos: FloatArray,
         timeSeconds: Float,
         enabledByFilter: Boolean,
+        maxDropCount: Int = DROP_COUNT,
     ) {
-        val shouldDraw = enabledByFilter && frame.isPrecipitationVisible && frame.activeDensity > 0.01f
+        val effectiveDropCount = resolveActiveDropCount(maxDropCount)
+        val shouldDraw = enabledByFilter && effectiveDropCount > 0 && frame.isPrecipitationVisible && frame.activeDensity > 0.01f
         if (!shouldDraw) {
             if (inScene && entity != 0) {
                 scene.remove(entity)
@@ -137,7 +143,26 @@ internal class WeatherRenderer(
         if (!ensureInitialized()) return
         val inst = matInstance ?: return
         val ent = entity
+        val vertexBuffer = vb ?: return
+        val indexBuffer = ib ?: return
         if (ent == 0) return
+
+        if (appliedDropCount != effectiveDropCount) {
+            val rm = engine.renderableManager
+            val ri = rm.getInstance(ent)
+            if (ri != 0) {
+                rm.setGeometryAt(
+                    ri,
+                    0,
+                    RenderableManager.PrimitiveType.TRIANGLES,
+                    vertexBuffer,
+                    indexBuffer,
+                    0,
+                    effectiveDropCount * 6,
+                )
+                appliedDropCount = effectiveDropCount
+            }
+        }
 
         if (!inScene) {
             scene.addEntity(ent)
@@ -173,9 +198,12 @@ internal class WeatherRenderer(
         vb = null
         ib?.let { engine.destroyIndexBuffer(it) }
         ib = null
+        appliedDropCount = DROP_COUNT
     }
 
     companion object {
         const val DROP_COUNT = 1024
+
+        fun resolveActiveDropCount(maxDropCount: Int): Int = maxDropCount.coerceIn(0, DROP_COUNT)
     }
 }

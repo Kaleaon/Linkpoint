@@ -46,6 +46,9 @@ class SharedAvatarPoseCoordinator(
         var cachedComplexitySettingsVersion: Long = Long.MIN_VALUE,
         var cachedMaterialVersion: Long = Long.MIN_VALUE,
         var cachedReadyAttachmentsVersion: Long = Long.MIN_VALUE,
+        var cachedMeshDecodeVersion: Long = Long.MIN_VALUE,
+        var hasMeshAttachments: Boolean = false,
+        var wasInFrustum: Boolean = true,
         var cachedIsSelf: Boolean = false,
         var lastCollisionPlane: Vec4? = null,
     )
@@ -56,10 +59,14 @@ class SharedAvatarPoseCoordinator(
         var pose: AvatarPose,
         var poseRevision: Long = 0L,
         var lastSkinNanos: Long = 0L,
+        val animPlayer: AnimationPlayer = AnimationPlayer(),
+        var cachedAnimRevision: Long = -1L,
         var jointPosOverrides: Map<String, Vec3> = emptyMap(),
         var indexedJointPosOverrides: IndexedJointPosOverrides = IndexedJointPosOverrides.fromMap(jointPosOverrides),
         val poseWorkspace: AvatarPoseWorkspace = AvatarPoseWorkspace(),
         var overridesDirty: Boolean = false,
+        var wasInFrustum: Boolean = true,
+        var wasOwnerJellyDolled: Boolean = false,
     )
 
     private val states = HashMap<Long, AvatarState>()
@@ -68,6 +75,20 @@ class SharedAvatarPoseCoordinator(
     private val animeshJointOverrides = HashMap<Long, Map<String, Vec3>>()
     private val seen = HashSet<Long>()
     private val seenAnimesh = HashSet<Long>()
+    private val resolveAnim: (UUID) -> KeyframeAnim? = { id ->
+        val fetcher = animFetcher
+        if (fetcher != null) {
+            val cached = fetcher.peek(id)
+            if (cached != null) {
+                cached
+            } else {
+                val _ = fetcher.request(id)
+                null
+            }
+        } else {
+            null
+        }
+    }
 
     private val complexitySettingsCounter = AtomicLong(0L)
     val complexitySettingsVersion: Long get() = complexitySettingsCounter.get()
@@ -110,7 +131,7 @@ class SharedAvatarPoseCoordinator(
      */
     fun updateJointOverrides(
         avatarSkins: Map<Long, List<LlMesh.MeshSkin>>,
-        animeshSkins: Map<Long, LlMesh.MeshSkin>,
+        animeshSkins: Map<Long, List<LlMesh.MeshSkin>>,
     ) {
         val nextAvatar = HashMap<Long, Map<String, Vec3>>(avatarSkins.size)
         for ((avatarId, skins) in avatarSkins) {
@@ -129,14 +150,14 @@ class SharedAvatarPoseCoordinator(
         }
 
         val nextAnimesh = HashMap<Long, Map<String, Vec3>>(animeshSkins.size)
-        for ((objId, skin) in animeshSkins) {
-            val overrides = AvatarRig.extractJointPositionOverrides(skin)
-            if (overrides.isNotEmpty()) nextAnimesh[objId] = overrides
+        for ((animeshRootId, skins) in animeshSkins) {
+            val overrides = AvatarRig.extractJointPositionOverrides(skins)
+            if (overrides.isNotEmpty()) nextAnimesh[animeshRootId] = overrides
         }
         animeshJointOverrides.clear()
         animeshJointOverrides.putAll(nextAnimesh)
-        for ((objId, st) in animeshStates) {
-            val overrides = animeshJointOverrides[objId].orEmpty()
+        for ((animeshRootId, st) in animeshStates) {
+            val overrides = animeshJointOverrides[animeshRootId].orEmpty()
             if (st.jointPosOverrides != overrides) {
                 st.jointPosOverrides = overrides
                 st.indexedJointPosOverrides = IndexedJointPosOverrides.fromMap(overrides)
@@ -209,11 +230,17 @@ class SharedAvatarPoseCoordinator(
         readyAttachmentsVersion: Long = UNVERSIONED,
         materialVersion: Long = UNVERSIONED,
         baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
+        triangleLookup: ((SimObject) -> Int)? = null,
+        meshDecodeVersion: Long = UNVERSIONED,
+        frustumCuller: FrustumCuller? = null,
+        batterySaverEnabled: Boolean = false,
+        governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
     ) {
         consumePendingSkeletonReset(ownAvatarId)
         seen.clear()
         seenAnimesh.clear()
         val bodyAttachments = HashMap<Long, ArrayList<SimObject>>()
+        val animeshRoots = ArrayList<SimObject>()
 
         for (o in all) {
             if (o.isAvatar) continue
@@ -223,9 +250,9 @@ class SharedAvatarPoseCoordinator(
                 val avatar = scene.get(attachRoot.parentId) ?: continue
                 if (!avatar.isAvatar) continue
                 bodyAttachments.getOrPut(avatar.localId) { ArrayList() }.add(o)
-            } else if (o.isAnimesh && o.sculpt?.kind == SculptKind.MESH) {
-                seenAnimesh += o.localId
-                processAnimesh(o, dt, nowNanos)
+            }
+            if (scene.isIndexedAnimeshRoot(o.localId)) {
+                animeshRoots.add(o)
             }
         }
 
@@ -245,6 +272,25 @@ class SharedAvatarPoseCoordinator(
                 readyAttachmentsVersion = readyAttachmentsVersion,
                 materialVersion = materialVersion,
                 baseColorResolver = baseColorResolver,
+                triangleLookup = triangleLookup,
+                meshDecodeVersion = meshDecodeVersion,
+                frustumCuller = frustumCuller,
+                batterySaverEnabled = batterySaverEnabled,
+                governorTier = governorTier,
+            )
+        }
+
+        for (o in animeshRoots) {
+            seenAnimesh += o.localId
+            processAnimesh(
+                o = o,
+                scene = scene,
+                dt = dt,
+                nowNanos = nowNanos,
+                cameraPos = cameraPos,
+                frustumCuller = frustumCuller,
+                batterySaverEnabled = batterySaverEnabled,
+                governorTier = governorTier,
             )
         }
 
@@ -268,17 +314,15 @@ class SharedAvatarPoseCoordinator(
         readyAttachmentsVersion: Long = UNVERSIONED,
         materialVersion: Long = UNVERSIONED,
         baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
+        triangleLookup: ((SimObject) -> Int)? = null,
+        meshDecodeVersion: Long = UNVERSIONED,
+        frustumCuller: FrustumCuller? = null,
+        batterySaverEnabled: Boolean = false,
+        governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
     ) {
         consumePendingSkeletonReset(ownAvatarId)
         seen.clear()
         seenAnimesh.clear()
-
-        for (o in scene.animeshObjects()) {
-            if (o.sculpt?.kind == SculptKind.MESH) {
-                seenAnimesh += o.localId
-                processAnimesh(o, dt, nowNanos)
-            }
-        }
 
         for (av in scene.avatars()) {
             seen += av.localId
@@ -295,7 +339,28 @@ class SharedAvatarPoseCoordinator(
                 readyAttachmentsVersion = readyAttachmentsVersion,
                 materialVersion = materialVersion,
                 baseColorResolver = baseColorResolver,
+                triangleLookup = triangleLookup,
+                meshDecodeVersion = meshDecodeVersion,
+                frustumCuller = frustumCuller,
+                batterySaverEnabled = batterySaverEnabled,
+                governorTier = governorTier,
             )
+        }
+
+        for (o in scene.animeshObjects()) {
+            if (scene.animeshRoot(o)?.localId == o.localId) {
+                seenAnimesh += o.localId
+                processAnimesh(
+                    o = o,
+                    scene = scene,
+                    dt = dt,
+                    nowNanos = nowNanos,
+                    cameraPos = cameraPos,
+                    frustumCuller = frustumCuller,
+                    batterySaverEnabled = batterySaverEnabled,
+                    governorTier = governorTier,
+                )
+            }
         }
 
         if (states.isNotEmpty()) states.keys.retainAll(seen)
@@ -304,37 +369,104 @@ class SharedAvatarPoseCoordinator(
         if (animeshJointOverrides.isNotEmpty()) animeshJointOverrides.keys.retainAll(seenAnimesh)
     }
 
-    private fun processAnimesh(o: SimObject, dt: Float, nowNanos: Long) {
+    private fun processAnimesh(
+        o: SimObject,
+        scene: SceneStore,
+        dt: Float,
+        nowNanos: Long,
+        cameraPos: Vec3?,
+        frustumCuller: FrustumCuller?,
+        batterySaverEnabled: Boolean,
+        governorTier: AdaptiveFrameGovernor.BudgetTier,
+    ) {
+        val attachRoot = scene.attachmentRoot(o)
+        val ownerAvatar = attachRoot?.let { scene.get(it.parentId) }?.takeIf { it.isAvatar }
+        val pos = ownerAvatar?.let { scene.interpolatedWorldTransform(it, nowNanos)?.first }
+            ?: scene.interpolatedWorldTransform(o, nowNanos)?.first
+            ?: o.position
+        val inFrustum = if (frustumCuller != null) {
+            val radius = (maxOf(o.scale.x, o.scale.y, o.scale.z) * 0.87f).coerceAtLeast(1.5f)
+            frustumCuller.intersectsSphere(pos.x, pos.y, pos.z, radius)
+        } else {
+            true
+        }
+        val ownerJellyDolled = ownerAvatar != null && states[ownerAvatar.localId]?.jellyDolled == true
+        val objAnim = scene.objectAnimation(o.fullId)
+        val activeAnimSequences = objAnim?.animationSequences.orEmpty()
+        val animRevision = objAnim?.revision ?: -1L
         val st = animeshStates[o.localId]
         val overrides = animeshJointOverrides[o.localId].orEmpty()
         if (st == null) {
+            val player = AnimationPlayer()
             val workspace = AvatarPoseWorkspace()
             val indexedOverrides = IndexedJointPosOverrides.fromMap(overrides)
-            val pose = AvatarRig.computePoseInto(
+            val useWorkspaceAnim = !ownerJellyDolled && inFrustum && animFetcher != null && activeAnimSequences.isNotEmpty()
+            if (useWorkspaceAnim) {
+                AvatarRig.resetWorkspaceLocalRotationsToIdentity(workspace)
+                stepAnimationsInto(player, activeAnimSequences, 0f, workspace)
+            }
+            val pose = AvatarRig.computeAnimeshPoseInto(
                 workspace = workspace,
-                avatarScaleZ = o.scale.z.coerceIn(0.5f, 3.0f),
-                motion = AvatarMotionPose.STAND,
                 indexedJointPosOverrides = indexedOverrides,
+                useWorkspaceAnim = useWorkspaceAnim,
             )
             animeshStates[o.localId] = AnimeshState(
                 localId = o.localId,
                 pose = pose,
                 poseRevision = 1L,
                 lastSkinNanos = nowNanos,
+                animPlayer = player,
+                cachedAnimRevision = animRevision,
                 jointPosOverrides = overrides,
                 indexedJointPosOverrides = indexedOverrides,
                 poseWorkspace = workspace,
+                wasInFrustum = inFrustum,
+                wasOwnerJellyDolled = ownerJellyDolled,
             )
         } else {
             st.phaseSeconds += dt
-            if (st.overridesDirty || nowNanos - st.lastSkinNanos >= IDLE_SKIN_INTERVAL_NS) {
+            val unJellyDolled = st.wasOwnerJellyDolled && !ownerJellyDolled
+            st.wasOwnerJellyDolled = ownerJellyDolled
+            if (!inFrustum) {
+                st.wasInFrustum = false
+                return
+            }
+            val reenteredFrustum = !st.wasInFrustum
+            st.wasInFrustum = true
+            val animChanged = animRevision != st.cachedAnimRevision
+            val hasAnims = st.animPlayer.hasTracks() || activeAnimSequences.isNotEmpty()
+            val baseCadence = if (hasAnims) ACTIVE_SKIN_INTERVAL_NS else IDLE_SKIN_INTERVAL_NS
+            val camDistSq = distanceSquared(pos, cameraPos)
+            val cadence = resolveSkinCadenceNs(
+                baseCadenceNs = baseCadence,
+                isSelf = false,
+                isJellyDolled = ownerJellyDolled,
+                camDistSq = camDistSq,
+                batterySaverEnabled = batterySaverEnabled,
+                governorTier = governorTier,
+            )
+            val shouldRecompute = if (ownerJellyDolled) {
+                reenteredFrustum || nowNanos - st.lastSkinNanos >= cadence
+            } else {
+                reenteredFrustum || unJellyDolled || st.overridesDirty || animChanged || nowNanos - st.lastSkinNanos >= cadence
+            }
+            if (shouldRecompute) {
                 st.overridesDirty = false
-                st.pose = AvatarRig.computePoseInto(
+                st.cachedAnimRevision = animRevision
+                val useWorkspaceAnim = !ownerJellyDolled && animFetcher != null && hasAnims
+                if (useWorkspaceAnim) {
+                    AvatarRig.resetWorkspaceLocalRotationsToIdentity(st.poseWorkspace)
+                    stepAnimationsInto(
+                        st.animPlayer,
+                        activeAnimSequences,
+                        st.phaseSeconds,
+                        st.poseWorkspace,
+                    )
+                }
+                st.pose = AvatarRig.computeAnimeshPoseInto(
                     workspace = st.poseWorkspace,
-                    avatarScaleZ = o.scale.z.coerceIn(0.5f, 3.0f),
-                    motion = AvatarMotionPose.STAND,
-                    phaseSeconds = st.phaseSeconds,
                     indexedJointPosOverrides = st.indexedJointPosOverrides,
+                    useWorkspaceAnim = useWorkspaceAnim,
                 )
                 st.poseRevision++
                 st.lastSkinNanos = nowNanos
@@ -355,6 +487,11 @@ class SharedAvatarPoseCoordinator(
         readyAttachmentsVersion: Long = UNVERSIONED,
         materialVersion: Long = UNVERSIONED,
         baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
+        triangleLookup: ((SimObject) -> Int)? = null,
+        meshDecodeVersion: Long = UNVERSIONED,
+        frustumCuller: FrustumCuller? = null,
+        batterySaverEnabled: Boolean = false,
+        governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
     ) {
         val wt = scene.interpolatedWorldTransform(o, nowNanos) ?: return
         val pos = wt.first
@@ -365,10 +502,19 @@ class SharedAvatarPoseCoordinator(
         val hasPbr = baseColorResolver != null || pbrResolver != null
         val effectiveReadyVer = if (readyAttachmentIds == null) NO_READY_FILTER_VERSION else readyAttachmentsVersion
         val effectiveMatVer = if (!hasPbr) NO_PBR_VERSION else materialVersion
+        val effectiveMeshDecodeVer = if (triangleLookup == null) NO_MESH_TRIANGLE_VERSION else meshDecodeVersion
+        val effectiveTriangleLookup = triangleLookup ?: DEFAULT_TRIANGLE_LOOKUP
+        val inFrustum = if (isSelf || frustumCuller == null) {
+            true
+        } else {
+            val avatarRadius = (o.scale.z.coerceIn(0.8f, 4.0f) * 1.25f).coerceAtLeast(1.8f)
+            frustumCuller.intersectsSphere(pos.x, pos.y, pos.z, avatarRadius)
+        }
 
         val existing = states[o.localId]
         if (existing == null) {
             val attachments = precomputedAttachments ?: scene.bodyAttachmentsOf(o.localId)
+            val hasMeshAttachments = hasAnyMeshAttachment(attachments)
             val hidden = AvatarAppearanceResolver.hiddenClassicSlots(
                 attachments = attachments,
                 readyAttachmentIds = readyAttachmentIds,
@@ -380,11 +526,13 @@ class SharedAvatarPoseCoordinator(
             val report = AvatarComplexity.evaluate(
                 avatar = o,
                 bodyAttachments = attachments,
+                triangleLookup = effectiveTriangleLookup,
                 maxComplexity = maxAvatarComplexity,
                 isSelf = isSelf,
                 override = override,
             )
             val activeAnimIds = appState?.animations.orEmpty()
+            val activeAnimSequences = appState?.animationSequences.orEmpty()
             val initialSpeed = if (o.parentId == 0L && o.motionTimestampNanos > 0L) {
                 sqrt(o.velocity.x * o.velocity.x + o.velocity.y * o.velocity.y).coerceAtMost(12f)
             } else {
@@ -395,40 +543,31 @@ class SharedAvatarPoseCoordinator(
             val vpBytes = appState?.visualParams ?: EMPTY_BYTES
             val morph = VisualParams.decode(vpBytes)
             val player = AnimationPlayer()
-            val procedural = if (animFetcher != null && activeAnimIds.isNotEmpty()) {
-                AvatarRig.proceduralLocalRotations(motion, 0f)
-            } else {
-                null
-            }
-            val blended = if (procedural != null) {
-                stepAnimations(
-                    player,
-                    activeAnimIds,
-                    0f,
-                    baseRotations = procedural,
-                )
-            } else {
-                null
-            }
+            val allowCustomAnims = !report.isJellyDoll && inFrustum
             val overrides = avatarJointOverrides[o.localId].orEmpty()
             val indexedOverrides = IndexedJointPosOverrides.fromMap(overrides)
             val poser = if (isSelf) selfPoserOverrides else emptyMap()
             val hoverZ = appState?.hoverHeight?.z ?: 0f
             val scaleZ = o.scale.z
             val workspace = AvatarPoseWorkspace()
+            val useWorkspaceAnim = allowCustomAnims && animFetcher != null &&
+                (activeAnimIds.isNotEmpty() || activeAnimSequences.isNotEmpty())
+            if (useWorkspaceAnim) {
+                AvatarRig.writeProceduralLocalRotationsInto(workspace, motion, 0f)
+                stepAnimationsInto(player, activeAnimSequences, 0f, workspace)
+            }
             val pose = AvatarRig.computePoseInto(
                 workspace = workspace,
                 avatarScaleZ = scaleZ,
                 hoverZ = hoverZ,
                 motion = motion,
                 phaseSeconds = 0f,
-                blendedPose = blended,
                 shapeMorph = morph,
                 poserOverrides = poser,
                 collisionPlane = o.collisionPlane,
                 avatarWorldPos = pos,
-                proceduralRotations = procedural,
                 indexedJointPosOverrides = indexedOverrides,
+                useWorkspaceAnim = useWorkspaceAnim,
             )
             states[o.localId] = AvatarState(
                 localId = o.localId,
@@ -456,19 +595,28 @@ class SharedAvatarPoseCoordinator(
                 cachedComplexitySettingsVersion = settingsVer,
                 cachedMaterialVersion = effectiveMatVer,
                 cachedReadyAttachmentsVersion = effectiveReadyVer,
+                cachedMeshDecodeVersion = effectiveMeshDecodeVer,
+                hasMeshAttachments = hasMeshAttachments,
+                wasInFrustum = inFrustum,
                 cachedIsSelf = isSelf,
                 lastCollisionPlane = o.collisionPlane,
             )
         } else {
+            val wasJellyDolled = existing.jellyDolled
             val readyDirty = (readyAttachmentIds != null && readyAttachmentsVersion < 0L) ||
                 effectiveReadyVer != existing.cachedReadyAttachmentsVersion
             val matDirty = (hasPbr && materialVersion < 0L) ||
                 effectiveMatVer != existing.cachedMaterialVersion
+            val meshDecodeDirty = existing.hasMeshAttachments && (
+                (triangleLookup != null && meshDecodeVersion < 0L) ||
+                    effectiveMeshDecodeVer != existing.cachedMeshDecodeVersion
+                )
             val bomDirty = structuralVer != existing.cachedBomStructuralVersion || readyDirty || matDirty
             val arcDirty = structuralVer != existing.cachedArcStructuralVersion ||
                 settingsVer != existing.cachedComplexitySettingsVersion ||
                 isSelf != existing.cachedIsSelf ||
-                o.fullId != existing.fullId
+                o.fullId != existing.fullId ||
+                meshDecodeDirty
 
             if (bomDirty || arcDirty) {
                 val attachments = precomputedAttachments ?: scene.bodyAttachmentsOf(o.localId)
@@ -489,17 +637,21 @@ class SharedAvatarPoseCoordinator(
                     val report = AvatarComplexity.evaluate(
                         avatar = o,
                         bodyAttachments = attachments,
+                        triangleLookup = effectiveTriangleLookup,
                         maxComplexity = maxAvatarComplexity,
                         isSelf = isSelf,
                         override = override,
                     )
                     existing.complexity = report
                     existing.jellyDolled = report.isJellyDoll
+                    existing.hasMeshAttachments = hasAnyMeshAttachment(attachments)
                     existing.cachedArcStructuralVersion = structuralVer
                     existing.cachedComplexitySettingsVersion = settingsVer
+                    existing.cachedMeshDecodeVersion = effectiveMeshDecodeVer
                     existing.cachedIsSelf = isSelf
                 }
             }
+            val unJellyDolled = wasJellyDolled && !existing.jellyDolled
 
             existing.fullId = o.fullId
             val instantSpeed = if (o.parentId == 0L && o.motionTimestampNanos > 0L) {
@@ -537,6 +689,7 @@ class SharedAvatarPoseCoordinator(
             }
 
             val activeAnimIds = appState?.animations.orEmpty()
+            val activeAnimSequences = appState?.animationSequences.orEmpty()
             val rawMotion = AvatarAnimations.classify(activeAnimIds, existing.speedMps)
             val motion = resolveSeatedMotion(o, rawMotion)
             val motionChanged = motion != existing.motion
@@ -545,44 +698,56 @@ class SharedAvatarPoseCoordinator(
             existing.lastCollisionPlane = o.collisionPlane
             existing.phaseSeconds += dt
 
-            val camDistSq = if (cameraPos != null) {
-                val cx = pos.x - cameraPos.x
-                val cy = pos.y - cameraPos.y
-                val cz = pos.z - cameraPos.z
-                cx * cx + cy * cy + cz * cz
-            } else {
-                0f
+            if (!isSelf && !inFrustum) {
+                existing.wasInFrustum = false
+                return
             }
-            val hasCustomAnims = existing.animPlayer.trackIds().isNotEmpty() || activeAnimIds.isNotEmpty()
+            val reenteredFrustum = !existing.wasInFrustum
+            existing.wasInFrustum = true
+
+            val camDistSq = distanceSquared(pos, cameraPos)
+            val hasCustomAnims = existing.animPlayer.hasTracks() ||
+                activeAnimIds.isNotEmpty() ||
+                activeAnimSequences.isNotEmpty()
             val isActive = motion != AvatarMotionPose.STAND || hasCustomAnims
             val baseCadence = when {
+                isSelf && isActive && batterySaverEnabled -> SELF_BATTERY_SAVER_SKIN_INTERVAL_NS
                 isSelf && isActive -> SELF_ACTIVE_SKIN_INTERVAL_NS
                 isActive -> ACTIVE_SKIN_INTERVAL_NS
                 else -> IDLE_SKIN_INTERVAL_NS
             }
-            val cadence = when {
-                isSelf -> baseCadence
-                camDistSq > 32f * 32f -> baseCadence * 3L
-                camDistSq > 16f * 16f -> baseCadence * 2L
-                else -> baseCadence
+            val isJelly = existing.jellyDolled && !isSelf
+            val cadence = resolveSkinCadenceNs(
+                baseCadenceNs = baseCadence,
+                isSelf = isSelf,
+                isJellyDolled = isJelly,
+                camDistSq = camDistSq,
+                batterySaverEnabled = batterySaverEnabled,
+                governorTier = governorTier,
+            )
+
+            val shouldRecompute = if (isJelly) {
+                reenteredFrustum || nowNanos - existing.lastSkinNanos >= cadence
+            } else {
+                reenteredFrustum || unJellyDolled || motionChanged || morphChanged || hoverChanged ||
+                    scaleChanged || planeChanged || existing.overridesDirty || nowNanos - existing.lastSkinNanos >= cadence
             }
 
-            if (motionChanged || morphChanged || hoverChanged || scaleChanged || planeChanged || existing.overridesDirty || nowNanos - existing.lastSkinNanos >= cadence) {
+            if (shouldRecompute) {
                 existing.overridesDirty = false
-                val procedural = if (animFetcher != null && hasCustomAnims) {
-                    AvatarRig.proceduralLocalRotations(motion, existing.phaseSeconds)
-                } else {
-                    null
-                }
-                val blended = if (procedural != null) {
-                    stepAnimations(
-                        existing.animPlayer,
-                        activeAnimIds,
+                val useWorkspaceAnim = !isJelly && animFetcher != null && hasCustomAnims
+                if (useWorkspaceAnim) {
+                    AvatarRig.writeProceduralLocalRotationsInto(
+                        existing.poseWorkspace,
+                        motion,
                         existing.phaseSeconds,
-                        baseRotations = procedural,
                     )
-                } else {
-                    null
+                    stepAnimationsInto(
+                        existing.animPlayer,
+                        activeAnimSequences,
+                        existing.phaseSeconds,
+                        existing.poseWorkspace,
+                    )
                 }
                 val poser = if (isSelf) selfPoserOverrides else emptyMap()
                 existing.pose = AvatarRig.computePoseInto(
@@ -591,13 +756,12 @@ class SharedAvatarPoseCoordinator(
                     hoverZ = hoverZ,
                     motion = motion,
                     phaseSeconds = existing.phaseSeconds,
-                    blendedPose = blended,
                     shapeMorph = existing.shapeMorph,
                     poserOverrides = poser,
                     collisionPlane = o.collisionPlane,
                     avatarWorldPos = pos,
-                    proceduralRotations = procedural,
                     indexedJointPosOverrides = existing.indexedJointPosOverrides,
+                    useWorkspaceAnim = useWorkspaceAnim,
                 )
                 existing.poseRevision++
                 existing.lastSkinNanos = nowNanos
@@ -605,23 +769,16 @@ class SharedAvatarPoseCoordinator(
         }
     }
 
-    private fun stepAnimations(
+    private fun stepAnimationsInto(
         player: AnimationPlayer,
-        animIds: List<UUID>,
+        animSequences: List<Pair<UUID, Int>>,
         nowSec: Float,
-        baseRotations: Map<String, Quat> = emptyMap(),
-    ): BlendedPose? {
-        val fetcher = animFetcher ?: return null
-        player.syncActive(animIds, nowSec)
-        if (player.trackIds().isEmpty()) return null
-        val clips = HashMap<UUID, KeyframeAnim>(animIds.size)
-        for (id in player.trackIds()) {
-            fetcher.request(id)
-            fetcher.peek(id)?.let { clips[id] = it }
-        }
-        if (clips.isEmpty()) return null
-        val pose = player.evaluate(nowSec, baseRotations = baseRotations) { clips[it] }
-        return if (pose.rotations.isEmpty() && pose.positions.isEmpty() && pose.constraints.isEmpty()) null else pose
+        workspace: AvatarPoseWorkspace,
+    ) {
+        if (animFetcher == null) return
+        player.syncActiveSequenced(animSequences, nowSec)
+        if (!player.hasTracks()) return
+        val _ = player.evaluateInto(nowSec, workspace, resolveAnim)
     }
 
     fun stateFor(avatarLocalId: Long): AvatarState? = states[avatarLocalId]
@@ -756,11 +913,12 @@ class SharedAvatarPoseCoordinator(
         member: SimObject,
         scene: SceneStore,
         isRigged: Boolean,
+        isAnimesh: Boolean = false,
     ): Triple<Vec3, Quat, Vec3>? {
-        if (isRigged) return Triple(avatarWorldPos, avatarWorldRot, UNIT_SCALE)
+        if (isRigged && !isAnimesh) return Triple(avatarWorldPos, avatarWorldRot, UNIT_SCALE)
         val pose = states[avatar.localId]?.pose ?: AvatarRig.computePose(avatar.scale.z)
         val (bonePos, boneRot) = pose.attachmentTransform(attachRoot.attachmentPoint)
-        val (relPos, relRot) = if (member.localId == attachRoot.localId) {
+        val (relPos, relRot) = if (isAnimesh || member.localId == attachRoot.localId) {
             attachRoot.position to attachRoot.rotation
         } else {
             scene.relativeTransform(member, attachRoot) ?: return null
@@ -769,7 +927,12 @@ class SharedAvatarPoseCoordinator(
         val finalLocalRot = boneRot * relRot
         val worldPos = avatarWorldPos + avatarWorldRot.rotate(finalLocalPos)
         val worldRot = avatarWorldRot * finalLocalRot
-        return Triple(worldPos, worldRot, Vec3(abs(member.scale.x), abs(member.scale.y), abs(member.scale.z)))
+        val scale = if (isAnimesh) {
+            UNIT_SCALE
+        } else {
+            Vec3(abs(member.scale.x), abs(member.scale.y), abs(member.scale.z))
+        }
+        return Triple(worldPos, worldRot, scale)
     }
 
     private fun resolveSeatedMotion(avatar: SimObject, raw: AvatarMotionPose): AvatarMotionPose {
@@ -789,14 +952,62 @@ class SharedAvatarPoseCoordinator(
         seenAnimesh.clear()
     }
 
+    private fun hasAnyMeshAttachment(attachments: List<SimObject>): Boolean {
+        for (i in attachments.indices) {
+            if (attachments[i].sculpt?.kind == SculptKind.MESH) return true
+        }
+        return false
+    }
+
+    private fun distanceSquared(pos: Vec3, cameraPos: Vec3?): Float {
+        if (cameraPos == null) return 0f
+        val cx = pos.x - cameraPos.x
+        val cy = pos.y - cameraPos.y
+        val cz = pos.z - cameraPos.z
+        return cx * cx + cy * cy + cz * cz
+    }
+
+    private fun resolveSkinCadenceNs(
+        baseCadenceNs: Long,
+        isSelf: Boolean,
+        isJellyDolled: Boolean,
+        camDistSq: Float,
+        batterySaverEnabled: Boolean,
+        governorTier: AdaptiveFrameGovernor.BudgetTier,
+    ): Long {
+        if (isSelf) return baseCadenceNs
+        val tierMultiplier = nonSelfCadenceMultiplier(batterySaverEnabled, governorTier)
+        return when {
+            isJellyDolled -> JELLYDOLL_SKIN_INTERVAL_NS * tierMultiplier
+            camDistSq > FAR_CADENCE_DISTANCE_SQ -> baseCadenceNs * 3L * tierMultiplier
+            camDistSq > MID_CADENCE_DISTANCE_SQ -> baseCadenceNs * 2L * tierMultiplier
+            else -> baseCadenceNs * tierMultiplier
+        }
+    }
+
+    private fun nonSelfCadenceMultiplier(
+        batterySaverEnabled: Boolean,
+        governorTier: AdaptiveFrameGovernor.BudgetTier,
+    ): Long = when {
+        batterySaverEnabled || governorTier == AdaptiveFrameGovernor.BudgetTier.CONSERVE -> 3L
+        governorTier == AdaptiveFrameGovernor.BudgetTier.BALANCED -> 2L
+        else -> 1L
+    }
+
     private companion object {
         val UNIT_SCALE = Vec3(1f, 1f, 1f)
         val EMPTY_BYTES = ByteArray(0)
+        val DEFAULT_TRIANGLE_LOOKUP: (SimObject) -> Int = AvatarComplexity::defaultTriangleEstimate
         const val UNVERSIONED = -1L
         const val NO_READY_FILTER_VERSION = -2L
         const val NO_PBR_VERSION = -3L
+        const val NO_MESH_TRIANGLE_VERSION = -4L
         const val SELF_ACTIVE_SKIN_INTERVAL_NS = 16_000_000L
+        const val SELF_BATTERY_SAVER_SKIN_INTERVAL_NS = 33_000_000L
         const val ACTIVE_SKIN_INTERVAL_NS = 33_000_000L
         const val IDLE_SKIN_INTERVAL_NS = 100_000_000L
+        const val JELLYDOLL_SKIN_INTERVAL_NS = 250_000_000L
+        const val MID_CADENCE_DISTANCE_SQ = 16f * 16f
+        const val FAR_CADENCE_DISTANCE_SQ = 32f * 32f
     }
 }

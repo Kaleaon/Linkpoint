@@ -129,11 +129,13 @@ class TaskInventoryUnpackTest {
     @Test
     fun unpackBoxItemNeverCallsDeleteObjectAndSheetsExposeInWorldUnpackActions() {
         val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
+        val coordinatorSrc = readAppSource("app/linkpoint/viewer/BoxUnpackCoordinator.kt")
         val unpackBody = hostSrc.substringAfter("fun unpackBoxItem(").substringBefore("fun unpackRezzedObject(")
         assertFalse("unpackBoxItem must never call deleteObject", unpackBody.contains("deleteObject"))
-        assertTrue("unpackBoxItem must return boxes via takeObject", unpackBody.contains("session.takeObject("))
-        assertTrue("unpackBoxItem must verify folder via fetchInventoryFolder", unpackBody.contains("fetchInventoryFolder"))
-        assertTrue("unpackBoxItem must use selectRezzedBoxCandidate", unpackBody.contains("selectRezzedBoxCandidate"))
+        assertFalse("BoxUnpackCoordinator must never call deleteObject", coordinatorSrc.contains("deleteObject"))
+        assertTrue("BoxUnpackCoordinator must return boxes via takeObject", coordinatorSrc.contains("gateway.takeObject("))
+        assertTrue("BoxUnpackCoordinator must verify folder via fetchInventoryFolder", coordinatorSrc.contains("fetchInventoryFolder"))
+        assertTrue("BoxUnpackCoordinator must use selectRezzedBoxCandidate", coordinatorSrc.contains("selectRezzedBoxCandidate"))
 
         val buildSrc = readAppSource("app/linkpoint/viewer/ui/BuildStudioSheet.kt")
         assertTrue(buildSrc.contains("world_build_studio_copy_all_to_inventory"))
@@ -146,6 +148,8 @@ class TaskInventoryUnpackTest {
         val worldActionSrc = readAppSource("app/linkpoint/viewer/ui/WorldActionSheet.kt")
         assertTrue(worldActionSrc.contains("world_action_unpack"))
         assertTrue(worldActionSrc.contains("host.unpackRezzedObject("))
+        assertTrue(worldActionSrc.contains("host.unpackProgress.collectAsState()"))
+        assertTrue(worldActionSrc.contains("enabled = !unpackRunning"))
     }
 
     @Test
@@ -211,8 +215,11 @@ class TaskInventoryUnpackTest {
     @Test
     fun unpackLoopsExitEarlyInspectNullOwnerOnceAndGuardUnconfirmedBoxDeletion() {
         val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
-        val unpackBoxBody = hostSrc.substringAfter("fun unpackBoxItem(").substringBefore("fun unpackRezzedObject(")
-        val unpackRezzedBody = hostSrc.substringAfter("fun unpackRezzedObject(").substringBefore("fun copyTaskItemToInventory(")
+        val coordinatorSrc = readAppSource("app/linkpoint/viewer/BoxUnpackCoordinator.kt")
+        val unpackBoxBody = coordinatorSrc.substringAfter("private suspend fun runInventoryBoxUnpack(")
+            .substringBefore("private suspend fun runRezzedObjectUnpack(")
+        val unpackRezzedBody = coordinatorSrc.substringAfter("private suspend fun runRezzedObjectUnpack(")
+            .substringBefore("private suspend fun loadTaskInventory(")
 
         assertFalse("unpackBoxItem must not use return@repeat", unpackBoxBody.contains("return@repeat"))
         assertFalse("unpackRezzedObject must not use return@repeat", unpackRezzedBody.contains("return@repeat"))
@@ -221,7 +228,7 @@ class TaskInventoryUnpackTest {
         assertTrue("unpackBoxItem must populate hasNoCopyContents", unpackBoxBody.contains("hasNoCopyContents"))
         assertTrue(
             "unpackRezzedObject must target receivedItemsOrObjectsFolderId",
-            unpackRezzedBody.contains("session.receivedItemsOrObjectsFolderId()"),
+            unpackRezzedBody.contains("gateway.receivedItemsOrObjectsFolderId()"),
         )
         assertTrue("ViewerHost must expose takeUnpackedBox", hostSrc.contains("fun takeUnpackedBox("))
 
@@ -232,5 +239,9 @@ class TaskInventoryUnpackTest {
         assertTrue(shoppingUiSrc.contains("ConfirmDestructiveDialog("))
         assertTrue(shoppingUiSrc.contains("hasNoCopyContents"))
         assertTrue(shoppingUiSrc.contains("host.deleteUnpackedBox("))
+
+        val infoSrc = readAppSource("app/linkpoint/viewer/ui/InfoScreens.kt")
+        assertTrue(infoSrc.contains("inventory_sheet_unpack_box"))
+        assertTrue(infoSrc.contains("clickable(enabled = !unpackRunning"))
     }
 }

@@ -6,11 +6,14 @@ material {
     shadingModel : unlit,
     blending : transparent,
     depthWrite : false,
+    doubleSided : false,
+    variantFilter : [ shadowReceiver, vsm, ssr, stereo ],
     variables : [
         worldNrm
     ],
     parameters : [
         { type : float4, name : uColor },
+        { type : float4, name : uBaseColorFactor, default : [1.0, 1.0, 1.0, 1.0] },
         { type : float3, name : uLightDir },
         { type : float3, name : uLightColor },
         { type : float3, name : uAmbientColor },
@@ -19,6 +22,8 @@ material {
         { type : float,  name : uFullbright },
         { type : float4, name : uUvXform },
         { type : float,  name : uRotation },
+        { type : float4, name : uKhrXform, default : [0.0, 0.0, 1.0, 1.0] },
+        { type : float,  name : uKhrRotation, default : 0.0 },
         { type : float,  name : uOutputLinear, default : 1.0 },
         { type : sampler2d, name : uTexture },
         // Water fog (design §6, underwater bullet; session 247, E-4; pinned
@@ -44,6 +49,8 @@ vertex {
 }
 
 fragment {
+//!include pbr_lit_helpers.glsl
+
     // sRGB→linear EOTF (design §6, sRGB bullet; pinned srgbF.glsl:26-42) —
     // the fog colour is linearised with it, exactly as the viewer does
     // (waterFogF.glsl:73, srgb_to_linear(kc.rgb)).
@@ -97,14 +104,13 @@ fragment {
 
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
-        // Texture-entry transform: rotate about the face centre, repeat, then offset.
-        vec2 uv = getUV0() - vec2(0.5);
-        float cs = cos(materialParams.uRotation);
-        float sn = sin(materialParams.uRotation);
-        uv = vec2(uv.x * cs - uv.y * sn, uv.x * sn + uv.y * cs) * materialParams.uUvXform.xy + vec2(0.5) + materialParams.uUvXform.zw;
-        vec4 tex = texture(materialParams_uTexture, uv);
+        // Texture-entry transform followed by glTF KHR_texture_transform (matching pbr_lit_base_sample.glsl).
+        vec2 uv = teUv(getUV0(), materialParams.uUvXform.xy, materialParams.uUvXform.zw, materialParams.uRotation);
+        vec2 baseUv = khrUv(uv, materialParams.uKhrXform, materialParams.uKhrRotation);
+        vec4 tex = texture(materialParams_uTexture, baseUv);
         vec4 base = materialParams.uUseTexture > 0.5 ? vec4(srgbToLinear(tex.rgb), tex.a) : vec4(1.0);
         vec4 c = base * vec4(srgbToLinear(materialParams.uColor.rgb), materialParams.uColor.a);
+        c *= materialParams.uBaseColorFactor;
         vec3 n = normalize(variable_worldNrm.xyz);
         float diff = max(dot(n, normalize(materialParams.uLightDir)), 0.0);
         vec3 light = min(materialParams.uAmbientColor + diff * materialParams.uLightColor, vec3(1.0));
@@ -112,6 +118,7 @@ fragment {
         vec3 finalColor = c.rgb * light + c.rgb * materialParams.uGlow;
         vec3 fogged = waterFog(finalColor, getWorldPosition());
         vec3 outColor = materialParams.uOutputLinear > 0.5 ? fogged : linearToSrgb(fogged);
+        if (materialParams.uOutputLinear > 0.5) outColor *= getExposure();
         material.baseColor = vec4(outColor * c.a, c.a);
     }
 }

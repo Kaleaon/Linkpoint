@@ -52,10 +52,12 @@ object VoiceModeration {
     // Parcel flags — indra/llinventory/llparcelflags.h @ cf586871.
     /** Allow residents to use voice chat on this parcel. */
     const val PARCEL_FLAG_ALLOW_VOICE_CHAT: Int = 1 shl 29
+
     /** This parcel uses the estate (region) voice channel, not its own. */
     const val PARCEL_FLAG_USE_ESTATE_VOICE_CHAN: Int = 1 shl 30
 
     // Group powers — indra/newview/roles_constants.h @ cf586871.
+
     /** "Can mute people's session" (the 2008 'Moderate Group Chat' ability); in GP_DEFAULT_OFFICER. */
     const val GP_SESSION_MODERATOR: Long = 1L shl 37
 
@@ -166,9 +168,8 @@ object VoiceModeration {
      * `LLViewerParcelMgr::canManageEstate` (`llviewerregion.cpp:942-947`
      * @ cf586871): godlike, estate manager, or the region owner.
      */
-    fun canManageEstate(ctx: Context): Boolean =
-        ctx.isGodlike || ctx.isEstateManager ||
-            (ctx.regionOwnerId != null && ctx.regionOwnerId == ctx.localAgentId)
+    fun canManageEstate(ctx: Context): Boolean = ctx.isGodlike || ctx.isEstateManager ||
+        (ctx.regionOwnerId != null && ctx.regionOwnerId == ctx.localAgentId)
 
     /**
      * `LLViewerParcelMgr::isParcelOwnedByAgent`

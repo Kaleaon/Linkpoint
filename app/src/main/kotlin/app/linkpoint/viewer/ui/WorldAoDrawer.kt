@@ -17,16 +17,14 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,14 +57,18 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.ThemedToolPanelCollapseButton
 import app.linkpoint.viewer.ui.components.resolveInventoryPickerLoadState
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -87,6 +89,7 @@ fun WorldAoDrawer(
     val profile by host.aoProfile.collectAsState()
     val runtime by host.aoRuntime.collectAsState()
     val inv by host.session.inventory.collectAsState()
+    val crawlProgress by host.session.inventoryCrawlProgress.collectAsState()
     val scope = rememberCoroutineScope()
 
     val activeSet = profile.activeSet()
@@ -139,28 +142,24 @@ fun WorldAoDrawer(
         }
     }
 
-    val loadedAnimations =
-        remember(inv.items) {
-            inv.items.values
-                .flatten()
-                .filter { it.assetType == InventoryActionLogic.ASSET_ANIMATION }
-                .distinctBy { it.id }
-                .sortedBy { it.name.lowercase() }
-        }
-    val loadedNotecards =
-        remember(inv.items) {
-            inv.items.values
-                .flatten()
-                .filter { it.assetType == InventoryActionLogic.ASSET_NOTECARD }
-                .distinctBy { it.id }
-                .sortedBy { it.name.lowercase() }
-        }
-
     val liveSubtitle =
         when {
             !runtime.enabled -> "Off · ${activeSet.name} (${activeSet.totalAnimationCount()} anims)"
+
+            runtime.yieldedToHudAo -> {
+                val src = runtime.hudAoConflictSourceName?.takeIf { it.isNotBlank() } ?: "HUD AO"
+                "Yielded to $src"
+            }
+
+            runtime.hudAoConflictDetected && runtime.playingName != null -> {
+                val src = runtime.hudAoConflictSourceName?.takeIf { it.isNotBlank() } ?: "HUD AO"
+                "${runtime.detectedSlot.shortLabel} · ${runtime.playingName} · HUD conflict ($src)"
+            }
+
             runtime.playingName != null -> "${runtime.detectedSlot.shortLabel} · ${runtime.playingName}"
+
             runtime.detectedSlot == AoSlot.SIT && !activeSet.overrideSits -> "Paused on furniture sit"
+
             else -> "Active · ${runtime.detectedSlot.shortLabel} (no override assigned)"
         }
 
@@ -174,6 +173,52 @@ fun WorldAoDrawer(
         }
     }
 
+    var loadedAnimations by remember { mutableStateOf<List<InventoryItem>>(emptyList()) }
+    var hasLoadedAnimations by remember { mutableStateOf(false) }
+    LaunchedEffect(collapsed, showAnimPicker, inv.items) {
+        if (collapsed || !showAnimPicker) {
+            hasLoadedAnimations = false
+            return@LaunchedEffect
+        }
+        val debounceMs = InventoryActionLogic.queryCoalescingDelayMs(
+            queryChanged = false,
+            isCrawling = crawlProgress.isCrawling,
+            hasPreviousResult = hasLoadedAnimations,
+        )
+        if (debounceMs > 0L) {
+            delay(debounceMs)
+        }
+        loadedAnimations = InventoryActionLogic.projectItemsByAssetTypeOffMainThread(
+            items = inv.items,
+            assetType = InventoryActionLogic.ASSET_ANIMATION,
+            dispatcher = Dispatchers.Default,
+        )
+        hasLoadedAnimations = true
+    }
+
+    var loadedNotecards by remember { mutableStateOf<List<InventoryItem>>(emptyList()) }
+    var hasLoadedNotecards by remember { mutableStateOf(false) }
+    LaunchedEffect(collapsed, showNotecardPicker, inv.items) {
+        if (collapsed || !showNotecardPicker) {
+            hasLoadedNotecards = false
+            return@LaunchedEffect
+        }
+        val debounceMs = InventoryActionLogic.queryCoalescingDelayMs(
+            queryChanged = false,
+            isCrawling = crawlProgress.isCrawling,
+            hasPreviousResult = hasLoadedNotecards,
+        )
+        if (debounceMs > 0L) {
+            delay(debounceMs)
+        }
+        loadedNotecards = InventoryActionLogic.projectItemsByAssetTypeOffMainThread(
+            items = inv.items,
+            assetType = InventoryActionLogic.ASSET_NOTECARD,
+            dispatcher = Dispatchers.Default,
+        )
+        hasLoadedNotecards = true
+    }
+
     ThemedToolPanel(
         title = "Animation Overrider",
         subtitle = liveSubtitle,
@@ -181,23 +226,11 @@ fun WorldAoDrawer(
         onClose = onClose,
         showBody = !collapsed,
         headerActions = {
-            IconButton(
-                onClick = toggleCollapsed,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("ao_collapse_toggle"),
-            ) {
-                Icon(
-                    imageVector = if (collapsed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = stringResource(
-                        if (collapsed) {
-                            R.string.world_tool_dock_expand
-                        } else {
-                            R.string.world_tool_dock_collapse
-                        },
-                    ),
-                )
-            }
+            ThemedToolPanelCollapseButton(
+                collapsed = collapsed,
+                onToggle = toggleCollapsed,
+                testTag = "ao_collapse_toggle",
+            )
         },
         scrollableBody = true,
         embeddedInSheet = embeddedInSheet,
@@ -261,7 +294,7 @@ fun WorldAoDrawer(
                     modifier = Modifier.testTag("ao_import_notecard_button"),
                 )
                 if (profile.sets.size > 1) {
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { showDeleteSetConfirm = true },
                         modifier =
                         Modifier
@@ -318,6 +351,14 @@ fun WorldAoDrawer(
                 checked = activeSet.overrideSits,
                 onCheckedChange = { host.updateAoSetOptions(activeSet.id, overrideSits = it) },
                 modifier = Modifier.testTag("ao_override_sits_switch"),
+            )
+
+            ThemedSwitchRow(
+                title = "Yield to Worn HUD AO",
+                summary = "Pauses client AO when a worn scripted HUD animates your avatar",
+                checked = activeSet.yieldToHudAo,
+                onCheckedChange = { host.updateAoSetOptions(activeSet.id, yieldToHudAo = it) },
+                modifier = Modifier.testTag("ao_yield_hud_switch"),
             )
 
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
@@ -433,7 +474,7 @@ fun WorldAoDrawer(
                                         )
                                     }
                                 }
-                                IconButton(
+                                ThemedIconButton(
                                     onClick = { host.removeAnimationFromAo(selectedSlot, entry.assetId) },
                                     modifier =
                                     Modifier

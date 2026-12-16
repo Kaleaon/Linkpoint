@@ -75,6 +75,10 @@ class GyroCameraController internal constructor(
     @Volatile
     var onGyroDelta: ((deltaYaw: Float, deltaPitch: Float) -> Unit)? = null
 
+    /** Callback invoked after [recenter] resets the sensor baseline. */
+    @Volatile
+    var onRecenter: (() -> Unit)? = null
+
     private val lock = Any()
     private val rawMatrix = FloatArray(9)
     private val remappedMatrix = FloatArray(9)
@@ -128,6 +132,7 @@ class GyroCameraController internal constructor(
             smoothedDeltaYaw = 0f
             smoothedDeltaPitch = 0f
         }
+        onRecenter?.invoke()
     }
 
     override fun onSensorChanged(event: SensorEvent) {

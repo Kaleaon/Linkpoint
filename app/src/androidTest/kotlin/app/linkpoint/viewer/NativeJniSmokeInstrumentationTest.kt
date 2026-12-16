@@ -1,19 +1,88 @@
 package app.linkpoint.viewer
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.linkpoint.core.image.J2kDecoder
+import app.linkpoint.core.image.J2kEncoder
+import app.linkpoint.core.image.J2kException
 import app.linkpoint.core.image.TexturePixelFormat
+import app.linkpoint.core.image.TextureUsage
 import app.linkpoint.core.voice.VoiceProcessingSettings
 import app.linkpoint.viewer.voice.LinkpointAudioProcessingFactory
 import app.linkpoint.viewer.voice.NativeVoiceApmBridge
+import app.linkpoint.viewer.world.NativeJ2kDecoder
 import app.linkpoint.viewer.world.NativeTextureCompressor
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NativeJniSmokeInstrumentationTest {
+
+    @Test
+    fun nativeJ2kDecoderLoadsAndDecodesSampleCodestreamsWithDiscardAndPixelLimit() {
+        assertTrue(
+            "Expected liblinkpoint_j2k.so to load and report available on Android runtime",
+            NativeJ2kDecoder.isAvailable,
+        )
+        assertTrue(
+            "Expected NativeJ2kDecoder.installIfAvailable() to succeed on Android runtime",
+            NativeJ2kDecoder.installIfAvailable(),
+        )
+
+        val width = 32
+        val height = 32
+        val pixels = ByteArray(width * height * 4) { index ->
+            val px = index / 4
+            val x = px % width
+            val y = px / width
+            when (index % 4) {
+                0 -> ((x * 8) and 0xFF).toByte()
+                1 -> ((y * 8) and 0xFF).toByte()
+                2 -> (((x + y) * 4) and 0xFF).toByte()
+                else -> 0xFF.toByte()
+            }
+        }
+        val codestream = J2kEncoder.encodeCodestream(
+            pixels = pixels,
+            width = width,
+            height = height,
+            components = 4,
+        )
+
+        val nativeDecoded = NativeJ2kDecoder.decode(
+            bytes = codestream,
+            discardLevels = 0,
+            maxSourcePixels = J2kDecoder.DEFAULT_MAX_SOURCE_PIXELS,
+        )
+        assertNotNull("Expected non-null native OpenJPEG decode result", nativeDecoded)
+        assertEquals(width, nativeDecoded!!.width)
+        assertEquals(height, nativeDecoded.height)
+        assertEquals(4, nativeDecoded.components)
+        assertArrayEquals(pixels, nativeDecoded.data)
+
+        // Verify discardLevels (cp_reduce) halves output dimensions natively.
+        val halfDecoded = J2kDecoder.decode(
+            bytes = codestream,
+            discardLevels = 1,
+            maxSourcePixels = J2kDecoder.DEFAULT_MAX_SOURCE_PIXELS,
+        )
+        assertEquals(width / 2, halfDecoded.width)
+        assertEquals(height / 2, halfDecoded.height)
+        assertEquals(4, halfDecoded.components)
+
+        // Verify maxSourcePixels is enforced before native decode buffer allocation.
+        val _ = assertThrows(J2kException::class.java) {
+            val _ = NativeJ2kDecoder.decode(
+                bytes = codestream,
+                discardLevels = 0,
+                maxSourcePixels = (width * height - 1).toLong(),
+            )
+        }
+    }
 
     @Test
     fun nativeTextureCompressorIsAvailableAndCompressesAstcAndEtc2MipChains() {
@@ -45,6 +114,7 @@ class NativeJniSmokeInstrumentationTest {
                 width = width,
                 height = height,
                 format = format,
+                usage = TextureUsage.LINEAR_DATA,
             )
             assertNotNull("Expected non-null mip chain for $format", levels)
             // 16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1 = 5 mip levels.

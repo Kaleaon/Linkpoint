@@ -17,7 +17,6 @@ import app.linkpoint.core.scene.SculptInfo
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.Vec3
-import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +24,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 class MeshAssetDiagnosticsTest {
 
@@ -43,15 +43,57 @@ class MeshAssetDiagnosticsTest {
         assertTrue("Standard prim cube should have 6 faces", cubeReport.faceReports.size == 6)
 
         val avatarReport = MeshAssetDiagnostics.analyzeAsset(
-            assetId = "avatar-rig",
-            name = "Avatar Body Rig",
+            assetId = "system-avatar-body",
+            name = "System Avatar Body Rig (HEAD / UPPER / LOWER / EYES)",
             sourceKind = MeshAssetSourceKind.AVATAR_BODY,
             lod = "bind_pose",
             faces = AvatarBodyMesh.FACES,
             skin = AvatarBodyMesh.SKIN,
         )
+        assertTrue("System avatar body rig should be completely healthy: ${avatarReport.anomalies}", avatarReport.isHealthy)
         assertFalse("System avatar body rig should not have reversed normals", avatarReport.hasReversedNormals)
+        assertFalse("System avatar body rig should not have inverted UVs", avatarReport.hasInvertedUvs)
         assertFalse("System avatar body rig should not have negative scaling", avatarReport.hasNegativeScaling)
+        assertEquals(4, avatarReport.faceReports.size)
+        for (faceReport in avatarReport.faceReports) {
+            assertFalse("Face ${faceReport.faceIndex} should not have reversed normals", faceReport.hasReversedNormals)
+            assertFalse(
+                "Face ${faceReport.faceIndex} should not have inverted UVs (ratio=${faceReport.invertedUvRatio})",
+                faceReport.hasInvertedUvs,
+            )
+        }
+        // HEAD and EYES faces should have zero inverted UV triangles.
+        assertEquals(0, avatarReport.faceReports[AvatarBodyMesh.FACE_HEAD].invertedUvTriangleCount)
+        assertEquals(0, avatarReport.faceReports[AvatarBodyMesh.FACE_EYES].invertedUvTriangleCount)
+    }
+
+    @Test
+    fun disconnectedEmptySceneScanReportsZeroFlaggedForSystemAvatarBody() {
+        val scene = SceneStore()
+        val dummyHttp = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+            override suspend fun put(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val meshFetcher = MeshFetcher(dummyHttp, scope, { null })
+        val sculptFetcher = SculptFetcher(dummyHttp, scope, { null })
+
+        val summary = MeshAssetDiagnostics.scanSceneAndLoadedAssets(
+            scene = scene,
+            meshFetcher = meshFetcher,
+            sculptFetcher = sculptFetcher,
+            includePrimsAndAvatar = true,
+        )
+
+        assertEquals(1, summary.totalAssetsScanned)
+        assertEquals(1, summary.healthyCount)
+        assertEquals(0, summary.flaggedCount)
+        assertEquals(0, summary.reversedNormalsCount)
+        assertEquals(0, summary.invertedUvsCount)
+        assertEquals(0, summary.negativeScalingCount)
+        assertEquals("system-avatar-body", summary.reports.single().assetId)
+        assertTrue(summary.reports.single().isHealthy)
     }
 
     @Test
@@ -69,9 +111,12 @@ class MeshAssetDiagnosticsTest {
             0f, 0f, -1f,
         )
         val uvs = floatArrayOf(
-            0f, 0f,
-            1f, 0f,
-            0f, 1f,
+            0f,
+            0f,
+            1f,
+            0f,
+            0f,
+            1f,
         )
         val indices = intArrayOf(0, 1, 2)
         val badFace = MeshFace(0, positions, reversedNormals, uvs, indices)
@@ -104,9 +149,12 @@ class MeshAssetDiagnosticsTest {
         )
         // Inverted UV triangle: (0,0) -> (0,1) -> (1,0) has negative 2D signed cross product (-1)
         val invertedUvs = floatArrayOf(
-            0f, 0f,
-            0f, 1f,
-            1f, 0f,
+            0f,
+            0f,
+            0f,
+            1f,
+            1f,
+            0f,
         )
         val indices = intArrayOf(0, 1, 2)
         val face = MeshFace(0, positions, normals, invertedUvs, indices)
@@ -194,12 +242,9 @@ class MeshAssetDiagnosticsTest {
             ),
         )
         val dummyHttp = object : Http {
-            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) =
-                app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
-            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) =
-                app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
-            override suspend fun put(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) =
-                app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+            override suspend fun put(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val meshFetcher = MeshFetcher(dummyHttp, scope, { null })

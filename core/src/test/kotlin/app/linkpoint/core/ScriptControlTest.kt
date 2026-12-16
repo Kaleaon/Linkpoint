@@ -2,6 +2,7 @@ package app.linkpoint.core
 
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.ScriptControlState
+import app.linkpoint.core.model.ScriptControlTracker
 import app.linkpoint.core.net.AgentControl
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.HttpResponse
@@ -27,9 +28,9 @@ import java.nio.ByteOrder
 import java.util.UUID
 
 /**
- * Script control capture wire protocol (`ScriptControlChange` Low 193, `ForceScriptControlRelease`
- * Low 192, `AgentControl` bits 28-31) and `ViewerSession` state, locomotion suppression, primary
- * fire edge transitions, release, and lifecycle cleanup.
+ * Script control capture wire protocol (`ScriptControlChange` Low 189, `ForceScriptControlRelease`
+ * Low 192, `ScriptAnswerYes` Low 132, `AgentControl` bits 28-31) and `ViewerSession` state,
+ * locomotion suppression, primary fire edge transitions, release, and lifecycle cleanup.
  */
 class ScriptControlTest {
 
@@ -48,12 +49,15 @@ class ScriptControlTest {
     @Test
     fun scriptControlWireIdsAndAgentControlBitsMatchMessageTemplate() {
         // message_template.msg:
+        //   ScriptAnswerYes           Low 132 NotTrusted Unencoded (0xFFFF0084)
+        //   ScriptControlChange       Low 189 Trusted    Unencoded (0xFFFF00BD)
         //   ForceScriptControlRelease Low 192 NotTrusted Unencoded (0xFFFF00C0)
-        //   ScriptControlChange       Low 193 Trusted    Unencoded (0xFFFF00C1)
+        val wire132 = 0xFFFF0084L.toInt()
+        val wire189 = 0xFFFF00BDL.toInt()
         val wire192 = 0xFFFF00C0L.toInt()
-        val wire193 = 0xFFFF00C1L.toInt()
+        assertEquals(wire132, Msg.ScriptAnswerYes)
+        assertEquals(wire189, Msg.ScriptControlChange)
         assertEquals(wire192, Msg.ForceScriptControlRelease)
-        assertEquals(wire193, Msg.ScriptControlChange)
 
         // AgentControl bits 28..31 (llagentconstants.h)
         assertEquals(1L shl 28, AgentControl.LBUTTON_DOWN)
@@ -69,11 +73,11 @@ class ScriptControlTest {
         val changePacket = PacketCodec.encode(
             1,
             0,
-            wire193,
+            wire189,
             controlChangeBody(Triple(true, AgentControl.AT_POS or AgentControl.ML_LBUTTON_DOWN, false)),
         )
         assertArrayEquals(
-            byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00, 0xC1.toByte()),
+            byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00, 0xBD.toByte()),
             changePacket.copyOfRange(6, 10),
         )
         val decodedChange = PacketCodec.decode(changePacket)
@@ -97,6 +101,27 @@ class ScriptControlTest {
         assertEquals(agentId, r.uuid())
         assertEquals(sessionId, r.uuid())
         assertEquals(0, r.remaining)
+
+        val taskId = UUID.randomUUID()
+        val itemId = UUID.randomUUID()
+        val questions = 0x10 or 0x04
+        val answer = Messages.scriptAnswerYes(agentId, sessionId, taskId, itemId, questions)
+        assertEquals(wire132, answer.id)
+        assertTrue(answer.reliable)
+        val answerPacket = PacketCodec.encode(3, 0, answer.id, answer.body)
+        assertArrayEquals(
+            byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00, 0x84.toByte()),
+            answerPacket.copyOfRange(6, 10),
+        )
+        val decodedAnswer = PacketCodec.decode(answerPacket)
+        assertEquals(wire132, decodedAnswer.messageId)
+        val rAnswer = WireReader(decodedAnswer.body)
+        assertEquals(agentId, rAnswer.uuid())
+        assertEquals(sessionId, rAnswer.uuid())
+        assertEquals(taskId, rAnswer.uuid())
+        assertEquals(itemId, rAnswer.uuid())
+        assertEquals(questions, rAnswer.s32())
+        assertEquals(0, rAnswer.remaining)
     }
 
     @Test
@@ -330,8 +355,17 @@ class ScriptControlTest {
             assertTrue(agentUpdateFlags(blockedRightUpdate) and AgentControl.TURN_RIGHT == 0L)
             assertEquals(0, s.locomotion.value.turn)
 
-            // PassToAgent = true on YAW_POS allows bodyYaw to update again on left turns.
-            sim.inject(Outgoing(Msg.ScriptControlChange, controlChangeBody(Triple(true, AgentControl.YAW_POS, true)), true))
+            // Release the blocking YAW_POS hold and take with PassToAgent = true so bodyYaw updates again on left turns.
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptControlChange,
+                    controlChangeBody(
+                        Triple(false, AgentControl.YAW_POS, false),
+                        Triple(true, AgentControl.YAW_POS, true),
+                    ),
+                    true,
+                ),
+            )
             val _ = s.scriptControls.awaitStateValue(what = "YAW_POS pass-on") {
                 it.takeIf { st -> (st.passOnMask and AgentControl.YAW_POS) != 0L && !st.isBlocked(AgentControl.YAW_POS) }
             }
@@ -362,6 +396,236 @@ class ScriptControlTest {
             assertEquals(-0.4f, s.bodyYawRadians, 1e-4f)
             assertTrue(agentUpdateFlags(restoredRightUpdate) and AgentControl.TURN_RIGHT != 0L)
             assertEquals(-1, s.locomotion.value.turn)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    // ---- per-bit reference counting unit & session tests ----------------------------------------
+
+    @Test
+    fun trackerCountsOverlappingTwoScriptBlockingAndPassOnReleasesAcrossAll32Bits() {
+        val tracker = ScriptControlTracker()
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+
+        // Script A takes AT_POS + bit 31 (ML_LBUTTON_UP) blocking; Script B takes AT_POS + bit 31 blocking.
+        val sharedMask = AgentControl.AT_POS or AgentControl.ML_LBUTTON_UP
+        tracker.apply(takeControls = true, controls = sharedMask, passToAgent = false)
+        tracker.apply(takeControls = true, controls = sharedMask, passToAgent = false)
+        assertEquals(2, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.passedOnCountForBit(0))
+        assertEquals(2, tracker.takenCountForBit(31))
+        assertEquals(0, tracker.passedOnCountForBit(31))
+
+        val bothHeld = tracker.toState()
+        assertEquals(sharedMask, bothHeld.capturedMask)
+        assertEquals(0L, bothHeld.passOnMask)
+        assertTrue(bothHeld.isBlocked(AgentControl.AT_POS))
+        assertTrue(bothHeld.isBlocked(AgentControl.ML_LBUTTON_UP))
+        assertTrue(bothHeld.hasButtonCapture)
+
+        // Script A releases: both bits must remain captured and blocked until Script B releases.
+        tracker.apply(takeControls = false, controls = sharedMask, passToAgent = false)
+        assertEquals(1, tracker.takenCountForBit(0))
+        assertEquals(1, tracker.takenCountForBit(31))
+        val oneRemaining = tracker.toState()
+        assertEquals(sharedMask, oneRemaining.capturedMask)
+        assertEquals(0L, oneRemaining.passOnMask)
+        assertTrue(oneRemaining.isBlocked(AgentControl.AT_POS))
+        assertTrue(oneRemaining.isBlocked(AgentControl.ML_LBUTTON_UP))
+
+        // Script B releases: counts return to 0 and state returns to NONE.
+        tracker.apply(takeControls = false, controls = sharedMask, passToAgent = false)
+        assertEquals(0, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.takenCountForBit(31))
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+    }
+
+    @Test
+    fun trackerMixedBlockingAndPassOnHoldsRespectReleaseOrder() {
+        val tracker = ScriptControlTracker()
+
+        // Case 1: blocking first, pass-on second -> still blocked; release blocking first -> transitions to pass-on.
+        tracker.apply(takeControls = true, controls = AgentControl.YAW_POS, passToAgent = false)
+        tracker.apply(takeControls = true, controls = AgentControl.YAW_POS, passToAgent = true)
+        val mixed1 = tracker.toState()
+        assertEquals(AgentControl.YAW_POS, mixed1.capturedMask)
+        assertEquals(0L, mixed1.passOnMask)
+        assertTrue(mixed1.isBlocked(AgentControl.YAW_POS))
+
+        tracker.apply(takeControls = false, controls = AgentControl.YAW_POS, passToAgent = false)
+        val afterBlockingReleased = tracker.toState()
+        assertEquals(AgentControl.YAW_POS, afterBlockingReleased.capturedMask)
+        assertEquals(AgentControl.YAW_POS, afterBlockingReleased.passOnMask)
+        assertFalse(afterBlockingReleased.isBlocked(AgentControl.YAW_POS))
+
+        tracker.apply(takeControls = false, controls = AgentControl.YAW_POS, passToAgent = true)
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+
+        // Case 2: pass-on first, blocking second -> becomes blocked; release pass-on first -> stays blocked.
+        tracker.apply(takeControls = true, controls = AgentControl.AT_NEG, passToAgent = true)
+        assertEquals(AgentControl.AT_NEG, tracker.toState().passOnMask)
+        tracker.apply(takeControls = true, controls = AgentControl.AT_NEG, passToAgent = false)
+        val mixed2 = tracker.toState()
+        assertEquals(AgentControl.AT_NEG, mixed2.capturedMask)
+        assertEquals(0L, mixed2.passOnMask)
+        assertTrue(mixed2.isBlocked(AgentControl.AT_NEG))
+
+        tracker.apply(takeControls = false, controls = AgentControl.AT_NEG, passToAgent = true)
+        val afterPassOnReleased = tracker.toState()
+        assertEquals(AgentControl.AT_NEG, afterPassOnReleased.capturedMask)
+        assertEquals(0L, afterPassOnReleased.passOnMask)
+        assertTrue(afterPassOnReleased.isBlocked(AgentControl.AT_NEG))
+
+        tracker.apply(takeControls = false, controls = AgentControl.AT_NEG, passToAgent = false)
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+    }
+
+    @Test
+    fun trackerClampsUnderflowAndMismatchedReleasesAndResetsCleanly() {
+        val tracker = ScriptControlTracker()
+
+        // Releasing unheld controls clamps at 0.
+        tracker.apply(takeControls = false, controls = AgentControl.AT_POS or AgentControl.ML_LBUTTON_UP, passToAgent = false)
+        tracker.apply(takeControls = false, controls = AgentControl.AT_POS or AgentControl.ML_LBUTTON_UP, passToAgent = true)
+        assertEquals(0, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.passedOnCountForBit(0))
+        assertEquals(0, tracker.takenCountForBit(31))
+        assertEquals(0, tracker.passedOnCountForBit(31))
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+
+        // Mismatched release (passToAgent = false releasing a passToAgent = true hold) clamps passedOnCount <= takenCount.
+        tracker.apply(takeControls = true, controls = AgentControl.AT_POS, passToAgent = true)
+        tracker.apply(takeControls = false, controls = AgentControl.AT_POS, passToAgent = false)
+        assertEquals(0, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.passedOnCountForBit(0))
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+
+        // Subsequent blocking take after mismatched release is not poisoned by stale passedOnCount.
+        tracker.apply(takeControls = true, controls = AgentControl.AT_POS, passToAgent = false)
+        assertEquals(1, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.passedOnCountForBit(0))
+        assertTrue(tracker.toState().isBlocked(AgentControl.AT_POS))
+
+        // Mismatched release (passToAgent = true releasing a passToAgent = false hold) clamps passedOnCount at 0.
+        tracker.apply(takeControls = false, controls = AgentControl.AT_POS, passToAgent = true)
+        assertEquals(0, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.passedOnCountForBit(0))
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+
+        // Reset clears multi-holder counts across all bits.
+        tracker.apply(takeControls = true, controls = AgentControl.AT_POS or AgentControl.YAW_POS, passToAgent = false)
+        tracker.apply(takeControls = true, controls = AgentControl.AT_POS or AgentControl.ML_LBUTTON_UP, passToAgent = true)
+        tracker.reset()
+        assertEquals(0, tracker.takenCountForBit(0))
+        assertEquals(0, tracker.passedOnCountForBit(0))
+        assertEquals(0, tracker.takenCountForBit(31))
+        assertEquals(0, tracker.passedOnCountForBit(31))
+        assertEquals(ScriptControlState.NONE, tracker.toState())
+    }
+
+    @Test
+    fun overlappingScriptsPreserveCaptureAndBlockingUntilLastHolderReleasesAndResetClearsCounters() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val s = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim))
+
+            // Script A takes AT_POS blocking; Script B takes AT_POS + YAW_POS with passToAgent = true.
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptControlChange,
+                    controlChangeBody(
+                        Triple(true, AgentControl.AT_POS, false),
+                        Triple(true, AgentControl.AT_POS or AgentControl.YAW_POS, true),
+                    ),
+                    true,
+                ),
+            )
+            val mixed = s.scriptControls.awaitStateValue(what = "mixed overlapping controls") {
+                it.takeIf { st ->
+                    st.capturedMask == (AgentControl.AT_POS or AgentControl.YAW_POS) &&
+                        st.passOnMask == AgentControl.YAW_POS
+                }
+            }
+            assertTrue("AT_POS must remain blocked while Script A holds blocking capture", mixed.isBlocked(AgentControl.AT_POS))
+            assertFalse("YAW_POS is only held with passToAgent=true", mixed.isBlocked(AgentControl.YAW_POS))
+
+            // Forward movement is still locally suppressed while Script A blocks AT_POS.
+            s.setMovement(forward = 1, strafe = 0, turn = 0, fast = true)
+            val blockedUpdate = sim.awaitState(what = "blocked AT_POS AgentUpdate") { f ->
+                f.agentUpdates.lastOrNull()?.takeIf { agentUpdateFlags(it) and AgentControl.AT_POS != 0L }
+            }
+            assertTrue(agentUpdateFlags(blockedUpdate) and AgentControl.FAST_AT == 0L)
+            assertEquals(0, s.locomotion.value.forward)
+
+            // Script A releases its blocking AT_POS hold -> AT_POS stays captured (Script B) and becomes pass-on.
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptControlChange,
+                    controlChangeBody(Triple(false, AgentControl.AT_POS, false)),
+                    true,
+                ),
+            )
+            val transitioned = s.scriptControls.awaitStateValue(what = "AT_POS transitioned to pass-on") {
+                it.takeIf { st ->
+                    st.capturedMask == (AgentControl.AT_POS or AgentControl.YAW_POS) &&
+                        st.passOnMask == (AgentControl.AT_POS or AgentControl.YAW_POS)
+                }
+            }
+            assertFalse(transitioned.isBlocked(AgentControl.AT_POS))
+            assertTrue(transitioned.passOn)
+
+            // Forward movement now passes through locally (FAST_AT emitted).
+            s.setMovement(forward = 1, strafe = 0, turn = 0, fast = true)
+            val passOnUpdate = sim.awaitState(what = "pass-on AT_POS AgentUpdate") { f ->
+                f.agentUpdates.lastOrNull()?.takeIf {
+                    (agentUpdateFlags(it) and AgentControl.AT_POS != 0L) &&
+                        (agentUpdateFlags(it) and AgentControl.FAST_AT != 0L)
+                }
+            }
+            assertTrue(agentUpdateFlags(passOnUpdate) and AgentControl.FAST_AT != 0L)
+            assertEquals(1, s.locomotion.value.forward)
+
+            // Add a second overlapping hold on AT_POS, then force-release all controls and verify counters reset to 0.
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptControlChange,
+                    controlChangeBody(Triple(true, AgentControl.AT_POS, false)),
+                    true,
+                ),
+            )
+            val _ = s.scriptControls.awaitStateValue(what = "AT_POS re-blocked") {
+                it.takeIf { st -> st.isBlocked(AgentControl.AT_POS) }
+            }
+
+            s.releaseScriptControls()
+            assertEquals(ScriptControlState.NONE, s.scriptControls.value)
+            val _ = sim.awaitPacket(Msg.ForceScriptControlRelease)
+
+            // A single take + single release after force-release must fully clear AT_POS (no leftover count).
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptControlChange,
+                    controlChangeBody(Triple(true, AgentControl.AT_POS, false)),
+                    true,
+                ),
+            )
+            val _ = s.scriptControls.awaitStateValue(what = "AT_POS single take after reset") {
+                it.takeIf { st -> st.capturedMask == AgentControl.AT_POS && st.isBlocked(AgentControl.AT_POS) }
+            }
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptControlChange,
+                    controlChangeBody(Triple(false, AgentControl.AT_POS, false)),
+                    true,
+                ),
+            )
+            val cleared = s.scriptControls.awaitStateValue(what = "AT_POS cleared after single release") {
+                it.takeIf { st -> st == ScriptControlState.NONE }
+            }
+            assertEquals(ScriptControlState.NONE, cleared)
 
             s.logout()
             sc.cancel()

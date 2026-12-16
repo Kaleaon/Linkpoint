@@ -52,8 +52,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,8 +78,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import app.linkpoint.core.diagnostics.BugReport
 import app.linkpoint.core.diagnostics.BugReportSeverity
 import app.linkpoint.core.diagnostics.BugReportStatus
@@ -88,21 +86,24 @@ import app.linkpoint.core.diagnostics.MeshAssetDiagnosticReport
 import app.linkpoint.core.diagnostics.MeshAssetDiagnostics
 import app.linkpoint.core.diagnostics.SceneMeshScanSummary
 import app.linkpoint.core.model.SimStatsFreshness
+import app.linkpoint.core.model.SimTelemetry
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.diagnostics.AutoBugReporter
-import app.linkpoint.viewer.diagnostics.BugReportExporter
 import app.linkpoint.viewer.diagnostics.BugReportSaveResult
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.EntityActionButtonStyle
 import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
+import app.linkpoint.viewer.ui.components.LinkpointStateBlock
 import app.linkpoint.viewer.ui.components.LocalSnackbarHostState
 import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.StateBlockKind
 import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedEntityActionButton
 import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
@@ -151,258 +152,229 @@ fun CrashDetectedDialog(
     var notes by remember(report.id) { mutableStateOf(report.userNotes) }
     var showTrace by remember(report.id) { mutableStateOf(false) }
     var saveNotice by remember(report.id) { mutableStateOf<String?>(null) }
-    var pendingSafExport by remember(report.id) { mutableStateOf<BugReportSaveResult.NeedsDocumentPicker?>(null) }
-    val createDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument(BugReportExporter.MARKDOWN_MIME_TYPE),
-    ) { uri ->
-        val pending = pendingSafExport
-        pendingSafExport = null
-        if (uri != null && pending != null) {
-            when (val res = BugReportExporter.writeToDocumentUri(ctx, uri, pending.content, pending.suggestedFileName)) {
-                is BugReportSaveResult.Saved -> {
-                    saveNotice = "Saved to ${res.locationLabel}"
-                    host.bugReporter.markReviewed(report.id)
-                }
-
-                is BugReportSaveResult.Failed -> saveNotice = "Could not save report: ${res.reason}"
-
-                is BugReportSaveResult.NeedsDocumentPicker -> Unit
-            }
-        }
-    }
     val githubPreview = remember(report, notes) {
         GitHubBugReportBuilder.build(report = report, additionalNotes = notes)
     }
 
-    Dialog(onDismissRequest = { host.bugReporter.dismissCrashPrompt(report.id) }) {
-        ThemedToolPanel(
-            title = "Previous Crash Detected",
-            subtitle = "${report.severity.label} · ${formatReportTime(report.timestampMs)}",
-            accentColor = cs.error,
-            onClose = { host.bugReporter.dismissCrashPrompt(report.id) },
-            scrollableBody = true,
+    ThemedDialog(
+        title = "Previous Crash Detected",
+        subtitle = "${report.severity.label} · ${formatReportTime(report.timestampMs)}",
+        accentColor = cs.error,
+        onDismissRequest = { host.bugReporter.dismissCrashPrompt(report.id) },
+        scrollableBody = true,
+        maxWidth = 520.dp,
+        paneTitleText = "Previous crash detected",
+        modifier = Modifier.testTag("crash_detected_dialog"),
+    ) {
+        Text(
+            text = report.title,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            color = cs.onSurface,
+        )
+        Text(
+            text = stringResource(R.string.shell_bug_report_linkpoint_crashed_during_your_previous),
+            style = MaterialTheme.typography.bodySmall,
+            color = cs.onSurfaceVariant,
+        )
+        ThemedTextField(
+            value = notes,
+            onValueChange = { notes = it.take(1000) },
+            label = { Text(stringResource(R.string.shell_bug_report_what_were_you_doing_optional)) },
+            maxLines = 3,
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 520.dp)
-                .semantics { paneTitle = "Previous crash detected" }
-                .testTag("crash_detected_dialog"),
+                .testTag("crash_dialog_notes_input"),
+        )
+        ThemedButton(
+            onClick = { showTrace = !showTrace },
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .testTag("crash_dialog_toggle_trace"),
+            variant = ThemedButtonVariant.TEXT,
         ) {
-            Text(
-                text = report.title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = cs.onSurface,
-            )
-            Text(
-                text = stringResource(R.string.shell_bug_report_linkpoint_crashed_during_your_previous),
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant,
-            )
-            ThemedTextField(
-                value = notes,
-                onValueChange = { notes = it.take(1000) },
-                label = { Text(stringResource(R.string.shell_bug_report_what_were_you_doing_optional)) },
-                maxLines = 3,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("crash_dialog_notes_input"),
-            )
-            ThemedButton(
-                onClick = { showTrace = !showTrace },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("crash_dialog_toggle_trace"),
-                variant = ThemedButtonVariant.TEXT,
+            Text(if (showTrace) "Hide Sanitized Stack Trace" else "Inspect Sanitized Stack Trace")
+        }
+        if (showTrace) {
+            Surface(
+                color = cs.surfaceContainerLowest,
+                border = BorderStroke(1.dp, cs.outlineVariant),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (showTrace) "Hide Sanitized Stack Trace" else "Inspect Sanitized Stack Trace")
-            }
-            if (showTrace) {
-                Surface(
-                    color = cs.surfaceContainerLowest,
-                    border = BorderStroke(1.dp, cs.outlineVariant),
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = report.stackTrace.ifBlank { report.message },
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                        ),
-                        color = cs.onSurface,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-            }
-            val crashHasScene = report.sceneReportMarkdown.isNotBlank()
-            val crashHasSnap = !report.snapshotFileName.isNullOrBlank() || !report.snapshotThumbnailDataUri.isNullOrBlank()
-            if (crashHasScene || crashHasSnap) {
-                val crashAttachments = buildList {
-                    if (crashHasScene) add("Full 3D Scene (${report.sceneDrawnCount}/${report.sceneObjectCount} objs)")
-                    if (crashHasSnap) add("Snapshot (${report.snapshotWidthPx}x${report.snapshotHeightPx})")
-                }.joinToString(" · ")
                 Text(
-                    text = stringResource(R.string.shell_bug_report_included_diagnostics, crashAttachments),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.primary,
-                    modifier = Modifier.testTag("crash_dialog_attachments_info"),
+                    text = report.stackTrace.ifBlank { report.message },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    color = cs.onSurface,
+                    modifier = Modifier.padding(8.dp),
                 )
             }
-            if (githubPreview.isTruncated) {
-                Text(
-                    text = stringResource(R.string.shell_bug_report_long_stack_trace_will_be),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.tertiary,
-                    modifier = Modifier.testTag("crash_dialog_truncation_notice"),
+        }
+        val crashHasScene = report.sceneReportMarkdown.isNotBlank()
+        val crashHasSnap = !report.snapshotFileName.isNullOrBlank() || !report.snapshotThumbnailDataUri.isNullOrBlank()
+        if (crashHasScene || crashHasSnap) {
+            val crashAttachments = buildList {
+                if (crashHasScene) add("Full 3D Scene (${report.sceneDrawnCount}/${report.sceneObjectCount} objs)")
+                if (crashHasSnap) add("Snapshot (${report.snapshotWidthPx}x${report.snapshotHeightPx})")
+            }.joinToString(" · ")
+            Text(
+                text = stringResource(R.string.shell_bug_report_included_diagnostics, crashAttachments),
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.primary,
+                modifier = Modifier.testTag("crash_dialog_attachments_info"),
+            )
+        }
+        if (githubPreview.isTruncated) {
+            Text(
+                text = stringResource(R.string.shell_bug_report_long_stack_trace_will_be),
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.tertiary,
+                modifier = Modifier.testTag("crash_dialog_truncation_notice"),
+            )
+        }
+        ThemedButton(
+            onClick = {
+                host.bugReporter.sendBugReportToGitHub(
+                    ctx = ctx,
+                    report = report,
+                    additionalNotes = notes,
                 )
-            }
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = cs.error,
+                contentColor = cs.onError,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics { contentDescription = "Send bug report to GitHub" }
+                .testTag("crash_dialog_send_github"),
+        ) {
+            Icon(Icons.Filled.BugReport, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.shell_bug_report_send_bug_report), fontWeight = FontWeight.SemiBold)
+        }
+        if (AutoBugReporter.isValidEndpoint(endpoint)) {
             ThemedButton(
+                enabled = !uploadingReports,
                 onClick = {
-                    host.bugReporter.sendBugReportToGitHub(
-                        ctx = ctx,
-                        report = report,
-                        additionalNotes = notes,
-                    )
+                    if (notes.isNotBlank()) host.bugReporter.updateUserNotes(report.id, notes)
+                    scope.launch {
+                        val res = host.bugReporter.uploadReportByIdNow(report.id)
+                        saveNotice = res.message
+                        if (res.uploaded) {
+                            host.bugReporter.dismissCrashPrompt(report.id)
+                        }
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = cs.error,
-                    contentColor = cs.onError,
+                    containerColor = cs.secondary,
+                    contentColor = cs.onSecondary,
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .semantics { contentDescription = "Send bug report to GitHub" }
-                    .testTag("crash_dialog_send_github"),
+                    .semantics { contentDescription = "Send crash report to reporting endpoint" }
+                    .testTag("crash_dialog_upload"),
             ) {
-                Icon(Icons.Filled.BugReport, contentDescription = null)
+                Icon(Icons.Filled.CloudUpload, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.shell_bug_report_send_bug_report), fontWeight = FontWeight.SemiBold)
-            }
-            if (AutoBugReporter.isValidEndpoint(endpoint)) {
-                ThemedButton(
-                    enabled = !uploadingReports,
-                    onClick = {
-                        if (notes.isNotBlank()) host.bugReporter.updateUserNotes(report.id, notes)
-                        scope.launch {
-                            val res = host.bugReporter.uploadReportByIdNow(report.id)
-                            saveNotice = res.message
-                            if (res.uploaded) {
-                                host.bugReporter.dismissCrashPrompt(report.id)
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = cs.secondary,
-                        contentColor = cs.onSecondary,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .semantics { contentDescription = "Send crash report to reporting endpoint" }
-                        .testTag("crash_dialog_upload"),
-                ) {
-                    Icon(Icons.Filled.CloudUpload, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (uploadingReports) "Sending to Endpoint..." else "Send to Reporting Endpoint",
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-            ThemedButton(
-                onClick = {
-                    val res = host.bugReporter.saveReportToDownloads(
-                        ctx = ctx,
-                        report = report,
-                        additionalNotes = notes,
-                        markAsReviewed = false,
-                    )
-                    when (res) {
-                        is BugReportSaveResult.Saved -> {
-                            saveNotice = "Saved to ${res.locationLabel}"
-                        }
-
-                        is BugReportSaveResult.NeedsDocumentPicker -> {
-                            pendingSafExport = res
-                            createDocLauncher.launch(res.suggestedFileName)
-                        }
-
-                        is BugReportSaveResult.Failed -> {
-                            saveNotice = "Save failed: ${res.reason}"
-                        }
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .semantics { contentDescription = "Save crash report to Downloads folder" }
-                    .testTag("crash_dialog_save_downloads"),
-                variant = ThemedButtonVariant.OUTLINED,
-            ) {
-                Icon(Icons.Filled.Download, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.shell_bug_report_save_to_downloads))
-            }
-            saveNotice?.let { msg ->
                 Text(
-                    text = msg,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = extra.ok,
-                    modifier = Modifier.linkpointPoliteStatus(),
+                    if (uploadingReports) "Sending to Endpoint..." else "Send to Reporting Endpoint",
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
+        }
+        ThemedButton(
+            onClick = {
+                val res = host.bugReporter.saveReportToDownloads(
+                    ctx = ctx,
+                    report = report,
+                    additionalNotes = notes,
+                    markAsReviewed = false,
+                )
+                when (res) {
+                    is BugReportSaveResult.Saved -> {
+                        saveNotice = "Saved to ${res.locationLabel}"
+                    }
+
+                    is BugReportSaveResult.Failed -> {
+                        saveNotice = "Save failed: ${res.reason}"
+                    }
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics { contentDescription = "Save crash report to Downloads folder" }
+                .testTag("crash_dialog_save_downloads"),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Icon(Icons.Filled.Download, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.shell_bug_report_save_to_downloads))
+        }
+        saveNotice?.let { msg ->
+            Text(
+                text = msg,
+                style = MaterialTheme.typography.labelSmall,
+                color = extra.ok,
+                modifier = Modifier.linkpointPoliteStatus(),
+            )
+        }
+        ThemedButton(
+            onClick = {
+                if (notes.isNotBlank()) host.bugReporter.updateUserNotes(report.id, notes)
+                val latest = host.bugReporter.reports.value.firstOrNull { it.id == report.id } ?: report
+                host.bugReporter.shareReport(ctx, latest)
+                host.bugReporter.dismissCrashPrompt(report.id)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .testTag("crash_dialog_share"),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Icon(Icons.Filled.Share, contentDescription = null)
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.shell_bug_report_share))
+        }
+        ThemedFlowActionRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalSpacing = 8.dp,
+            verticalSpacing = 8.dp,
+        ) {
             ThemedButton(
                 onClick = {
                     if (notes.isNotBlank()) host.bugReporter.updateUserNotes(report.id, notes)
                     val latest = host.bugReporter.reports.value.firstOrNull { it.id == report.id } ?: report
-                    host.bugReporter.shareReport(ctx, latest)
+                    host.bugReporter.copyReportToClipboard(ctx, latest)
                     host.bugReporter.dismissCrashPrompt(report.id)
                 },
                 modifier = Modifier
-                    .fillMaxWidth()
                     .heightIn(min = 48.dp)
                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("crash_dialog_share"),
-                variant = ThemedButtonVariant.OUTLINED,
+                    .testTag("crash_dialog_copy"),
+                variant = ThemedButtonVariant.TEXT,
             ) {
-                Icon(Icons.Filled.Share, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.shell_bug_report_share))
+                Text(stringResource(R.string.shell_bug_report_copy_markdown))
             }
-            ThemedFlowActionRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalSpacing = 8.dp,
-                verticalSpacing = 8.dp,
+            ThemedButton(
+                onClick = { host.bugReporter.dismissCrashPrompt(report.id) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = "Dismiss crash report prompt" }
+                    .testTag("crash_dialog_dismiss"),
+                variant = ThemedButtonVariant.TEXT,
             ) {
-                ThemedButton(
-                    onClick = {
-                        if (notes.isNotBlank()) host.bugReporter.updateUserNotes(report.id, notes)
-                        val latest = host.bugReporter.reports.value.firstOrNull { it.id == report.id } ?: report
-                        host.bugReporter.copyReportToClipboard(ctx, latest)
-                        host.bugReporter.dismissCrashPrompt(report.id)
-                    },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("crash_dialog_copy"),
-                    variant = ThemedButtonVariant.TEXT,
-                ) {
-                    Text(stringResource(R.string.shell_bug_report_copy_markdown))
-                }
-                ThemedButton(
-                    onClick = { host.bugReporter.dismissCrashPrompt(report.id) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .semantics { contentDescription = "Dismiss crash report prompt" }
-                        .testTag("crash_dialog_dismiss"),
-                    variant = ThemedButtonVariant.TEXT,
-                ) {
-                    Text(stringResource(R.string.shell_bug_report_not_now))
-                }
+                Text(stringResource(R.string.shell_bug_report_not_now))
             }
         }
     }
@@ -434,20 +406,6 @@ fun PostCrashLoginBanner(
     val extra = LocalLinkpoint.current
     val scope = rememberCoroutineScope()
     var saveNotice by remember(crashReport.id) { mutableStateOf<String?>(null) }
-    var pendingSafExport by remember(crashReport.id) { mutableStateOf<BugReportSaveResult.NeedsDocumentPicker?>(null) }
-    val createDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument(BugReportExporter.MARKDOWN_MIME_TYPE),
-    ) { uri ->
-        val pending = pendingSafExport
-        pendingSafExport = null
-        if (uri != null && pending != null) {
-            when (val res = BugReportExporter.writeToDocumentUri(ctx, uri, pending.content, pending.suggestedFileName)) {
-                is BugReportSaveResult.Saved -> saveNotice = "Saved to ${res.locationLabel}"
-                is BugReportSaveResult.Failed -> saveNotice = "Could not save report: ${res.reason}"
-                is BugReportSaveResult.NeedsDocumentPicker -> Unit
-            }
-        }
-    }
 
     ThemedToolPanel(
         title = "Crash Detected — Send Bug Report",
@@ -498,12 +456,6 @@ fun PostCrashLoginBanner(
                 onClick = {
                     when (val res = host.bugReporter.saveReportToDownloads(ctx, crashReport, markAsReviewed = false)) {
                         is BugReportSaveResult.Saved -> saveNotice = "Saved to ${res.locationLabel}"
-
-                        is BugReportSaveResult.NeedsDocumentPicker -> {
-                            pendingSafExport = res
-                            createDocLauncher.launch(res.suggestedFileName)
-                        }
-
                         is BugReportSaveResult.Failed -> saveNotice = "Save failed: ${res.reason}"
                     }
                 },
@@ -605,6 +557,7 @@ fun DiagnosticsAndBugReportsContent(
     val region by session.region.collectAsState()
     val caps by session.capabilities.collectAsState()
     val simTelemetry by session.simTelemetry.collectAsState()
+    val customGrids by host.customGrids.collectAsState()
     // C.17: age must advance even when no new sample arrives, so live flips to stale.
     var telemetryNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -640,20 +593,6 @@ fun DiagnosticsAndBugReportsContent(
     val hostSnack = LocalSnackbarHostState.current
     val fallbackSnack = remember { SnackbarHostState() }
     val snack = hostSnack ?: fallbackSnack
-    var pendingSafExport by remember { mutableStateOf<BugReportSaveResult.NeedsDocumentPicker?>(null) }
-    val createDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument(BugReportExporter.MARKDOWN_MIME_TYPE),
-    ) { uri ->
-        val pending = pendingSafExport
-        pendingSafExport = null
-        if (uri != null && pending != null) {
-            statusNotice = when (val res = BugReportExporter.writeToDocumentUri(ctx, uri, pending.content, pending.suggestedFileName)) {
-                is BugReportSaveResult.Saved -> "Saved bug report to ${res.locationLabel}"
-                is BugReportSaveResult.Failed -> "Failed saving bug report: ${res.reason}"
-                is BugReportSaveResult.NeedsDocumentPicker -> null
-            }
-        }
-    }
     val pickSnapshotLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
@@ -674,12 +613,6 @@ fun DiagnosticsAndBugReportsContent(
     fun handleDownloadsResult(result: BugReportSaveResult) {
         when (result) {
             is BugReportSaveResult.Saved -> statusNotice = "Saved to ${result.locationLabel}"
-
-            is BugReportSaveResult.NeedsDocumentPicker -> {
-                pendingSafExport = result
-                createDocLauncher.launch(result.suggestedFileName)
-            }
-
             is BugReportSaveResult.Failed -> statusNotice = "Downloads export failed: ${result.reason}"
         }
     }
@@ -707,107 +640,31 @@ fun DiagnosticsAndBugReportsContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "live_sim_telemetry") {
-                val fpsText = simTelemetry.simFps?.let { LocaleFormatters.formatDecimal(it, decimals = 1) } ?: "—"
-                val dilationText = simTelemetry.timeDilation?.let { LocaleFormatters.formatDecimal(it, decimals = 2) } ?: "—"
-                val liveRtt = simTelemetry.pingRttMs ?: session.currentCircuit?.lastPingRttMs?.takeIf { it >= 0L }
-                val pingText = liveRtt?.let { "$it ms" } ?: "—"
-                val liveLoss = if (simTelemetry.hasLiveSample) {
-                    simTelemetry.packetLossRatio
-                } else {
-                    session.currentCircuit?.packetLossRatio ?: 0f
-                }
-                val lossText = LocaleFormatters.formatDecimal((liveLoss * 100f).coerceIn(0f, 100f), decimals = 1, template = "%s%%")
-                // C.17: absent/stale figures never default healthy and never take ok colour;
-                // threshold colouring is suspended unless the sample is live.
-                val freshness = simTelemetry.freshness(telemetryNowMs)
-                val isLive = freshness == SimStatsFreshness.LIVE
-                val fpsHealthy = isLive && (simTelemetry.simFps?.let { it >= 35f } ?: false)
-                val dilationHealthy = isLive && (simTelemetry.timeDilation?.let { it >= 0.85f } ?: false)
-                val pingHealthy = isLive && (liveRtt?.let { it <= 250L } ?: false)
-                val lossHealthy = isLive && liveLoss <= 0.02f
-                val mutedAccent = cs.onSurfaceVariant
-                val freshnessSubtitle = when (freshness) {
-                    SimStatsFreshness.LIVE ->
-                        "SIMSTATS·LIVE · ${simTelemetry.ageLabel(telemetryNowMs)} · source: SimStats from ${region?.name ?: "unknown"}"
-                    SimStatsFreshness.STALE ->
-                        "SIMSTATS·STALE (last-known) · last update ${simTelemetry.lastUpdateLabel() ?: "unknown"} · ${simTelemetry.ageLabel(telemetryNowMs)} · source: SimStats from ${region?.name ?: "unknown"}"
-                    SimStatsFreshness.NO_SAMPLE ->
-                        "SIMSTATS·NO SAMPLE · source: unknown"
-                }
                 val telemetryCopiedMsg = stringResource(R.string.diagnostics_telemetry_copied)
-
-                ThemedToolPanel(
-                    title = stringResource(R.string.diagnostics_live_telemetry_title),
-                    subtitle = freshnessSubtitle,
-                    accentColor = cs.primary,
-                    modifier = Modifier.testTag("diagnostics_live_telemetry_panel"),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TelemetryMetricTile(
-                            label = stringResource(R.string.diagnostics_sim_fps_label),
-                            value = fpsText,
-                            accent = if (!isLive) mutedAccent else if (fpsHealthy) extra.ok else extra.warn,
-                            modifier = Modifier.weight(1f).testTag("diagnostics_metric_fps"),
-                        )
-                        TelemetryMetricTile(
-                            label = stringResource(R.string.diagnostics_time_dilation_label),
-                            value = dilationText,
-                            accent = if (!isLive) mutedAccent else if (dilationHealthy) extra.ok else extra.warn,
-                            modifier = Modifier.weight(1f).testTag("diagnostics_metric_dilation"),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TelemetryMetricTile(
-                            label = stringResource(R.string.diagnostics_ping_rtt_label),
-                            value = pingText,
-                            accent = if (!isLive) mutedAccent else if (pingHealthy) cs.primary else extra.warn,
-                            modifier = Modifier.weight(1f).testTag("diagnostics_metric_ping"),
-                        )
-                        TelemetryMetricTile(
-                            label = stringResource(R.string.diagnostics_packet_loss_label),
-                            value = lossText,
-                            accent = if (!isLive) mutedAccent else if (lossHealthy) extra.ok else cs.error,
-                            modifier = Modifier.weight(1f).testTag("diagnostics_metric_loss"),
-                        )
-                    }
-                    ThemedButton(
-                        onClick = {
-                            val snapshot = simTelemetry.copy(
-                                pingRttMs = liveRtt,
-                                packetLossRatio = liveLoss,
-                            ).formatSnapshotWithFreshness(region?.name, System.currentTimeMillis())
-                            scope.launch {
-                                clipboard.setClipEntry(
-                                    ClipData.newPlainText("Linkpoint Telemetry", snapshot).toClipEntry(),
-                                )
-                                statusNotice = telemetryCopiedMsg
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("diagnostics_copy_telemetry_btn"),
-                        variant = ThemedButtonVariant.OUTLINED,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ContentCopy,
-                            contentDescription = null,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.diagnostics_copy_telemetry))
-                    }
-                }
+                LiveSimulatorTelemetryPanel(
+                    simTelemetry = simTelemetry,
+                    circuitPingRttMs = session.currentCircuit?.lastPingRttMs,
+                    circuitPacketLossRatio = session.currentCircuit?.packetLossRatio,
+                    regionName = region?.name,
+                    nowMs = telemetryNowMs,
+                    onCopySnapshot = { snapshot ->
+                        scope.launch {
+                            clipboard.setClipEntry(
+                                ClipData.newPlainText("Linkpoint Telemetry", snapshot).toClipEntry(),
+                            )
+                            statusNotice = telemetryCopiedMsg
+                        }
+                    },
+                )
             }
 
             item(key = "session_diagnostics") {
                 val context = LocalContext.current
                 val appVersion = remember(context) { app.linkpoint.viewer.AppVersion.read(context) }
+                val activeGrid = remember(host.prefs.gridKey, customGrids) {
+                    app.linkpoint.core.login.Grid.byKey(host.prefs.gridKey, customGrids)
+                }
+                val systemInfoCopiedMsg = stringResource(R.string.diagnostics_system_info_copied)
                 val profileLabel = when (gridProfileFilter?.lowercase()) {
                     "aditi" -> "Aditi (Beta Grid)"
                     "agni" -> "Agni (Main Grid)"
@@ -839,6 +696,43 @@ fun DiagnosticsAndBugReportsContent(
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onSurfaceVariant,
                     )
+                    ThemedButton(
+                        onClick = {
+                            val formatted = SystemInfoFormatter.format(
+                                SystemInfoSnapshot(
+                                    viewerChannel = app.linkpoint.core.ViewerIdentity.CHANNEL,
+                                    versionName = appVersion.versionName,
+                                    versionCode = appVersion.versionCode,
+                                    gridLabel = activeGrid.label,
+                                    connectionState = connState.name,
+                                    regionName = region?.name,
+                                    regionHandle = region?.handle,
+                                    circuitRemote = session.currentCircuit?.remote?.toString(),
+                                    capabilityCount = caps.size,
+                                    androidRelease = android.os.Build.VERSION.RELEASE ?: "—",
+                                    androidSdkInt = android.os.Build.VERSION.SDK_INT,
+                                ),
+                            )
+                            scope.launch {
+                                clipboard.setClipEntry(
+                                    ClipData.newPlainText("Linkpoint System Info", formatted).toClipEntry(),
+                                )
+                                statusNotice = systemInfoCopiedMsg
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("diagnostics_copy_system_info_btn"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentCopy,
+                            contentDescription = null,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.diagnostics_copy_system_info))
+                    }
                 }
             }
 
@@ -1618,25 +1512,21 @@ private fun BugReportCard(
     var inspectedDetail by remember(report.id) { mutableStateOf<Pair<String, String>?>(null) }
 
     inspectedDetail?.let { (detailTitle, detailBody) ->
-        Dialog(onDismissRequest = { inspectedDetail = null }) {
-            ThemedToolPanel(
-                title = detailTitle,
-                subtitle = report.title,
-                accentColor = accent,
-                onClose = { inspectedDetail = null },
-                scrollableBody = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 560.dp),
-            ) {
-                Text(
-                    text = detailBody,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    color = cs.onSurface,
-                )
-            }
+        ThemedDialog(
+            title = detailTitle,
+            subtitle = report.title,
+            accentColor = accent,
+            onDismissRequest = { inspectedDetail = null },
+            scrollableBody = true,
+            maxWidth = 560.dp,
+        ) {
+            Text(
+                text = detailBody,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                ),
+                color = cs.onSurface,
+            )
         }
     }
 
@@ -1723,9 +1613,8 @@ private fun BugReportCard(
                 ) {
                     Text(
                         text = report.stackTrace.take(4000),
-                        style = MaterialTheme.typography.bodySmall.copy(
+                        style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
                         ),
                         maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
@@ -1758,9 +1647,8 @@ private fun BugReportCard(
                 ) {
                     Text(
                         text = report.sceneReportMarkdown.take(12_000),
-                        style = MaterialTheme.typography.bodySmall.copy(
+                        style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
                         ),
                         maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
@@ -2024,6 +1912,10 @@ fun MeshAssetIntegrityScannerPanel(
                 }
             }
 
+            var capturedScanReport by remember(summary) { mutableStateOf<BugReport?>(null) }
+            fun ensureCapturedScanReport(): BugReport? = capturedScanReport
+                ?: host.bugReporter.captureMeshIntegrityScanReport(summary)?.also { capturedScanReport = it }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2031,16 +1923,12 @@ fun MeshAssetIntegrityScannerPanel(
                 ThemedButton(
                     onClick = {
                         val md = MeshAssetDiagnostics.formatMarkdownReport(summary)
-                        val created = host.bugReporter.captureEvent(
-                            severity = BugReportSeverity.RENDERER_ERROR,
-                            title = "3D Mesh Integrity Scan (${summary.flaggedCount} flagged / ${summary.totalAssetsScanned} scanned)",
-                            message = "Reversed Normals: ${summary.reversedNormalsCount}, Inverted UVs: ${summary.invertedUvsCount}, Negative Scale: ${summary.negativeScalingCount}",
-                            details = md,
+                        host.bugReporter.copyDiagnosticMarkdownToClipboard(
+                            ctx = ctx,
+                            label = "Linkpoint 3D Mesh Integrity Scan",
+                            markdown = md,
                         )
-                        if (created != null) {
-                            host.bugReporter.copyReportToClipboard(ctx, created)
-                            onStatusNotice("Copied 3D mesh diagnostic report (${created.fingerprint}) to clipboard.")
-                        }
+                        onStatusNotice("Copied 3D mesh diagnostic report to clipboard.")
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -2054,13 +1942,7 @@ fun MeshAssetIntegrityScannerPanel(
                 }
                 ThemedButton(
                     onClick = {
-                        val md = MeshAssetDiagnostics.formatMarkdownReport(summary)
-                        val created = host.bugReporter.captureEvent(
-                            severity = BugReportSeverity.RENDERER_ERROR,
-                            title = "3D Mesh Integrity Scan: ${summary.flaggedCount} flagged (normals=${summary.reversedNormalsCount}, uvs=${summary.invertedUvsCount}, scale=${summary.negativeScalingCount})",
-                            message = "Automated 3D asset metadata audit found ${summary.flaggedCount} flagged asset(s) out of ${summary.totalAssetsScanned} scanned.",
-                            details = md,
-                        )
+                        val created = ensureCapturedScanReport()
                         if (created != null) {
                             host.bugReporter.sendBugReportToGitHub(ctx, created)
                             onStatusNotice("Opened pre-filled GitHub issue with 3D mesh metadata scan.")
@@ -2080,13 +1962,7 @@ fun MeshAssetIntegrityScannerPanel(
                 ThemedButton(
                     enabled = !uploadingReports,
                     onClick = {
-                        val md = MeshAssetDiagnostics.formatMarkdownReport(summary)
-                        val created = host.bugReporter.captureEvent(
-                            severity = BugReportSeverity.RENDERER_ERROR,
-                            title = "3D Mesh Integrity Scan: ${summary.flaggedCount} flagged (normals=${summary.reversedNormalsCount}, uvs=${summary.invertedUvsCount}, scale=${summary.negativeScalingCount})",
-                            message = "Automated 3D asset metadata audit found ${summary.flaggedCount} flagged asset(s) out of ${summary.totalAssetsScanned} scanned.",
-                            details = md,
-                        )
+                        val created = ensureCapturedScanReport()
                         if (created != null) {
                             scope.launch {
                                 val res = host.bugReporter.uploadReportByIdNow(created.id)
@@ -2230,12 +2106,205 @@ private fun MeshAssetReportRow(
                             "[${String.format(java.util.Locale.ROOT, "%.2f", f.uvMax[0])},${String.format(java.util.Locale.ROOT, "%.2f", f.uvMax[1])}]",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
                         ),
                         color = if (faceFlagged) cs.error else cs.onSurfaceVariant,
                     )
                 }
             }
+        }
+    }
+}
+
+internal fun resolveLivePacketLoss(
+    simTelemetry: SimTelemetry,
+    circuitPacketLossRatio: Float?,
+): Float? = if (simTelemetry.hasLiveSample) {
+    simTelemetry.packetLossRatio
+} else {
+    circuitPacketLossRatio
+}
+
+internal fun formatPacketLoss(
+    packetLossRatio: Float?,
+    locale: java.util.Locale = java.util.Locale.getDefault(),
+): String = packetLossRatio?.let {
+    LocaleFormatters.formatDecimal(
+        (it * 100f).coerceIn(0f, 100f),
+        decimals = 1,
+        template = "%s%%",
+        locale = locale,
+    )
+} ?: "—"
+
+internal fun isPacketLossHealthy(
+    isLive: Boolean,
+    packetLossRatio: Float?,
+): Boolean = isLive && (packetLossRatio?.let { it <= 0.02f } ?: false)
+
+@Composable
+internal fun localizedTelemetryAgeLabel(ageMs: Long?): String {
+    if (ageMs == null) return stringResource(R.string.diagnostics_telemetry_age_unknown)
+    val sec = ageMs / 1_000L
+    return when {
+        sec < 60L -> stringResource(R.string.diagnostics_telemetry_age_seconds, sec)
+        sec < 3_600L -> stringResource(R.string.diagnostics_telemetry_age_minutes, sec / 60L)
+        sec < 86_400L -> stringResource(R.string.diagnostics_telemetry_age_hours, sec / 3_600L)
+        else -> stringResource(R.string.diagnostics_telemetry_age_days, sec / 86_400L)
+    }
+}
+
+@Composable
+internal fun LiveSimulatorTelemetryPanel(
+    simTelemetry: SimTelemetry,
+    circuitPingRttMs: Long?,
+    circuitPacketLossRatio: Float?,
+    regionName: String?,
+    nowMs: Long,
+    onCopySnapshot: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val extra = LocalLinkpoint.current
+    val fpsText = simTelemetry.simFps?.let { LocaleFormatters.formatDecimal(it, decimals = 1) } ?: "—"
+    val dilationText = simTelemetry.timeDilation?.let { LocaleFormatters.formatDecimal(it, decimals = 2) } ?: "—"
+    val liveRtt = simTelemetry.pingRttMs ?: circuitPingRttMs?.takeIf { it >= 0L }
+    val pingText = liveRtt?.let { "$it ms" } ?: "—"
+    val liveLoss = resolveLivePacketLoss(simTelemetry, circuitPacketLossRatio)
+    val lossText = formatPacketLoss(liveLoss)
+    // C.17: absent/stale figures never default healthy and never take ok colour;
+    // threshold colouring is suspended unless the sample is live.
+    val freshness = simTelemetry.freshness(nowMs)
+    val isLive = freshness == SimStatsFreshness.LIVE
+    val fpsHealthy = isLive && (simTelemetry.simFps?.let { it >= 35f } ?: false)
+    val dilationHealthy = isLive && (simTelemetry.timeDilation?.let { it >= 0.85f } ?: false)
+    val pingHealthy = isLive && (liveRtt?.let { it <= 250L } ?: false)
+    val lossHealthy = isPacketLossHealthy(isLive, liveLoss)
+    val mutedAccent = cs.onSurfaceVariant
+    val regionLabel = regionName?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.diagnostics_telemetry_region_unknown)
+    val ageMs = simTelemetry.ageMs(nowMs)
+    val ageLabel = localizedTelemetryAgeLabel(ageMs)
+    val freshnessSubtitle = when (freshness) {
+        SimStatsFreshness.LIVE -> stringResource(
+            R.string.diagnostics_telemetry_subtitle_live,
+            ageLabel,
+            regionLabel,
+        )
+
+        SimStatsFreshness.STALE -> if (ageMs != null && simTelemetry.updatedAtMs > 0L) {
+            stringResource(
+                R.string.diagnostics_telemetry_subtitle_stale,
+                LocaleFormatters.formatLocalizedTime(simTelemetry.updatedAtMs),
+                regionLabel,
+            )
+        } else {
+            stringResource(
+                R.string.diagnostics_telemetry_subtitle_stale_unknown_age,
+                ageLabel,
+                regionLabel,
+            )
+        }
+
+        SimStatsFreshness.NO_SAMPLE -> stringResource(R.string.diagnostics_telemetry_subtitle_no_sample)
+    }
+
+    ThemedToolPanel(
+        title = stringResource(R.string.diagnostics_live_telemetry_title),
+        subtitle = freshnessSubtitle,
+        accentColor = cs.primary,
+        modifier = modifier.testTag("diagnostics_live_telemetry_panel"),
+    ) {
+        if (freshness == SimStatsFreshness.STALE) {
+            LinkpointStateBlock(
+                kind = StateBlockKind.STALE,
+                title = stringResource(R.string.diagnostics_telemetry_stale_title),
+                message = stringResource(
+                    R.string.diagnostics_telemetry_stale_message,
+                    regionLabel,
+                    ageLabel,
+                ),
+                scrollable = false,
+                modifier = Modifier.testTag("diagnostics_telemetry_stale_state"),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TelemetryMetricTile(
+                label = stringResource(R.string.diagnostics_sim_fps_label),
+                value = fpsText,
+                accent = if (!isLive) {
+                    mutedAccent
+                } else if (fpsHealthy) {
+                    extra.ok
+                } else {
+                    extra.warn
+                },
+                modifier = Modifier.weight(1f).testTag("diagnostics_metric_fps"),
+            )
+            TelemetryMetricTile(
+                label = stringResource(R.string.diagnostics_time_dilation_label),
+                value = dilationText,
+                accent = if (!isLive) {
+                    mutedAccent
+                } else if (dilationHealthy) {
+                    extra.ok
+                } else {
+                    extra.warn
+                },
+                modifier = Modifier.weight(1f).testTag("diagnostics_metric_dilation"),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TelemetryMetricTile(
+                label = stringResource(R.string.diagnostics_ping_rtt_label),
+                value = pingText,
+                accent = if (!isLive) {
+                    mutedAccent
+                } else if (pingHealthy) {
+                    cs.primary
+                } else {
+                    extra.warn
+                },
+                modifier = Modifier.weight(1f).testTag("diagnostics_metric_ping"),
+            )
+            TelemetryMetricTile(
+                label = stringResource(R.string.diagnostics_packet_loss_label),
+                value = lossText,
+                accent = if (!isLive) {
+                    mutedAccent
+                } else if (lossHealthy) {
+                    extra.ok
+                } else {
+                    cs.error
+                },
+                modifier = Modifier.weight(1f).testTag("diagnostics_metric_loss"),
+            )
+        }
+        ThemedButton(
+            onClick = {
+                val snapshot = simTelemetry.copy(
+                    pingRttMs = liveRtt,
+                    packetLossRatio = liveLoss ?: simTelemetry.packetLossRatio,
+                ).formatSnapshotWithFreshness(regionName, System.currentTimeMillis())
+                onCopySnapshot(snapshot)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("diagnostics_copy_telemetry_btn"),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.ContentCopy,
+                contentDescription = null,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.diagnostics_copy_telemetry))
         }
     }
 }

@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.floor
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -36,8 +37,88 @@ data class TextureAnimParams(
     val isRotate: Boolean get() = (mode and ROTATE) != 0
     val isScale: Boolean get() = (mode and SCALE) != 0
 
-    fun appliesToFace(faceIndex: Int): Boolean =
-        isEnabled && (face == ALL_SIDES || face == faceIndex)
+    fun appliesToFace(faceIndex: Int): Boolean = isEnabled && (face == ALL_SIDES || face == faceIndex)
+
+    /**
+     * Evaluate the animated UV transform at [timeSeconds] without allocating, writing
+     * `[repeatU, repeatV, offsetU, offsetV, rotation]` into [out] (length >= [UV_SCRATCH_SIZE]).
+     *
+     * When [appliesToFace] is false for [faceIndex], writes the unmodified base values into [out].
+     */
+    fun evaluateUv(
+        baseRepeatU: Float,
+        baseRepeatV: Float,
+        baseOffsetU: Float,
+        baseOffsetV: Float,
+        baseRotation: Float,
+        faceIndex: Int,
+        timeSeconds: Float,
+        out: FloatArray,
+    ) {
+        require(out.size >= UV_SCRATCH_SIZE) { "out array must have length >= $UV_SCRATCH_SIZE, got ${out.size}" }
+        out[UV_REPEAT_U] = baseRepeatU
+        out[UV_REPEAT_V] = baseRepeatV
+        out[UV_OFFSET_U] = baseOffsetU
+        out[UV_OFFSET_V] = baseOffsetV
+        out[UV_ROTATION] = baseRotation
+        if (!appliesToFace(faceIndex)) return
+
+        val safeStart = if (start.isFinite()) start else 0f
+        val effectiveLength = if (length.isFinite() && length > 0f) length else 0f
+        val rawPhase = timeSeconds * rate
+
+        if (isRotate) {
+            val span = if (effectiveLength > 0f) effectiveLength else (2.0 * PI).toFloat()
+            val wrapped = wrapPhase(rawPhase, span)
+            val phase = if (isSmooth) wrapped else floor(wrapped)
+            val directed = if (isReverse) span - phase else phase
+            val angle = safeStart + directed
+            out[UV_ROTATION] = baseRotation + angle
+            return
+        }
+
+        if (isScale) {
+            val span = if (effectiveLength > 0f) effectiveLength else 1f
+            val wrapped = wrapPhase(rawPhase, span)
+            val phase = if (isSmooth) wrapped else floor(wrapped)
+            val directed = if (isReverse) span - phase else phase
+            val s = (safeStart + directed).coerceAtLeast(0.01f)
+            out[UV_REPEAT_U] = baseRepeatU * s
+            out[UV_REPEAT_V] = baseRepeatV * s
+            return
+        }
+
+        // Slide / sprite-sheet frame animation.
+        if (isSmooth) {
+            val span = if (effectiveLength > 0f) effectiveLength else 1f
+            val phase = wrapPhase(rawPhase, span)
+            val directed = if (isReverse) span - phase else phase
+            val delta = safeStart + directed
+            out[UV_OFFSET_U] = baseOffsetU + delta
+            return
+        }
+
+        val cols = sizeX.coerceAtLeast(1)
+        val rows = sizeY.coerceAtLeast(1)
+        val totalCells = cols * rows
+        val frameCount = (if (effectiveLength > 0f) floor(effectiveLength).toInt() else totalCells).coerceAtLeast(1)
+        val frame = wrapFrameIndex(rawPhase, frameCount)
+        val orderedFrame = if (isReverse) frameCount - 1 - frame else frame
+        val startFrame = floor(safeStart).toLong()
+        val rawIdx = startFrame + orderedFrame.toLong()
+        val totalCellsLong = totalCells.toLong()
+        val idx = (((rawIdx % totalCellsLong) + totalCellsLong) % totalCellsLong).toInt()
+        val col = idx % cols
+        val row = idx / cols
+        val cellU = 1f / cols
+        val cellV = 1f / rows
+        val offU = (col + 0.5f) * cellU - 0.5f
+        val offV = 0.5f - (row + 0.5f) * cellV
+        out[UV_REPEAT_U] = cellU
+        out[UV_REPEAT_V] = cellV
+        out[UV_OFFSET_U] = offU
+        out[UV_OFFSET_V] = offV
+    }
 
     /**
      * Evaluate the animated [FaceAppearance] UV transform at [timeSeconds], returning
@@ -45,61 +126,51 @@ data class TextureAnimParams(
      */
     fun applyTo(base: FaceAppearance, faceIndex: Int, timeSeconds: Float): FaceAppearance {
         if (!appliesToFace(faceIndex)) return base
-        val totalFrames = if (length > 0f) length else (maxOf(1, sizeX) * maxOf(1, sizeY)).toFloat()
-        val rawPhase = timeSeconds * rate
-        val dir = if (isReverse) -1f else 1f
-
-        if (isRotate) {
-            val angle = if (isSmooth) {
-                start + dir * rawPhase
-            } else {
-                start + dir * floor(rawPhase)
-            }
-            return base.copy(rotation = base.rotation + angle)
-        }
-
-        if (isScale) {
-            val span = if (length > 0f) length else 1f
-            val frac = wrapPhase(rawPhase, span)
-            val s = (start + frac).coerceAtLeast(0.01f)
-            return base.copy(repeatU = base.repeatU * s, repeatV = base.repeatV * s)
-        }
-
-        // Slide / sprite-sheet frame animation.
-        if (isSmooth) {
-            val slide = wrapPhase(rawPhase, if (length > 0f) length else 1f)
-            val delta = if (isReverse) -slide else slide
-            return base.copy(offsetU = base.offsetU + delta)
-        }
-
-        val cols = sizeX.coerceAtLeast(1)
-        val rows = sizeY.coerceAtLeast(1)
-        val frameCount = totalFrames.coerceAtLeast(1f)
-        val stepped = wrapPhase(rawPhase, frameCount)
-        val idx = (start + if (isReverse) (frameCount - 1f - stepped) else stepped).toInt().coerceAtLeast(0) % (cols * rows)
-        val col = idx % cols
-        val row = idx / cols
-        val cellU = 1f / cols
-        val cellV = 1f / rows
-        val offU = (col + 0.5f) * cellU - 0.5f
-        val offV = 0.5f - (row + 0.5f) * cellV
+        val uv = FloatArray(UV_SCRATCH_SIZE)
+        evaluateUv(
+            baseRepeatU = base.repeatU,
+            baseRepeatV = base.repeatV,
+            baseOffsetU = base.offsetU,
+            baseOffsetV = base.offsetV,
+            baseRotation = base.rotation,
+            faceIndex = faceIndex,
+            timeSeconds = timeSeconds,
+            out = uv,
+        )
         return base.copy(
-            repeatU = cellU,
-            repeatV = cellV,
-            offsetU = offU,
-            offsetV = offV,
+            repeatU = uv[UV_REPEAT_U],
+            repeatV = uv[UV_REPEAT_V],
+            offsetU = uv[UV_OFFSET_U],
+            offsetV = uv[UV_OFFSET_V],
+            rotation = uv[UV_ROTATION],
         )
     }
 
     private fun wrapPhase(raw: Float, span: Float): Float {
-        if (span <= 1e-5f) return 0f
+        if (!raw.isFinite() || !span.isFinite() || span <= 1e-5f) return 0f
         if (!isLoop) return raw.coerceIn(0f, span)
         return if (isPingPong) {
             val two = span * 2f
+            if (!two.isFinite()) return raw.coerceIn(0f, span)
             val m = ((raw % two) + two) % two
             if (m <= span) m else two - m
         } else {
             ((raw % span) + span) % span
+        }
+    }
+
+    private fun wrapFrameIndex(raw: Float, frameCount: Int): Int {
+        if (frameCount <= 1 || !raw.isFinite()) return 0
+        val step = floor(raw).toLong()
+        if (!isLoop) return step.coerceIn(0L, (frameCount - 1).toLong()).toInt()
+        return if (isPingPong) {
+            val last = (frameCount - 1).toLong()
+            val period = last * 2L
+            val m = ((step % period) + period) % period
+            (if (m <= last) m else period - m).toInt()
+        } else {
+            val fc = frameCount.toLong()
+            (((step % fc) + fc) % fc).toInt()
         }
     }
 
@@ -112,6 +183,13 @@ data class TextureAnimParams(
         const val ROTATE = 0x20
         const val SCALE = 0x40
         const val ALL_SIDES = -1
+
+        const val UV_REPEAT_U = 0
+        const val UV_REPEAT_V = 1
+        const val UV_OFFSET_U = 2
+        const val UV_OFFSET_V = 3
+        const val UV_ROTATION = 4
+        const val UV_SCRATCH_SIZE = 5
 
         fun parse(bytes: ByteArray): TextureAnimParams? {
             if (bytes.size < 16) return null
@@ -147,29 +225,12 @@ data class FlexibleParams(
      * anchored at `-0.5` base, free at `+0.5` tip) using wind oscillation, gravity, and
      * constant force scaled by [softness] and [tension].
      */
-    fun deformFace(face: MeshFace, timeSeconds: Float, windDir: Vec3 = Vec3(0.6f, 0.3f, 0f)): MeshFace {
+    fun deformFace(face: MeshFace, timeSeconds: Float, windDir: Vec3 = DEFAULT_WIND_DIR): MeshFace {
         val n = face.vertexCount
         if (n == 0) return face
-        val outPos = face.positions.copyOf()
-        val flexScale = ((softness.coerceIn(0, 3) + 1) * 0.08f) / tension.coerceAtLeast(0.25f)
-        val swayFreq = (1.6f + wind.coerceIn(0f, 5f) * 0.7f) / (1f + drag.coerceIn(0f, 10f) * 0.15f)
-        val gust = sin(timeSeconds * swayFreq) * 0.65f + sin(timeSeconds * swayFreq * 2.13f + 1.1f) * 0.35f
-
-        val bendX = (windDir.x * wind * gust + force.x) * flexScale
-        val bendY = (windDir.y * wind * gust + force.y) * flexScale
-        val bendZ = (-gravity * 0.45f + force.z) * flexScale
-
-        for (v in 0 until n) {
-            val i = v * 3
-            val z = outPos[i + 2]
-            // Normalize local Z from base (-0.5) to tip (+0.5); quadratic bend leaves anchor fixed.
-            val t = (z + 0.5f).coerceIn(0f, 1f)
-            val bend = t * t
-            outPos[i] += bendX * bend
-            outPos[i + 1] += bendY * bend
-            outPos[i + 2] += bendZ * bend * 0.5f
-        }
-        val outNormals = computeSmoothNormals(outPos, face.indices, fallbackNormals = face.normals)
+        val outPos = FloatArray(face.positions.size)
+        val outNormals = FloatArray(face.positions.size)
+        val _ = deformFaceInto(face, timeSeconds, outPos, outNormals, windDir)
         return MeshFace(
             faceIndex = face.faceIndex,
             positions = outPos,
@@ -181,8 +242,80 @@ data class FlexibleParams(
         )
     }
 
+    /**
+     * Allocation-free variant of [deformFace] that writes deformed positions into [outPositions]
+     * and recomputed smooth normals into [outNormals].
+     *
+     * Both [outPositions] and [outNormals] must have length `>= face.vertexCount * 3`.
+     * Returns the number of vertices written (`face.vertexCount`).
+     */
+    fun deformFaceInto(
+        face: MeshFace,
+        timeSeconds: Float,
+        outPositions: FloatArray,
+        outNormals: FloatArray,
+        windDir: Vec3 = DEFAULT_WIND_DIR,
+    ): Int {
+        val n = face.vertexCount
+        if (n == 0) return 0
+        val floatCount = n * 3
+        require(outPositions.size >= floatCount) {
+            "outPositions too small: ${outPositions.size} < $floatCount"
+        }
+        require(outNormals.size >= floatCount) {
+            "outNormals too small: ${outNormals.size} < $floatCount"
+        }
+        val srcPos = face.positions
+        val flexScale = ((softness.coerceIn(0, 3) + 1) * 0.08f) / tension.coerceAtLeast(0.25f)
+        val swayFreq = (1.6f + wind.coerceIn(0f, 5f) * 0.7f) / (1f + drag.coerceIn(0f, 10f) * 0.15f)
+        val gust = sin(timeSeconds * swayFreq) * 0.65f + sin(timeSeconds * swayFreq * 2.13f + 1.1f) * 0.35f
+
+        val bendX = (windDir.x * wind * gust + force.x) * flexScale
+        val bendY = (windDir.y * wind * gust + force.y) * flexScale
+        val bendZ = (-gravity * 0.45f + force.z) * flexScale
+
+        for (v in 0 until n) {
+            val i = v * 3
+            val z = srcPos[i + 2]
+            // Normalize local Z from base (-0.5) to tip (+0.5); quadratic bend leaves anchor fixed.
+            val t = (z + 0.5f).coerceIn(0f, 1f)
+            val bend = t * t
+            outPositions[i] = srcPos[i] + bendX * bend
+            outPositions[i + 1] = srcPos[i + 1] + bendY * bend
+            outPositions[i + 2] = z + bendZ * bend * 0.5f
+        }
+        computeSmoothNormalsInto(
+            positions = outPositions,
+            indices = face.indices,
+            outNormals = outNormals,
+            vertexCount = n,
+            fallbackNormals = face.normals,
+        )
+        return n
+    }
+
+    /** Encode the 16-byte `PARAMS_FLEXIBLE` (`0x10`) wire payload (inverse of [parse]). */
+    fun encode(): ByteArray {
+        val out = ByteArray(16)
+        val clampedSoftness = softness.coerceIn(0, 3)
+        val tensionByte = ((if (tension.isFinite()) tension else 0f) * 10f).roundToInt().coerceIn(0, 127)
+        val dragByte = ((if (drag.isFinite()) drag else 0f) * 10f).roundToInt().coerceIn(0, 127)
+        val gravityByte = (((if (gravity.isFinite()) gravity else 0f) + 10f) * 10f).roundToInt().coerceIn(0, 255)
+        val windByte = ((if (wind.isFinite()) wind else 0f) * 10f).roundToInt().coerceIn(0, 255)
+        out[0] = (((clampedSoftness and 0x02) shl 6) or (tensionByte and 0x7F)).toByte()
+        out[1] = (((clampedSoftness and 0x01) shl 7) or (dragByte and 0x7F)).toByte()
+        out[2] = gravityByte.toByte()
+        out[3] = windByte.toByte()
+        val buf = ByteBuffer.wrap(out, 4, 12).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putFloat(if (force.x.isFinite()) force.x else 0f)
+        buf.putFloat(if (force.y.isFinite()) force.y else 0f)
+        buf.putFloat(if (force.z.isFinite()) force.z else 0f)
+        return out
+    }
+
     companion object {
         const val EXTRA_PARAM_FLEXIBLE = 0x10
+        val DEFAULT_WIND_DIR = Vec3(0.6f, 0.3f, 0f)
 
         fun parse(bytes: ByteArray): FlexibleParams? {
             if (bytes.size < 16) return null

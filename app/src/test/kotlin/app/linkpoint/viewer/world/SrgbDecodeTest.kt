@@ -17,9 +17,10 @@ import java.io.File
  *   software `srgbToLinear(...)` decode to texture samples.
  * - Normal and metallic-roughness maps are always uploaded LINEAR and
  *   sampled as-is.
- * - `uWaterFogColor` is a uniform (not a texture sampler), so masked/blend
- *   lit materials that compute underwater fog still linearize
- *   `materialParams.uWaterFogColor` with the standard sRGB EOTF helper.
+ * - `uWaterFogColor` is a uniform (not a texture sampler), so lit PBR
+ *   materials that compute underwater fog (`prim_lit`, `prim_lit_mask`,
+ *   `prim_lit_blend`) still linearize `materialParams.uWaterFogColor` with
+ *   the standard sRGB EOTF helper.
  *
  * The materials dir is passed as `-Dlinkpoint.materials.dir=<repo>/materials`
  * by the sandbox verify script; Gradle runs resolve it relative to the module
@@ -55,6 +56,7 @@ class SrgbDecodeTest {
     ).map { it to mat(it) }
 
     private fun waterFogLitMats(): List<Pair<String, String>> = listOf(
+        "prim_lit.mat",
         "prim_lit_mask.mat",
         "prim_lit_blend.mat",
     ).map { it to mat(it) }
@@ -124,10 +126,15 @@ class SrgbDecodeTest {
     }
 
     @Test
-    fun nonFogLitMaterialsHaveNoSoftwareSrgbCalls() {
-        val nonFog = listOf("prim_lit.mat").map { it to mat(it) }
-        for ((name, src) in nonFog) {
-            assertFalse("$name: must not contain srgbToLinear calls", src.contains("srgbToLinear("))
+    fun allLitMaterialsUseSoftwareSrgbOnlyForWaterFogColor() {
+        val callPattern = Regex("""(?<!vec3\s)srgbToLinear\(([^)]*)\)""")
+        for ((name, src) in allLitMats()) {
+            val calls = callPattern.findAll(src).map { it.groupValues[1].trim() }.toList()
+            assertEquals(
+                "$name: srgbToLinear must be called strictly for uWaterFogColor",
+                listOf("materialParams.uWaterFogColor"),
+                calls,
+            )
         }
     }
 }

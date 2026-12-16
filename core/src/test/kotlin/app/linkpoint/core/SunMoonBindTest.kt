@@ -6,12 +6,12 @@ import app.linkpoint.core.env.SunMoonBind
 import app.linkpoint.core.env.discEnlargement
 import app.linkpoint.core.env.discUv
 import app.linkpoint.core.env.resolveSunMoonBind
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 import kotlin.math.sqrt
 
 /**
@@ -33,9 +33,15 @@ class SunMoonBindTest {
     private val moon = UUID.fromString("d07f6eed-b96a-47cd-b51d-400ad4a1c428")
 
     private fun bind(
-        sunCurrent: UUID? = sunCur, sunNext: UUID? = sunNxt, sunCurReady: Boolean = true, sunNextReady: Boolean = true,
-        sunUp: Boolean = true, blend: Double = 0.5,
-        moonCurrent: UUID = moon, moonReady: Boolean = true, moonUp: Boolean = true,
+        sunCurrent: UUID? = sunCur,
+        sunNext: UUID? = sunNxt,
+        sunCurReady: Boolean = true,
+        sunNextReady: Boolean = true,
+        sunUp: Boolean = true,
+        blend: Double = 0.5,
+        moonCurrent: UUID = moon,
+        moonReady: Boolean = true,
+        moonUp: Boolean = true,
     ) = resolveSunMoonBind(sunCurrent, sunNext, sunCurReady, sunNextReady, sunUp, blend, moonCurrent, moonReady, moonUp)
 
     @Test fun sunDownBindsNothing() {

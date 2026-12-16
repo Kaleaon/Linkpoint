@@ -49,12 +49,18 @@ class MockGrid(
     val chatMessagesWithChannel = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, String>>()
     val inventoryFolderRequests = java.util.concurrent.CopyOnWriteArrayList<UUID>()
 
+    /** Item IDs requested via `FetchInventory2` (`/fetch-item`), in arrival order. */
+    val inventoryItemRequests = java.util.concurrent.CopyOnWriteArrayList<UUID>()
+
     /** Each `FetchInventoryDescendents2` POST request's list of requested folder IDs, in arrival order. */
     val inventoryFetchBatchRequests = java.util.concurrent.CopyOnWriteArrayList<List<UUID>>()
     val extraSkeletonFolders = java.util.concurrent.CopyOnWriteArrayList<MockInventoryFolderSpec>()
     val extraFolderItems = java.util.concurrent.ConcurrentHashMap<UUID, List<MockInventoryItemSpec>>()
 
     @Volatile var failInventoryFetch: Boolean = false
+
+    /** When true, do not automatically reply to `Msg.AgentWearablesRequest` with `Msg.AgentWearablesUpdate`. */
+    @Volatile var suppressAgentWearablesUpdate: Boolean = false
 
     /** Maximum number of requested folders returned per `/inv` POST (set to 1 to simulate a single-folder server). */
     @Volatile var maxInventoryFoldersPerResponse: Int = Int.MAX_VALUE
@@ -97,6 +103,9 @@ class MockGrid(
     /** When true, ignore incoming `SIT_ON_GROUND` flags (simulating unconfirmed ground-sit). */
     @Volatile var ignoreSitOnGround: Boolean = false
 
+    /** When true, do not immediately send a parented `ObjectUpdate` upon receiving `AgentSit`. */
+    @Volatile var deferAgentSitParenting: Boolean = false
+
     /** Optional hook to customize the `AvatarSitResponse` sent for `AgentRequestSit` (return null to suppress response). */
     @Volatile var sitResponseProvider: ((UUID, Vec3) -> Incoming.AvatarSitResponse?)? = null
 
@@ -129,6 +138,8 @@ class MockGrid(
         val position: Vec3,
         val uv: Vec3,
         val st: Vec3,
+        val normal: Vec3 = Vec3.ZERO,
+        val binormal: Vec3 = Vec3.ZERO,
         val isUpdate: Boolean = false,
         val objectId: UUID? = null,
         val timeSinceLastMs: Long = 0L,
@@ -181,7 +192,15 @@ class MockGrid(
         http.createContext("/login") { ex -> reply(ex, 200, "text/xml", loginResponse().toByteArray()) }
         http.createContext("/seed") { ex ->
             val base = "http://$advertisedHost:${http.address.port}"
-            val caps = mapOf("EventQueueGet" to "$base/eq", "GetTexture" to "$base/tex", "GetMesh2" to "$base/mesh", "FetchInventoryDescendents2" to "$base/inv", "ExtEnvironment" to "$base/env", "ViewerAsset" to "$base/asset")
+            val caps = mapOf(
+                "EventQueueGet" to "$base/eq",
+                "GetTexture" to "$base/tex",
+                "GetMesh2" to "$base/mesh",
+                "FetchInventoryDescendents2" to "$base/inv",
+                "FetchInventory2" to "$base/fetch-item",
+                "ExtEnvironment" to "$base/env",
+                "ViewerAsset" to "$base/asset",
+            )
             reply(ex, 200, "application/llsd+xml", Llsd.toXml(caps).toByteArray())
         }
         val eqPolls = java.util.concurrent.atomic.AtomicInteger()
@@ -310,6 +329,39 @@ class MockGrid(
             val body = mapOf("folders" to responseFolders)
             reply(ex, 200, "application/llsd+xml", Llsd.toXml(body).toByteArray())
         }
+        http.createContext("/fetch-item") { ex ->
+            val req = Llsd.parseXml(ex.requestBody.readBytes()) as? Map<*, *>
+            val requestedItems = (req?.get("items") as? List<*>)
+                .orEmpty()
+                .mapNotNull { (it as? Map<*, *>)?.get("item_id") as? UUID }
+            inventoryItemRequests += requestedItems
+            if (failInventoryFetch) {
+                reply(ex, 503, "text/plain", ByteArray(0))
+                return@createContext
+            }
+            val allById = LinkedHashMap<UUID, MockInventoryItemSpec>()
+            for (items in extraFolderItems.values) {
+                for (item in items) {
+                    allById[item.id] = item
+                }
+            }
+            val found = requestedItems.mapNotNull { id ->
+                allById[id]?.let { item ->
+                    mapOf(
+                        "item_id" to item.id,
+                        "parent_id" to item.parentId,
+                        "name" to item.name,
+                        "type" to item.assetType,
+                        "inv_type" to item.invType,
+                        "desc" to item.desc,
+                        "asset_id" to item.assetId,
+                        "flags" to item.flags,
+                    )
+                }
+            }
+            val body = mapOf("items" to found)
+            reply(ex, 200, "application/llsd+xml", Llsd.toXml(body).toByteArray())
+        }
         http.createContext("/tex") { ex ->
             val id = ex.requestURI.query?.substringAfter("texture_id=")?.substringBefore('&').orEmpty()
             textureRequests += id
@@ -419,6 +471,25 @@ class MockGrid(
         )
     }
 
+    /** Send an `AgentWearablesUpdate` packet with the given [wearables] to the connected viewer. */
+    fun sendAgentWearablesUpdate(
+        wearables: List<app.linkpoint.core.model.WornWearable>,
+        serial: Long = 1L,
+    ) {
+        val w = WireWriter().uuid(agent).uuid(session).u32(serial).u8(wearables.size)
+        for (wearable in wearables) {
+            w.uuid(wearable.itemId).uuid(wearable.assetId).u8(wearable.wearableType.code)
+        }
+        send(Outgoing(Msg.AgentWearablesUpdate, w.toByteArray(), true))
+    }
+
+    /** Optional test hook invoked on every decoded UDP packet received by this mock grid. */
+    @Volatile
+    var onUdpPacket: ((Packet) -> Unit)? = null
+
+    /** Send a raw UDP message from the mock simulator to the connected viewer. */
+    fun sendPacket(id: Int, body: ByteArray, reliable: Boolean = false) = send(Outgoing(id, body, reliable))
+
     private fun send(m: Outgoing) {
         val c = client ?: return
         val b = PacketCodec.encode(++seq, if (m.reliable) PacketFlags.RELIABLE else 0, m.id, m.body)
@@ -441,6 +512,7 @@ class MockGrid(
                 client = dp.socketAddress
                 val p = PacketCodec.decode(buf, dp.length)
                 packetsReceived += p.messageId
+                onUdpPacket?.invoke(p)
                 if (p.reliable) send(Messages.packetAck(listOf(p.sequence)))
                 when (p.messageId) {
                     Msg.CompleteAgentMovement -> if (scenario == null) {
@@ -450,7 +522,9 @@ class MockGrid(
                         }
                     }
 
-                    Msg.AgentWearablesRequest -> send(Msg.AgentWearablesUpdate, WireWriter().uuid(agent).uuid(session).u32(1).u8(0).toByteArray())
+                    Msg.AgentWearablesRequest -> if (!suppressAgentWearablesUpdate) {
+                        send(Msg.AgentWearablesUpdate, WireWriter().uuid(agent).uuid(session).u32(1).u8(0).toByteArray())
+                    }
 
                     Msg.ChatFromViewer -> {
                         val r = WireReader(p.body)
@@ -505,65 +579,6 @@ class MockGrid(
                         r.uuid()
                         r.uuid()
                         lureAccepted += r.uuid()
-                    }
-
-                    Msg.LinkInventoryItem -> {
-                        val r = WireReader(p.body)
-                        r.uuid()
-                        r.uuid() // AgentID, SessionID
-                        val callbackId = r.u32()
-                        val folderId = r.uuid()
-                        val transactionId = r.uuid()
-                        val oldItemId = r.uuid()
-                        val assetType = r.u8()
-                        val invType = r.u8()
-                        val name = r.str1()
-                        val description = r.str1()
-                        val linkId = UUID.randomUUID()
-                        extraFolderItems.compute(folderId) { _, existing ->
-                            (existing.orEmpty()) + MockInventoryItemSpec(
-                                id = linkId,
-                                parentId = folderId,
-                                name = name,
-                                assetType = assetType,
-                                invType = invType,
-                                assetId = oldItemId,
-                            )
-                        }
-                        send(
-                            Outgoing(
-                                Msg.UpdateCreateInventoryItem,
-                                WireWriter()
-                                    .uuid(agent)
-                                    .bool(true)
-                                    .uuid(transactionId)
-                                    .u8(1)
-                                    .uuid(linkId)
-                                    .uuid(folderId)
-                                    .u32(callbackId)
-                                    .uuid(agent)
-                                    .uuid(agent)
-                                    .uuid(Messages.NULL_UUID)
-                                    .u32(0x7FFFFFFFL)
-                                    .u32(0x7FFFFFFFL)
-                                    .u32(0L)
-                                    .u32(0L)
-                                    .u32(0x7FFFFFFFL)
-                                    .bool(false)
-                                    .uuid(oldItemId)
-                                    .u8(assetType and 0xFF)
-                                    .u8(invType and 0xFF)
-                                    .u32(0L)
-                                    .u8(0)
-                                    .s32(0)
-                                    .str1(name)
-                                    .str1(description)
-                                    .s32(0)
-                                    .u32(0L)
-                                    .toByteArray(),
-                                true,
-                            ),
-                        )
                     }
 
                     Msg.AcceptFriendship -> {
@@ -646,6 +661,43 @@ class MockGrid(
                         }
                     }
 
+                    Msg.UpdateInventoryItem -> {
+                        val r = WireReader(p.body)
+                        r.uuid()
+                        r.uuid() // AgentID, SessionID
+                        r.uuid() // TransactionID
+                        val count = r.u8()
+                        repeat(count) {
+                            val itemId = r.uuid()
+                            val folderId = r.uuid()
+                            r.u32() // CallbackID
+                            r.uuid() // CreatorID
+                            r.uuid() // OwnerID
+                            r.uuid() // GroupID
+                            r.u32() // BaseMask
+                            r.u32() // OwnerMask
+                            r.u32() // GroupMask
+                            r.u32() // EveryoneMask
+                            r.u32() // NextOwnerMask
+                            r.bool() // GroupOwned
+                            r.uuid() // TransactionID
+                            r.s8() // Type
+                            r.s8() // InvType
+                            r.u32() // Flags
+                            r.u8() // SaleType
+                            r.s32() // SalePrice
+                            val name = r.str1()
+                            val description = r.str1()
+                            r.s32() // CreationDate
+                            r.u32() // CRC
+                            extraFolderItems.computeIfPresent(folderId) { _, existing ->
+                                existing.map { spec ->
+                                    if (spec.id == itemId) spec.copy(name = name, desc = description) else spec
+                                }
+                            }
+                        }
+                    }
+
                     Msg.RemoveInventoryItem -> {
                         val r = WireReader(p.body)
                         r.uuid()
@@ -668,10 +720,12 @@ class MockGrid(
                         r.vec3() // GrabOffset
                         val count = r.u8()
                         if (count > 0) {
-                            val face = r.s32()
-                            val pos = r.vec3()
                             val uv = r.vec3()
                             val st = r.vec3()
+                            val face = r.s32()
+                            val pos = r.vec3()
+                            val normal = r.vec3()
+                            val binormal = r.vec3()
                             touchesReceived += RecordedTouch(
                                 isDeGrab = false,
                                 localId = localId,
@@ -679,6 +733,8 @@ class MockGrid(
                                 position = Vec3(pos[0], pos[1], pos[2]),
                                 uv = Vec3(uv[0], uv[1], uv[2]),
                                 st = Vec3(st[0], st[1], st[2]),
+                                normal = Vec3(normal[0], normal[1], normal[2]),
+                                binormal = Vec3(binormal[0], binormal[1], binormal[2]),
                             )
                         }
                     }
@@ -693,10 +749,12 @@ class MockGrid(
                         val timeSinceLast = r.u32()
                         val count = r.u8()
                         if (count > 0) {
-                            val face = r.s32()
-                            val pos = r.vec3()
                             val uv = r.vec3()
                             val st = r.vec3()
+                            val face = r.s32()
+                            val pos = r.vec3()
+                            val normal = r.vec3()
+                            val binormal = r.vec3()
                             touchesReceived += RecordedTouch(
                                 isDeGrab = false,
                                 localId = 0L,
@@ -704,6 +762,8 @@ class MockGrid(
                                 position = Vec3(pos[0], pos[1], pos[2]),
                                 uv = Vec3(uv[0], uv[1], uv[2]),
                                 st = Vec3(st[0], st[1], st[2]),
+                                normal = Vec3(normal[0], normal[1], normal[2]),
+                                binormal = Vec3(binormal[0], binormal[1], binormal[2]),
                                 isUpdate = true,
                                 objectId = objectId,
                                 timeSinceLastMs = timeSinceLast,
@@ -718,10 +778,12 @@ class MockGrid(
                         val localId = r.u32()
                         val count = r.u8()
                         if (count > 0) {
-                            val face = r.s32()
-                            val pos = r.vec3()
                             val uv = r.vec3()
                             val st = r.vec3()
+                            val face = r.s32()
+                            val pos = r.vec3()
+                            val normal = r.vec3()
+                            val binormal = r.vec3()
                             touchesReceived += RecordedTouch(
                                 isDeGrab = true,
                                 localId = localId,
@@ -729,6 +791,8 @@ class MockGrid(
                                 position = Vec3(pos[0], pos[1], pos[2]),
                                 uv = Vec3(uv[0], uv[1], uv[2]),
                                 st = Vec3(st[0], st[1], st[2]),
+                                normal = Vec3(normal[0], normal[1], normal[2]),
+                                binormal = Vec3(binormal[0], binormal[1], binormal[2]),
                             )
                         }
                     }
@@ -893,21 +957,9 @@ class MockGrid(
                         agentSitCount.incrementAndGet()
                         val target = pendingSitTargetId
                         val parentLocalId = if (target != null && target.mostSignificantBits == 0x1234L) target.leastSignificantBits else 1L
-                        seatedOnLocalId = parentLocalId
-                        send(
-                            Msg.ObjectUpdate,
-                            ObjectPackets.full(
-                                ObjectSpec(
-                                    localId = 40,
-                                    fullId = agent,
-                                    parent = parentLocalId,
-                                    pcode = PCode.AVATAR,
-                                    position = Vec3(0f, 0f, 0.55f),
-                                    rotation = Quat.IDENTITY,
-                                    scale = Vec3(0.45f, 0.6f, 1.9f),
-                                ),
-                            ),
-                        )
+                        if (!deferAgentSitParenting) {
+                            sendAvatarParentUpdate(parentLocalId)
+                        }
                     }
 
                     Msg.AgentUpdate -> {
@@ -986,6 +1038,25 @@ class MockGrid(
                 _activityVersion.update { it + 1L }
             }
         }
+    }
+
+    /** Push an `ObjectUpdate` for the connected agent with the given [parentLocalId]. */
+    fun sendAvatarParentUpdate(parentLocalId: Long) {
+        seatedOnLocalId = parentLocalId
+        send(
+            Msg.ObjectUpdate,
+            ObjectPackets.full(
+                ObjectSpec(
+                    localId = 40,
+                    fullId = agent,
+                    parent = parentLocalId,
+                    pcode = PCode.AVATAR,
+                    position = Vec3(0f, 0f, 0.55f),
+                    rotation = Quat.IDENTITY,
+                    scale = Vec3(0.45f, 0.6f, 1.9f),
+                ),
+            ),
+        )
     }
 
     /** Push an `AvatarAnimation` packet for the connected agent. */

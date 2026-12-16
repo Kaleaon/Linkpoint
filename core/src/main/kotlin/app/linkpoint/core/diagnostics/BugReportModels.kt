@@ -1,12 +1,12 @@
 package app.linkpoint.core.diagnostics
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 
 @Serializable
 enum class BugReportSeverity(val label: String) {
@@ -161,6 +161,7 @@ object BugReportSanitizer {
         out = urlQuerySecretRegex.replace(out, "$1[REDACTED]")
         out = xmlLlsdSecretRegex.replace(out, "$1[REDACTED]$2")
         out = xmlLlsdBareValueSecretRegex.replace(out, "$1[REDACTED]$2")
+        out = bearerBasicRegex.replace(out) { m -> "${m.groupValues[1]} [REDACTED]" }
         out = secretParamRegex.replace(out) { m ->
             val quote = m.groupValues[1]
             val keyName = m.groupValues[2].ifEmpty { m.groupValues[3] }.ifEmpty { "secret" }
@@ -171,7 +172,6 @@ object BugReportSanitizer {
             }
         }
         out = md5PasswdHashRegex.replace(out, "[REDACTED]")
-        out = bearerBasicRegex.replace(out) { m -> "${m.groupValues[1]} [REDACTED]" }
         out = standaloneTokenRegex.replace(out, "[REDACTED_TOKEN]")
         out = emailRegex.replace(out, "[REDACTED_EMAIL]")
         out = ipv4Regex.replace(out) { m ->
@@ -292,16 +292,19 @@ object BugReportFormatter {
 
     fun toJson(report: BugReport): String = json.encodeToString(BugReportSanitizer.sanitizeReport(report))
 
-    fun fromJson(raw: String): BugReport? =
-        runCatching { BugReportSanitizer.sanitizeReport(json.decodeFromString<BugReport>(raw)) }.getOrNull()
+    fun fromJson(raw: String): BugReport? = runCatching { BugReportSanitizer.sanitizeReport(json.decodeFromString<BugReport>(raw)) }.getOrNull()
 
     fun endpointKindFor(severity: BugReportSeverity): String = when (severity) {
         BugReportSeverity.FATAL_CRASH,
-        BugReportSeverity.NATIVE_OR_ANR -> "CRASH"
+        BugReportSeverity.NATIVE_OR_ANR,
+        -> "CRASH"
+
         BugReportSeverity.USER_FEEDBACK -> "MANUAL"
+
         BugReportSeverity.RENDERER_ERROR,
         BugReportSeverity.NETWORK_ERROR,
-        BugReportSeverity.NON_FATAL_ERROR -> "ERROR"
+        BugReportSeverity.NON_FATAL_ERROR,
+        -> "ERROR"
     }
 
     /**
@@ -715,11 +718,9 @@ object GitHubBugReportBuilder {
     private const val BODY_TRUNCATION_NOTE =
         "\n\n… [Report truncated to fit GitHub URL limit — full sanitized report copied to clipboard]"
 
-    fun encodeQueryComponent(raw: String): String =
-        URLEncoder.encode(raw, Charsets.UTF_8.name()).replace("+", "%20")
+    fun encodeQueryComponent(raw: String): String = URLEncoder.encode(raw, Charsets.UTF_8.name()).replace("+", "%20")
 
-    fun composeIssueUrl(title: String, body: String): String =
-        "$GITHUB_ISSUES_NEW_URL?title=${encodeQueryComponent(title)}&body=${encodeQueryComponent(body)}"
+    fun composeIssueUrl(title: String, body: String): String = "$GITHUB_ISSUES_NEW_URL?title=${encodeQueryComponent(title)}&body=${encodeQueryComponent(body)}"
 
     fun build(
         report: BugReport,

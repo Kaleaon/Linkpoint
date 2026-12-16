@@ -4,29 +4,62 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.TestNetwork
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.awaitState
+import app.linkpoint.core.login.Grid
+import app.linkpoint.core.login.LoginClient
+import app.linkpoint.core.login.LoginRequest
+import app.linkpoint.core.login.LoginResult
+import app.linkpoint.core.mock.MockGrid
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.AutoReconnectController
 import app.linkpoint.core.net.AutoReconnectState
 import app.linkpoint.core.net.BasicNetworkMonitor
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.net.ErrorRecoveryManager
+import app.linkpoint.core.net.Http
+import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.Messages
+import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.Outgoing
+import app.linkpoint.core.net.PacketCodec
 import app.linkpoint.core.net.ReconnectAttemptResult
+import app.linkpoint.core.net.UrlConnectionHttp
+import app.linkpoint.core.net.WireWriter
+import app.linkpoint.viewer.DozeExitRecoveryCoordinator
 import app.linkpoint.viewer.PowerAndWifiLockManager
 import app.linkpoint.viewer.ReconnectBackoff
 import app.linkpoint.viewer.WakeLockHandle
+import app.linkpoint.viewer.syncReconnectWakeLockForState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.SocketException
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -622,5 +655,650 @@ class AndroidConnectivityObserverAndHandoverTest {
         assertEquals(0, rebindCalls.get())
         assertFalse(locks.isWakeLockHeld)
         assertEquals(0, fakeWake.acquireCalls.get())
+    }
+
+    @Test
+    fun handoverCoordinatorEvictsHttpConnectionsBeforeProbeAndRebind() = runTest {
+        val monitor = BasicNetworkMonitor(initialOnline = true)
+        val fakeWake = FakeWakeLockHandle()
+        val locks = PowerAndWifiLockManager(wifiLockFactory = { null }, wakeLockFactory = { fakeWake })
+        val state = AtomicReference(ConnectionState.CONNECTED)
+        val events = mutableListOf<String>()
+
+        val coordinator =
+            NetworkHandoverCoordinator(
+                scope = backgroundScope,
+                networkMonitor = monitor,
+                debounceMs = 300L,
+                connectionStateProvider = { state.get() },
+                withWakeLock = { reason, block -> locks.withWakeLock(reason) { block() } },
+                onEvictHttpConnections = { val _ = events.add("evict") },
+                probeOrReconnect = { val _ = events.add("probe") },
+                rebindTransport = { val _ = events.add("rebind") },
+                onVoiceHandover = { val _ = events.add("voice") },
+                onParcelAudioReconnect = { val _ = events.add("parcel") },
+            )
+        coordinator.start()
+        runCurrent()
+
+        monitor.notifyNetworkHandover()
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(
+            "CONNECTED handover must evict HTTP pool before probing transport",
+            listOf("evict", "probe", "voice", "parcel"),
+            events,
+        )
+
+        events.clear()
+        state.set(ConnectionState.RECONNECTING)
+        monitor.notifyNetworkHandover()
+        advanceTimeBy(300L)
+        runCurrent()
+        assertEquals(
+            "RECONNECTING handover must evict HTTP pool before rebinding transport",
+            listOf("evict", "rebind", "voice", "parcel"),
+            events,
+        )
+    }
+
+    @Test
+    fun offlineToOnlineRestoreCallsVoiceHandoverOnceAfterDebounceAndTransportRecovery() = runTest {
+        val monitor = BasicNetworkMonitor(initialOnline = false)
+        val observer =
+            AndroidConnectivityObserver(
+                connectivityAccess = null,
+                networkMonitor = monitor,
+                registrar = null,
+            )
+        val fakeWake = FakeWakeLockHandle()
+        val locks = PowerAndWifiLockManager(wifiLockFactory = { null }, wakeLockFactory = { fakeWake })
+
+        val onlineAtGenerationEmit = mutableListOf<Boolean>()
+        val generationObserverJob =
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                var first = true
+                monitor.networkGeneration.collect {
+                    if (first) {
+                        first = false
+                    } else {
+                        val _ = onlineAtGenerationEmit.add(monitor.isOnline.value)
+                    }
+                }
+            }
+
+        val events = mutableListOf<String>()
+        val probeCalls = AtomicInteger(0)
+        val voiceCalls = AtomicInteger(0)
+        val parcelCalls = AtomicInteger(0)
+        val wakeLockHeldDuringVoice = mutableListOf<Boolean>()
+        var probeGate = CompletableDeferred<Unit>()
+
+        val coordinator =
+            NetworkHandoverCoordinator(
+                scope = backgroundScope,
+                networkMonitor = monitor,
+                debounceMs = 300L,
+                connectionStateProvider = { ConnectionState.CONNECTED },
+                withWakeLock = { reason, block -> locks.withWakeLock(reason) { block() } },
+                probeOrReconnect = {
+                    val _ = probeCalls.incrementAndGet()
+                    val _ = events.add("probe_start")
+                    probeGate.await()
+                    val _ = events.add("probe_done")
+                },
+                rebindTransport = {},
+                onVoiceHandover = {
+                    val _ = voiceCalls.incrementAndGet()
+                    val _ = wakeLockHeldDuringVoice.add(locks.isWakeLockHeld)
+                    val _ = events.add("voice")
+                },
+                onParcelAudioReconnect = {
+                    val _ = parcelCalls.incrementAndGet()
+                    val _ = events.add("parcel")
+                },
+            )
+        coordinator.start()
+        runCurrent()
+
+        // 1. Offline -> online via setOnlineStatus(true) must update isOnline before emitting
+        //    networkGeneration and invoke onVoiceHandover once after debounce and transport probe.
+        monitor.setOnlineStatus(true)
+        assertTrue(monitor.isOnline.value)
+        assertEquals(1L, monitor.networkGeneration.value)
+        assertEquals(listOf(true), onlineAtGenerationEmit)
+
+        advanceTimeBy(299L)
+        runCurrent()
+        assertEquals(0, probeCalls.get())
+        assertEquals(0, voiceCalls.get())
+        assertFalse(locks.isWakeLockHeld)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(1, probeCalls.get())
+        assertEquals(0, voiceCalls.get())
+        assertTrue(locks.isWakeLockHeld)
+
+        val _ = probeGate.complete(Unit)
+        runCurrent()
+        assertEquals(1, voiceCalls.get())
+        assertEquals(1, parcelCalls.get())
+        assertEquals(listOf(true), wakeLockHeldDuringVoice)
+        assertEquals(listOf("probe_start", "probe_done", "voice", "parcel"), events)
+        assertFalse(locks.isWakeLockHeld)
+
+        // 2. Drop offline, then restore via AndroidConnectivityObserver.onNetworkSnapshot:
+        //    must again invoke onVoiceHandover once after debounce and transport recovery.
+        observer.onNetworkSnapshot(networkHandle = 4242L, online = false)
+        assertFalse(monitor.isOnline.value)
+        probeGate = CompletableDeferred()
+        events.clear()
+
+        observer.onNetworkSnapshot(networkHandle = 4242L, online = true)
+        assertTrue(monitor.isOnline.value)
+        assertEquals(2L, monitor.networkGeneration.value)
+        assertEquals(listOf(true, true), onlineAtGenerationEmit)
+
+        advanceTimeBy(299L)
+        runCurrent()
+        assertEquals(1, probeCalls.get())
+        assertEquals(1, voiceCalls.get())
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(2, probeCalls.get())
+        assertEquals(1, voiceCalls.get())
+        assertTrue(locks.isWakeLockHeld)
+
+        val _ = probeGate.complete(Unit)
+        runCurrent()
+        assertEquals(2, voiceCalls.get())
+        assertEquals(2, parcelCalls.get())
+        assertEquals(listOf(true, true), wakeLockHeldDuringVoice)
+        assertEquals(listOf("probe_start", "probe_done", "voice", "parcel"), events)
+        assertFalse(locks.isWakeLockHeld)
+        assertEquals(2, fakeWake.acquireCalls.get())
+        assertEquals(2, fakeWake.releaseCalls.get())
+
+        generationObserverJob.cancel()
+    }
+
+    private class RebindProbeUdpPeer(
+        private val ignoreFirstRebinds: Int = 0,
+    ) : AutoCloseable {
+        val socket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val agentId: UUID = UUID.randomUUID()
+        val sessionId: UUID = UUID.randomUUID()
+        private val seenPorts = Collections.synchronizedSet(LinkedHashSet<Int>())
+        private val ignoredPorts = Collections.synchronizedSet(LinkedHashSet<Int>())
+        private val _distinctClients = kotlinx.coroutines.flow.MutableStateFlow(0)
+        val distinctClients: kotlinx.coroutines.flow.StateFlow<Int> = _distinctClients
+
+        @Volatile
+        private var closed = false
+
+        @Volatile
+        private var seq = 1
+        private val thread = Thread(::loop, "rebind-probe-udp-peer").apply { isDaemon = true }
+
+        init {
+            thread.start()
+        }
+
+        private fun loop() {
+            val buf = ByteArray(4096)
+            while (!closed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(pkt)
+                } catch (_: SocketException) {
+                    break
+                }
+                val port = pkt.port
+                val isNewPort = seenPorts.add(port)
+                if (isNewPort) {
+                    val count = seenPorts.size
+                    // Port #1 is the initial login circuit; subsequent ports are rebound sockets.
+                    if (count >= 2 && (count - 1) <= ignoreFirstRebinds) {
+                        val _ = ignoredPorts.add(port)
+                    }
+                    _distinctClients.value = count
+                }
+                if (port in ignoredPorts) continue
+
+                val decoded = PacketCodec.decode(pkt.data, pkt.length)
+                if (decoded.reliable) {
+                    sendTo(pkt.address, port, Messages.packetAck(listOf(decoded.sequence)))
+                }
+                when (decoded.messageId) {
+                    Msg.CompleteAgentMovement -> {
+                        val handshake =
+                            WireWriter()
+                                .u32(0)
+                                .u32(0)
+                                .str1("HandoverPeerSim")
+                                .uuid(UUID.randomUUID())
+                                .u8(13)
+                                .uuid(UUID.randomUUID())
+                                .u32(0)
+                                .f32(20f)
+                                .f32(1f)
+                                .f32(1f)
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .uuid(UUID.randomUUID())
+                                .f32(0f)
+                                .f32(0f)
+                                .f32(0f)
+                                .f32(0f)
+                                .f32(0f)
+                                .f32(0f)
+                                .f32(0f)
+                                .f32(0f)
+                                .toByteArray()
+                        sendTo(pkt.address, port, Outgoing(Msg.RegionHandshake, handshake, reliable = false))
+
+                        val complete =
+                            WireWriter()
+                                .uuid(agentId)
+                                .uuid(sessionId)
+                                .vec3(128f, 128f, 25f)
+                                .vec3(1f, 0f, 0f)
+                                .u64(0L)
+                                .u32(0)
+                                .toByteArray()
+                        sendTo(pkt.address, port, Outgoing(Msg.AgentMovementComplete, complete, reliable = false))
+                    }
+
+                    Msg.StartPingCheck -> {
+                        val pingId = if (decoded.body.isNotEmpty()) decoded.body[0].toInt() and 0xFF else 0
+                        sendTo(pkt.address, port, Messages.completePingCheck(pingId))
+                    }
+
+                    else -> Unit
+                }
+            }
+        }
+
+        private fun sendTo(address: InetAddress, port: Int, out: Outgoing) {
+            val encoded = PacketCodec.encode(sequence = seq++, flags = 0, messageId = out.id, body = out.body)
+            socket.send(DatagramPacket(encoded, encoded.size, address, port))
+        }
+
+        override fun close() {
+            closed = true
+            socket.close()
+        }
+    }
+
+    private fun stubHttp(): Http = object : Http {
+        override suspend fun get(
+            url: String,
+            headers: Map<String, String>,
+            timeoutMs: Int,
+            maxResponseBytes: Int,
+        ): HttpResponse = HttpResponse(404, ByteArray(0))
+
+        override suspend fun post(
+            url: String,
+            body: ByteArray,
+            contentType: String,
+            headers: Map<String, String>,
+            timeoutMs: Int,
+            maxResponseBytes: Int,
+        ): HttpResponse = HttpResponse(404, ByteArray(0))
+    }
+
+    @Test
+    fun handoverCollectLatestCancellationFollowedByOfflineStillDisconnectsAndReleasesReconnectWakeLock(): Unit = runBlocking {
+        val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val monitor = BasicNetworkMonitor(initialOnline = true)
+        val recovery = ErrorRecoveryManager(monitor, sessionScope)
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val handoverWake = FakeWakeLockHandle()
+        val handoverLocks = PowerAndWifiLockManager(wifiLockFactory = { null }, wakeLockFactory = { handoverWake })
+        val reconnectWake = FakeWakeLockHandle()
+        val reconnectLocks = PowerAndWifiLockManager(wifiLockFactory = { null }, wakeLockFactory = { reconnectWake })
+        val autoReconnect =
+            AutoReconnectController(
+                scope = sessionScope,
+                networkMonitor = monitor,
+                maxAttempts = 3,
+                baseDelayMs = 1_000L,
+                maxDelayMs = 5_000L,
+            )
+        val session =
+            ViewerSession(
+                http = http,
+                scope = sessionScope,
+                networkMonitor = monitor,
+                errorRecoveryManager = recovery,
+                reconnectProbeMs = 400L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+        val reconnectLockState = kotlinx.coroutines.flow.MutableStateFlow(false)
+        val stateCollector =
+            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                var held = false
+                session.state.collect { st ->
+                    held = syncReconnectWakeLockForState(st, held, reconnectLocks)
+                    reconnectLockState.value = held
+                    if (st == ConnectionState.DISCONNECTED && !monitor.isOnline.value) {
+                        val _ =
+                            autoReconnect.start(
+                                shouldContinue = { true },
+                                attemptReconnect = { ReconnectAttemptResult.RETRY },
+                            )
+                    }
+                }
+            }
+        val handoverCoordinator =
+            NetworkHandoverCoordinator(
+                scope = sessionScope,
+                networkMonitor = monitor,
+                debounceMs = 300L,
+                connectionStateProvider = { session.state.value },
+                withWakeLock = { reason, block -> handoverLocks.withWakeLock(reason) { block() } },
+                probeOrReconnect = { session.probeOrReconnectAfterHandover() },
+                rebindTransport = { session.probeOrReconnectAfterHandover() },
+                onVoiceHandover = {},
+                onParcelAudioReconnect = {},
+            )
+        val grid = MockGrid()
+        try {
+            grid.start()
+            val login =
+                LoginClient.login(
+                    http,
+                    LoginRequest(
+                        grid = Grid("local", "MockGrid", grid.loginUrl),
+                        username = "Handover Tester",
+                        password = "secret",
+                        deviceId = "dev-handover",
+                    ),
+                )
+            session.connect(login)
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+            handoverCoordinator.start()
+
+            // Simulator stops replying, then first handover starts recovery.
+            grid.close()
+            monitor.notifyNetworkHandover()
+
+            // Wait until executeTransportRecoveryCycle enters RECONNECTING (second probe window)
+            // and acquires the "session_reconnecting" wake lock.
+            val _ =
+                session.state.awaitState(timeoutMs = 5_000, what = "RECONNECTING state") {
+                    it == ConnectionState.RECONNECTING
+                }
+            val _ =
+                reconnectLockState.awaitState(timeoutMs = 5_000, what = "session_reconnecting held") { it }
+            assertTrue(reconnectLocks.isWakeLockHeld)
+
+            // A second networkGeneration cancels the first collectLatest caller, then the device
+            // drops offline during the 300ms debounce so NetworkHandoverCoordinator returns early.
+            monitor.notifyNetworkHandover()
+            monitor.setOnlineStatus(false)
+
+            // Session-owned worker must finish its bounded recovery cycle, transition cleanly to
+            // DISCONNECTED, release both wake locks, and hand off to AutoReconnectController.
+            val _ =
+                session.state.awaitState(timeoutMs = 5_000, what = "DISCONNECTED state") {
+                    it == ConnectionState.DISCONNECTED
+                }
+            val _ =
+                reconnectLockState.awaitState(timeoutMs = 5_000, what = "session_reconnecting released") { !it }
+            val _ =
+                autoReconnect.state.awaitState(timeoutMs = 5_000, what = "AutoReconnect WaitingForNetwork") {
+                    it is AutoReconnectState.WaitingForNetwork
+                }
+            assertFalse("session_reconnecting wake lock must be released", reconnectLocks.isWakeLockHeld)
+            assertEquals(reconnectWake.acquireCalls.get(), reconnectWake.releaseCalls.get())
+            assertFalse("network_handover wake lock must be released", handoverLocks.isWakeLockHeld)
+            assertEquals(handoverWake.acquireCalls.get(), handoverWake.releaseCalls.get())
+        } finally {
+            handoverCoordinator.stop()
+            autoReconnect.cancel()
+            stateCollector.cancel()
+            session.cancelConnection()
+            grid.close()
+            sessionScope.cancel()
+        }
+    }
+
+    @Test
+    fun cancellingDozeExitRecoveryCoordinatorDoesNotStrandSessionInReconnecting(): Unit = runBlocking {
+        val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val dozeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val monitor = BasicNetworkMonitor(initialOnline = true)
+        val recovery = ErrorRecoveryManager(monitor, sessionScope)
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val dozeWake = FakeWakeLockHandle()
+        val dozeLocks = PowerAndWifiLockManager(wifiLockFactory = { null }, wakeLockFactory = { dozeWake })
+        val session =
+            ViewerSession(
+                http = http,
+                scope = sessionScope,
+                networkMonitor = monitor,
+                errorRecoveryManager = recovery,
+                reconnectProbeMs = 350L,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+        val dozeCoordinator =
+            DozeExitRecoveryCoordinator(
+                scope = dozeScope,
+                connectionStateProvider = { session.state.value },
+                wakeAutoReconnect = {},
+                withWakeLock = { reason, timeoutMs, block ->
+                    dozeLocks.withWakeLock(reason, timeoutMs) { block() }
+                },
+                probeSession = { session.probeOrReconnectAfterHandover() },
+            )
+        val grid = MockGrid()
+        try {
+            grid.start()
+            val login =
+                LoginClient.login(
+                    http,
+                    LoginRequest(
+                        grid = Grid("local", "MockGrid", grid.loginUrl),
+                        username = "Doze Tester",
+                        password = "secret",
+                        deviceId = "dev-doze",
+                    ),
+                )
+            session.connect(login)
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+            grid.close()
+            dozeCoordinator.onDozeExited()
+
+            val _ =
+                session.state.awaitState(timeoutMs = 5_000, what = "RECONNECTING during Doze probe") {
+                    it == ConnectionState.RECONNECTING
+                }
+
+            // Cancelling the Doze-exit caller scope must not strand ViewerSession in RECONNECTING.
+            dozeScope.cancel()
+
+            val _ =
+                session.state.awaitState(timeoutMs = 5_000, what = "DISCONNECTED after Doze cancel") {
+                    it == ConnectionState.DISCONNECTED
+                }
+            assertEquals(ConnectionState.DISCONNECTED, session.state.value)
+            assertFalse("Doze wake lock must be released on cancellation", dozeLocks.isWakeLockHeld)
+        } finally {
+            dozeScope.cancel()
+            session.cancelConnection()
+            grid.close()
+            sessionScope.cancel()
+        }
+    }
+
+    @Test
+    fun secondOnlineNetworkGenerationDuringActiveProbeInterruptsStaleProbeAndRebindsWithoutDisconnect(): Unit = runBlocking {
+        RebindProbeUdpPeer(ignoreFirstRebinds = 1).use { peer ->
+            val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val recovery = ErrorRecoveryManager(monitor, sessionScope)
+            val handoverWake = FakeWakeLockHandle()
+            val handoverLocks =
+                PowerAndWifiLockManager(wifiLockFactory = { null }, wakeLockFactory = { handoverWake })
+            val session =
+                ViewerSession(
+                    http = stubHttp(),
+                    scope = sessionScope,
+                    networkMonitor = monitor,
+                    errorRecoveryManager = recovery,
+                    reconnectProbeMs = 3_000L,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                )
+            val voiceHandovers = AtomicInteger(0)
+            val parcelReconnects = AtomicInteger(0)
+            val secondHandoverCompleted = CompletableDeferred<Unit>()
+            val sawDisconnected = AtomicInteger(0)
+            val stateWatcher =
+                sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.state.collect { st ->
+                        if (st == ConnectionState.DISCONNECTED) {
+                            val _ = sawDisconnected.incrementAndGet()
+                        }
+                    }
+                }
+            val handoverCoordinator =
+                NetworkHandoverCoordinator(
+                    scope = sessionScope,
+                    networkMonitor = monitor,
+                    debounceMs = 150L,
+                    connectionStateProvider = { session.state.value },
+                    withWakeLock = { reason, block -> handoverLocks.withWakeLock(reason) { block() } },
+                    probeOrReconnect = { session.probeOrReconnectAfterHandover() },
+                    rebindTransport = { session.probeOrReconnectAfterHandover() },
+                    onVoiceHandover = { val _ = voiceHandovers.incrementAndGet() },
+                    onParcelAudioReconnect = {
+                        val _ = parcelReconnects.incrementAndGet()
+                        val _ = secondHandoverCompleted.complete(Unit)
+                    },
+                )
+            try {
+                session.connect(
+                    LoginResult(
+                        agentId = peer.agentId.toString(),
+                        sessionId = peer.sessionId.toString(),
+                        secureSessionId = "",
+                        circuitCode = 77,
+                        simIp = "127.0.0.1",
+                        simPort = peer.socket.localPort,
+                        seedCapability = "",
+                        firstName = "Probe",
+                        lastName = "Tester",
+                        regionX = 256000,
+                        regionY = 256256,
+                        message = "",
+                        buddies = emptyList(),
+                        inventoryRootId = null,
+                        mfaHash = null,
+                        raw = emptyMap(),
+                    ),
+                )
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+                sawDisconnected.set(0)
+                handoverCoordinator.start()
+
+                // Gen 1 rebinds to a stale socket whose packets are dropped by peer, entering the 3s probe.
+                val startedAtNs = System.nanoTime()
+                monitor.notifyNetworkHandover()
+                val _ =
+                    peer.distinctClients.awaitState(timeoutMs = 5_000, what = "first rebound socket") {
+                        it >= 2
+                    }
+                val stalePort = session.currentCircuit!!.localPort
+
+                // Gen 2 arrives while gen 1's 3s probe is active: collectLatest cancels gen 1's caller,
+                // debounces 150ms, and submits a fresh HANDOVER that sets interruptActiveProbe so the
+                // session-owned worker exits the stale probe early and rebinds without disconnecting.
+                monitor.notifyNetworkHandover()
+                withTimeout(2_500L) { secondHandoverCompleted.await() }
+                val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+                assertEquals("Expected zero disconnects during overlapping online handover", 0, sawDisconnected.get())
+                assertTrue("Expected fresh rebind socket after cooperative interrupt", peer.distinctClients.value >= 3)
+                assertNotEquals("Expected active socket to move off stale port", stalePort, session.currentCircuit!!.localPort)
+                assertTrue(
+                    "Expected cooperative interrupt to finish well before 3s probe timeout (elapsed=${elapsedMs}ms)",
+                    elapsedMs < 2_500L,
+                )
+                assertEquals(1, voiceHandovers.get())
+                assertEquals(1, parcelReconnects.get())
+                assertFalse(handoverLocks.isWakeLockHeld)
+                assertEquals(handoverWake.acquireCalls.get(), handoverWake.releaseCalls.get())
+            } finally {
+                handoverCoordinator.stop()
+                stateWatcher.cancel()
+                session.cancelConnection()
+                sessionScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `AndroidConnectivityObserver updates BasicNetworkMonitor isMetered across Wi-Fi and cellular transitions`() {
+        val monitor = BasicNetworkMonitor(initialOnline = false, initialMetered = false)
+        val capsMap = IdentityHashMap<NetworkCapabilities, Set<Int>>()
+        val wifiCaps = NetworkCapabilities()
+        val cellularCaps = NetworkCapabilities()
+        capsMap[wifiCaps] = setOf(
+            NetworkCapabilities.NET_CAPABILITY_INTERNET,
+            NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+            NetworkCapabilities.NET_CAPABILITY_NOT_METERED,
+        )
+        capsMap[cellularCaps] = setOf(
+            NetworkCapabilities.NET_CAPABILITY_INTERNET,
+            NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+        )
+
+        val wifiNetwork = TestNetwork(101L)
+        val cellularNetwork = TestNetwork(202L)
+        val fakeAccess = FakeConnectivityAccess(
+            activeNetworkValue = wifiNetwork,
+            capabilitiesByHandle = mutableMapOf(
+                wifiNetwork.networkHandle to wifiCaps,
+                cellularNetwork.networkHandle to cellularCaps,
+            ),
+        )
+        val observer = AndroidConnectivityObserver(
+            connectivityAccess = fakeAccess,
+            networkMonitor = monitor,
+            registrar = null,
+            capabilityReader = { caps, cap -> capsMap[caps]?.contains(cap) == true },
+        )
+
+        // Initial refresh on unmetered Wi-Fi -> online = true, isMetered = false
+        observer.refreshNow()
+        assertTrue(monitor.isOnline.value)
+        assertFalse(monitor.isMetered.value)
+
+        // Seamless handover to metered 5G (lacks NET_CAPABILITY_NOT_METERED) -> isMetered = true
+        observer.callback.onCapabilitiesChanged(cellularNetwork, cellularCaps)
+        assertTrue(monitor.isOnline.value)
+        assertTrue(monitor.isMetered.value)
+        assertTrue(observer.isMetered.value)
+
+        // Return to unmetered Wi-Fi -> isMetered = false
+        observer.callback.onCapabilitiesChanged(wifiNetwork, wifiCaps)
+        assertTrue(monitor.isOnline.value)
+        assertFalse(monitor.isMetered.value)
+
+        // Losing active network resets online and metered state
+        observer.callback.onLost(wifiNetwork)
+        assertFalse(monitor.isOnline.value)
+        assertFalse(monitor.isMetered.value)
     }
 }

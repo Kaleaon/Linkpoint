@@ -1,0 +1,31 @@
+# Downward-only ratchet baseline for legacy wall-clock polling loops (58) and
+# legacy tight System.nanoTime() benchmark assertions (6) in default unit tests.
+# Do NOT add new files or increase ceilings here; migrate polling loops to
+# EventDrivenTestHarness (TestSignal, awaitState, awaitIdle) or move wall-clock
+# microbenchmarks to the benchmarkTest source set, then lower or remove the
+# corresponding entry so debt only shrinks.
+#
+# Format: <repo-relative-path> <max_violations>
+app/src/test/kotlin/app/linkpoint/viewer/DozeExitRecoveryTest.kt 1
+app/src/test/kotlin/app/linkpoint/viewer/ui/InteractiveMapSearchTeleportTest.kt 1
+app/src/test/kotlin/app/linkpoint/viewer/world/GlesDynamicPoseCacheTest.kt 1
+app/src/test/kotlin/app/linkpoint/viewer/world/HudSyncGateTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/BackgroundPowerProfileTest.kt 2
+core/src/test/kotlin/app/linkpoint/core/CacheAndCredentialsTest.kt 2
+core/src/test/kotlin/app/linkpoint/core/CacheOverviewOffLockTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/CapabilityAssetCacheTest.kt 3
+core/src/test/kotlin/app/linkpoint/core/EventDrivenIdleAndDozeRecoveryTest.kt 6
+core/src/test/kotlin/app/linkpoint/core/GridCapabilityIsolationTest.kt 2
+core/src/test/kotlin/app/linkpoint/core/GroupAdminControllerTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/HttpResponseCapTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/InventoryBoundedCrawlAndEvictionTest.kt 3
+core/src/test/kotlin/app/linkpoint/core/InventoryCrawlPerformanceTest.kt 2
+core/src/test/kotlin/app/linkpoint/core/InventoryLibraryTest.kt 3
+core/src/test/kotlin/app/linkpoint/core/InventoryLiveMergeTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/ObjectPropertiesFamilyCoalescingTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/PerGridCacheIsolationTest.kt 3
+core/src/test/kotlin/app/linkpoint/core/PredictiveTexturePreloaderTest.kt 3
+core/src/test/kotlin/app/linkpoint/core/ScriptDialogTest.kt 1
+core/src/test/kotlin/app/linkpoint/core/SocialTest.kt 2
+core/src/test/kotlin/app/linkpoint/core/TextureCompressionTest.kt 5
+core/src/test/kotlin/app/linkpoint/core/TextureFetcherConcurrencyTest.kt 11

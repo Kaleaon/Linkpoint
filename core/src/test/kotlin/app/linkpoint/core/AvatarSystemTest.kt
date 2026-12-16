@@ -1670,14 +1670,15 @@ class AvatarSystemTest {
         val points = listOf(2, 11, 12, 13, 14, 5)
         for (ptId in points) {
             val anchor = AvatarRig.ATTACHMENT_ANCHORS.getValue(ptId)
-            val expectedScale = scaledPose.jointScale(anchor.bone)
+            val bone = requireNotNull(anchor.bone) { "point $ptId expected a non-null bone" }
+            val expectedScale = scaledPose.jointScale(bone)
             val (baseAttachPos, _) = basePose.attachmentTransform(ptId)
             val (scaledAttachPos, _) = scaledPose.attachmentTransform(ptId)
 
-            val baseLocalOff = basePose.jointRotation(anchor.bone).inverse()
-                .rotate(baseAttachPos - basePose.jointPosition(anchor.bone))
-            val scaledLocalOff = scaledPose.jointRotation(anchor.bone).inverse()
-                .rotate(scaledAttachPos - scaledPose.jointPosition(anchor.bone))
+            val baseLocalOff = basePose.jointRotation(bone).inverse()
+                .rotate(baseAttachPos - basePose.jointPosition(bone))
+            val scaledLocalOff = scaledPose.jointRotation(bone).inverse()
+                .rotate(scaledAttachPos - scaledPose.jointPosition(bone))
 
             assertEquals("point $ptId X offset", baseLocalOff.x * expectedScale.x, scaledLocalOff.x, 1e-4f)
             assertEquals("point $ptId Y offset", baseLocalOff.y * expectedScale.y, scaledLocalOff.y, 1e-4f)
@@ -2566,5 +2567,59 @@ class AvatarSystemTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun attachmentTransformAppliesBaseRotationsAndKeepsAvatarCenterLevelUnderPelvisTilt() {
+        val stand = AvatarRig.computePose(AvatarRig.REST_HEIGHT, 0f, AvatarMotionPose.STAND, 0f)
+
+        // Verify base rotations on Left Hand (+90° Z), Right Hand (-90° Z), and Spine (180° Z)
+        // compose with the parent bone's world rotation.
+        val checkRotatedPoint = { pointId: Int, boneName: String, expectedEulerZ: Float ->
+            val expectedAnchorRot = Quat.fromEulerDegrees(0f, 0f, expectedEulerZ)
+            val expectedRot = stand.jointRotation(boneName) * expectedAnchorRot
+            val (_, actualRot) = stand.attachmentTransform(pointId)
+            val dot = abs(
+                actualRot.x * expectedRot.x +
+                    actualRot.y * expectedRot.y +
+                    actualRot.z * expectedRot.z +
+                    actualRot.w * expectedRot.w,
+            )
+            assertEquals("point $pointId rotation should compose boneRot * anchor.rotation", 1f, dot, 1e-4f)
+        }
+        checkRotatedPoint(5, "mWristLeft", 90f)
+        checkRotatedPoint(6, "mWristRight", -90f)
+        checkRotatedPoint(9, "mChest", 180f)
+
+        // Avatar Center (point 40) anchors to the avatar root (bone = null), so even under a
+        // strong pelvis tilt/translation it must stay at Vec3.ZERO with Quat.IDENTITY.
+        val centerAnchor = AvatarRig.ATTACHMENT_ANCHORS.getValue(40)
+        assertNull("Avatar Center (point 40) must have null bone", centerAnchor.bone)
+
+        val pelvisTilt = Quat.fromEulerDegrees(25f, -18f, 40f)
+        val tiltedPelvisPose = AvatarRig.computePose(
+            avatarScaleZ = AvatarRig.REST_HEIGHT,
+            hoverZ = 0.25f,
+            motion = AvatarMotionPose.SIT,
+            phaseSeconds = 0.5f,
+            poserOverrides = mapOf("mPelvis" to pelvisTilt),
+        )
+        val (pelvisPos, pelvisRot) = tiltedPelvisPose.attachmentTransform(10) // Pelvis
+        assertTrue("Pelvis attachment must reflect pelvis tilt", abs(pelvisRot.w) < 0.99f)
+        assertTrue("Pelvis attachment must move with pelvis", pelvisPos.length() > 0.05f)
+
+        val (centerPos, centerRot) = tiltedPelvisPose.attachmentTransform(40) // Avatar Center
+        assertEquals(0f, centerPos.x, 1e-5f)
+        assertEquals(0f, centerPos.y, 1e-5f)
+        assertEquals(0f, centerPos.z, 1e-5f)
+        assertEquals(Quat.IDENTITY.x, centerRot.x, 1e-5f)
+        assertEquals(Quat.IDENTITY.y, centerRot.y, 1e-5f)
+        assertEquals(Quat.IDENTITY.z, centerRot.z, 1e-5f)
+        assertEquals(Quat.IDENTITY.w, centerRot.w, 1e-5f)
+
+        // Unknown attachment point IDs fall back to Avatar Center without throwing.
+        val (unknownPos, unknownRot) = tiltedPelvisPose.attachmentTransform(999)
+        assertEquals(Vec3.ZERO, unknownPos)
+        assertEquals(Quat.IDENTITY, unknownRot)
     }
 }

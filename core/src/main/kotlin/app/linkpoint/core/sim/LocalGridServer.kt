@@ -40,6 +40,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,27 +71,50 @@ class LocalGridServer(
         val loginUrl: String get() = "http://$host:$httpPort/login"
     }
 
-    private class AccountInventory(ownerId: UUID, rootId: UUID) {
+    private class AccountInventory(ownerId: UUID, rootId: UUID, isLibrary: Boolean = false) {
         val lock = Any()
         val folders = LinkedHashMap<UUID, InventoryFolder>()
         val items = LinkedHashMap<UUID, InventoryItem>()
 
         init {
-            folders[rootId] = InventoryFolder(rootId, UUID(0, 0), "My Inventory", 8, 1)
-            val objectsId = childId(rootId, "Objects")
-            val notecardsId = childId(rootId, "Notecards")
-            val texturesId = childId(rootId, "Textures")
-            folders[objectsId] = InventoryFolder(objectsId, rootId, "Objects", 6, 1)
-            folders[notecardsId] = InventoryFolder(notecardsId, rootId, "Notecards", 7, 1)
-            folders[texturesId] = InventoryFolder(texturesId, rootId, "Textures", 0, 1)
-            addStarterItem(ownerId, objectsId, "Starter cube", 6)
-            addStarterItem(ownerId, notecardsId, "Welcome", 7)
-            addStarterItem(ownerId, texturesId, "Local texture", 0)
+            if (isLibrary) {
+                folders[rootId] = InventoryFolder(rootId, UUID(0, 0), "Library", 8, 1)
+                val texturesId = childId(rootId, "Textures")
+                val notecardsId = childId(rootId, "Notecards")
+                val scriptsId = childId(rootId, "Scripts")
+                val clothingId = childId(rootId, "Clothing")
+                folders[texturesId] = InventoryFolder(texturesId, rootId, "Textures", 0, 1)
+                folders[notecardsId] = InventoryFolder(notecardsId, rootId, "Notecards", 7, 1)
+                folders[scriptsId] = InventoryFolder(scriptsId, rootId, "Scripts", 10, 1)
+                folders[clothingId] = InventoryFolder(clothingId, rootId, "Clothing", 5, 1)
+                addStarterItem(ownerId, texturesId, "Library Grid Texture", 0, "Grid Library starter texture")
+                addStarterItem(ownerId, notecardsId, "Library Welcome Note", 7, "Grid Library welcome notecard")
+                addStarterItem(ownerId, scriptsId, "Library Hello Script", 10, "Grid Library sample LSL script")
+                addStarterItem(ownerId, clothingId, "Library Starter Shirt", 5, "Grid Library starter clothing", invType = 18)
+            } else {
+                folders[rootId] = InventoryFolder(rootId, UUID(0, 0), "My Inventory", 8, 1)
+                val objectsId = childId(rootId, "Objects")
+                val notecardsId = childId(rootId, "Notecards")
+                val texturesId = childId(rootId, "Textures")
+                folders[objectsId] = InventoryFolder(objectsId, rootId, "Objects", 6, 1)
+                folders[notecardsId] = InventoryFolder(notecardsId, rootId, "Notecards", 7, 1)
+                folders[texturesId] = InventoryFolder(texturesId, rootId, "Textures", 0, 1)
+                addStarterItem(ownerId, objectsId, "Starter cube", 6)
+                addStarterItem(ownerId, notecardsId, "Welcome", 7)
+                addStarterItem(ownerId, texturesId, "Local texture", 0)
+            }
         }
 
         private fun childId(root: UUID, name: String) = UUID.nameUUIDFromBytes("$root:$name".toByteArray(Charsets.UTF_8))
 
-        private fun addStarterItem(ownerId: UUID, folderId: UUID, name: String, type: Int) {
+        private fun addStarterItem(
+            ownerId: UUID,
+            folderId: UUID,
+            name: String,
+            type: Int,
+            description: String = "Local region starter item",
+            invType: Int = type,
+        ) {
             val itemId = UUID.nameUUIDFromBytes("$folderId:$name".toByteArray(Charsets.UTF_8))
             val assetId = UUID.nameUUIDFromBytes("$itemId:asset".toByteArray(Charsets.UTF_8))
             items[itemId] = InventoryItem(
@@ -98,8 +122,8 @@ class LocalGridServer(
                 parentId = folderId,
                 name = name,
                 assetType = type,
-                invType = type,
-                description = "Local region starter item",
+                invType = invType,
+                description = description,
                 assetId = assetId,
                 ownerId = ownerId,
                 creatorId = ownerId,
@@ -140,6 +164,7 @@ class LocalGridServer(
         var input: LocalSimPhysics.AvatarControlInput = LocalSimPhysics.AvatarControlInput(),
         var lastPacketYaw: Float = 0f,
         var hasPacketYaw: Boolean = false,
+        var yawDirty: Boolean = false,
         var pendingSitTargetId: UUID? = null,
         var pendingSitOffsetX: Float = 0f,
         var pendingSitOffsetY: Float = 0f,
@@ -157,10 +182,15 @@ class LocalGridServer(
     private val peerByAgent = ConcurrentHashMap<UUID, Peer>()
     private val capabilityOwners = ConcurrentHashMap<String, Account>()
     private val loginFailures = ConcurrentHashMap<String, AuthFailureBucket>()
+    private val libraryInventory = AccountInventory(LIBRARY_OWNER_ID, LIBRARY_ROOT_ID, isLibrary = true)
     private val sceneObjects = CopyOnWriteArrayList<LocalScenePrim>(DEFAULT_SCENE_PRIMS)
+
+    @Volatile private var sceneColliders: List<LocalSimPhysics.PrimCollider> = SCENE_COLLIDERS
     private val activeHttpSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val sequence = AtomicInteger()
     private val httpWorkerIds = AtomicInteger()
+
+    @Volatile var lastActivityAtMs: Long = clock()
 
     @Volatile private var lastSimStatsSentAtMs: Long = 0L
     private val localMapTilePng: ByteArray by lazy { generateTerrainMapTilePng() }
@@ -179,7 +209,9 @@ class LocalGridServer(
     ).apply {
         allowCoreThreadTimeOut(true)
     }
+    private val physicsLock = Any()
     private var physicsScheduler: ScheduledExecutorService? = null
+    private var physicsTask: ScheduledFuture<*>? = null
 
     @Volatile private var running = false
     private var http: ServerSocket? = null
@@ -188,6 +220,11 @@ class LocalGridServer(
     private var udpThread: Thread? = null
 
     val endpoint: Endpoint get() = Endpoint(advertisedHost, http?.localPort ?: httpPort, udp?.localPort ?: udpPort)
+    val connectedPeerCount: Int get() = peerByAgent.size
+    internal val isPhysicsLoopActive: Boolean
+        get() = synchronized(physicsLock) {
+            physicsTask?.let { !it.isCancelled && !it.isDone } == true
+        }
 
     @Synchronized
     fun start(): LocalGridServer {
@@ -208,6 +245,7 @@ class LocalGridServer(
         }
         http = httpSocket
         udp = udpSocket
+        lastActivityAtMs = clock()
         running = true
         acceptThread = Thread(::acceptHttp, "linkpoint-local-grid-http").apply {
             isDaemon = true
@@ -220,13 +258,10 @@ class LocalGridServer(
         val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "linkpoint-local-grid-physics").apply { isDaemon = true }
         }
-        physicsScheduler = scheduler
-        scheduler.scheduleAtFixedRate(
-            ::tickPhysics,
-            LocalSimPhysics.TICK_INTERVAL_MS,
-            LocalSimPhysics.TICK_INTERVAL_MS,
-            TimeUnit.MILLISECONDS,
-        )
+        synchronized(physicsLock) {
+            physicsScheduler = scheduler
+            physicsTask = null
+        }
         return this
     }
 
@@ -283,8 +318,12 @@ class LocalGridServer(
     fun importOar(input: InputStream): OarImportResult {
         val result = LocalGridOarCodec.importOar(input)
         if (result.prims.isNotEmpty()) {
+            val newColliders = result.prims.map {
+                LocalSimPhysics.PrimCollider(it.localId, it.x, it.y, it.z, it.sx, it.sy, it.sz)
+            }
             sceneObjects.clear()
             sceneObjects.addAll(result.prims)
+            sceneColliders = newColliders
             val peers = peerByAgent.values.toList()
             for (peer in peers) {
                 for (prim in result.prims) {
@@ -353,6 +392,7 @@ class LocalGridServer(
         while (running) {
             try {
                 val client = http?.accept() ?: return
+                lastActivityAtMs = clock()
                 activeHttpSockets.add(client)
                 try {
                     workers.execute {
@@ -468,6 +508,9 @@ class LocalGridServer(
                             mapOf(
                                 "EventQueueGet" to "http://$advertisedHost:${endpoint.httpPort}/eq/$token",
                                 "FetchInventoryDescendents2" to "http://$advertisedHost:${endpoint.httpPort}/inv/$token",
+                                "FetchInventory2" to "http://$advertisedHost:${endpoint.httpPort}/invitems/$token",
+                                "FetchLibDescendents2" to "http://$advertisedHost:${endpoint.httpPort}/libinv/$token",
+                                "FetchLib2" to "http://$advertisedHost:${endpoint.httpPort}/libitems/$token",
                             ),
                         ),
                     )
@@ -488,11 +531,19 @@ class LocalGridServer(
                 }
             }
 
-            request.path.startsWith("/inv/") -> {
+            request.path.startsWith("/inv/") || request.path.startsWith("/libinv/") -> {
                 if (owner == null) {
                     HttpResponse(403, "text/plain", ByteArray(0))
                 } else {
                     inventory(request.body, owner)
+                }
+            }
+
+            request.path.startsWith("/invitems/") || request.path.startsWith("/libitems/") -> {
+                if (owner == null) {
+                    HttpResponse(403, "text/plain", ByteArray(0))
+                } else {
+                    inventoryItems(request.body, owner)
                 }
             }
 
@@ -557,6 +608,7 @@ class LocalGridServer(
         peerByAgent.remove(user.id)?.let { old ->
             peerByCircuit.remove(old.circuitCode, old)
             capabilityOwners.remove(old.capabilityToken)
+            updatePhysicsSchedule()
         }
         peerByCircuit.entries.removeIf { (_, old) ->
             if (old.account.id == user.id) {
@@ -589,7 +641,10 @@ class LocalGridServer(
             "map-server-url" to "http://$advertisedHost:${endpoint.httpPort}/map",
             "message" to "Welcome to Linkpoint Local Region",
             "inventory-root" to listOf(mapOf("folder_id" to user.root.toString())),
-            "inventory-skeleton" to inventorySkeleton(user),
+            "inventory-skeleton" to inventorySkeleton(user.inventory),
+            "inventory-lib-root" to listOf(mapOf("folder_id" to LIBRARY_ROOT_ID.toString())),
+            "inventory-lib-owner" to listOf(mapOf("agent_id" to LIBRARY_OWNER_ID.toString())),
+            "inventory-skel-lib" to inventorySkeleton(libraryInventory),
             "buddy-list" to emptyList<Any>(),
         )
         return xmlRpc(XmlRpc.methodResponse(response))
@@ -598,11 +653,15 @@ class LocalGridServer(
     private fun inventory(body: ByteArray, owner: Account): HttpResponse {
         val request = Llsd.parseXml(body) as? Map<*, *> ?: throw IllegalArgumentException("Missing inventory request")
         val folders = request["folders"] as? List<*> ?: emptyList<Any>()
-        val inv = owner.inventory
-        val responseFolders = synchronized(inv.lock) {
-            folders.mapNotNull { entry ->
-                val id = (entry as? Map<*, *>)?.get("folder_id") as? UUID ?: return@mapNotNull null
-                val folderRecord = inv.folders[id] ?: return@mapNotNull null
+        val responseFolders = folders.mapNotNull { entry ->
+            val map = entry as? Map<*, *> ?: return@mapNotNull null
+            val id = map["folder_id"] as? UUID ?: return@mapNotNull null
+            val requestedOwnerId = map["owner_id"] as? UUID
+            val isLibraryRequest = requestedOwnerId == LIBRARY_OWNER_ID
+            val inv = if (isLibraryRequest) libraryInventory else owner.inventory
+            val effectiveOwnerId = if (isLibraryRequest) LIBRARY_OWNER_ID else owner.id
+            synchronized(inv.lock) {
+                val folderRecord = inv.folders[id] ?: return@synchronized null
                 val categories = inv.folders.values
                     .filter { it.parentId == id }
                     .map { child ->
@@ -630,7 +689,7 @@ class LocalGridServer(
                     }
                 mapOf(
                     "folder_id" to id,
-                    "owner_id" to owner.id,
+                    "owner_id" to effectiveOwnerId,
                     "version" to folderRecord.version,
                     "descendents" to categories.size + items.size,
                     "categories" to categories,
@@ -641,12 +700,34 @@ class LocalGridServer(
         return xml(Llsd.toXml(mapOf("folders" to responseFolders)))
     }
 
-    private fun inventorySkeleton(owner: Account): List<Map<String, Any>> {
-        val inv = owner.inventory
-        return synchronized(inv.lock) {
-            inv.folders.values.map { f ->
-                folder(f.id, f.parentId ?: UUID(0, 0), f.name, f.typeDefault, f.version)
+    private fun inventoryItems(body: ByteArray, owner: Account): HttpResponse {
+        val request = Llsd.parseXml(body) as? Map<*, *> ?: throw IllegalArgumentException("Missing inventory items request")
+        val requestedItems = request["items"] as? List<*> ?: emptyList<Any>()
+        val responseItems = requestedItems.mapNotNull { entry ->
+            val map = entry as? Map<*, *> ?: return@mapNotNull null
+            val id = map["item_id"] as? UUID ?: return@mapNotNull null
+            val requestedOwnerId = map["owner_id"] as? UUID
+            val inv = if (requestedOwnerId == LIBRARY_OWNER_ID) libraryInventory else owner.inventory
+            synchronized(inv.lock) {
+                val item = inv.items[id] ?: return@synchronized null
+                mapOf(
+                    "item_id" to item.id,
+                    "parent_id" to item.parentId,
+                    "name" to item.name,
+                    "type" to item.assetType,
+                    "inv_type" to item.invType,
+                    "desc" to item.description,
+                    "asset_id" to (item.assetId ?: Messages.NULL_UUID),
+                    "owner_id" to item.ownerId,
+                )
             }
+        }
+        return xml(Llsd.toXml(mapOf("items" to responseItems)))
+    }
+
+    private fun inventorySkeleton(inv: AccountInventory): List<Map<String, Any>> = synchronized(inv.lock) {
+        inv.folders.values.map { f ->
+            folder(f.id, f.parentId ?: UUID(0, 0), f.name, f.typeDefault, f.version)
         }
     }
 
@@ -760,6 +841,7 @@ class LocalGridServer(
             val datagram = DatagramPacket(packetBuffer, packetBuffer.size)
             try {
                 udp?.receive(datagram) ?: return
+                lastActivityAtMs = clock()
                 val packet = try {
                     PacketCodec.decode(datagram.data, datagram.length)
                 } catch (_: IllegalArgumentException) {
@@ -810,6 +892,7 @@ class LocalGridServer(
                         existing.remote = remote
                         peerByCircuit[code] = existing
                         peerByAgent[agent] = existing
+                        updatePhysicsSchedule()
                     }
                     existing
                 }
@@ -953,6 +1036,7 @@ class LocalGridServer(
                         offsetZ = peer.pendingSitOffsetZ,
                     )
                     peer.physics = next
+                    peer.yawDirty = false
                     peer.input = peer.input.copy(controlFlags = 0L)
                     next to wasSittingOnGround
                 } ?: return
@@ -1124,20 +1208,25 @@ class LocalGridServer(
                 r.uuid()
                 val count = r.u8()
                 val inv = peer.account.inventory
-                synchronized(inv.lock) {
-                    repeat(count) {
-                        r.u32() // CallbackID
-                        r.uuid() // OldAgentID
-                        val oldItemId = r.uuid()
-                        val newFolderId = r.uuid()
-                        val newName = r.str1()
-                        val existing = inv.items[oldItemId]
-                        if (existing != null) {
-                            val copiedId = UUID.randomUUID()
+                repeat(count) {
+                    r.u32() // CallbackID
+                    val oldAgentId = r.uuid() // OldAgentID
+                    val oldItemId = r.uuid()
+                    val newFolderId = r.uuid()
+                    val newName = r.str1()
+                    val existing = if (oldAgentId == LIBRARY_OWNER_ID) {
+                        synchronized(libraryInventory.lock) { libraryInventory.items[oldItemId] }
+                    } else {
+                        synchronized(inv.lock) { inv.items[oldItemId] }
+                    }
+                    if (existing != null) {
+                        val copiedId = UUID.randomUUID()
+                        synchronized(inv.lock) {
                             inv.items[copiedId] = existing.copy(
                                 id = copiedId,
                                 parentId = newFolderId,
                                 name = newName.ifBlank { existing.name },
+                                ownerId = peer.account.id,
                             )
                         }
                     }
@@ -1196,7 +1285,7 @@ class LocalGridServer(
                 r.s32() // SortOrder
                 val fetchFolders = r.bool()
                 val fetchItems = r.bool()
-                val inv = peer.account.inventory
+                val inv = if (ownerId == LIBRARY_OWNER_ID) libraryInventory else peer.account.inventory
                 val (version, childFolders, childItems) = synchronized(inv.lock) {
                     val folder = inv.folders[folderId]
                     val fList = if (fetchFolders && folder != null) {
@@ -1225,10 +1314,11 @@ class LocalGridServer(
             }
 
             Msg.LogoutRequest -> {
-                send(peer, Outgoing(Msg.LogoutReply, WireWriter().uuid(peer.account.id).uuid(peer.session).u8(1).uuid(UUID(0, 0)).toByteArray(), true))
                 peerByAgent.remove(peer.account.id)
                 peerByCircuit.remove(peer.circuitCode)
                 capabilityOwners.remove(peer.capabilityToken)
+                updatePhysicsSchedule()
+                send(peer, Outgoing(Msg.LogoutReply, WireWriter().uuid(peer.account.id).uuid(peer.session).u8(1).uuid(UUID(0, 0)).toByteArray(), true))
             }
         }
     }
@@ -1254,7 +1344,10 @@ class LocalGridServer(
         val turning = (controls and (AgentControl.TURN_LEFT or AgentControl.TURN_RIGHT or AgentControl.YAW_POS or AgentControl.YAW_NEG)) != 0L
 
         synchronized(peer) {
-            if (!turning && (!peer.hasPacketYaw || abs(packetYaw - peer.lastPacketYaw) > 1e-4f)) {
+            if (!turning && (!peer.hasPacketYaw || abs(Messages.wrapAngle(packetYaw - peer.lastPacketYaw)) > 1e-4f)) {
+                if (abs(Messages.wrapAngle(packetYaw - peer.physics.yaw)) > 1e-4f) {
+                    peer.yawDirty = true
+                }
                 peer.physics = peer.physics.copy(yaw = packetYaw)
                 peer.lastPacketYaw = packetYaw
                 peer.hasPacketYaw = true
@@ -1265,18 +1358,51 @@ class LocalGridServer(
         }
     }
 
+    private fun updatePhysicsSchedule() {
+        synchronized(physicsLock) {
+            val scheduler = physicsScheduler
+            if (!running || scheduler == null || scheduler.isShutdown) {
+                val _ = physicsTask?.cancel(false)
+                physicsTask = null
+                return
+            }
+            if (peerByAgent.isEmpty()) {
+                val _ = physicsTask?.cancel(false)
+                physicsTask = null
+            } else if (physicsTask == null || physicsTask?.isCancelled == true || physicsTask?.isDone == true) {
+                physicsTask = try {
+                    scheduler.scheduleAtFixedRate(
+                        ::tickPhysics,
+                        LocalSimPhysics.TICK_INTERVAL_MS,
+                        LocalSimPhysics.TICK_INTERVAL_MS,
+                        TimeUnit.MILLISECONDS,
+                    )
+                } catch (_: RejectedExecutionException) {
+                    null
+                }
+            }
+        }
+    }
+
     private fun tickPhysics() {
         if (!running) return
         val peers = peerByAgent.values.toList()
+        if (peers.isEmpty()) {
+            updatePhysicsSchedule()
+            return
+        }
+        val colliders = sceneColliders
         for (peer in peers) {
             var broadcastState: LocalSimPhysics.AvatarPhysicsState? = null
             var groundSitChangedTo: Boolean? = null
             synchronized(peer) {
                 val prev = peer.physics
+                val dirty = peer.yawDirty
+                peer.yawDirty = false
                 val next = LocalSimPhysics.step(
                     state = prev,
                     input = peer.input,
-                    colliders = SCENE_COLLIDERS,
+                    colliders = colliders,
                     terrainHeight = TERRAIN_HEIGHT,
                     dt = LocalSimPhysics.FIXED_DT,
                 )
@@ -1293,7 +1419,7 @@ class LocalGridServer(
                     groundSitChangedTo = next.sittingOnGround
                 }
                 val moving = next.vx != 0f || next.vy != 0f || next.vz != 0f || next.angularVelZ != 0f
-                if (next != prev || moving) {
+                if (next != prev || moving || dirty) {
                     broadcastState = next
                 }
             }
@@ -1417,7 +1543,7 @@ class LocalGridServer(
 
     private fun resolveSitTarget(targetId: UUID?): LocalSimPhysics.PrimCollider? {
         if (targetId == null || targetId == Messages.NULL_UUID) return null
-        return SCENE_COLLIDERS.firstOrNull { UUID(0x1234, it.localId) == targetId }
+        return sceneColliders.firstOrNull { UUID(0x1234, it.localId) == targetId }
     }
 
     private fun avatarSitResponse(
@@ -1468,6 +1594,7 @@ class LocalGridServer(
             udp?.send(DatagramPacket(bytes, bytes.size, peer.remote))
         } catch (_: java.io.IOException) {
             peerByAgent.remove(peer.account.id)
+            updatePhysicsSchedule()
         }
     }
 
@@ -1590,8 +1717,13 @@ class LocalGridServer(
         synchronized(this) {
             if (!running) return
             running = false
-            scheduler = physicsScheduler
-            physicsScheduler = null
+            synchronized(physicsLock) {
+                val _ = physicsTask?.cancel(false)
+                physicsTask = null
+                scheduler = physicsScheduler
+                physicsScheduler = null
+                scheduler?.shutdownNow()
+            }
             httpSocket = http
             http = null
             udpSocket = udp
@@ -1602,7 +1734,6 @@ class LocalGridServer(
             udpThread = null
             openSockets = activeHttpSockets.toList()
             activeHttpSockets.clear()
-            scheduler?.shutdownNow()
             try {
                 httpSocket?.close()
             } catch (_: java.io.IOException) { }
@@ -1741,6 +1872,8 @@ class LocalGridServer(
         private const val EVENT_QUEUE_POLL_MS = 8_000L
         private val MAP_TILE_REGEX = Regex("""map-(\d+)-(\d+)-(\d+)-objects\.jpg""")
         private val REGION_ID = UUID.nameUUIDFromBytes("linkpoint-local-region".toByteArray(Charsets.UTF_8))
+        val LIBRARY_OWNER_ID: UUID = UUID.fromString("11111111-1111-0000-0000-000100bba000")
+        val LIBRARY_ROOT_ID: UUID = UUID.nameUUIDFromBytes("linkpoint-local-library-root".toByteArray(Charsets.UTF_8))
         private val DEFAULT_SCENE_PRIMS = listOf(
             LocalScenePrim(1, "Welcome Monolith", 128f, 122f, TERRAIN_HEIGHT + 1f, 2f, 2f, 2f),
             LocalScenePrim(2, "East Pillar", 134f, 128f, TERRAIN_HEIGHT + 1.5f, 2f, 2f, 3f),

@@ -16,29 +16,69 @@ if ! test -x tools/ci/check_repo_guardrails.sh; then
 fi
 ./tools/ci/check_repo_guardrails.sh
 
+if [ -x tools/ci/sort_string_catalogs.py ] && [ -d app/src/main/res ]; then
+    python3 ./tools/ci/sort_string_catalogs.py --check
+fi
+
 # 2. Guard against UTF-8 replacement-character (EF BF BD) corruption in staged J2K PNM fixtures.
 STAGED_PNM_FILES="$(git diff --cached --name-only --diff-filter=ACMR -- 'core/src/test/resources/j2k/*.pgm' 'core/src/test/resources/j2k/*.ppm' || true)"
 if [ -n "$STAGED_PNM_FILES" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "pre-commit error: 'python3' is required to inspect staged J2K PNM fixtures." >&2
+        exit 1
+    fi
     while IFS= read -r pnm_file; do
         [ -z "$pnm_file" ] && continue
-        if grep -qUaP '\xef\xbf\xbd\xef\xbf\xbd' "$pnm_file"; then
+        pnm_status=0
+        git show ":$pnm_file" | python3 -c 'import sys; sys.exit(2 if b"\xef\xbf\xbd\xef\xbf\xbd" in sys.stdin.buffer.read() else 0)' || pnm_status=$?
+        if [ "$pnm_status" -eq 2 ]; then
             echo "pre-commit error: '$pnm_file' appears corrupted by UTF-8 U+FFFD replacement bytes." >&2
+            exit 1
+        elif [ "$pnm_status" -ne 0 ]; then
+            echo "pre-commit error: failed to inspect staged J2K PNM fixture '$pnm_file' (exit $pnm_status)." >&2
             exit 1
         fi
     done <<< "$STAGED_PNM_FILES"
 fi
 
-# 3. Skip Gradle build/test gates only when staged changes exist and are exclusively Markdown/docs.
+# 3. Skip Python unit tests and Gradle build/test gates only when staged changes exist and are exclusively Markdown/docs.
 ALL_STAGED="$(git diff --cached --name-only --diff-filter=ACMRD || true)"
 if [ -n "$ALL_STAGED" ]; then
     NON_DOC_STAGED="$(printf '%s\n' "$ALL_STAGED" | grep -vE '(\.md$|^docs/)' || true)"
     if [ -z "$NON_DOC_STAGED" ]; then
-        echo "[pre-commit] Docs-only changes staged; skipping Gradle checks."
+        echo "[pre-commit] Docs-only changes staged; skipping Python unit tests and Gradle checks."
         exit 0
     fi
 fi
 
-# 4. Verify Filament .filamat shader freshness when shader sources, compiled bundles, or the Filament version entry are staged.
+# 4. Run CI and OpenSim Python unit tests.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "pre-commit error: 'python3' is required to run tools/ci and tools/opensim unit tests." >&2
+    exit 1
+fi
+echo "[pre-commit] Running tools/ci and tools/opensim Python unit tests..."
+if ! (
+    git_env_vars="$(git rev-parse --local-env-vars)"
+    while IFS= read -r git_var; do
+        [ -n "$git_var" ] && unset "$git_var"
+    done <<< "$git_env_vars"
+    python3 -m unittest discover -s tools/ci
+); then
+    echo "[pre-commit] tools/ci Python unit tests failed." >&2
+    exit 1
+fi
+if ! (
+    git_env_vars="$(git rev-parse --local-env-vars)"
+    while IFS= read -r git_var; do
+        [ -n "$git_var" ] && unset "$git_var"
+    done <<< "$git_env_vars"
+    python3 -m unittest discover -s tools/opensim
+); then
+    echo "[pre-commit] tools/opensim Python unit tests failed." >&2
+    exit 1
+fi
+
+# 5. Verify Filament .filamat shader freshness when shader sources, compiled bundles, or the Filament version entry are staged.
 if [ -n "$ALL_STAGED" ]; then
     SHADER_STAGED="$(printf '%s\n' "$ALL_STAGED" | grep -E '^(materials/|app/src/main/assets/materials/)' || true)"
     FILAMENT_VERSION_STAGED=false
@@ -91,7 +131,7 @@ if [ -n "$ALL_STAGED" ]; then
     fi
 fi
 
-# 5. Auto-discover Android SDK when ANDROID_HOME / local.properties is not explicitly set.
+# 6. Auto-discover Android SDK when ANDROID_HOME / local.properties is not explicitly set.
 has_local_sdk_dir=false
 if [ -f "local.properties" ] && grep -Eq '^[[:space:]]*sdk\.dir[[:space:]]*=' "local.properties"; then
     has_local_sdk_dir=true
@@ -112,16 +152,20 @@ if [ "$has_local_sdk_dir" = false ] && [ -z "${ANDROID_HOME:-}" ] && [ -z "${AND
     exit 1
 fi
 
-echo "[pre-commit] Running Kotlin style check (Spotless), design token parity, unit tests, AAR metadata, and Android Lint guardrails..."
+echo "[pre-commit] Running Kotlin style check (Spotless), design token parity, native texcomp & J2K tests, unit tests, instrumentation test compilation, AAR metadata, and Android Lint guardrails..."
 if ! ./gradlew \
     spotlessCheck \
     :core:test \
     :mockgrid:test \
     :app:verifyDesignTokensParity \
+    :app:testNativeTexcomp \
+    :app:testNativeJ2k \
     :app:testDebugUnitTest \
+    :app:compileDebugAndroidTestKotlin \
     :app:checkDebugAarMetadata \
     :app:checkReleaseAarMetadata \
     :app:lintDebug \
+    :app:lintRelease \
     --dependency-verification=strict \
     --build-cache; then
     echo "[pre-commit] Checks failed. If Spotless reported formatting violations, run './gradlew spotlessApply' and re-stage your changes." >&2

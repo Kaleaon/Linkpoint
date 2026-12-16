@@ -3,7 +3,7 @@ package app.linkpoint.core.scene
 import java.util.UUID
 import kotlin.math.PI
 
-/**
+/*
  * Filament-side mapping of the nearby punctual lights (design §6, E-3
  * renderer remainder; pinned official viewer cf58687 — spec-capture
  * browser-task:1d2f0ed8, 00:17–00:42 CST — and Filament 1.53.4

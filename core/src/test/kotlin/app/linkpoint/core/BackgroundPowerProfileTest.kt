@@ -3,6 +3,7 @@ package app.linkpoint.core
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.cache.AvatarPrefetchHooks
 import app.linkpoint.core.cache.BackgroundAssetCacheEngine
+import app.linkpoint.core.cache.CacheBucket
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.ConnectionState
@@ -26,7 +27,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -34,6 +38,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -482,6 +489,220 @@ class BackgroundPowerProfileTest {
                 requestsAfterCatchUp,
                 textureRequests.get(),
             )
+
+            engine.stop()
+        } finally {
+            sc.cancel()
+            val _ = tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun maxPendingWriteBytesTriggersSyncPutImmediateFallbackWithoutDroppingWrites(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("write-behind-cap-test").toFile()
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val writerPaused = CountDownLatch(1)
+        val allowWriterResume = CountDownLatch(1)
+        val backgroundDiskKeys = ConcurrentHashMap.newKeySet<String>()
+        try {
+            val manager = AssetCacheManager(
+                initialRootDir = tempDir,
+                initialTotalLimitBytes = 16L * 1024L * 1024L,
+                freeSpaceProvider = { 2L * 1024L * 1024L * 1024L },
+            )
+            val engine = BackgroundAssetCacheEngine(
+                cacheManager = manager,
+                scope = sc,
+                ioDispatcher = Dispatchers.Default,
+                sweepIntervalMs = 60_000L,
+                maxPendingWriteBytes = 4_096L,
+            )
+            engine.beforeDiskWrite = { bucket, key ->
+                if (bucket == CacheBucket.TEXTURES) {
+                    val _ = backgroundDiskKeys.add(key)
+                    if (key == "first") {
+                        writerPaused.countDown()
+                        val _ = allowWriterResume.await(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            engine.start()
+
+            val firstPayload = ByteArray(3_000) { 0x11 }
+            val secondPayload = ByteArray(3_000) { 0x22 }
+
+            // First write fits within the 4 KiB write-behind budget and pauses in the background writer.
+            manager.textures.put("first", firstPayload)
+            assertTrue("Background writer should pick up first write", writerPaused.await(5, TimeUnit.SECONDS))
+
+            // Second write would exceed 4 KiB pending write-behind bytes -> must fall back to sync putImmediate.
+            manager.textures.put("second", secondPayload)
+            assertEquals("Only the first write should remain pending in background queue", 1, engine.telemetry.value.pendingWrites)
+            assertFalse("Second write must bypass background writer via sync putImmediate", backgroundDiskKeys.contains("second"))
+            assertArrayEquals("Sync fallback write must be immediately readable", secondPayload, manager.textures.get("second"))
+
+            allowWriterResume.countDown()
+            engine.flushPendingWrites()
+
+            assertArrayEquals("First write must still flush cleanly", firstPayload, manager.textures.get("first"))
+            assertArrayEquals("Second write must remain persisted on disk", secondPayload, manager.textures.get("second"))
+            engine.stop()
+        } finally {
+            allowWriterResume.countDown()
+            sc.cancel()
+            val _ = tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun trimMemoryAggressiveDrainsQueuedWriteBehindCopies(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("write-behind-trim-test").toFile()
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val writerPaused = CountDownLatch(1)
+        val allowWriterResume = CountDownLatch(1)
+        val diskWriteKeys = ConcurrentHashMap.newKeySet<String>()
+        try {
+            val manager = AssetCacheManager(
+                initialRootDir = tempDir,
+                initialTotalLimitBytes = 16L * 1024L * 1024L,
+                freeSpaceProvider = { 2L * 1024L * 1024L * 1024L },
+            )
+            val engine = BackgroundAssetCacheEngine(
+                cacheManager = manager,
+                scope = sc,
+                ioDispatcher = Dispatchers.Default,
+                sweepIntervalMs = 60_000L,
+                maxPendingWriteBytes = 1024L * 1024L,
+            )
+            engine.beforeDiskWrite = { bucket, key ->
+                if (bucket == CacheBucket.TEXTURES) {
+                    val _ = diskWriteKeys.add(key)
+                    if (key == "inflight") {
+                        writerPaused.countDown()
+                        val _ = allowWriterResume.await(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            engine.start()
+
+            manager.textures.put("inflight", ByteArray(1_024) { 0x01 })
+            assertTrue("Background writer should pause on inflight write", writerPaused.await(5, TimeUnit.SECONDS))
+
+            val queuedPayload = ByteArray(1_024) { 0x02 }
+            manager.textures.put("queued_1", queuedPayload)
+            manager.textures.put("queued_2", queuedPayload)
+            manager.textures.put("queued_3", queuedPayload)
+            assertEquals(4, engine.telemetry.value.pendingWrites)
+
+            // Non-aggressive trim preserves queued write-behind entries.
+            engine.trimMemory(aggressive = false)
+            assertEquals(4, engine.telemetry.value.pendingWrites)
+            assertArrayEquals(queuedPayload, manager.textures.get("queued_1"))
+
+            // Aggressive trim clears pendingWrites and drains writeQueue entries.
+            engine.trimMemory(aggressive = true)
+            assertEquals(0, engine.telemetry.value.pendingWrites)
+            assertNull(manager.textures.get("queued_1"))
+            assertNull(manager.textures.get("queued_2"))
+            assertNull(manager.textures.get("queued_3"))
+
+            allowWriterResume.countDown()
+
+            // A fresh write after aggressive trim still flushes normally while drained items never hit disk.
+            val afterTrimPayload = ByteArray(512) { 0x33 }
+            manager.textures.put("after_trim", afterTrimPayload)
+            engine.flushPendingWrites()
+
+            assertArrayEquals(afterTrimPayload, manager.textures.get("after_trim"))
+            assertFalse("Drained queued_1 must not reach disk writer", diskWriteKeys.contains("queued_1"))
+            assertFalse("Drained queued_2 must not reach disk writer", diskWriteKeys.contains("queued_2"))
+            assertFalse("Drained queued_3 must not reach disk writer", diskWriteKeys.contains("queued_3"))
+            assertNull(manager.textures.get("queued_1"))
+            assertNull(manager.textures.get("queued_2"))
+            assertNull(manager.textures.get("queued_3"))
+
+            engine.stop()
+        } finally {
+            allowWriterResume.countDown()
+            sc.cancel()
+            val _ = tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startAvatarPrefetcherRespectsMaxAvatarsCap(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("prefetch-cap-test").toFile()
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val manager = AssetCacheManager(
+                initialRootDir = tempDir,
+                initialTotalLimitBytes = 16L * 1024L * 1024L,
+                freeSpaceProvider = { 2L * 1024L * 1024L * 1024L },
+            )
+            val engine = BackgroundAssetCacheEngine(
+                cacheManager = manager,
+                scope = sc,
+                ioDispatcher = Dispatchers.Default,
+                sweepIntervalMs = 60_000L,
+            )
+
+            fun avatarTextureEntry(slot: Int, textureId: UUID): TextureEntry = TextureEntry.parse(
+                TextureEntry(
+                    default = FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    faces = mapOf(
+                        slot to FaceAppearance(textureId, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    ),
+                ).serialize(),
+            )!!
+
+            val scene = SceneStore()
+            val selfId = UUID.randomUUID()
+            val avatarTextures = List(12) { UUID.randomUUID() }
+
+            scene.putForTest(
+                SimObject(
+                    localId = 1L,
+                    fullId = selfId,
+                    pcode = PCode.AVATAR,
+                    position = Vec3(128f, 128f, 25f),
+                    textures = avatarTextureEntry(AvatarTextureSlots.HEAD_BAKED, avatarTextures[0]),
+                ),
+            )
+            for (i in 1 until avatarTextures.size) {
+                scene.putForTest(
+                    SimObject(
+                        localId = (i + 1).toLong(),
+                        fullId = UUID.randomUUID(),
+                        pcode = PCode.AVATAR,
+                        position = Vec3(128f + i * 2f, 128f, 25f),
+                        textures = avatarTextureEntry(AvatarTextureSlots.HEAD_BAKED, avatarTextures[i]),
+                    ),
+                )
+            }
+
+            val requestedTextures = ConcurrentHashMap.newKeySet<UUID>()
+            engine.startAvatarPrefetcher(
+                sceneProvider = { scene },
+                selfIdProvider = { selfId },
+                hooks = AvatarPrefetchHooks(
+                    requestTexture = { val _ = requestedTextures.add(it) },
+                ),
+                pollIntervalMs = 60_000L,
+                enabled = MutableStateFlow(true),
+                maxAvatars = 4,
+            )
+
+            val _ = withTimeout(5_000L) {
+                engine.telemetry.first { it.avatarAssetsPrefetched > 0L }
+            }
+
+            assertEquals("Prefetch pass must cap requests to maxAvatars=4", 4, requestedTextures.size)
+            for (i in 0 until 4) {
+                assertTrue("Expected self/nearest avatar #$i texture to be prefetched", requestedTextures.contains(avatarTextures[i]))
+            }
+            for (i in 4 until avatarTextures.size) {
+                assertFalse("Farther avatar #$i texture must not be prefetched beyond cap", requestedTextures.contains(avatarTextures[i]))
+            }
 
             engine.stop()
         } finally {

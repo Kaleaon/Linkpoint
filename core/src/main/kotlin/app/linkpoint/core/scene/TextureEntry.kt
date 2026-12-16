@@ -7,9 +7,12 @@ data class FaceAppearance(
     val textureId: UUID,
     /** RGBA, each 0..1. */
     val color: FloatArray,
-    val repeatU: Float, val repeatV: Float,
+    val repeatU: Float,
+    val repeatV: Float,
     val glow: Float,
-    val offsetU: Float = 0f, val offsetV: Float = 0f, val rotation: Float = 0f,
+    val offsetU: Float = 0f,
+    val offsetV: Float = 0f,
+    val rotation: Float = 0f,
     /** The face is drawn without lighting. */
     val fullbright: Boolean = false,
     /** Legacy Blinn-Phong material hash (RenderMaterials capability), or [NULL_ID] if absent. */
@@ -26,6 +29,7 @@ data class FaceAppearance(
 
     companion object {
         val NULL_ID = UUID(0, 0)
+
         /** The grid's built-in plain white texture. */
         val BLANK_ID: UUID = UUID.fromString("5748decc-f629-461c-9a36-a35a221fe21f")
     }
@@ -36,11 +40,9 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
     fun face(i: Int): FaceAppearance = faces[i] ?: default
     val explicitFaces: Set<Int> get() = faces.keys
 
-    fun withFace(faceIndex: Int, appearance: FaceAppearance): TextureEntry =
-        if (faceIndex < 0) copyWithDefault(appearance) else TextureEntry(default, faces + (faceIndex to appearance))
+    fun withFace(faceIndex: Int, appearance: FaceAppearance): TextureEntry = if (faceIndex < 0) copyWithDefault(appearance) else TextureEntry(default, faces + (faceIndex to appearance))
 
-    fun copyWithDefault(newDefault: FaceAppearance, clearExplicit: Boolean = false): TextureEntry =
-        TextureEntry(newDefault, if (clearExplicit) emptyMap() else faces)
+    fun copyWithDefault(newDefault: FaceAppearance, clearExplicit: Boolean = false): TextureEntry = TextureEntry(newDefault, if (clearExplicit) emptyMap() else faces)
 
     /** Serialize to Second Life's compact bitfield-run TextureEntry wire encoding (inverse of [parse]). */
     fun serialize(): ByteArray {
@@ -153,26 +155,31 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
             // Each section: a default value, then (face bitfield, value) pairs until a zero bitfield.
             fun <T> section(size: Int, read: (Int) -> T): Pair<T, Map<Int, T>> {
                 if (pos + size > end) throw IllegalArgumentException("Truncated texture entry")
-                val default = read(pos); pos += size
+                val default = read(pos)
+                pos += size
                 val map = HashMap<Int, T>()
                 while (more()) {
-                    var bits = 0L; var count = 0
+                    var bits = 0L
+                    var count = 0
                     var b: Int
                     do {
                         if (pos >= end) return default to map
                         b = data[pos++].toInt() and 0xFF
-                        bits = (bits shl 7) or (b and 0x7F).toLong(); count += 7
+                        bits = (bits shl 7) or (b and 0x7F).toLong()
+                        count += 7
                     } while (b and 0x80 != 0)
                     if (bits == 0L) break
                     if (pos + size > end) throw IllegalArgumentException("Truncated texture entry")
-                    val v = read(pos); pos += size
+                    val v = read(pos)
+                    pos += size
                     for (face in 0 until minOf(count, 64)) if (bits and (1L shl face) != 0L) map[face] = v
                 }
                 return default to map
             }
 
             fun uuidAt(p: Int): UUID {
-                var msb = 0L; var lsb = 0L
+                var msb = 0L
+                var lsb = 0L
                 for (i in 0 until 8) msb = (msb shl 8) or (data[p + i].toLong() and 0xFF)
                 for (i in 8 until 16) lsb = (lsb shl 8) or (data[p + i].toLong() and 0xFF)
                 return UUID(msb, lsb)
@@ -191,7 +198,7 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
             val offV = section(2) { p -> s16(p) / 32767f }
             val rot = section(2) { p -> ((data[p].toInt() and 0xFF) or ((data[p + 1].toInt() and 0xFF) shl 8)) / 32768f * (2f * Math.PI.toFloat()) }
             val mat = section(1) { p -> data[p].toInt() and 0xFF } // bit 0x20: fullbright
-            section(1) { 0 }                                       // media flags
+            section(1) { 0 } // media flags
             val glow = if (more()) section(1) { p -> (data[p].toInt() and 0xFF) / 255f } else 0f to emptyMap()
             val materialIds = if (pos + 16 <= end) section(16, ::uuidAt) else FaceAppearance.NULL_ID to emptyMap()
 
@@ -201,8 +208,16 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
                 materialId = materialIds.first,
             )
             val all = HashSet<Int>().apply {
-                addAll(textures.second.keys); addAll(colors.second.keys); addAll(repU.second.keys); addAll(repV.second.keys); addAll(glow.second.keys)
-                addAll(offU.second.keys); addAll(offV.second.keys); addAll(rot.second.keys); addAll(mat.second.keys); addAll(materialIds.second.keys)
+                addAll(textures.second.keys)
+                addAll(colors.second.keys)
+                addAll(repU.second.keys)
+                addAll(repV.second.keys)
+                addAll(glow.second.keys)
+                addAll(offU.second.keys)
+                addAll(offV.second.keys)
+                addAll(rot.second.keys)
+                addAll(mat.second.keys)
+                addAll(materialIds.second.keys)
             }
             val faces = all.associateWith { f ->
                 FaceAppearance(

@@ -20,8 +20,7 @@ object LinkpointCrystalDefaults {
     const val DEFAULT_CONTENT_DESCRIPTION = "Linkpoint crystal logo"
     const val BOUNDED_DURATION_MS = 4_200
 
-    fun shouldAnimate(animated: Boolean, animatorDurationScale: Float): Boolean =
-        animated && !CrystalLoaderDefaults.isReducedMotion(animatorDurationScale)
+    fun shouldAnimate(animated: Boolean, animatorDurationScale: Float): Boolean = animated && !CrystalLoaderDefaults.isReducedMotion(animatorDurationScale)
 }
 
 /**
@@ -52,28 +51,28 @@ fun LinkpointCrystal(
         Brush.linearGradient(
             colors = listOf(pri, priC),
             start = Offset(0f, 0f),
-            end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE)
+            end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE),
         )
     }
     val face2Brush = remember(sec2, sec) {
         Brush.linearGradient(
             colors = listOf(sec2, sec),
             start = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, 0f),
-            end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE)
+            end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE),
         )
     }
     val face3Brush = remember(sec, surf2) {
         Brush.linearGradient(
             colors = listOf(sec, surf2),
             start = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.MASTER_CANVAS_SIZE),
-            end = Offset(CrystalGeometry.CORE_CX, 0f)
+            end = Offset(CrystalGeometry.CORE_CX, 0f),
         )
     }
     val face4Brush = remember(pri, sec2) {
         Brush.linearGradient(
             colors = listOf(pri, sec2),
             start = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE),
-            end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, 0f)
+            end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, 0f),
         )
     }
     val coreGlowBrush = remember(pri, sec) {
@@ -81,10 +80,10 @@ fun LinkpointCrystal(
             colorStops = arrayOf(
                 0.0f to Color.White,
                 0.35f to pri.copy(alpha = 0.9f),
-                1.0f to sec.copy(alpha = 0f)
+                1.0f to sec.copy(alpha = 0f),
             ),
             center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
-            radius = CrystalGeometry.CORE_R
+            radius = CrystalGeometry.CORE_R,
         )
     }
 
@@ -93,13 +92,13 @@ fun LinkpointCrystal(
     val axisStroke = remember {
         Stroke(
             width = 1.5f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 6f), 0f)
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 6f), 0f),
         )
     }
     val orbitFarStroke = remember {
         Stroke(
             width = 2f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 12f), 0f)
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 12f), 0f),
         )
     }
     val orbitOuterStroke = remember { Stroke(width = 1f) }
@@ -128,7 +127,7 @@ fun LinkpointCrystal(
 
     Canvas(
         modifier = modifier
-            .crystalImageSemantics(contentDescription)
+            .crystalImageSemantics(contentDescription),
     ) {
         val masterSize = CrystalGeometry.MASTER_CANVAS_SIZE
         val scale = min(size.width, size.height) / masterSize

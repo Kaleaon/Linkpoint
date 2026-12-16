@@ -24,9 +24,11 @@ class NearbyLightsTest {
         isMoving: Boolean = false,
         isSelected: Boolean = false,
     ) = LightCandidate(
-        localId, Vec3(x, 0f, 0f),
+        localId,
+        Vec3(x, 0f, 0f),
         LightParams(1f, 1f, 1f, intensity, radius, 0.75f, 0f),
-        isMoving, isSelected,
+        isMoving,
+        isSelected,
     )
 
     @Test fun intensityBelowThresholdIsExcluded() {

@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,10 +19,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddBox
 import androidx.compose.material.icons.filled.CheckCircle
@@ -31,19 +35,19 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -76,8 +80,10 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.ObjectInspectInfo
 import app.linkpoint.core.model.ObjectPermissionsLogic
 import app.linkpoint.core.model.PrimPreset
+import app.linkpoint.core.model.ScriptRunStatus
 import app.linkpoint.core.model.TaskInventoryItem
 import app.linkpoint.core.model.TaskInventoryLoadState
 import app.linkpoint.core.scene.AlphaMode
@@ -99,6 +105,8 @@ import app.linkpoint.viewer.UnpackProgressState
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
+import app.linkpoint.viewer.ui.components.EditHistoryStack
+import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.LinkpointInlineStatusBanner
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
@@ -108,13 +116,18 @@ import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFilledTonalIconButton
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.ThemedToolPanelCollapseButton
+import app.linkpoint.viewer.ui.components.ThemedUndoRedoHeaderActions
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.rememberHapticPerformer
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -131,6 +144,62 @@ enum class BuildStudioTab(
     SHAPE("Shape"),
     TEXTURE("Texture"),
     CONTENTS("Contents"),
+    FEATURES("Features"),
+}
+
+internal enum class BuildEditKind {
+    TRANSFORM,
+    SHAPE,
+}
+
+internal data class BuildObjectSnapshot(
+    val position: Vec3,
+    val rotationEulerDeg: Vec3,
+    val scale: Vec3,
+    val params: PrimParams,
+    val kind: BuildEditKind,
+)
+
+private data class BuildTransformErrors(
+    val px: String? = null,
+    val py: String? = null,
+    val pz: String? = null,
+    val sx: String? = null,
+    val sy: String? = null,
+    val sz: String? = null,
+    val rx: String? = null,
+    val ry: String? = null,
+    val rz: String? = null,
+)
+
+internal data class AxisStepOption(
+    val step: Float,
+    val label: String,
+)
+
+private val POSITION_SIZE_STEPS = listOf(
+    AxisStepOption(0.01f, "0.01m"),
+    AxisStepOption(0.05f, "0.05m"),
+    AxisStepOption(0.1f, "0.1m"),
+    AxisStepOption(1f, "1m"),
+)
+
+private val ROTATION_STEPS = listOf(
+    AxisStepOption(1f, "1°"),
+    AxisStepOption(15f, "15°"),
+    AxisStepOption(45f, "45°"),
+)
+
+internal fun nudgeAxisDecimal(
+    raw: String,
+    delta: Float,
+    decimals: Int,
+    range: ClosedFloatingPointRange<Float>? = null,
+): String {
+    val current = LocaleFormatters.parseDecimalFloat(raw) ?: 0f
+    val unclamped = current + delta
+    val next = if (range != null) unclamped.coerceIn(range.start, range.endInclusive) else unclamped
+    return LocaleFormatters.formatDecimal(next, decimals = decimals)
 }
 
 internal fun filterAddToTaskInventoryCandidates(
@@ -173,7 +242,10 @@ fun BuildStudioSheet(
     initialTab: BuildStudioTab = if (selectedObject == null) BuildStudioTab.CREATE else BuildStudioTab.OBJECT,
     multiSelectEnabled: Boolean = false,
     selectedLocalIds: List<Long> = selectedObject?.let { listOf(it.localId) } ?: emptyList(),
+    editLinkedEnabled: Boolean = false,
     onToggleMultiSelect: (Boolean) -> Unit = {},
+    onToggleEditLinked: (Boolean) -> Unit = {},
+    onSelectObject: (SimObject) -> Unit = {},
     onLinkSelected: () -> Unit = {},
     onClearMultiSelect: () -> Unit = {},
     onClose: () -> Unit,
@@ -184,15 +256,33 @@ fun BuildStudioSheet(
     val session = host.session
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    val performHaptic = rememberHapticPerformer()
     val sessionState by session.state.collectAsState()
     val isConnected = sessionState == ConnectionState.CONNECTED
     val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
+    val undoAppliedMsg = stringResource(R.string.world_build_undo_applied)
+    val redoAppliedMsg = stringResource(R.string.world_build_redo_applied)
     val propsMap by session.objectProperties.collectAsState()
     val taskInventories by session.taskInventories.collectAsState()
     val taskInventoryStates by session.taskInventoryStates.collectAsState()
     val scriptStatusMap by session.scriptRunningStates.collectAsState()
     val inventoryState by session.inventory.collectAsState()
     val capabilities by session.capabilities.collectAsState()
+    val sceneStructuralRevision by session.scene.structuralRevision.collectAsState()
+
+    val liveSelectedObject =
+        remember(selectedObject, sceneStructuralRevision) {
+            selectedObject?.let { session.scene.get(it.localId) ?: it }
+        }
+    val linksetMembers =
+        remember(liveSelectedObject?.localId, liveSelectedObject?.parentId, sceneStructuralRevision) {
+            if (liveSelectedObject == null) {
+                emptyList()
+            } else {
+                session.scene.linksetMembers(liveSelectedObject)
+            }
+        }
+    val isChildPrim = (liveSelectedObject?.parentId ?: 0L) != 0L
 
     val objId = selectedObject?.fullId
     val inspectInfo = if (objId != null) propsMap[objId] else null
@@ -209,6 +299,7 @@ fun BuildStudioSheet(
                 BuildStudioTab.SHAPE,
                 BuildStudioTab.TEXTURE,
                 BuildStudioTab.CONTENTS,
+                BuildStudioTab.FEATURES,
             )
         }
     val subViewSelections by host.subViews.activeSubViews.collectAsState()
@@ -276,6 +367,148 @@ fun BuildStudioSheet(
         }
     }
 
+    val initialEuler = remember(selectedObject?.localId, selectedObject?.rotation) {
+        selectedObject?.rotation?.toEulerDegrees() ?: Vec3.ZERO
+    }
+    var px by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(selectedObject?.position?.x ?: 0f, decimals = 3))
+    }
+    var py by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(selectedObject?.position?.y ?: 0f, decimals = 3))
+    }
+    var pz by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(selectedObject?.position?.z ?: 0f, decimals = 3))
+    }
+    var sx by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(selectedObject?.scale?.x ?: 0.5f, decimals = 3))
+    }
+    var sy by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(selectedObject?.scale?.y ?: 0.5f, decimals = 3))
+    }
+    var sz by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(selectedObject?.scale?.z ?: 0.5f, decimals = 3))
+    }
+    var rx by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(initialEuler.x, decimals = 1))
+    }
+    var ry by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(initialEuler.y, decimals = 1))
+    }
+    var rz by remember(selectedObject?.localId) {
+        mutableStateOf(LocaleFormatters.formatDecimal(initialEuler.z, decimals = 1))
+    }
+    var transformErrors by remember(selectedObject?.localId) { mutableStateOf(BuildTransformErrors()) }
+    var shapeParams by remember(selectedObject?.localId) {
+        mutableStateOf(selectedObject?.params ?: PrimParams())
+    }
+    var lastAppliedSnapshot by remember(selectedObject?.localId) {
+        mutableStateOf(
+            selectedObject?.let { obj ->
+                BuildObjectSnapshot(
+                    position = obj.position,
+                    rotationEulerDeg = obj.rotation.toEulerDegrees(),
+                    scale = obj.scale,
+                    params = obj.params,
+                    kind = BuildEditKind.TRANSFORM,
+                )
+            },
+        )
+    }
+    val historyByObject = remember { mutableMapOf<Long, EditHistoryStack<BuildObjectSnapshot>>() }
+    var historyRevision by remember(selectedObject?.localId) { mutableIntStateOf(0) }
+    val activeHistory = selectedObject?.let { obj ->
+        historyByObject.getOrPut(obj.localId) { EditHistoryStack() }
+    }
+    val canUndoBuild = remember(activeHistory, historyRevision) { activeHistory?.canUndo == true }
+    val canRedoBuild = remember(activeHistory, historyRevision) { activeHistory?.canRedo == true }
+
+    fun applySnapshotToFields(snapshot: BuildObjectSnapshot) {
+        px = LocaleFormatters.formatDecimal(snapshot.position.x, decimals = 3)
+        py = LocaleFormatters.formatDecimal(snapshot.position.y, decimals = 3)
+        pz = LocaleFormatters.formatDecimal(snapshot.position.z, decimals = 3)
+        sx = LocaleFormatters.formatDecimal(snapshot.scale.x, decimals = 3)
+        sy = LocaleFormatters.formatDecimal(snapshot.scale.y, decimals = 3)
+        sz = LocaleFormatters.formatDecimal(snapshot.scale.z, decimals = 3)
+        rx = LocaleFormatters.formatDecimal(snapshot.rotationEulerDeg.x, decimals = 1)
+        ry = LocaleFormatters.formatDecimal(snapshot.rotationEulerDeg.y, decimals = 1)
+        rz = LocaleFormatters.formatDecimal(snapshot.rotationEulerDeg.z, decimals = 1)
+        transformErrors = BuildTransformErrors()
+        shapeParams = snapshot.params
+        lastAppliedSnapshot = snapshot
+    }
+
+    fun replaySnapshotToSimulator(
+        localId: Long,
+        replayKind: BuildEditKind,
+        target: BuildObjectSnapshot,
+    ): Boolean = runConnectedSessionAction(
+        session = session,
+        disconnectedMessage = disconnectedMsg,
+        onDisconnected = {
+            performHaptic(HapticEffect.REJECT)
+            setStatus(it, isError = true)
+        },
+    ) {
+        when (replayKind) {
+            BuildEditKind.TRANSFORM -> {
+                val packedRot = Quat.fromEulerDegrees(
+                    xDeg = target.rotationEulerDeg.x,
+                    yDeg = target.rotationEulerDeg.y,
+                    zDeg = target.rotationEulerDeg.z,
+                ).toPackedXyz()
+                session.editObjectTransform(
+                    localId = localId,
+                    position = target.position,
+                    rotationXyz = packedRot,
+                    scale = target.scale,
+                )
+            }
+
+            BuildEditKind.SHAPE -> {
+                session.updateObjectShape(localId, target.params)
+            }
+        }
+    }
+
+    fun handleBuildUndo() {
+        val obj = selectedObject ?: return
+        val history = activeHistory ?: return
+        if (!history.canUndo) return
+        if (!isConnected) {
+            performHaptic(HapticEffect.REJECT)
+            setStatus(disconnectedMsg, isError = true)
+            return
+        }
+        val leaving = history.current ?: return
+        val target = history.undo() ?: return
+        if (replaySnapshotToSimulator(obj.localId, leaving.kind, target)) {
+            applySnapshotToFields(target)
+            historyRevision += 1
+            setStatus(undoAppliedMsg)
+        } else {
+            val _ = history.redo()
+        }
+    }
+
+    fun handleBuildRedo() {
+        val obj = selectedObject ?: return
+        val history = activeHistory ?: return
+        if (!history.canRedo) return
+        if (!isConnected) {
+            performHaptic(HapticEffect.REJECT)
+            setStatus(disconnectedMsg, isError = true)
+            return
+        }
+        val target = history.redo() ?: return
+        if (replaySnapshotToSimulator(obj.localId, target.kind, target)) {
+            applySnapshotToFields(target)
+            historyRevision += 1
+            setStatus(redoAppliedMsg)
+        } else {
+            val _ = history.undo()
+        }
+    }
+
     ThemedToolPanel(
         title =
         if (selectedObject ==
@@ -286,38 +519,45 @@ fun BuildStudioSheet(
             (inspectInfo?.name?.ifBlank { null } ?: "Prim #${selectedObject.localId}")
         },
         subtitle =
-        if (selectedObject ==
-            null
-        ) {
+        if (liveSelectedObject == null) {
             "Create & Rez Primitives"
         } else {
-            "Pos %.1f, %.1f, %.1f".format(
-                selectedObject.position.x,
-                selectedObject.position.y,
-                selectedObject.position.z,
-            )
+            val formattedX = LocaleFormatters.formatDecimal(liveSelectedObject.position.x, decimals = 1)
+            val formattedY = LocaleFormatters.formatDecimal(liveSelectedObject.position.y, decimals = 1)
+            val formattedZ = LocaleFormatters.formatDecimal(liveSelectedObject.position.z, decimals = 1)
+            if (isChildPrim) {
+                stringResource(
+                    R.string.world_build_studio_local_offset_subtitle,
+                    formattedX,
+                    formattedY,
+                    formattedZ,
+                )
+            } else {
+                stringResource(
+                    R.string.world_build_studio_region_pos_subtitle,
+                    formattedX,
+                    formattedY,
+                    formattedZ,
+                )
+            }
         },
         accentColor = cs.primary,
         onClose = onClose,
         showBody = !collapsed,
         headerActions = {
-            IconButton(
-                onClick = toggleCollapsed,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("build_studio_collapse_toggle"),
-            ) {
-                Icon(
-                    imageVector = if (collapsed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = stringResource(
-                        if (collapsed) {
-                            R.string.world_tool_dock_expand
-                        } else {
-                            R.string.world_tool_dock_collapse
-                        },
-                    ),
-                )
-            }
+            ThemedUndoRedoHeaderActions(
+                canUndo = selectedObject != null && canUndoBuild,
+                canRedo = selectedObject != null && canRedoBuild,
+                onUndo = ::handleBuildUndo,
+                onRedo = ::handleBuildRedo,
+                undoTestTag = "build_studio_undo_button",
+                redoTestTag = "build_studio_redo_button",
+            )
+            ThemedToolPanelCollapseButton(
+                collapsed = collapsed,
+                onToggle = toggleCollapsed,
+                testTag = "build_studio_collapse_toggle",
+            )
         },
         scrollableBody = true,
         embeddedInSheet = embeddedInSheet,
@@ -415,6 +655,81 @@ fun BuildStudioSheet(
             }
         }
 
+        // Compact Edit linked toggle and Previous/Next part stepper for multi-prim linksets
+        if (liveSelectedObject != null && linksetMembers.size >= 2) {
+            val activePartIndex =
+                linksetMembers
+                    .indexOfFirst { it.localId == liveSelectedObject.localId }
+                    .coerceAtLeast(0)
+            val partBadgeText =
+                if (activePartIndex == 0) {
+                    stringResource(R.string.world_build_studio_part_root_badge, linksetMembers.size)
+                } else {
+                    stringResource(
+                        R.string.world_build_studio_part_child_badge,
+                        activePartIndex + 1,
+                        linksetMembers.size,
+                    )
+                }
+            Surface(
+                color = cs.surfaceContainerLow,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth().testTag("build_edit_linked_bar"),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    ThemedSwitchRow(
+                        title = stringResource(R.string.world_build_studio_edit_linked),
+                        checked = editLinkedEnabled,
+                        onCheckedChange = onToggleEditLinked,
+                        modifier = Modifier.testTag("build_edit_linked_toggle"),
+                    )
+                    if (editLinkedEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ThemedFilledTonalIconButton(
+                                onClick = {
+                                    val prevIndex = (activePartIndex - 1 + linksetMembers.size) % linksetMembers.size
+                                    onSelectObject(linksetMembers[prevIndex])
+                                },
+                                modifier = Modifier.testTag("build_edit_linked_prev"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                    contentDescription = stringResource(R.string.world_build_studio_prev_part),
+                                )
+                            }
+                            Text(
+                                text = partBadgeText,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp).testTag("build_edit_linked_badge"),
+                            )
+                            ThemedFilledTonalIconButton(
+                                onClick = {
+                                    val nextIndex = (activePartIndex + 1) % linksetMembers.size
+                                    onSelectObject(linksetMembers[nextIndex])
+                                },
+                                modifier = Modifier.testTag("build_edit_linked_next"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = stringResource(R.string.world_build_studio_next_part),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (availableTabs.size > 1) {
             val entries =
                 availableTabs.mapIndexed { idx, tab ->
@@ -426,6 +741,7 @@ fun BuildStudioSheet(
                             BuildStudioTab.SHAPE -> stringResource(R.string.world_build_studio_tab_shape)
                             BuildStudioTab.TEXTURE -> stringResource(R.string.world_build_studio_tab_texture)
                             BuildStudioTab.CONTENTS -> stringResource(R.string.world_build_studio_tab_contents)
+                            BuildStudioTab.FEATURES -> stringResource(R.string.world_build_studio_tab_features)
                         }
                     app.linkpoint.viewer.SubViewEntry(
                         id = tab.name.lowercase(),
@@ -598,37 +914,15 @@ fun BuildStudioSheet(
 
                 BuildStudioTab.OBJECT -> {
                     if (selectedObject != null) {
-                        val initialEuler =
-                            remember(selectedObject.localId, selectedObject.rotation) {
-                                selectedObject.rotation.toEulerDegrees()
-                            }
                         var name by remember(selectedObject.localId, inspectInfo?.name) {
                             mutableStateOf(inspectInfo?.name ?: "Object #${selectedObject.localId}")
                         }
                         var desc by remember(selectedObject.localId, inspectInfo?.description) {
                             mutableStateOf(inspectInfo?.description.orEmpty())
                         }
-                        var px by remember(
-                            selectedObject.localId,
-                        ) { mutableStateOf("%.3f".format(selectedObject.position.x)) }
-                        var py by remember(
-                            selectedObject.localId,
-                        ) { mutableStateOf("%.3f".format(selectedObject.position.y)) }
-                        var pz by remember(
-                            selectedObject.localId,
-                        ) { mutableStateOf("%.3f".format(selectedObject.position.z)) }
-                        var sx by remember(
-                            selectedObject.localId,
-                        ) { mutableStateOf("%.3f".format(selectedObject.scale.x)) }
-                        var sy by remember(
-                            selectedObject.localId,
-                        ) { mutableStateOf("%.3f".format(selectedObject.scale.y)) }
-                        var sz by remember(
-                            selectedObject.localId,
-                        ) { mutableStateOf("%.3f".format(selectedObject.scale.z)) }
-                        var rx by remember(selectedObject.localId) { mutableStateOf("%.1f".format(initialEuler.x)) }
-                        var ry by remember(selectedObject.localId) { mutableStateOf("%.1f".format(initialEuler.y)) }
-                        var rz by remember(selectedObject.localId) { mutableStateOf("%.1f".format(initialEuler.z)) }
+                        val invalidNumberMsg = stringResource(R.string.world_build_studio_invalid_number_error)
+                        val fixInvalidNumbersStatus =
+                            stringResource(R.string.world_build_studio_fix_invalid_numbers_status)
 
                         var physics by remember(selectedObject.localId) {
                             mutableStateOf((selectedObject.updateFlags and 0x00000001L) != 0L)
@@ -686,57 +980,154 @@ fun BuildStudioSheet(
                             variant = ThemedButtonVariant.OUTLINED,
                         ) { Text(stringResource(R.string.world_build_studio_update_name_description)) }
 
-                        ThemedSectionTitle(stringResource(R.string.world_build_studio_position_section))
+                        ThemedSectionTitle(
+                            stringResource(
+                                if (isChildPrim) {
+                                    R.string.world_build_studio_local_offset_section
+                                } else {
+                                    R.string.world_build_studio_region_pos_section
+                                },
+                            ),
+                        )
                         ResponsiveAxisTripleRow(
                             firstValue = px,
-                            onFirstChange = { px = it },
+                            onFirstChange = {
+                                px = it
+                                if (transformErrors.px != null) transformErrors = transformErrors.copy(px = null)
+                            },
                             firstLabel = "X",
                             secondValue = py,
-                            onSecondChange = { py = it },
+                            onSecondChange = {
+                                py = it
+                                if (transformErrors.py != null) transformErrors = transformErrors.copy(py = null)
+                            },
                             secondLabel = "Y",
                             thirdValue = pz,
-                            onThirdChange = { pz = it },
+                            onThirdChange = {
+                                pz = it
+                                if (transformErrors.pz != null) transformErrors = transformErrors.copy(pz = null)
+                            },
                             thirdLabel = "Z",
                             host = host,
+                            firstTag = "build_pos_x",
+                            secondTag = "build_pos_y",
+                            thirdTag = "build_pos_z",
+                            firstError = transformErrors.px,
+                            secondError = transformErrors.py,
+                            thirdError = transformErrors.pz,
+                            stepOptions = POSITION_SIZE_STEPS,
+                            decimals = 3,
+                            stepTagPrefix = "build_pos",
                         )
                         ThemedSectionTitle(stringResource(R.string.world_build_studio_size_section))
                         ResponsiveAxisTripleRow(
                             firstValue = sx,
-                            onFirstChange = { sx = it },
+                            onFirstChange = {
+                                sx = it
+                                if (transformErrors.sx != null) transformErrors = transformErrors.copy(sx = null)
+                            },
                             firstLabel = stringResource(R.string.world_build_studio_size_x),
                             secondValue = sy,
-                            onSecondChange = { sy = it },
+                            onSecondChange = {
+                                sy = it
+                                if (transformErrors.sy != null) transformErrors = transformErrors.copy(sy = null)
+                            },
                             secondLabel = stringResource(R.string.world_build_studio_size_y),
                             thirdValue = sz,
-                            onThirdChange = { sz = it },
+                            onThirdChange = {
+                                sz = it
+                                if (transformErrors.sz != null) transformErrors = transformErrors.copy(sz = null)
+                            },
                             thirdLabel = stringResource(R.string.world_build_studio_size_z),
                             host = host,
+                            firstTag = "build_size_x",
+                            secondTag = "build_size_y",
+                            thirdTag = "build_size_z",
+                            firstError = transformErrors.sx,
+                            secondError = transformErrors.sy,
+                            thirdError = transformErrors.sz,
+                            stepOptions = POSITION_SIZE_STEPS,
+                            decimals = 3,
+                            valueRange = 0.01f..64f,
+                            stepTagPrefix = "build_size",
                         )
                         ThemedSectionTitle(stringResource(R.string.world_build_studio_rotation_section))
                         ResponsiveAxisTripleRow(
                             firstValue = rx,
-                            onFirstChange = { rx = it },
+                            onFirstChange = {
+                                rx = it
+                                if (transformErrors.rx != null) transformErrors = transformErrors.copy(rx = null)
+                            },
                             firstLabel = stringResource(R.string.world_build_studio_rot_x),
                             secondValue = ry,
-                            onSecondChange = { ry = it },
+                            onSecondChange = {
+                                ry = it
+                                if (transformErrors.ry != null) transformErrors = transformErrors.copy(ry = null)
+                            },
                             secondLabel = stringResource(R.string.world_build_studio_rot_y),
                             thirdValue = rz,
-                            onThirdChange = { rz = it },
+                            onThirdChange = {
+                                rz = it
+                                if (transformErrors.rz != null) transformErrors = transformErrors.copy(rz = null)
+                            },
                             thirdLabel = stringResource(R.string.world_build_studio_rot_z),
                             host = host,
                             firstTag = "build_rot_x",
                             secondTag = "build_rot_y",
                             thirdTag = "build_rot_z",
+                            firstError = transformErrors.rx,
+                            secondError = transformErrors.ry,
+                            thirdError = transformErrors.rz,
+                            stepOptions = ROTATION_STEPS,
+                            decimals = 1,
+                            stepTagPrefix = "build_rot",
                         )
                         ThemedButton(
                             enabled = isConnected,
                             onClick = {
+                                val parsedPx = LocaleFormatters.parseDecimalFloat(px)
+                                val parsedPy = LocaleFormatters.parseDecimalFloat(py)
+                                val parsedPz = LocaleFormatters.parseDecimalFloat(pz)
+                                val parsedSx = LocaleFormatters.parseDecimalFloat(sx)
+                                val parsedSy = LocaleFormatters.parseDecimalFloat(sy)
+                                val parsedSz = LocaleFormatters.parseDecimalFloat(sz)
+                                val parsedRx = LocaleFormatters.parseDecimalFloat(rx)
+                                val parsedRy = LocaleFormatters.parseDecimalFloat(ry)
+                                val parsedRz = LocaleFormatters.parseDecimalFloat(rz)
+
+                                transformErrors = BuildTransformErrors(
+                                    px = if (parsedPx == null) invalidNumberMsg else null,
+                                    py = if (parsedPy == null) invalidNumberMsg else null,
+                                    pz = if (parsedPz == null) invalidNumberMsg else null,
+                                    sx = if (parsedSx == null) invalidNumberMsg else null,
+                                    sy = if (parsedSy == null) invalidNumberMsg else null,
+                                    sz = if (parsedSz == null) invalidNumberMsg else null,
+                                    rx = if (parsedRx == null) invalidNumberMsg else null,
+                                    ry = if (parsedRy == null) invalidNumberMsg else null,
+                                    rz = if (parsedRz == null) invalidNumberMsg else null,
+                                )
+
+                                if (parsedPx == null || parsedPy == null || parsedPz == null ||
+                                    parsedSx == null || parsedSy == null || parsedSz == null ||
+                                    parsedRx == null || parsedRy == null || parsedRz == null
+                                ) {
+                                    setStatus(fixInvalidNumbersStatus, isError = true)
+                                    return@ThemedButton
+                                }
+
+                                val targetPos = Vec3(parsedPx, parsedPy, parsedPz)
+                                val targetEuler = Vec3(parsedRx, parsedRy, parsedRz)
+                                val targetScale = Vec3(
+                                    parsedSx.coerceIn(0.01f, 64f),
+                                    parsedSy.coerceIn(0.01f, 64f),
+                                    parsedSz.coerceIn(0.01f, 64f),
+                                )
                                 val targetRot =
                                     Quat
                                         .fromEulerDegrees(
-                                            xDeg = rx.toFloatOrNull() ?: initialEuler.x,
-                                            yDeg = ry.toFloatOrNull() ?: initialEuler.y,
-                                            zDeg = rz.toFloatOrNull() ?: initialEuler.z,
+                                            xDeg = targetEuler.x,
+                                            yDeg = targetEuler.y,
+                                            zDeg = targetEuler.z,
                                         ).toPackedXyz()
                                 if (runConnectedSessionAction(
                                         session = session,
@@ -745,22 +1136,29 @@ fun BuildStudioSheet(
                                     ) {
                                         session.editObjectTransform(
                                             selectedObject.localId,
-                                            position =
-                                            Vec3(
-                                                px.toFloatOrNull() ?: selectedObject.position.x,
-                                                py.toFloatOrNull() ?: selectedObject.position.y,
-                                                pz.toFloatOrNull() ?: selectedObject.position.z,
-                                            ),
+                                            position = targetPos,
                                             rotationXyz = targetRot,
-                                            scale =
-                                            Vec3(
-                                                (sx.toFloatOrNull() ?: selectedObject.scale.x).coerceIn(0.01f, 64f),
-                                                (sy.toFloatOrNull() ?: selectedObject.scale.y).coerceIn(0.01f, 64f),
-                                                (sz.toFloatOrNull() ?: selectedObject.scale.z).coerceIn(0.01f, 64f),
-                                            ),
+                                            scale = targetScale,
                                         )
                                     }
                                 ) {
+                                    val base = lastAppliedSnapshot ?: BuildObjectSnapshot(
+                                        position = selectedObject.position,
+                                        rotationEulerDeg = initialEuler,
+                                        scale = selectedObject.scale,
+                                        params = shapeParams,
+                                        kind = BuildEditKind.TRANSFORM,
+                                    )
+                                    val preSnapshot = base.copy(kind = BuildEditKind.TRANSFORM)
+                                    val postSnapshot = base.copy(
+                                        position = targetPos,
+                                        rotationEulerDeg = targetEuler,
+                                        scale = targetScale,
+                                        kind = BuildEditKind.TRANSFORM,
+                                    )
+                                    activeHistory?.recordTransition(preSnapshot, postSnapshot)
+                                    lastAppliedSnapshot = postSnapshot
+                                    historyRevision += 1
                                     setStatus("Applied transform & rotation")
                                 }
                             },
@@ -1163,7 +1561,6 @@ fun BuildStudioSheet(
 
                 BuildStudioTab.SHAPE -> {
                     if (selectedObject != null) {
-                        var params by remember(selectedObject.localId) { mutableStateOf(selectedObject.params) }
                         ThemedSectionTitle("Prim Type Preset")
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1172,12 +1569,12 @@ fun BuildStudioSheet(
                             for (preset in PrimPreset.entries) {
                                 ThemedChip(
                                     selected =
-                                    params.pathCurve == preset.pathCurve &&
-                                        (params.profileCurve and 0x0F) == preset.profileCurve,
+                                    shapeParams.pathCurve == preset.pathCurve &&
+                                        (shapeParams.profileCurve and 0x0F) == preset.profileCurve,
                                     enabled = isConnected,
                                     onClick = {
                                         val nextParams =
-                                            params.copy(
+                                            shapeParams.copy(
                                                 pathCurve = preset.pathCurve,
                                                 profileCurve = preset.profileCurve,
                                                 pathScaleX = (200 - preset.pathScaleX) * 0.01f,
@@ -1191,7 +1588,22 @@ fun BuildStudioSheet(
                                                 session.updateObjectShape(selectedObject.localId, nextParams)
                                             }
                                         ) {
-                                            params = nextParams
+                                            val base = lastAppliedSnapshot ?: BuildObjectSnapshot(
+                                                position = selectedObject.position,
+                                                rotationEulerDeg = initialEuler,
+                                                scale = selectedObject.scale,
+                                                params = shapeParams,
+                                                kind = BuildEditKind.SHAPE,
+                                            )
+                                            val preSnapshot = base.copy(kind = BuildEditKind.SHAPE)
+                                            val postSnapshot = base.copy(
+                                                params = nextParams,
+                                                kind = BuildEditKind.SHAPE,
+                                            )
+                                            activeHistory?.recordTransition(preSnapshot, postSnapshot)
+                                            lastAppliedSnapshot = postSnapshot
+                                            historyRevision += 1
+                                            shapeParams = nextParams
                                             setStatus("Changed shape to ${preset.label}")
                                         }
                                     },
@@ -1199,32 +1611,39 @@ fun BuildStudioSheet(
                                 )
                             }
                         }
-                        ShapeSlider("Hollow", params.profileHollow, 0f..0.95f) {
-                            params =
-                                params.copy(profileHollow = it)
+                        ShapeSlider("Hollow", shapeParams.profileHollow, 0f..0.95f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(profileHollow = it)
                         }
-                        ShapeSlider("Path Cut Begin", params.pathBegin, 0f..0.95f) {
-                            params =
-                                params.copy(pathBegin = minOf(it, params.pathEnd - 0.02f))
+                        ShapeSlider("Path Cut Begin", shapeParams.pathBegin, 0f..0.95f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(pathBegin = minOf(it, shapeParams.pathEnd - 0.02f))
                         }
-                        ShapeSlider("Path Cut End", params.pathEnd, 0.05f..1f) {
-                            params =
-                                params.copy(pathEnd = maxOf(it, params.pathBegin + 0.02f))
+                        ShapeSlider("Path Cut End", shapeParams.pathEnd, 0.05f..1f, defaultValue = 1f, host = host) {
+                            shapeParams = shapeParams.copy(pathEnd = maxOf(it, shapeParams.pathBegin + 0.02f))
                         }
-                        ShapeSlider("Profile Cut Begin", params.profileBegin, 0f..0.95f) {
-                            params =
-                                params.copy(profileBegin = minOf(it, params.profileEnd - 0.02f))
+                        ShapeSlider("Profile Cut Begin", shapeParams.profileBegin, 0f..0.95f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(profileBegin = minOf(it, shapeParams.profileEnd - 0.02f))
                         }
-                        ShapeSlider("Profile Cut End", params.profileEnd, 0.05f..1f) {
-                            params =
-                                params.copy(profileEnd = maxOf(it, params.profileBegin + 0.02f))
+                        ShapeSlider("Profile Cut End", shapeParams.profileEnd, 0.05f..1f, defaultValue = 1f, host = host) {
+                            shapeParams = shapeParams.copy(profileEnd = maxOf(it, shapeParams.profileBegin + 0.02f))
                         }
-                        ShapeSlider("Twist", params.twist, -1f..1f) { params = params.copy(twist = it) }
-                        ShapeSlider("Twist Begin", params.twistBegin, -1f..1f) { params = params.copy(twistBegin = it) }
-                        ShapeSlider("Taper X", params.taperX, -1f..1f) { params = params.copy(taperX = it) }
-                        ShapeSlider("Taper Y", params.taperY, -1f..1f) { params = params.copy(taperY = it) }
-                        ShapeSlider("Top Shear X", params.shearX, -0.5f..0.5f) { params = params.copy(shearX = it) }
-                        ShapeSlider("Top Shear Y", params.shearY, -0.5f..0.5f) { params = params.copy(shearY = it) }
+                        ShapeSlider("Twist", shapeParams.twist, -1f..1f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(twist = it)
+                        }
+                        ShapeSlider("Twist Begin", shapeParams.twistBegin, -1f..1f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(twistBegin = it)
+                        }
+                        ShapeSlider("Taper X", shapeParams.taperX, -1f..1f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(taperX = it)
+                        }
+                        ShapeSlider("Taper Y", shapeParams.taperY, -1f..1f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(taperY = it)
+                        }
+                        ShapeSlider("Top Shear X", shapeParams.shearX, -0.5f..0.5f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(shearX = it)
+                        }
+                        ShapeSlider("Top Shear Y", shapeParams.shearY, -0.5f..0.5f, defaultValue = 0f, host = host) {
+                            shapeParams = shapeParams.copy(shearY = it)
+                        }
                         ThemedButton(
                             enabled = isConnected,
                             onClick = {
@@ -1233,9 +1652,24 @@ fun BuildStudioSheet(
                                         disconnectedMessage = disconnectedMsg,
                                         onDisconnected = { setStatus(it, isError = true) },
                                     ) {
-                                        session.updateObjectShape(selectedObject.localId, params)
+                                        session.updateObjectShape(selectedObject.localId, shapeParams)
                                     }
                                 ) {
+                                    val base = lastAppliedSnapshot ?: BuildObjectSnapshot(
+                                        position = selectedObject.position,
+                                        rotationEulerDeg = initialEuler,
+                                        scale = selectedObject.scale,
+                                        params = selectedObject.params,
+                                        kind = BuildEditKind.SHAPE,
+                                    )
+                                    val preSnapshot = base.copy(kind = BuildEditKind.SHAPE)
+                                    val postSnapshot = base.copy(
+                                        params = shapeParams,
+                                        kind = BuildEditKind.SHAPE,
+                                    )
+                                    activeHistory?.recordTransition(preSnapshot, postSnapshot)
+                                    lastAppliedSnapshot = postSnapshot
+                                    historyRevision += 1
                                     setStatus("Sent shape update")
                                 }
                             },
@@ -1317,11 +1751,13 @@ fun BuildStudioSheet(
                         var repU by remember(
                             faceIdx,
                             liveObject.localId,
-                        ) { mutableStateOf("%.2f".format(curFace.repeatU)) }
+                        ) { mutableStateOf(LocaleFormatters.formatDecimal(curFace.repeatU, decimals = 2)) }
                         var repV by remember(
                             faceIdx,
                             liveObject.localId,
-                        ) { mutableStateOf("%.2f".format(curFace.repeatV)) }
+                        ) { mutableStateOf(LocaleFormatters.formatDecimal(curFace.repeatV, decimals = 2)) }
+                        var repUError by remember(faceIdx, liveObject.localId) { mutableStateOf<String?>(null) }
+                        var repVError by remember(faceIdx, liveObject.localId) { mutableStateOf<String?>(null) }
                         var offU by remember(faceIdx, liveObject.localId) { mutableFloatStateOf(curFace.offsetU) }
                         var offV by remember(faceIdx, liveObject.localId) { mutableFloatStateOf(curFace.offsetV) }
                         var rotationDeg by remember(faceIdx, liveObject.localId, curFace.rotation) {
@@ -1344,6 +1780,9 @@ fun BuildStudioSheet(
 
                         val pickTextureTitle = stringResource(R.string.world_build_studio_picker_title_texture)
                         val invalidUuidMsg = stringResource(R.string.world_build_studio_invalid_uuid_error)
+                        val invalidNumberMsg = stringResource(R.string.world_build_studio_invalid_number_error)
+                        val fixInvalidNumbersStatus =
+                            stringResource(R.string.world_build_studio_fix_invalid_numbers_status)
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1512,31 +1951,45 @@ fun BuildStudioSheet(
                                         repU,
                                         {
                                             repU = it
+                                            repUError = null
                                         },
                                         label = {
                                             Text(stringResource(R.string.world_build_studio_repeat_u))
                                         },
+                                        isError = repUError != null,
+                                        errorMessage = repUError,
                                         singleLine = true,
                                         keyboardOptions =
                                         KeyboardOptions(
                                             keyboardType = KeyboardType.Decimal,
                                         ),
-                                        modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput),
+                                        modifier =
+                                        Modifier
+                                            .weight(1f)
+                                            .worldTextInputFocus(host.worldInput)
+                                            .testTag("build_repeat_u"),
                                     )
                                     ThemedTextField(
                                         repV,
                                         {
                                             repV = it
+                                            repVError = null
                                         },
                                         label = {
                                             Text(stringResource(R.string.world_build_studio_repeat_v))
                                         },
+                                        isError = repVError != null,
+                                        errorMessage = repVError,
                                         singleLine = true,
                                         keyboardOptions =
                                         KeyboardOptions(
                                             keyboardType = KeyboardType.Decimal,
                                         ),
-                                        modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput),
+                                        modifier =
+                                        Modifier
+                                            .weight(1f)
+                                            .worldTextInputFocus(host.worldInput)
+                                            .testTag("build_repeat_v"),
                                     )
                                     ThemedButton(
                                         onClick = {
@@ -1568,6 +2021,10 @@ fun BuildStudioSheet(
                                     enabled = isConnected,
                                     onClick = {
                                         val parsedTex = BuildStudioTextureLogic.parseRequiredUuid(texUuidStr)
+                                        val parsedRepU = LocaleFormatters.parseDecimalFloat(repU)
+                                        val parsedRepV = LocaleFormatters.parseDecimalFloat(repV)
+                                        repUError = if (parsedRepU == null) invalidNumberMsg else null
+                                        repVError = if (parsedRepV == null) invalidNumberMsg else null
                                         if (parsedTex == null) {
                                             legacyTexUuidError = invalidUuidMsg
                                             showLegacyManualUuid = true
@@ -1575,12 +2032,16 @@ fun BuildStudioSheet(
                                             return@ThemedButton
                                         }
                                         legacyTexUuidError = null
+                                        if (parsedRepU == null || parsedRepV == null) {
+                                            setStatus(fixInvalidNumbersStatus, isError = true)
+                                            return@ThemedButton
+                                        }
                                         val updatedFace =
                                             curFace.copy(
                                                 textureId = parsedTex,
                                                 color = floatArrayOf(tintR, tintG, tintB, alpha),
-                                                repeatU = repU.toFloatOrNull() ?: curFace.repeatU,
-                                                repeatV = repV.toFloatOrNull() ?: curFace.repeatV,
+                                                repeatU = parsedRepU,
+                                                repeatV = parsedRepV,
                                                 glow = glow,
                                                 offsetU = offU,
                                                 offsetV = offV,
@@ -1636,375 +2097,45 @@ fun BuildStudioSheet(
                     }
                 }
 
+                BuildStudioTab.FEATURES -> {
+                    if (selectedObject != null) {
+                        BuildStudioFeaturesTab(
+                            host = host,
+                            selectedObject = selectedObject,
+                            inspectInfo = inspectInfo,
+                            inventoryState = inventoryState,
+                            capabilities = capabilities,
+                            isConnected = isConnected,
+                            disconnectedMsg = disconnectedMsg,
+                            onOpenAssetPicker = { assetType, title, onPicked ->
+                                activeAssetPicker = AssetPickerRequest(assetType, title, onPicked)
+                            },
+                            onStatus = { msg, isError -> setStatus(msg, isError) },
+                        )
+                    }
+                }
+
                 BuildStudioTab.CONTENTS -> {
                     if (selectedObject != null) {
-                        val loadState = objId?.let { taskInventoryStates[it] }
-                        val items = objId?.let { taskInventories[it] }
-                        val boxName = inspectInfo?.name?.ifBlank { null } ?: "Object #${selectedObject.localId}"
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            ThemedSectionTitle("Object Contents (${items?.size ?: "…"})")
-                            IconButton(
-                                enabled = isConnected,
-                                onClick = {
-                                    val _ = runConnectedSessionAction(
-                                        session = session,
-                                        disconnectedMessage = disconnectedMsg,
-                                        onDisconnected = { setStatus(it, isError = true) },
-                                    ) {
-                                        session.requestTaskInventory(selectedObject.localId)
-                                    }
-                                },
-                                modifier =
-                                Modifier
-                                    .defaultMinSize(
-                                        minWidth = 48.dp,
-                                        minHeight = 48.dp,
-                                    ).testTag("contents_refresh"),
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Refresh contents")
-                            }
-                        }
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            ThemedButton(
-                                enabled = isConnected,
-                                onClick = {
-                                    if (runConnectedSessionAction(
-                                            session = session,
-                                            disconnectedMessage = disconnectedMsg,
-                                            onDisconnected = { setStatus(it, isError = true) },
-                                        ) {
-                                            session.createTaskScript(selectedObject.localId)
-                                        }
-                                    ) {
-                                        setStatus("Created New Script in prim")
-                                    }
-                                },
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_new_script"),
-                                variant = ThemedButtonVariant.OUTLINED,
-                            ) {
-                                Icon(
-                                    Icons.Filled.Add,
-                                    contentDescription = null,
-                                    modifier = Modifier.padding(end = 6.dp),
-                                )
-                                Text(stringResource(R.string.world_build_studio_new_script))
-                            }
-                            ThemedButton(
-                                enabled = isConnected,
-                                onClick = { showAddItemDialog = true },
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_add_item"),
-                                variant = ThemedButtonVariant.OUTLINED,
-                            ) {
-                                Icon(
-                                    Icons.Filled.Inventory2,
-                                    contentDescription = null,
-                                    modifier = Modifier.padding(end = 6.dp),
-                                )
-                                Text(stringResource(R.string.world_build_studio_add_item))
-                            }
-                        }
-                        if (!items.isNullOrEmpty()) {
-                            val copyingContentsLabel = stringResource(R.string.world_build_studio_copying_contents)
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ThemedButton(
-                                    enabled = isConnected && !copyingContents,
-                                    onClick = {
-                                        localCopyWearError = null
-                                        if (runConnectedSessionAction(
-                                                session = session,
-                                                disconnectedMessage = disconnectedMsg,
-                                                onDisconnected = {
-                                                    localCopyWearError = it
-                                                    setStatus(it, isError = true)
-                                                },
-                                            ) {
-                                                host.unpackRezzedObject(selectedObject, boxName, alsoWear = false)
-                                            }
-                                        ) {
-                                            setStatus(
-                                                "Copying ${items.size} item${if (items.size == 1) "" else "s"} to Inventory…",
-                                            )
-                                        }
-                                    },
-                                    modifier =
-                                    Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("contents_copy_to_inventory"),
-                                    variant = ThemedButtonVariant.OUTLINED,
-                                ) {
-                                    Text(stringResource(R.string.world_build_studio_copy_all_to_inventory))
-                                }
-                                ThemedButton(
-                                    enabled = isConnected && !copyingContents,
-                                    onClick = {
-                                        localCopyWearError = null
-                                        if (runConnectedSessionAction(
-                                                session = session,
-                                                disconnectedMessage = disconnectedMsg,
-                                                onDisconnected = {
-                                                    localCopyWearError = it
-                                                    setStatus(it, isError = true)
-                                                },
-                                            ) {
-                                                host.unpackRezzedObject(selectedObject, boxName, alsoWear = true)
-                                            }
-                                        ) {
-                                            setStatus(
-                                                "Copying & wearing ${items.size} item${if (items.size == 1) "" else "s"}…",
-                                            )
-                                        }
-                                    },
-                                    modifier =
-                                    Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("contents_copy_and_wear"),
-                                ) {
-                                    Text(stringResource(R.string.world_build_studio_copy_and_wear))
-                                }
-                            }
-                            if (copyWearFeedback is AsyncActionFeedback.Running) {
-                                val runningLabel = copyWearFeedback.label
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: copyingContentsLabel
-                                LinkpointLoadingState(
-                                    layout = LinkpointLoadingLayout.Inline,
-                                    label = runningLabel,
-                                    modifier = Modifier.testTag("contents_copying_indicator"),
-                                )
-                            } else {
-                                LinkpointInlineStatusBanner(
-                                    feedback = copyWearFeedback,
-                                    onDismiss = {
-                                        localCopyWearError = null
-                                        host.dismissUnpackProgress()
-                                    },
-                                    testTag = "contents_copy_wear_feedback",
-                                )
-                            }
-                        }
-                        when {
-                            loadState is TaskInventoryLoadState.Failed -> {
-                                Surface(
-                                    color = cs.errorContainer,
-                                    shape = MaterialTheme.shapes.small,
-                                    modifier =
-                                    Modifier.fillMaxWidth().linkpointPoliteStatus().testTag(
-                                        "contents_error_banner",
-                                    ),
-                                ) {
-                                    Row(
-                                        modifier =
-                                        Modifier.fillMaxWidth().padding(
-                                            horizontal = 12.dp,
-                                            vertical = 10.dp,
-                                        ),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.ErrorOutline,
-                                            contentDescription = null,
-                                            tint = cs.onErrorContainer,
-                                        )
-                                        Text(
-                                            text = loadState.reason,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = cs.onErrorContainer,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        ThemedButton(
-                                            enabled = isConnected,
-                                            onClick = {
-                                                val _ = runConnectedSessionAction(
-                                                    session = session,
-                                                    disconnectedMessage = disconnectedMsg,
-                                                    onDisconnected = { setStatus(it, isError = true) },
-                                                ) {
-                                                    session.requestTaskInventory(selectedObject.localId)
-                                                }
-                                            },
-                                            modifier =
-                                            Modifier
-                                                .defaultMinSize(
-                                                    minHeight = 48.dp,
-                                                ).testTag("contents_retry"),
-                                            variant = ThemedButtonVariant.OUTLINED,
-                                        ) {
-                                            Text(
-                                                stringResource(R.string.action_retry),
-                                                color = cs.onErrorContainer.copy(alpha = if (isConnected) 1f else 0.5f),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            loadState is TaskInventoryLoadState.Loading || items == null -> {
-                                Text(
-                                    stringResource(R.string.world_build_studio_loading_object_contents_from_simulator),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = cs.onSurfaceVariant,
-                                    modifier = Modifier.linkpointPoliteStatus(),
-                                )
-                            }
-
-                            items.isEmpty() -> {
-                                Text(
-                                    stringResource(R.string.world_build_studio_object_contains_no_items),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = cs.onSurfaceVariant,
-                                )
-                            }
-
-                            else -> {
-                                for (item in items) {
-                                    val runStatus = if (item.isScript) scriptStatusMap[objId to item.itemId] else null
-                                    Surface(
-                                        color = cs.surfaceContainerLow,
-                                        shape = MaterialTheme.shapes.small,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Row(
-                                            modifier =
-                                            Modifier.fillMaxWidth().padding(
-                                                horizontal = 10.dp,
-                                                vertical = 8.dp,
-                                            ),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector =
-                                                if (item.isScript) {
-                                                    Icons.Filled.Code
-                                                } else {
-                                                    Icons.Filled.Description
-                                                },
-                                                contentDescription = item.typeLabel,
-                                                tint = if (item.isScript) cs.primary else cs.onSurfaceVariant,
-                                            )
-                                            Column(Modifier.weight(1f)) {
-                                                Text(item.name, style = MaterialTheme.typography.bodyMedium)
-                                                val runSuffix =
-                                                    runStatus
-                                                        ?.let { if (it.running) " · Running" else " · Stopped" }
-                                                        .orEmpty()
-                                                Text(
-                                                    "${item.typeLabel}$runSuffix",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = cs.onSurfaceVariant,
-                                                )
-                                            }
-                                            if (item.isScript) {
-                                                ThemedButton(
-                                                    onClick = { editingScript = item },
-                                                    modifier =
-                                                    Modifier
-                                                        .defaultMinSize(
-                                                            minHeight = 48.dp,
-                                                        ).testTag("contents_edit_script"),
-                                                    variant = ThemedButtonVariant.OUTLINED,
-                                                ) { Text(stringResource(R.string.world_build_studio_edit)) }
-                                            } else if (item.isNotecard && item.assetId != null) {
-                                                ThemedButton(
-                                                    onClick = {
-                                                        scope.launch {
-                                                            runCatching {
-                                                                session.fetchAssetText(
-                                                                    item.assetId!!,
-                                                                    assetType = 7,
-                                                                )
-                                                            }.onSuccess { viewingNotecard = item.name to it }
-                                                                .onFailure { err ->
-                                                                    if (err is CancellationException) throw err
-                                                                    setStatus(
-                                                                        err.message ?: "Could not load notecard",
-                                                                        isError = true,
-                                                                    )
-                                                                }
-                                                        }
-                                                    },
-                                                    modifier =
-                                                    Modifier
-                                                        .defaultMinSize(
-                                                            minHeight = 48.dp,
-                                                        ).testTag("contents_read_notecard"),
-                                                    variant = ThemedButtonVariant.OUTLINED,
-                                                ) { Text(stringResource(R.string.world_build_studio_read)) }
-                                            }
-                                            IconButton(
-                                                enabled = isConnected,
-                                                onClick = {
-                                                    if (!session.isConnected()) {
-                                                        setStatus(disconnectedMsg, isError = true)
-                                                        return@IconButton
-                                                    }
-                                                    scope.launch {
-                                                        val copyResult = runCatching {
-                                                            host.copyTaskItemToInventory(selectedObject, item)
-                                                        }
-                                                        val err = copyResult.exceptionOrNull()
-                                                        if (err is CancellationException) throw err
-                                                        if (err != null) {
-                                                            setStatus(
-                                                                if (err is IllegalStateException && !session.isConnected()) {
-                                                                    disconnectedMsg
-                                                                } else {
-                                                                    err.message ?: "Could not copy ${item.name} to Inventory"
-                                                                },
-                                                                isError = true,
-                                                            )
-                                                        } else {
-                                                            setStatus("Copied ${item.name} to Inventory")
-                                                        }
-                                                    }
-                                                },
-                                                modifier =
-                                                Modifier
-                                                    .defaultMinSize(
-                                                        minWidth = 48.dp,
-                                                        minHeight = 48.dp,
-                                                    ).testTag("contents_copy_item"),
-                                            ) {
-                                                Icon(
-                                                    Icons.Filled.ContentCopy,
-                                                    contentDescription = "Copy item to inventory",
-                                                    tint = cs.primary,
-                                                )
-                                            }
-                                            IconButton(
-                                                enabled = isConnected,
-                                                onClick = { pendingDeleteItem = item },
-                                                modifier =
-                                                Modifier
-                                                    .defaultMinSize(
-                                                        minWidth = 48.dp,
-                                                        minHeight = 48.dp,
-                                                    ).testTag("contents_delete_item"),
-                                            ) {
-                                                Icon(
-                                                    Icons.Filled.Delete,
-                                                    contentDescription = "Remove item",
-                                                    tint = cs.error,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        BuildStudioContentsTab(
+                            host = host,
+                            selectedObject = selectedObject,
+                            inspectInfo = inspectInfo,
+                            items = objId?.let { taskInventories[it] },
+                            loadState = objId?.let { taskInventoryStates[it] },
+                            scriptStatusMap = scriptStatusMap,
+                            isConnected = isConnected,
+                            disconnectedMsg = disconnectedMsg,
+                            copyingContents = copyingContents,
+                            copyWearFeedback = copyWearFeedback,
+                            onClearCopyWearError = { localCopyWearError = null },
+                            onCopyWearError = { localCopyWearError = it },
+                            onShowAddItemDialog = { showAddItemDialog = true },
+                            onEditScript = { editingScript = it },
+                            onViewNotecard = { name, body -> viewingNotecard = name to body },
+                            onRequestDeleteItem = { pendingDeleteItem = it },
+                            onStatus = { msg, isError -> setStatus(msg, isError) },
+                        )
                     }
                 }
             }
@@ -2096,6 +2227,7 @@ fun BuildStudioSheet(
             host = host,
             objectId = objId,
             scriptItem = openScript,
+            canModify = openScript.canModify,
             onDismiss = { editingScript = null },
         )
     }
@@ -2288,96 +2420,350 @@ private fun ResponsiveAxisTripleRow(
     firstTag: String? = null,
     secondTag: String? = null,
     thirdTag: String? = null,
+    firstError: String? = null,
+    secondError: String? = null,
+    thirdError: String? = null,
+    stepOptions: List<AxisStepOption> = POSITION_SIZE_STEPS,
+    decimals: Int = 3,
+    valueRange: ClosedFloatingPointRange<Float>? = null,
+    stepTagPrefix: String? = null,
 ) {
-    val firstTagModifier = if (firstTag != null) Modifier.testTag(firstTag) else Modifier
-    val secondTagModifier = if (secondTag != null) Modifier.testTag(secondTag) else Modifier
-    val thirdTagModifier = if (thirdTag != null) Modifier.testTag(thirdTag) else Modifier
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        if (maxWidth >= 360.dp) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                ThemedTextField(
-                    firstValue,
-                    onFirstChange,
-                    label = {
-                        Text(firstLabel)
+    val performHaptic = rememberHapticPerformer()
+    var selectedStepIndex by remember(stepOptions) { mutableIntStateOf(0) }
+    val activeStep = stepOptions.getOrElse(selectedStepIndex) { stepOptions.first() }
+    val stepGroupLabel = stringResource(R.string.world_build_axis_step_group_cd)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stepGroupLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            stepOptions.forEachIndexed { index, option ->
+                ThemedChip(
+                    selected = selectedStepIndex == index,
+                    onClick = {
+                        selectedStepIndex = index
+                        performHaptic(HapticEffect.SELECTION_TICK)
                     },
-                    singleLine = true,
-                    keyboardOptions =
-                    KeyboardOptions(
-                        keyboardType = KeyboardType.Decimal,
-                    ),
-                    modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput).then(firstTagModifier),
-                )
-                ThemedTextField(
-                    secondValue,
-                    onSecondChange,
-                    label = {
-                        Text(secondLabel)
-                    },
-                    singleLine = true,
-                    keyboardOptions =
-                    KeyboardOptions(
-                        keyboardType = KeyboardType.Decimal,
-                    ),
-                    modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput).then(secondTagModifier),
-                )
-                ThemedTextField(
-                    thirdValue,
-                    onThirdChange,
-                    label = {
-                        Text(thirdLabel)
-                    },
-                    singleLine = true,
-                    keyboardOptions =
-                    KeyboardOptions(
-                        keyboardType = KeyboardType.Decimal,
-                    ),
-                    modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput).then(thirdTagModifier),
+                    label = { Text(option.label) },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .then(
+                            if (stepTagPrefix != null) {
+                                Modifier.testTag("${stepTagPrefix}_step_${option.label}")
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
             }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    ThemedTextField(
-                        firstValue,
-                        onFirstChange,
-                        label = {
-                            Text(firstLabel)
-                        },
-                        singleLine = true,
-                        keyboardOptions =
-                        KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                        ),
-                        modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput).then(firstTagModifier),
-                    )
-                    ThemedTextField(
-                        secondValue,
-                        onSecondChange,
-                        label = {
-                            Text(secondLabel)
-                        },
-                        singleLine = true,
-                        keyboardOptions =
-                        KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                        ),
-                        modifier = Modifier.weight(1f).worldTextInputFocus(host.worldInput).then(secondTagModifier),
+        }
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            if (maxWidth >= 360.dp) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    AxisNudgeRowChrome(
+                        value = firstValue,
+                        onValueChange = onFirstChange,
+                        label = firstLabel,
+                        stepOption = activeStep,
+                        decimals = decimals,
+                        valueRange = valueRange,
+                        nudgeTagPrefix = stepTagPrefix?.let { "${it}_x" },
+                    ) { fieldModifier ->
+                        ThemedTextField(
+                            value = firstValue,
+                            onValueChange = onFirstChange,
+                            label = { Text(firstLabel) },
+                            isError = firstError != null,
+                            errorMessage = firstError,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = fieldModifier
+                                .worldTextInputFocus(host.worldInput)
+                                .then(if (firstTag != null) Modifier.testTag(firstTag) else Modifier),
+                        )
+                    }
+                    AxisNudgeRowChrome(
+                        value = secondValue,
+                        onValueChange = onSecondChange,
+                        label = secondLabel,
+                        stepOption = activeStep,
+                        decimals = decimals,
+                        valueRange = valueRange,
+                        nudgeTagPrefix = stepTagPrefix?.let { "${it}_y" },
+                    ) { fieldModifier ->
+                        ThemedTextField(
+                            value = secondValue,
+                            onValueChange = onSecondChange,
+                            label = { Text(secondLabel) },
+                            isError = secondError != null,
+                            errorMessage = secondError,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = fieldModifier
+                                .worldTextInputFocus(host.worldInput)
+                                .then(if (secondTag != null) Modifier.testTag(secondTag) else Modifier),
+                        )
+                    }
+                    AxisNudgeRowChrome(
+                        value = thirdValue,
+                        onValueChange = onThirdChange,
+                        label = thirdLabel,
+                        stepOption = activeStep,
+                        decimals = decimals,
+                        valueRange = valueRange,
+                        nudgeTagPrefix = stepTagPrefix?.let { "${it}_z" },
+                    ) { fieldModifier ->
+                        ThemedTextField(
+                            value = thirdValue,
+                            onValueChange = onThirdChange,
+                            label = { Text(thirdLabel) },
+                            isError = thirdError != null,
+                            errorMessage = thirdError,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = fieldModifier
+                                .worldTextInputFocus(host.worldInput)
+                                .then(if (thirdTag != null) Modifier.testTag(thirdTag) else Modifier),
+                        )
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AxisNudgeStackedChrome(
+                        value = firstValue,
+                        onValueChange = onFirstChange,
+                        label = firstLabel,
+                        stepOption = activeStep,
+                        decimals = decimals,
+                        valueRange = valueRange,
+                        nudgeTagPrefix = stepTagPrefix?.let { "${it}_x" },
+                    ) {
+                        ThemedTextField(
+                            value = firstValue,
+                            onValueChange = onFirstChange,
+                            label = { Text(firstLabel) },
+                            isError = firstError != null,
+                            errorMessage = firstError,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .worldTextInputFocus(host.worldInput)
+                                .then(if (firstTag != null) Modifier.testTag(firstTag) else Modifier),
+                        )
+                    }
+                    AxisNudgeStackedChrome(
+                        value = secondValue,
+                        onValueChange = onSecondChange,
+                        label = secondLabel,
+                        stepOption = activeStep,
+                        decimals = decimals,
+                        valueRange = valueRange,
+                        nudgeTagPrefix = stepTagPrefix?.let { "${it}_y" },
+                    ) {
+                        ThemedTextField(
+                            value = secondValue,
+                            onValueChange = onSecondChange,
+                            label = { Text(secondLabel) },
+                            isError = secondError != null,
+                            errorMessage = secondError,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .worldTextInputFocus(host.worldInput)
+                                .then(if (secondTag != null) Modifier.testTag(secondTag) else Modifier),
+                        )
+                    }
+                    AxisNudgeStackedChrome(
+                        value = thirdValue,
+                        onValueChange = onThirdChange,
+                        label = thirdLabel,
+                        stepOption = activeStep,
+                        decimals = decimals,
+                        valueRange = valueRange,
+                        nudgeTagPrefix = stepTagPrefix?.let { "${it}_z" },
+                    ) {
+                        ThemedTextField(
+                            value = thirdValue,
+                            onValueChange = onThirdChange,
+                            label = { Text(thirdLabel) },
+                            isError = thirdError != null,
+                            errorMessage = thirdError,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .worldTextInputFocus(host.worldInput)
+                                .then(if (thirdTag != null) Modifier.testTag(thirdTag) else Modifier),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AxisNudgeRowChrome(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    stepOption: AxisStepOption,
+    decimals: Int,
+    valueRange: ClosedFloatingPointRange<Float>?,
+    nudgeTagPrefix: String?,
+    fieldContent: @Composable (Modifier) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val performHaptic = rememberHapticPerformer()
+    val decCd = stringResource(R.string.world_build_axis_decrease_cd, label, stepOption.label)
+    val incCd = stringResource(R.string.world_build_axis_increase_cd, label, stepOption.label)
+    val decTagModifier = if (nudgeTagPrefix != null) Modifier.testTag("${nudgeTagPrefix}_dec") else Modifier
+    val incTagModifier = if (nudgeTagPrefix != null) Modifier.testTag("${nudgeTagPrefix}_inc") else Modifier
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = cs.surfaceContainer,
+            border = BorderStroke(1.dp, cs.outlineVariant),
+        ) {
+            ThemedIconButton(
+                onClick = {
+                    performHaptic(HapticEffect.SLIDER_STEP)
+                    onValueChange(nudgeAxisDecimal(value, -stepOption.step, decimals, valueRange))
+                },
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .then(decTagModifier),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Remove,
+                    contentDescription = decCd,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        fieldContent(Modifier.weight(1f))
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = cs.surfaceContainer,
+            border = BorderStroke(1.dp, cs.outlineVariant),
+        ) {
+            ThemedIconButton(
+                onClick = {
+                    performHaptic(HapticEffect.SLIDER_STEP)
+                    onValueChange(nudgeAxisDecimal(value, stepOption.step, decimals, valueRange))
+                },
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .then(incTagModifier),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = incCd,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AxisNudgeStackedChrome(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    stepOption: AxisStepOption,
+    decimals: Int,
+    valueRange: ClosedFloatingPointRange<Float>?,
+    nudgeTagPrefix: String?,
+    fieldContent: @Composable () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val performHaptic = rememberHapticPerformer()
+    val decCd = stringResource(R.string.world_build_axis_decrease_cd, label, stepOption.label)
+    val incCd = stringResource(R.string.world_build_axis_increase_cd, label, stepOption.label)
+    val decTagModifier = if (nudgeTagPrefix != null) Modifier.testTag("${nudgeTagPrefix}_dec") else Modifier
+    val incTagModifier = if (nudgeTagPrefix != null) Modifier.testTag("${nudgeTagPrefix}_inc") else Modifier
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        fieldContent()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = cs.surfaceContainer,
+                border = BorderStroke(1.dp, cs.outlineVariant),
+                modifier = Modifier.weight(1f),
+            ) {
+                ThemedIconButton(
+                    onClick = {
+                        performHaptic(HapticEffect.SLIDER_STEP)
+                        onValueChange(nudgeAxisDecimal(value, -stepOption.step, decimals, valueRange))
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .then(decTagModifier),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Remove,
+                        contentDescription = decCd,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
-                ThemedTextField(
-                    thirdValue,
-                    onThirdChange,
-                    label = {
-                        Text(thirdLabel)
+            }
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = cs.surfaceContainer,
+                border = BorderStroke(1.dp, cs.outlineVariant),
+                modifier = Modifier.weight(1f),
+            ) {
+                ThemedIconButton(
+                    onClick = {
+                        performHaptic(HapticEffect.SLIDER_STEP)
+                        onValueChange(nudgeAxisDecimal(value, stepOption.step, decimals, valueRange))
                     },
-                    singleLine = true,
-                    keyboardOptions =
-                    KeyboardOptions(
-                        keyboardType = KeyboardType.Decimal,
-                    ),
-                    modifier = Modifier.fillMaxWidth().worldTextInputFocus(host.worldInput).then(thirdTagModifier),
-                )
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .then(incTagModifier),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = incCd,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
     }
@@ -2403,6 +2789,8 @@ private fun ShapeSlider(
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    defaultValue: Float = 0f,
+    host: ViewerHost? = null,
     onValueChange: (Float) -> Unit,
 ) {
     ThemedLabeledSlider(
@@ -2411,6 +2799,10 @@ private fun ShapeSlider(
         onValueChange = onValueChange,
         valueRange = range,
         valueFormatter = { LocaleFormatters.formatDecimal(it, decimals = 2) },
+        precisionStep = 0.01f,
+        defaultValue = defaultValue.coerceIn(range.start, range.endInclusive),
+        allowDirectInput = true,
+        worldInput = host?.worldInput,
     )
 }
 
@@ -2480,6 +2872,672 @@ private data class AssetPickerRequest(
     val title: String,
     val onPicked: (assetId: UUID, itemName: String) -> Unit,
 )
+
+private enum class BulkScriptAction {
+    RESET_ALL,
+    STOP_ALL,
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun BuildStudioContentsTab(
+    host: ViewerHost,
+    selectedObject: SimObject,
+    inspectInfo: ObjectInspectInfo?,
+    items: List<TaskInventoryItem>?,
+    loadState: TaskInventoryLoadState?,
+    scriptStatusMap: Map<Pair<UUID, UUID>, ScriptRunStatus>,
+    isConnected: Boolean,
+    disconnectedMsg: String,
+    copyingContents: Boolean = false,
+    copyWearFeedback: AsyncActionFeedback = AsyncActionFeedback.Idle,
+    onClearCopyWearError: () -> Unit = {},
+    onCopyWearError: (String) -> Unit = {},
+    onShowAddItemDialog: () -> Unit = {},
+    onEditScript: (TaskInventoryItem) -> Unit = {},
+    onViewNotecard: (String, String) -> Unit = { _, _ -> },
+    onRequestDeleteItem: (TaskInventoryItem) -> Unit = {},
+    onStatus: (String, Boolean) -> Unit = { _, _ -> },
+) {
+    val session = host.session
+    val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    val objId = selectedObject.fullId
+    val boxName = inspectInfo?.name?.ifBlank { null } ?: "Object #${selectedObject.localId}"
+    val scriptItems = remember(items) { items?.filter { it.isScript }.orEmpty() }
+    var pendingBulkScriptAction by remember(selectedObject.localId) {
+        mutableStateOf<BulkScriptAction?>(null)
+    }
+    val runningLabel = stringResource(R.string.world_build_studio_script_status_running)
+    val stoppedLabel = stringResource(R.string.world_build_studio_script_status_stopped)
+    val runScriptContentDesc = stringResource(R.string.world_build_studio_script_run)
+    val stopScriptContentDesc = stringResource(R.string.world_build_studio_script_stop)
+    val resetScriptContentDesc = stringResource(R.string.world_build_studio_script_reset)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ThemedSectionTitle("Object Contents (${items?.size ?: "…"})")
+        ThemedIconButton(
+            enabled = isConnected,
+            onClick = {
+                val _ = runConnectedSessionAction(
+                    session = session,
+                    disconnectedMessage = disconnectedMsg,
+                    onDisconnected = { onStatus(it, true) },
+                ) {
+                    session.requestTaskInventory(selectedObject.localId)
+                }
+            },
+            modifier =
+            Modifier
+                .defaultMinSize(
+                    minWidth = 48.dp,
+                    minHeight = 48.dp,
+                ).testTag("contents_refresh"),
+        ) {
+            Icon(Icons.Filled.Refresh, contentDescription = "Refresh contents")
+        }
+    }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ThemedButton(
+            enabled = isConnected,
+            onClick = {
+                if (runConnectedSessionAction(
+                        session = session,
+                        disconnectedMessage = disconnectedMsg,
+                        onDisconnected = { onStatus(it, true) },
+                    ) {
+                        session.createTaskScript(selectedObject.localId)
+                    }
+                ) {
+                    onStatus("Created New Script in prim", false)
+                }
+            },
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_new_script"),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Icon(
+                Icons.Filled.Add,
+                contentDescription = null,
+                modifier = Modifier.padding(end = 6.dp),
+            )
+            Text(stringResource(R.string.world_build_studio_new_script))
+        }
+        ThemedButton(
+            enabled = isConnected,
+            onClick = onShowAddItemDialog,
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_add_item"),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Icon(
+                Icons.Filled.Inventory2,
+                contentDescription = null,
+                modifier = Modifier.padding(end = 6.dp),
+            )
+            Text(stringResource(R.string.world_build_studio_add_item))
+        }
+    }
+    if (scriptItems.isNotEmpty() && objId != null) {
+        val runAllStatusMsg = pluralStringResource(
+            R.plurals.world_build_studio_scripts_run_all_status,
+            scriptItems.size,
+            scriptItems.size,
+            boxName,
+        )
+        Surface(
+            color = cs.surfaceContainerLow,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth().testTag("contents_scripts_strip"),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.world_build_studio_scripts_section_title, scriptItems.size),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.onSurfaceVariant,
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ThemedButton(
+                        enabled = isConnected,
+                        onClick = { pendingBulkScriptAction = BulkScriptAction.RESET_ALL },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_scripts_reset_all"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                        Text(stringResource(R.string.world_build_studio_scripts_reset_all))
+                    }
+                    ThemedButton(
+                        enabled = isConnected,
+                        onClick = {
+                            if (runConnectedSessionAction(
+                                    session = session,
+                                    disconnectedMessage = disconnectedMsg,
+                                    onDisconnected = { onStatus(it, true) },
+                                ) {
+                                    for (script in scriptItems) {
+                                        session.setScriptRunning(objId, script.itemId, running = true)
+                                    }
+                                }
+                            ) {
+                                onStatus(runAllStatusMsg, false)
+                            }
+                        },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_scripts_run_all"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(
+                            Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                        Text(stringResource(R.string.world_build_studio_scripts_run_all))
+                    }
+                    ThemedButton(
+                        enabled = isConnected,
+                        onClick = { pendingBulkScriptAction = BulkScriptAction.STOP_ALL },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("contents_scripts_stop_all"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(
+                            Icons.Filled.Stop,
+                            contentDescription = null,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                        Text(stringResource(R.string.world_build_studio_scripts_stop_all))
+                    }
+                }
+            }
+        }
+    }
+    if (!items.isNullOrEmpty()) {
+        val copyingContentsLabel = stringResource(R.string.world_build_studio_copying_contents)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ThemedButton(
+                enabled = isConnected && !copyingContents,
+                onClick = {
+                    onClearCopyWearError()
+                    if (runConnectedSessionAction(
+                            session = session,
+                            disconnectedMessage = disconnectedMsg,
+                            onDisconnected = {
+                                onCopyWearError(it)
+                                onStatus(it, true)
+                            },
+                        ) {
+                            host.unpackRezzedObject(selectedObject, boxName, alsoWear = false)
+                        }
+                    ) {
+                        onStatus(
+                            "Copying ${items.size} item${if (items.size == 1) "" else "s"} to Inventory…",
+                            false,
+                        )
+                    }
+                },
+                modifier =
+                Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("contents_copy_to_inventory"),
+                variant = ThemedButtonVariant.OUTLINED,
+            ) {
+                Text(stringResource(R.string.world_build_studio_copy_all_to_inventory))
+            }
+            ThemedButton(
+                enabled = isConnected && !copyingContents,
+                onClick = {
+                    onClearCopyWearError()
+                    if (runConnectedSessionAction(
+                            session = session,
+                            disconnectedMessage = disconnectedMsg,
+                            onDisconnected = {
+                                onCopyWearError(it)
+                                onStatus(it, true)
+                            },
+                        ) {
+                            host.unpackRezzedObject(selectedObject, boxName, alsoWear = true)
+                        }
+                    ) {
+                        onStatus(
+                            "Copying & wearing ${items.size} item${if (items.size == 1) "" else "s"}…",
+                            false,
+                        )
+                    }
+                },
+                modifier =
+                Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("contents_copy_and_wear"),
+            ) {
+                Text(stringResource(R.string.world_build_studio_copy_and_wear))
+            }
+        }
+        if (copyWearFeedback is AsyncActionFeedback.Running) {
+            val runningLabel = copyWearFeedback.label
+                ?.takeIf { it.isNotBlank() }
+                ?: copyingContentsLabel
+            LinkpointLoadingState(
+                layout = LinkpointLoadingLayout.Inline,
+                label = runningLabel,
+                modifier = Modifier.testTag("contents_copying_indicator"),
+            )
+        } else {
+            LinkpointInlineStatusBanner(
+                feedback = copyWearFeedback,
+                onDismiss = {
+                    onClearCopyWearError()
+                    host.dismissUnpackProgress()
+                },
+                testTag = "contents_copy_wear_feedback",
+            )
+        }
+    }
+    when {
+        loadState is TaskInventoryLoadState.Failed -> {
+            Surface(
+                color = cs.errorContainer,
+                shape = MaterialTheme.shapes.small,
+                modifier =
+                Modifier.fillMaxWidth().linkpointPoliteStatus().testTag(
+                    "contents_error_banner",
+                ),
+            ) {
+                Row(
+                    modifier =
+                    Modifier.fillMaxWidth().padding(
+                        horizontal = 12.dp,
+                        vertical = 10.dp,
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ErrorOutline,
+                        contentDescription = null,
+                        tint = cs.onErrorContainer,
+                    )
+                    Text(
+                        text = loadState.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onErrorContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ThemedButton(
+                        enabled = isConnected,
+                        onClick = {
+                            val _ = runConnectedSessionAction(
+                                session = session,
+                                disconnectedMessage = disconnectedMsg,
+                                onDisconnected = { onStatus(it, true) },
+                            ) {
+                                session.requestTaskInventory(selectedObject.localId)
+                            }
+                        },
+                        modifier =
+                        Modifier
+                            .defaultMinSize(
+                                minHeight = 48.dp,
+                            ).testTag("contents_retry"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Text(
+                            stringResource(R.string.action_retry),
+                            color = cs.onErrorContainer.copy(alpha = if (isConnected) 1f else 0.5f),
+                        )
+                    }
+                }
+            }
+        }
+
+        loadState is TaskInventoryLoadState.Loading || items == null -> {
+            Text(
+                stringResource(R.string.world_build_studio_loading_object_contents_from_simulator),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.linkpointPoliteStatus(),
+            )
+        }
+
+        items.isEmpty() -> {
+            Text(
+                stringResource(R.string.world_build_studio_object_contains_no_items),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+            )
+        }
+
+        else -> {
+            for (item in items) {
+                val runStatus = if (item.isScript) scriptStatusMap[objId to item.itemId] else null
+                val scriptStartedMsg = if (item.isScript) {
+                    stringResource(R.string.world_build_studio_script_started_status, item.name)
+                } else {
+                    ""
+                }
+                val scriptStoppedMsg = if (item.isScript) {
+                    stringResource(R.string.world_build_studio_script_stopped_status, item.name)
+                } else {
+                    ""
+                }
+                val scriptResetMsg = if (item.isScript) {
+                    stringResource(R.string.world_build_studio_script_reset_status, item.name)
+                } else {
+                    ""
+                }
+                Surface(
+                    color = cs.surfaceContainerLow,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier =
+                        Modifier.fillMaxWidth().padding(
+                            horizontal = 10.dp,
+                            vertical = 8.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector =
+                                if (item.isScript) {
+                                    Icons.Filled.Code
+                                } else {
+                                    Icons.Filled.Description
+                                },
+                                contentDescription = item.typeLabel,
+                                tint = if (item.isScript) cs.primary else cs.onSurfaceVariant,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = item.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val runSuffix =
+                                    runStatus
+                                        ?.let { " · " + if (it.running) runningLabel else stoppedLabel }
+                                        .orEmpty()
+                                Text(
+                                    "${item.typeLabel}$runSuffix",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (item.isScript) {
+                                val isScriptRunning = runStatus?.running == true
+                                ThemedIconButton(
+                                    enabled = isConnected && objId != null,
+                                    onClick = {
+                                        val targetObjectId = objId ?: return@ThemedIconButton
+                                        val nextRunning = !isScriptRunning
+                                        if (runConnectedSessionAction(
+                                                session = session,
+                                                disconnectedMessage = disconnectedMsg,
+                                                onDisconnected = { onStatus(it, true) },
+                                            ) {
+                                                session.setScriptRunning(targetObjectId, item.itemId, nextRunning)
+                                            }
+                                        ) {
+                                            onStatus(
+                                                if (nextRunning) scriptStartedMsg else scriptStoppedMsg,
+                                                false,
+                                            )
+                                        }
+                                    },
+                                    modifier =
+                                    Modifier
+                                        .defaultMinSize(
+                                            minWidth = 48.dp,
+                                            minHeight = 48.dp,
+                                        ).testTag("contents_script_toggle_running"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isScriptRunning) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                                        contentDescription = if (isScriptRunning) {
+                                            stopScriptContentDesc
+                                        } else {
+                                            runScriptContentDesc
+                                        },
+                                        tint = if (isScriptRunning) cs.error else cs.primary,
+                                    )
+                                }
+                                ThemedIconButton(
+                                    enabled = isConnected && objId != null,
+                                    onClick = {
+                                        val targetObjectId = objId ?: return@ThemedIconButton
+                                        if (runConnectedSessionAction(
+                                                session = session,
+                                                disconnectedMessage = disconnectedMsg,
+                                                onDisconnected = { onStatus(it, true) },
+                                            ) {
+                                                session.resetScript(targetObjectId, item.itemId)
+                                            }
+                                        ) {
+                                            onStatus(scriptResetMsg, false)
+                                        }
+                                    },
+                                    modifier =
+                                    Modifier
+                                        .defaultMinSize(
+                                            minWidth = 48.dp,
+                                            minHeight = 48.dp,
+                                        ).testTag("contents_script_reset"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = resetScriptContentDesc,
+                                        tint = cs.primary,
+                                    )
+                                }
+                                ThemedButton(
+                                    onClick = { onEditScript(item) },
+                                    modifier =
+                                    Modifier
+                                        .defaultMinSize(
+                                            minHeight = 48.dp,
+                                        ).testTag("contents_edit_script"),
+                                    variant = ThemedButtonVariant.OUTLINED,
+                                ) {
+                                    Text(
+                                        stringResource(
+                                            if (item.canModify) {
+                                                R.string.world_build_studio_edit
+                                            } else {
+                                                R.string.world_build_studio_inspect
+                                            },
+                                        ),
+                                    )
+                                }
+                            } else if (item.isNotecard && item.assetId != null) {
+                                ThemedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching {
+                                                session.fetchAssetText(
+                                                    item.assetId!!,
+                                                    assetType = 7,
+                                                )
+                                            }.onSuccess { onViewNotecard(item.name, it) }
+                                                .onFailure { err ->
+                                                    if (err is CancellationException) throw err
+                                                    onStatus(
+                                                        err.message ?: "Could not load notecard",
+                                                        true,
+                                                    )
+                                                }
+                                        }
+                                    },
+                                    modifier =
+                                    Modifier
+                                        .defaultMinSize(
+                                            minHeight = 48.dp,
+                                        ).testTag("contents_read_notecard"),
+                                    variant = ThemedButtonVariant.OUTLINED,
+                                ) { Text(stringResource(R.string.world_build_studio_read)) }
+                            }
+                            ThemedIconButton(
+                                enabled = isConnected,
+                                onClick = {
+                                    if (!session.isConnected()) {
+                                        onStatus(disconnectedMsg, true)
+                                        return@ThemedIconButton
+                                    }
+                                    scope.launch {
+                                        val copyResult = runCatching {
+                                            host.copyTaskItemToInventory(selectedObject, item)
+                                        }
+                                        val err = copyResult.exceptionOrNull()
+                                        if (err is CancellationException) throw err
+                                        if (err != null) {
+                                            onStatus(
+                                                if (err is IllegalStateException && !session.isConnected()) {
+                                                    disconnectedMsg
+                                                } else {
+                                                    err.message ?: "Could not copy ${item.name} to Inventory"
+                                                },
+                                                true,
+                                            )
+                                        } else {
+                                            onStatus("Copied ${item.name} to Inventory", false)
+                                        }
+                                    }
+                                },
+                                modifier =
+                                Modifier
+                                    .defaultMinSize(
+                                        minWidth = 48.dp,
+                                        minHeight = 48.dp,
+                                    ).testTag("contents_copy_item"),
+                            ) {
+                                Icon(
+                                    Icons.Filled.ContentCopy,
+                                    contentDescription = "Copy item to inventory",
+                                    tint = cs.primary,
+                                )
+                            }
+                            ThemedIconButton(
+                                enabled = isConnected,
+                                onClick = { onRequestDeleteItem(item) },
+                                modifier =
+                                Modifier
+                                    .defaultMinSize(
+                                        minWidth = 48.dp,
+                                        minHeight = 48.dp,
+                                    ).testTag("contents_delete_item"),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Delete,
+                                    contentDescription = "Remove item",
+                                    tint = cs.error,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val bulkAction = pendingBulkScriptAction
+    if (bulkAction != null && scriptItems.isNotEmpty() && objId != null) {
+        val count = scriptItems.size
+        val title = when (bulkAction) {
+            BulkScriptAction.RESET_ALL -> stringResource(R.string.world_build_studio_scripts_reset_all_confirm_title)
+            BulkScriptAction.STOP_ALL -> stringResource(R.string.world_build_studio_scripts_stop_all_confirm_title)
+        }
+        val message = when (bulkAction) {
+            BulkScriptAction.RESET_ALL -> pluralStringResource(
+                R.plurals.world_build_studio_scripts_reset_all_confirm_message,
+                count,
+                count,
+                boxName,
+            )
+
+            BulkScriptAction.STOP_ALL -> pluralStringResource(
+                R.plurals.world_build_studio_scripts_stop_all_confirm_message,
+                count,
+                count,
+                boxName,
+            )
+        }
+        val confirmLabel = when (bulkAction) {
+            BulkScriptAction.RESET_ALL -> stringResource(R.string.world_build_studio_scripts_reset_all)
+            BulkScriptAction.STOP_ALL -> stringResource(R.string.world_build_studio_scripts_stop_all)
+        }
+        val statusMsg = when (bulkAction) {
+            BulkScriptAction.RESET_ALL -> pluralStringResource(
+                R.plurals.world_build_studio_scripts_reset_all_status,
+                count,
+                count,
+                boxName,
+            )
+
+            BulkScriptAction.STOP_ALL -> pluralStringResource(
+                R.plurals.world_build_studio_scripts_stop_all_status,
+                count,
+                count,
+                boxName,
+            )
+        }
+        ConfirmDestructiveDialog(
+            title = title,
+            message = message,
+            confirmLabel = confirmLabel,
+            onConfirm = {
+                pendingBulkScriptAction = null
+                if (runConnectedSessionAction(
+                        session = session,
+                        disconnectedMessage = disconnectedMsg,
+                        onDisconnected = { onStatus(it, true) },
+                    ) {
+                        for (script in scriptItems) {
+                            when (bulkAction) {
+                                BulkScriptAction.RESET_ALL -> session.resetScript(objId, script.itemId)
+                                BulkScriptAction.STOP_ALL -> session.setScriptRunning(objId, script.itemId, running = false)
+                            }
+                        }
+                    }
+                ) {
+                    onStatus(statusMsg, false)
+                }
+            },
+            onDismiss = { pendingBulkScriptAction = null },
+            confirmTestTag = "contents_scripts_confirm_action",
+            dismissTestTag = "contents_scripts_dismiss_action",
+        )
+    }
+}
 
 @Composable
 private fun BuildStudioStatusBanner(
@@ -3271,7 +4329,7 @@ private fun BuildStudioPbrSection(
 }
 
 @Composable
-private fun PbrColorCard(
+internal fun PbrColorCard(
     title: String,
     r: Float,
     g: Float,
@@ -3333,7 +4391,7 @@ private fun PbrColorCard(
                 onValueChange = onRChange,
                 valueRange = 0f..1f,
                 enabled = enabled,
-                valueFormatter = { "%.2f".format(it) },
+                valueFormatter = { app.linkpoint.viewer.ui.components.LocaleFormatters.formatDecimal(it, decimals = 2) },
                 onValueChangeFinished = onCommit,
                 modifier = Modifier.testTag("${testTagPrefix}_r"),
             )
@@ -3343,7 +4401,7 @@ private fun PbrColorCard(
                 onValueChange = onGChange,
                 valueRange = 0f..1f,
                 enabled = enabled,
-                valueFormatter = { "%.2f".format(it) },
+                valueFormatter = { app.linkpoint.viewer.ui.components.LocaleFormatters.formatDecimal(it, decimals = 2) },
                 onValueChangeFinished = onCommit,
                 modifier = Modifier.testTag("${testTagPrefix}_g"),
             )
@@ -3353,7 +4411,7 @@ private fun PbrColorCard(
                 onValueChange = onBChange,
                 valueRange = 0f..1f,
                 enabled = enabled,
-                valueFormatter = { "%.2f".format(it) },
+                valueFormatter = { app.linkpoint.viewer.ui.components.LocaleFormatters.formatDecimal(it, decimals = 2) },
                 onValueChangeFinished = onCommit,
                 modifier = Modifier.testTag("${testTagPrefix}_b"),
             )
@@ -3468,7 +4526,7 @@ private fun PbrTextureSlotRow(
                 ) {
                     Text(stringResource(R.string.world_build_studio_browse))
                 }
-                IconButton(
+                ThemedIconButton(
                     enabled = enabled,
                     onClick = {
                         pickedName = null

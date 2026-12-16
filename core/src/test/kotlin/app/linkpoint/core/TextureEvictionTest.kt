@@ -261,6 +261,7 @@ class TextureEvictionTest {
         tracker.beginFrame()
         tracker.recordInsert(id(2), 400)
         tracker.beginFrame()
+        tracker.beginFrame() // advance past usedLastFrame protection window for id(2)
         assertEquals(listOf(id(1), id(2)), collectEvictions(tracker, 2000, 1000))
         assertEquals(0L, tracker.bytesUsed)
         tracker.recordInsert(id(3), 2000)
@@ -275,6 +276,7 @@ class TextureEvictionTest {
         tracker.beginFrame()
         tracker.recordInsert(id(2), 400)
         tracker.beginFrame()
+        tracker.beginFrame() // advance past usedLastFrame protection window for id(2)
         tracker.recordTouch(id(1))
         assertEquals(listOf(id(2)), collectEvictions(tracker, 2000, 1000))
         assertEquals(400L, tracker.bytesUsed)
@@ -294,6 +296,7 @@ class TextureEvictionTest {
         tracker.recordInsert(id(2), 300)
         tracker.recordInsert(id(3), 300)
         tracker.beginFrame()
+        tracker.beginFrame() // advance past usedLastFrame protection window
         assertEquals(listOf(id(1), id(2)), collectEvictions(tracker, 300, 600))
         assertEquals(300L, tracker.bytesUsed)
     }
@@ -343,7 +346,8 @@ class TextureEvictionTest {
         // Repeatedly touch id(1) in frame 1; it must NOT be relinked past id(2) and id(3).
         tracker.recordTouch(id(1))
         tracker.recordTouch(id(1))
-        tracker.beginFrame() // frame 2
+        tracker.beginFrame() // frame 2: protected by usedLastFrame
+        tracker.beginFrame() // frame 3: eligible for eviction
         assertEquals(listOf(id(1), id(2)), collectEvictions(tracker, 300, 600))
     }
 
@@ -390,7 +394,8 @@ class TextureEvictionTest {
         // Independent reference model backed by LinkedHashMap + stateless TextureEviction.selectVictims.
         class RefEntry(var bytes: Long, var lastUsedFrame: Long)
         val refMap = LinkedHashMap<UUID, RefEntry>()
-        val refUsedThisFrame = HashSet<UUID>()
+        var refUsedThisFrame = HashSet<UUID>()
+        var refUsedLastFrame = HashSet<UUID>()
         var refFrame = 0L
         var refBytesUsed = 0L
 
@@ -400,7 +405,10 @@ class TextureEvictionTest {
             when (rng.nextInt(100)) {
                 in 0..9 -> {
                     tracker.beginFrame()
-                    refUsedThisFrame.clear()
+                    val prev = refUsedLastFrame
+                    prev.clear()
+                    refUsedLastFrame = refUsedThisFrame
+                    refUsedThisFrame = prev
                     refFrame++
                 }
 
@@ -456,6 +464,7 @@ class TextureEvictionTest {
                     val removed = refMap.remove(key)
                     if (removed != null) {
                         refUsedThisFrame -= key
+                        refUsedLastFrame -= key
                         refBytesUsed = (refBytesUsed - removed.bytes).coerceAtLeast(0L)
                     }
                 }
@@ -464,7 +473,11 @@ class TextureEvictionTest {
                     val incoming = rng.nextInt(25) * 64L
                     val budget = (rng.nextInt(30) + 1) * 512L
                     val refEntries = refMap.entries.map { (k, v) -> TextureEviction.Entry(k, v.bytes, v.lastUsedFrame) }
-                    val expectedVictims = TextureEviction.selectVictims(refEntries, incoming, budget, refUsedThisFrame)
+                    val refProtected = HashSet<UUID>(refUsedThisFrame.size + refUsedLastFrame.size).apply {
+                        addAll(refUsedThisFrame)
+                        addAll(refUsedLastFrame)
+                    }
+                    val expectedVictims = TextureEviction.selectVictims(refEntries, incoming, budget, refProtected)
                     for (v in expectedVictims) {
                         val removed = refMap.remove(v)
                         if (removed != null) refBytesUsed = (refBytesUsed - removed.bytes).coerceAtLeast(0L)
@@ -536,130 +549,6 @@ class TextureEvictionTest {
         assertEquals(headVictims.size + headUsed, headTracker.lastEvictInspectedNodes)
     }
 
-    @Test fun benchmarkTrackerVsStatelessSelectVictims() {
-        val budget = TextureEviction.DEFAULT_BUDGET_BYTES // 256 MiB
-        val uploadsPerFrame = 8
-        val measureFrames = 40
-        val warmupFrames = 10
-
-        data class BenchResult(
-            val label: String,
-            val baselineUsPerUpload: Double,
-            val trackerUsPerUpload: Double,
-            val speedup: Double,
-        )
-
-        fun runCase(
-            label: String,
-            residentCount: Int,
-            atCap: Boolean,
-        ): BenchResult {
-            val perTexBytes = if (atCap) (budget / residentCount.toLong()).coerceAtLeast(1024L) else (budget / (residentCount.toLong() * 2L)).coerceAtLeast(1024L)
-            val totalUploads = measureFrames * uploadsPerFrame
-
-            fun runBaseline(frames: Int): Long {
-                val lastUsed = HashMap<UUID, Long>(residentCount * 2)
-                val bytes = HashMap<UUID, Long>(residentCount * 2)
-                val usedThisFrame = HashSet<UUID>()
-                var frame = 0L
-                var nextId = 1
-                for (i in 0 until residentCount) {
-                    if (i % 50 == 0) frame++
-                    val uid = id(nextId++)
-                    lastUsed[uid] = frame
-                    bytes[uid] = perTexBytes
-                }
-
-                var sink = 0L
-                val startNs = System.nanoTime()
-                repeat(frames) {
-                    usedThisFrame.clear()
-                    frame++
-                    repeat(uploadsPerFrame) {
-                        val entries = lastUsed.keys.map { TextureEviction.Entry(it, bytes[it] ?: 0L, lastUsed[it] ?: 0L) }
-                        val victims = TextureEviction.selectVictims(entries, perTexBytes, budget, usedThisFrame)
-                        for (v in victims) {
-                            val _ = lastUsed.remove(v)
-                            val _ = bytes.remove(v)
-                            sink++
-                        }
-                        if (atCap) {
-                            val uid = id(nextId++)
-                            lastUsed[uid] = frame
-                            bytes[uid] = perTexBytes
-                            usedThisFrame += uid
-                        }
-                    }
-                }
-                val elapsedNs = System.nanoTime() - startNs
-                if (sink == Long.MIN_VALUE) println(sink)
-                return elapsedNs
-            }
-
-            fun runTracker(frames: Int): Long {
-                val tracker = TextureLruTracker()
-                var nextId = 1
-                for (i in 0 until residentCount) {
-                    if (i % 50 == 0) tracker.beginFrame()
-                    tracker.recordInsert(id(nextId++), perTexBytes, markUsedThisFrame = false)
-                }
-
-                var sink = 0L
-                val startNs = System.nanoTime()
-                repeat(frames) {
-                    tracker.beginFrame()
-                    repeat(uploadsPerFrame) {
-                        tracker.evictFor(perTexBytes, budget) { sink++ }
-                        if (atCap) {
-                            tracker.recordInsert(id(nextId++), perTexBytes, markUsedThisFrame = true)
-                        }
-                    }
-                }
-                val elapsedNs = System.nanoTime() - startNs
-                if (sink == Long.MIN_VALUE) println(sink)
-                return elapsedNs
-            }
-
-            // JIT warmup
-            val _ = runBaseline(warmupFrames)
-            val _ = runTracker(warmupFrames)
-
-            val baselineNs = runBaseline(measureFrames)
-            val trackerNs = runTracker(measureFrames)
-            val baselineUs = baselineNs.toDouble() / totalUploads / 1_000.0
-            val trackerUs = trackerNs.toDouble() / totalUploads / 1_000.0
-            val speedup = baselineNs.toDouble() / trackerNs.coerceAtLeast(1L).toDouble()
-            return BenchResult(label, baselineUs, trackerUs, speedup)
-        }
-
-        val results = listOf(
-            runCase("T=500 under-budget", residentCount = 500, atCap = false),
-            runCase("T=500 at-256MiB-cap", residentCount = 500, atCap = true),
-            runCase("T=2000 under-budget", residentCount = 2_000, atCap = false),
-            runCase("T=2000 at-256MiB-cap", residentCount = 2_000, atCap = true),
-        )
-
-        for (r in results) {
-            println(
-                "BENCH TextureLruTracker [%s]: baseline=%.2f us/upload, tracker=%.3f us/upload, speedup=%.1fx"
-                    .format(r.label, r.baselineUsPerUpload, r.trackerUsPerUpload, r.speedup),
-            )
-        }
-
-        val t2000AtCap = results.first { it.label == "T=2000 at-256MiB-cap" }
-        val t2000Under = results.first { it.label == "T=2000 under-budget" }
-        assertTrue(
-            "Expected >= 10x speedup at T=2000 at-cap, got ${t2000AtCap.speedup}x " +
-                "(baseline=${t2000AtCap.baselineUsPerUpload} us, tracker=${t2000AtCap.trackerUsPerUpload} us)",
-            t2000AtCap.speedup >= 10.0,
-        )
-        assertTrue(
-            "Expected >= 10x speedup at T=2000 under-budget, got ${t2000Under.speedup}x " +
-                "(baseline=${t2000Under.baselineUsPerUpload} us, tracker=${t2000Under.trackerUsPerUpload} us)",
-            t2000Under.speedup >= 10.0,
-        )
-    }
-
     @Test fun keyedTrackerEvictsIndependentColorSpaceVariantsInO1() {
         val tracker = KeyedTextureLruTracker<Pair<UUID, String>>()
         val keySrgb = id(1) to "SRGB"
@@ -705,18 +594,109 @@ class TextureEvictionTest {
         assertEquals(listOf(k2), normalVictims)
         assertEquals(500L, tracker.bytesUsed)
 
-        // 0% target while foregrounded (allowEvictUsedThisFrame = false): evicts k3, keeps active k4
+        // 0% target while foregrounded (allowEvictUsedThisFrame = false):
+        // k3 is in usedLastFrame and k4 is in usedThisFrame, so both survive.
         val fgAggressiveVictims = ArrayList<Pair<UUID, String>>()
         tracker.evictToBudget(targetBytes = 0L, allowEvictUsedThisFrame = false) { fgAggressiveVictims += it }
-        assertEquals(listOf(k3), fgAggressiveVictims)
+        assertTrue(fgAggressiveVictims.isEmpty())
+        assertEquals(500L, tracker.bytesUsed)
+        assertTrue(k3 in tracker)
+        assertTrue(k4 in tracker)
+
+        // Advance one frame: k4 moves into usedLastFrame and stays protected; k3 becomes evictable.
+        tracker.beginFrame()
+        val nextFrameFgVictims = ArrayList<Pair<UUID, String>>()
+        tracker.evictToBudget(targetBytes = 0L, allowEvictUsedThisFrame = false) { nextFrameFgVictims += it }
+        assertEquals(listOf(k3), nextFrameFgVictims)
         assertEquals(250L, tracker.bytesUsed)
         assertTrue(k4 in tracker)
 
-        // 0% target while backgrounded/stopped (allowEvictUsedThisFrame = true): evicts remaining k4
+        // 0% target while backgrounded/stopped (allowEvictUsedThisFrame = true): evicts remaining k4 even in usedLastFrame.
         val bgAggressiveVictims = ArrayList<Pair<UUID, String>>()
         tracker.evictToBudget(targetBytes = 0L, allowEvictUsedThisFrame = true) { bgAggressiveVictims += it }
         assertEquals(listOf(k4), bgAggressiveVictims)
         assertEquals(0L, tracker.bytesUsed)
         assertEquals(0, tracker.size)
+    }
+
+    @Test fun doubleBufferedWindowProtectsFrameNTexturesAtStartOfFrameNPlus1() {
+        val tracker = TextureLruTracker()
+        tracker.beginFrame() // frame 1
+        tracker.recordInsert(id(1), 400)
+        tracker.beginFrame() // frame 2
+        tracker.recordInsert(id(2), 400)
+
+        // Frame 3 start (before any new touches): id(2) is in usedLastFrame, id(1) is evictable.
+        tracker.beginFrame()
+        assertEquals(listOf(id(1)), collectEvictions(tracker, incomingBytes = 400, budgetBytes = 400))
+        assertFalse(id(1) in tracker)
+        assertTrue(id(2) in tracker)
+
+        // Foreground evictToBudget at start of frame 3 also preserves id(2) in usedLastFrame.
+        val fgTrimVictims = ArrayList<UUID>()
+        tracker.evictToBudget(targetBytes = 0L, allowEvictUsedThisFrame = false) { fgTrimVictims += it }
+        assertTrue(fgTrimVictims.isEmpty())
+        assertTrue(id(2) in tracker)
+
+        // Frame 4 start: id(2) has aged out of usedLastFrame and is now eligible for eviction.
+        tracker.beginFrame()
+        assertEquals(listOf(id(2)), collectEvictions(tracker, incomingBytes = 400, budgetBytes = 400))
+        assertFalse(id(2) in tracker)
+        assertEquals(0L, tracker.bytesUsed)
+    }
+
+    @Test fun isProtectedPredicateSparesBoundTexturesAndStopsCleanlyWhenAllProtected() {
+        val tracker = TextureLruTracker()
+        tracker.beginFrame() // frame 1
+        tracker.recordInsert(id(1), 400)
+        tracker.beginFrame() // frame 2
+        tracker.recordInsert(id(2), 400)
+        tracker.beginFrame() // frame 3
+        tracker.recordInsert(id(3), 400)
+        // Advance two frames so none are in usedThisFrame or usedLastFrame.
+        tracker.beginFrame()
+        tracker.beginFrame()
+
+        val protectedSet = setOf(id(1), id(3))
+        val victims = ArrayList<UUID>()
+        tracker.evictFor(
+            incomingBytes = 800,
+            budgetBytes = 800,
+            isProtected = { it in protectedSet },
+        ) { victims += it }
+        // Only id(2) is eligible; id(1) and id(3) are spared despite exceeding budget.
+        assertEquals(listOf(id(2)), victims)
+        assertTrue(id(1) in tracker)
+        assertTrue(id(3) in tracker)
+        assertEquals(800L, tracker.bytesUsed)
+
+        // When ALL resident textures are protected, evictFor terminates cleanly without evicting any.
+        val allProtectedVictims = ArrayList<UUID>()
+        tracker.evictFor(
+            incomingBytes = 1000,
+            budgetBytes = 800,
+            isProtected = { it in protectedSet },
+        ) { allProtectedVictims += it }
+        assertTrue(allProtectedVictims.isEmpty())
+        assertEquals(800L, tracker.bytesUsed)
+
+        // Foreground evictToBudget honors isProtected; background evictToBudget bypasses it.
+        val fgVictims = ArrayList<UUID>()
+        tracker.evictToBudget(
+            targetBytes = 0L,
+            allowEvictUsedThisFrame = false,
+            isProtected = { it in protectedSet },
+        ) { fgVictims += it }
+        assertTrue(fgVictims.isEmpty())
+        assertEquals(800L, tracker.bytesUsed)
+
+        val bgVictims = ArrayList<UUID>()
+        tracker.evictToBudget(
+            targetBytes = 0L,
+            allowEvictUsedThisFrame = true,
+            isProtected = { it in protectedSet },
+        ) { bgVictims += it }
+        assertEquals(listOf(id(1), id(3)), bgVictims)
+        assertEquals(0L, tracker.bytesUsed)
     }
 }

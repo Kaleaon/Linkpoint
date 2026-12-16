@@ -11,11 +11,11 @@ import app.linkpoint.viewer.data.SavedAccountProfile
 import app.linkpoint.viewer.ui.InventoryActionLogic
 import app.linkpoint.viewer.ui.InventoryPrimaryTapDecision
 import app.linkpoint.viewer.ui.VirtualJoystickMath
+import org.junit.Assert.*
+import org.junit.Test
 import java.io.File
 import java.util.UUID
 import kotlin.io.path.createTempDirectory
-import org.junit.Assert.*
-import org.junit.Test
 
 class MobileDailyDriverTest {
 
@@ -114,6 +114,205 @@ class MobileDailyDriverTest {
 
             store.clear(account)
             assertTrue(store.loadAll(account).isEmpty())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ChatLogStore prunes oversized legacy transcript and appends to active segment without rewriting`() {
+        val tempDir: File = createTempDirectory("linkpoint_chat_logs_trim_long_test").toFile()
+        try {
+            val store = ChatLogStore(tempDir)
+            val account = "agni_Long.Lines"
+            val accountDir = File(tempDir, ChatLogStore.sanitizeKey(account))
+            accountDir.mkdirs()
+            val logFile = File(accountDir, "transcript.log")
+
+            // Build >4.3 MiB of ~650-byte UTF-8 lines in a legacy transcript.log
+            val utf8Padding = "こんにちは世界🌍—".repeat(28) // multi-byte UTF-8 (~616 bytes)
+            val initialCount = 7_200
+            logFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                for (i in 0 until initialCount) {
+                    val rec = ChatLogRecord(
+                        timestampMs = 1_700_000_000_000L + i,
+                        channelKey = ChatLogStore.CHANNEL_LOCAL,
+                        channelLabel = "Local Chat",
+                        senderName = "Resident $i",
+                        message = "msg-$i $utf8Padding",
+                        outgoing = i % 2 == 0,
+                    )
+                    writer.write(ChatLogStore.encodeRecord(rec))
+                    writer.write('\n'.code)
+                }
+            }
+            assertTrue(
+                "Pre-prune legacy file should exceed DEFAULT_MAX_LOG_BYTES",
+                logFile.length() > ChatLogStore.DEFAULT_MAX_LOG_BYTES,
+            )
+
+            // Trigger segment creation and pruning via append
+            val triggerRecord = ChatLogRecord(
+                timestampMs = 1_700_000_000_000L + initialCount,
+                channelKey = ChatLogStore.CHANNEL_LOCAL,
+                channelLabel = "Local Chat",
+                senderName = "Resident Trigger",
+                message = "trigger-msg $utf8Padding",
+                outgoing = true,
+            )
+            store.append(account, triggerRecord)
+
+            assertFalse("Oversized legacy transcript.log should be pruned", logFile.exists())
+            assertFalse("Temp file must not be created", File(accountDir, "transcript.log.tmp").exists())
+            val activeSegment = store.logFilesForAccount(account).single()
+            assertTrue(
+                "Total bytes on disk must be <= DEFAULT_MAX_LOG_BYTES",
+                store.totalBytesOnDisk(account) <= ChatLogStore.DEFAULT_MAX_LOG_BYTES,
+            )
+
+            val loaded = store.loadAll(account)
+            val rawLineCount = activeSegment.useLines(Charsets.UTF_8) { it.count() }
+            assertEquals("Every retained line must decode cleanly as valid UTF-8 TSV", rawLineCount, loaded.size)
+            assertEquals(triggerRecord, loaded.last())
+
+            // Subsequent appends should append directly to the active segment without rewriting it
+            val fileKeyBefore = java.nio.file.Files.readAttributes(
+                activeSegment.toPath(),
+                java.nio.file.attribute.BasicFileAttributes::class.java,
+            ).fileKey()
+            var prevSize = activeSegment.length()
+            for (i in 1..50) {
+                store.append(
+                    account,
+                    ChatLogRecord(
+                        timestampMs = 1_700_000_100_000L + i,
+                        channelKey = ChatLogStore.CHANNEL_LOCAL,
+                        channelLabel = "Local Chat",
+                        senderName = "Resident Followup",
+                        message = "followup-$i $utf8Padding",
+                        outgoing = false,
+                    ),
+                )
+                val curSize = activeSegment.length()
+                assertTrue("Active segment should grow without rewriting while < segment cap", curSize > prevSize)
+                assertTrue(
+                    "Total bytes should remain below DEFAULT_MAX_LOG_BYTES",
+                    store.totalBytesOnDisk(account) < ChatLogStore.DEFAULT_MAX_LOG_BYTES,
+                )
+                prevSize = curSize
+            }
+            val fileKeyAfter = java.nio.file.Files.readAttributes(
+                activeSegment.toPath(),
+                java.nio.file.attribute.BasicFileAttributes::class.java,
+            ).fileKey()
+            assertEquals("Inode/fileKey must remain unchanged when no rewrite occurs", fileKeyBefore, fileKeyAfter)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ChatLogStore bounds on-disk size when legacy transcript exceeds 4 MiB`() {
+        val tempDir: File = createTempDirectory("linkpoint_chat_logs_trim_short_test").toFile()
+        try {
+            val store = ChatLogStore(tempDir)
+            val account = "agni_Short.Lines"
+            val accountDir = File(tempDir, ChatLogStore.sanitizeKey(account))
+            accountDir.mkdirs()
+            val logFile = File(accountDir, "transcript.log")
+
+            // Write ~3.8 MiB of older large lines followed by 8,200 short lines (~500 KiB total)
+            val olderPad = "X".repeat(2_000)
+            logFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                for (i in 0 until 2_000) {
+                    val rec = ChatLogRecord(
+                        timestampMs = 1_700_000_000_000L + i,
+                        channelKey = ChatLogStore.CHANNEL_LOCAL,
+                        channelLabel = "Local Chat",
+                        senderName = "Old",
+                        message = "old-$i $olderPad",
+                        outgoing = false,
+                    )
+                    writer.write(ChatLogStore.encodeRecord(rec))
+                    writer.write('\n'.code)
+                }
+                for (i in 0 until 8_200) {
+                    val rec = ChatLogRecord(
+                        timestampMs = 1_700_001_000_000L + i,
+                        channelKey = ChatLogStore.CHANNEL_LOCAL,
+                        channelLabel = "Local Chat",
+                        senderName = "Short",
+                        message = "short-$i",
+                        outgoing = i % 2 == 0,
+                    )
+                    writer.write(ChatLogStore.encodeRecord(rec))
+                    writer.write('\n'.code)
+                }
+            }
+            assertTrue(logFile.length() > ChatLogStore.DEFAULT_MAX_LOG_BYTES)
+
+            val newest = ChatLogRecord(
+                timestampMs = 1_700_001_008_200L,
+                channelKey = ChatLogStore.CHANNEL_LOCAL,
+                channelLabel = "Local Chat",
+                senderName = "Short",
+                message = "short-final",
+                outgoing = true,
+            )
+            store.append(account, newest)
+
+            assertTrue(store.totalBytesOnDisk(account) <= ChatLogStore.DEFAULT_MAX_LOG_BYTES)
+            val loaded = store.loadAll(account)
+            assertEquals(1, loaded.size)
+            assertEquals("short-final", loaded.last().message)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ChatLogStore preserves a single newest line that exceeds segment size`() {
+        val tempDir: File = createTempDirectory("linkpoint_chat_logs_trim_oversized_single_test").toFile()
+        try {
+            val store = ChatLogStore(tempDir)
+            val account = "agni_Huge.Line"
+            val accountDir = File(tempDir, ChatLogStore.sanitizeKey(account))
+            accountDir.mkdirs()
+            val logFile = File(accountDir, "transcript.log")
+
+            // Write ~1.2 MiB of older lines so adding a ~3.2 MiB line pushes past 4 MiB
+            val olderPad = "Y".repeat(1_000)
+            logFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                for (i in 0 until 1_250) {
+                    val rec = ChatLogRecord(
+                        timestampMs = 1_700_000_000_000L + i,
+                        channelKey = ChatLogStore.CHANNEL_LOCAL,
+                        channelLabel = "Local Chat",
+                        senderName = "Old",
+                        message = "old-$i $olderPad",
+                        outgoing = false,
+                    )
+                    writer.write(ChatLogStore.encodeRecord(rec))
+                    writer.write('\n'.code)
+                }
+            }
+
+            // Append a single newest line larger than 3 MiB
+            val hugeMessage = "START-" + "あいうえお".repeat(220_000) + "-END" // ~3.3 MB UTF-8
+            val hugeRecord = ChatLogRecord(
+                timestampMs = 1_700_002_000_000L,
+                channelKey = ChatLogStore.CHANNEL_LOCAL,
+                channelLabel = "Local Chat",
+                senderName = "HugeSender",
+                message = hugeMessage,
+                outgoing = true,
+            )
+            store.append(account, hugeRecord)
+
+            val loaded = store.loadAll(account)
+            assertEquals(1, loaded.size)
+            assertEquals(hugeRecord, loaded[0])
+            assertFalse(File(accountDir, "transcript.log.tmp").exists())
         } finally {
             tempDir.deleteRecursively()
         }

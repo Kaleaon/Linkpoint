@@ -65,6 +65,9 @@ object Msg {
     val AvatarSitResponse = high(21)
     val ParcelProperties = high(23)
     val SoundTrigger = high(29)
+
+    /** ObjectAnimation: High 30, Trusted, Unencoded (message_template.msg). Active animation UUIDs and sequence IDs for an Animesh object. */
+    val ObjectAnimation = high(30)
     val ObjectAdd = medium(1)
     val MultipleObjectUpdate = medium(2)
     val RequestMultipleObjects = medium(3)
@@ -81,6 +84,12 @@ object Msg {
     val AttachedSoundGainChange = medium(14)
     val PreloadSound = medium(15)
     val UseCircuitCode = low(3)
+
+    /** PlacesQuery: Low 29, NotTrusted, Zerocoded (message_template.msg). Query parcels owned by an agent or group. */
+    val PlacesQuery = low(29)
+
+    /** PlacesReply: Low 30, Trusted, Zerocoded (message_template.msg). Simulator reply listing matching parcels. */
+    val PlacesReply = low(30)
     val DirPlacesQuery = low(33)
     val DirPlacesReply = low(35)
     val DirPeopleQuery = low(36)
@@ -162,6 +171,9 @@ object Msg {
     val ObjectDeGrab = low(119)
     val ModifyLand = low(124)
 
+    /** ScriptAnswerYes: Low 132, NotTrusted, Unencoded (message_template.msg). Replies to a ScriptQuestion permission prompt. */
+    val ScriptAnswerYes = low(132)
+
     /** UserReport: Low 133, NotTrusted, Zerocoded (message_template.msg). Submits an in-world abuse/complaint report over UDP. */
     val UserReport = low(133)
 
@@ -196,6 +208,12 @@ object Msg {
 
     /** AvatarAppearance: Low 158, Trusted, Zerocoded (message_template.msg). Baked TextureEntry, visual shape params, and hover offset for an avatar. */
     val AvatarAppearance = low(158)
+
+    /** SetFollowCamProperties: Low 159, Trusted, Unencoded (message_template.msg). Scripted follow-camera property patch from an object. */
+    val SetFollowCamProperties = low(159)
+
+    /** ClearFollowCamProperties: Low 160, Trusted, Unencoded (message_template.msg). Clears scripted follow-camera overrides for an object. */
+    val ClearFollowCamProperties = low(160)
     val RequestPayPrice = low(161)
     val PayPriceReply = low(162)
     val KickUser = low(163)
@@ -214,7 +232,9 @@ object Msg {
     val PickInfoUpdate = low(185)
     val PickDelete = low(186)
     val ScriptQuestion = low(188)
-    val ScriptAnswerYes = low(189)
+
+    /** ScriptControlChange: Low 189, Trusted, Unencoded (message_template.msg). Simulator notification of script-captured controls and pass-through behavior. */
+    val ScriptControlChange = low(189)
 
     /** ForceScriptControlRelease: Low 192, NotTrusted, Unencoded (message_template.msg). Forces simulator to release all script-captured controls for this agent. */
     val ForceScriptControlRelease = low(192)
@@ -222,11 +242,11 @@ object Msg {
     /** RevokePermissions: Low 193, NotTrusted, Unencoded (message_template.msg). Revokes granted LSL runtime permissions from an object. */
     val RevokePermissions = low(193)
 
-    /** ScriptControlChange: Low 193, Trusted, Unencoded (message_template.msg). Simulator notification of script-captured controls and pass-through behavior. */
-    val ScriptControlChange = low(193)
-
     /** LoadURL: Low 194, Trusted, Zerocoded (message_template.msg). An object script's llLoadURL web link prompt. */
     val LoadURL = low(194)
+
+    /** ScriptTeleportRequest: Low 195, Trusted, Zerocoded (message_template.msg). An object script's llMapDestination world-map request. */
+    val ScriptTeleportRequest = low(195)
     val ParcelPropertiesUpdate = low(198)
     val ParcelReturnObjects = low(199)
     val ParcelSetOtherCleanTime = low(200)
@@ -236,6 +256,9 @@ object Msg {
     val ParcelDeedToGroup = low(207)
     val ParcelReclaim = low(208)
     val ParcelDivide = low(211)
+
+    /** ParcelRelease: Low 212, NotTrusted, Zerocoded (message_template.msg). Permanently abandons an owned parcel. */
+    val ParcelRelease = low(212)
     val ParcelBuy = low(213)
     val ParcelAccessListRequest = low(215)
     val ParcelAccessListReply = low(216)
@@ -262,6 +285,9 @@ object Msg {
     val MuteListRequest = low(262)
     val UpdateMuteListEntry = low(263)
     val RemoveMuteListEntry = low(264)
+
+    /** CopyInventoryFromNotecard: Low 265, NotTrusted, Zerocoded (message_template.msg). Copies embedded item(s) from a notecard into inventory. */
+    val CopyInventoryFromNotecard = low(265)
     val UpdateInventoryItem = low(266)
     val UpdateCreateInventoryItem = low(267)
     val MoveInventoryItem = low(268)
@@ -321,9 +347,30 @@ object Msg {
     val InviteGroupRequest = low(349)
     val GroupProfileRequest = low(351)
     val GroupProfileReply = low(352)
+
+    /** GroupAccountSummaryRequest: Low 353, NotTrusted, Zerocoded (message_template.msg). Request weekly group L$ summary. */
+    val GroupAccountSummaryRequest = low(353)
+
+    /** GroupAccountSummaryReply: Low 354, Trusted, Zerocoded (message_template.msg). Weekly group L$ planning summary. */
+    val GroupAccountSummaryReply = low(354)
+
+    /** GroupAccountDetailsRequest: Low 355, NotTrusted, Zerocoded (message_template.msg). Request itemized group L$ details. */
+    val GroupAccountDetailsRequest = low(355)
+
+    /** GroupAccountDetailsReply: Low 356, Trusted, Zerocoded (message_template.msg). Itemized group L$ breakdown. */
+    val GroupAccountDetailsReply = low(356)
+
+    /** GroupAccountTransactionsRequest: Low 357, NotTrusted, Zerocoded (message_template.msg). Request group L$ sales/transactions log. */
+    val GroupAccountTransactionsRequest = low(357)
+
+    /** GroupAccountTransactionsReply: Low 358, Trusted, Zerocoded (message_template.msg). Group L$ sales/transactions log. */
+    val GroupAccountTransactionsReply = low(358)
     val GroupMembersRequest = low(366)
     val GroupMembersReply = low(367)
     val ActivateGroup = low(368)
+
+    /** SetGroupContribution: Low 369, NotTrusted, Unencoded (message_template.msg). Update resident's m² land tier donation to a group. */
+    val SetGroupContribution = low(369)
     val SetGroupAcceptNotices = low(370)
     val GroupRoleDataRequest = low(371)
     val GroupRoleDataReply = low(372)
@@ -356,6 +403,12 @@ object Msg {
     val MapItemReply = low(411)
     val ParcelMediaCommandMessage = low(419)
     val ParcelMediaUpdate = low(420)
+
+    /** LandStatRequest: Low 421, NotTrusted, Unencoded (message_template.msg). Request Top Scripts (0) or Top Colliders (1) report. */
+    val LandStatRequest = low(421)
+
+    /** LandStatReply: Low 422, Trusted, Unencoded (message_template.msg). Paginated Top Scripts / Top Colliders report rows. */
+    val LandStatReply = low(422)
     val LinkInventoryItem = low(429)
 
     /** ScriptDialog: Low 190, Trusted, Zerocoded (message_template.msg). An object's llDialog / llTextBox prompt. Low 430 is LargeGenericMessage, not this. */

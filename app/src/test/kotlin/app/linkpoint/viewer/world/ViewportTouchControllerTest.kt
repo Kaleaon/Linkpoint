@@ -346,4 +346,127 @@ class ViewportTouchControllerTest {
         assertEquals(offsetBeforeThird.y, rig.freeOffset.y, 1e-5f)
         assertEquals(offsetBeforeThird.z, rig.freeOffset.z, 1e-5f)
     }
+
+    @Test
+    fun secondaryPointerHudGrabCancelsActiveViewportDragWithoutCameraJumpOrTap() {
+        val rig = CameraRig().apply {
+            mode = CameraMode.ORBIT
+            distance = 10f
+            yaw = 0.25f
+        }
+        val grabDownCoords = ArrayList<Pair<Float, Float>>()
+        val grabMoveCoords = ArrayList<Pair<Float, Float>>()
+        val grabUpCoords = ArrayList<Pair<Float, Float>>()
+        var grabCancelCount = 0
+        var fallbackTapCount = 0
+
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            onHudGrabDown = { _, x, y ->
+                if (x >= 700f) {
+                    grabDownCoords += x to y
+                    true
+                } else {
+                    false
+                }
+            },
+            onHudGrabMove = { _, x, y -> grabMoveCoords += x to y },
+            onHudGrabUp = { _, x, y -> grabUpCoords += x to y },
+            onHudGrabCancel = { grabCancelCount++ },
+            onFallbackTap = { _, _, _ -> fallbackTapCount++ },
+        )
+        val view = RecordingView()
+
+        // Primary finger starts a 3D viewport drag.
+        controller.dispatchDown(view, pointerId = 0, x = 200f, y = 400f, eventTimeMs = 1_000L)
+        controller.dispatchMove(view, viewHeight = 900) { pid -> if (pid == 0) 240f to 400f else null }
+        controller.dispatchMove(view, viewHeight = 900) { pid -> if (pid == 0) 300f to 400f else null }
+        val yawAfterDrag = rig.yaw
+        assertTrue("Primary viewport drag must rotate camera", kotlin.math.abs(yawAfterDrag - 0.25f) > 1e-4f)
+
+        // Secondary finger lands on a HUD: starts HUD grab and cancels the active viewport drag.
+        controller.dispatchPointerDown(view, pointerId = 1, x = 800f, y = 200f, eventTimeMs = 1_050L)
+        assertEquals(listOf(800f to 200f), grabDownCoords)
+
+        // Subsequent moves route exclusively to the HUD grab pointer and leave camera yaw untouched.
+        controller.dispatchMove(view, viewHeight = 900) { pid ->
+            when (pid) {
+                0 -> 450f to 400f
+                1 -> 825f to 215f
+                else -> null
+            }
+        }
+        assertEquals(listOf(825f to 215f), grabMoveCoords)
+        assertEquals(yawAfterDrag, rig.yaw, 1e-5f)
+
+        // Lifting the non-HUD primary finger neither ends the HUD grab nor fires a tap.
+        controller.dispatchPointerUp(view, pointerId = 0, x = 450f, y = 400f, eventTimeMs = 1_080L)
+        assertTrue(grabUpCoords.isEmpty())
+        assertEquals(0, grabCancelCount)
+        assertEquals(0, view.performClickCount)
+        assertEquals(0, fallbackTapCount)
+
+        // Lifting the HUD grab finger releases the HUD grab cleanly without firing a viewport tap.
+        controller.dispatchUp(view, pointerId = 1, x = 830f, y = 220f, eventTimeMs = 1_120L)
+        assertEquals(listOf(830f to 220f), grabUpCoords)
+        assertEquals(0, grabCancelCount)
+        assertEquals(0, view.performClickCount)
+        assertEquals(0, fallbackTapCount)
+        assertEquals(yawAfterDrag, rig.yaw, 1e-5f)
+    }
+
+    @Test
+    fun missingHudGrabPointerOnMoveCancelsGrabAndAllowsRecovery() {
+        val rig = CameraRig()
+        var grabCancelCount = 0
+        val grabMoveCoords = ArrayList<Pair<Float, Float>>()
+        var fallbackTapCount = 0
+
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            onHudGrabDown = { _, x, _ -> x >= 700f },
+            onHudGrabMove = { _, x, y -> grabMoveCoords += x to y },
+            onHudGrabCancel = { grabCancelCount++ },
+            onFallbackTap = { _, _, _ -> fallbackTapCount++ },
+        )
+        val view = RecordingView()
+
+        // Start HUD grab on pointer 1.
+        controller.dispatchDown(view, pointerId = 1, x = 750f, y = 300f, eventTimeMs = 1_000L)
+
+        // Pointer 1 vanishes during ACTION_MOVE (findPointerIndex returns -1 -> lookup returns null).
+        controller.dispatchMove(view, viewHeight = 900) { null }
+        assertEquals(1, grabCancelCount)
+        assertTrue(grabMoveCoords.isEmpty())
+
+        // Subsequent tap outside the HUD works normally once the stale grab is cleared.
+        controller.dispatchDown(view, pointerId = 2, x = 200f, y = 300f, eventTimeMs = 2_000L)
+        controller.dispatchUp(view, pointerId = 2, x = 202f, y = 301f, eventTimeMs = 2_050L)
+        assertEquals(1, view.performClickCount)
+        assertEquals(1, fallbackTapCount)
+    }
+
+    @Test
+    fun mismatchedPointerOnActionUpCancelsHudGrabInsteadOfReleasingAtWrongCoords() {
+        val rig = CameraRig()
+        var grabUpCount = 0
+        var grabCancelCount = 0
+
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            onHudGrabDown = { _, _, _ -> true },
+            onHudGrabUp = { _, _, _ -> grabUpCount++ },
+            onHudGrabCancel = { grabCancelCount++ },
+        )
+        val view = RecordingView()
+
+        // Start HUD grab on pointer 1, then receive ACTION_UP for a different pointer ID (0).
+        controller.dispatchDown(view, pointerId = 1, x = 750f, y = 300f, eventTimeMs = 1_000L)
+        controller.dispatchUp(view, pointerId = 0, x = 100f, y = 100f, eventTimeMs = 1_050L)
+        assertEquals(0, grabUpCount)
+        assertEquals(1, grabCancelCount)
+    }
 }

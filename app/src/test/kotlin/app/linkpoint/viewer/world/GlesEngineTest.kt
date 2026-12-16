@@ -1,21 +1,41 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
+import app.linkpoint.core.diagnostics.MaterialCompileRecord
+import app.linkpoint.core.scene.AvatarAppearanceState
+import app.linkpoint.core.scene.AvatarTextureSlots
+import app.linkpoint.core.scene.FaceAppearance
+import app.linkpoint.core.scene.LegacyMaterial
 import app.linkpoint.core.scene.MatFileParser
+import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.ResolvedPbr
+import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.TextureEntry
+import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.ui.resolveShadowBackendCapability
 import app.linkpoint.viewer.world.gles.GlesDrawItem
 import app.linkpoint.viewer.world.gles.GlesDrawListPlanner
 import app.linkpoint.viewer.world.gles.GlesLightUniform
+import app.linkpoint.viewer.world.gles.GlesProgram
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
+import app.linkpoint.viewer.world.gles.GlesShaderLibrary
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
 import app.linkpoint.viewer.world.gles.GlesVersionPolicy
 import app.linkpoint.viewer.world.gles.SHADER_TIME_WRAP_SECONDS
+import app.linkpoint.viewer.world.gles.computeGlesObjectSignature
+import app.linkpoint.viewer.world.gles.resolveGlesNormalTextureId
+import app.linkpoint.viewer.world.gles.resolveGlesSunShadowMapSize
 import app.linkpoint.viewer.world.gles.wrapGlesShaderTime
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.UUID
 
 /**
  * Unit tests for Linkpoint's selectable OpenGL ES 3.0 / ES 2.0 viewer engine:
@@ -52,7 +72,7 @@ class GlesEngineTest {
 
     @Test
     fun shaderCatalogProvidesCompleteEs3AndEs2PairsForEveryProgram() {
-        assertEquals(13, GlesShaderProgramId.entries.size)
+        assertEquals(15, GlesShaderProgramId.entries.size)
         for (id in GlesShaderProgramId.entries) {
             val es3 = GlesShaderCatalog.shaderPair(id, useEs3 = true)
             val es2 = GlesShaderCatalog.shaderPair(id, useEs3 = false)
@@ -123,7 +143,11 @@ class GlesEngineTest {
         }
 
         // Rigged shaders must preserve ES3 (56) vs ES2 (24) bone budgets.
-        for (riggedId in listOf(GlesShaderProgramId.RIGGED_MESH, GlesShaderProgramId.SHADOW_RIGGED)) {
+        for (riggedId in listOf(
+            GlesShaderProgramId.RIGGED_MESH,
+            GlesShaderProgramId.SHADOW_RIGGED,
+            GlesShaderProgramId.SHADOW_RIGGED_MASKED,
+        )) {
             val es3Vs = GlesShaderCatalog.shaderPair(riggedId, useEs3 = true).vertexSource
             val es2Vs = GlesShaderCatalog.shaderPair(riggedId, useEs3 = false).vertexSource
             assertTrue("${riggedId.name} ES3 must size uBones to MAX_GPU_BONES_ES3", es3Vs.contains("uBones[${GlesShaderCatalog.MAX_GPU_BONES_ES3}]"))
@@ -146,6 +170,215 @@ class GlesEngineTest {
         val waterEs2 = GlesShaderCatalog.shaderPair(GlesShaderProgramId.WATER, useEs3 = false).fragmentSource
         assertTrue("WATER ES3 must use 96.0 specular power", waterEs3.contains("96.0) * 0.95"))
         assertTrue("WATER ES2 must use 64.0 specular power", waterEs2.contains("64.0) * 0.85"))
+    }
+
+    @Test
+    fun es3ShaderCatalogEnforcesCrossStageUboPrecisionParity() {
+        data class UboMember(
+            val name: String,
+            val type: String,
+            val explicitPrecision: String?,
+            val effectivePrecision: String,
+        )
+
+        val defaultPrecisionRegex = Regex("""precision\s+(lowp|mediump|highp)\s+(float|int)\s*;""")
+        val uboBlockRegex = Regex("""layout\s*\(\s*std140\s*\)\s*uniform\s+(\w+)\s*\{([^}]*)\}\s*;""", RegexOption.DOT_MATCHES_ALL)
+        val memberRegex = Regex("""^(?:(lowp|mediump|highp)\s+)?([a-zA-Z_]\w*)\s+([a-zA-Z_]\w*(?:\s*\[\s*\d+\s*\])?)$""")
+
+        fun parseUboBlocks(
+            source: String,
+            isVertex: Boolean,
+        ): Map<String, List<UboMember>> {
+            val cleaned =
+                source
+                    .replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL), "")
+                    .replace(Regex("""//[^\n]*"""), "")
+
+            var defaultFloat = if (isVertex) "highp" else null
+            var defaultInt = if (isVertex) "highp" else "mediump"
+            for (match in defaultPrecisionRegex.findAll(cleaned)) {
+                val qualifier = match.groupValues[1]
+                when (match.groupValues[2]) {
+                    "float" -> defaultFloat = qualifier
+                    "int" -> defaultInt = qualifier
+                }
+            }
+
+            val blocks = LinkedHashMap<String, List<UboMember>>()
+            for (blockMatch in uboBlockRegex.findAll(cleaned)) {
+                val blockName = blockMatch.groupValues[1]
+                val body = blockMatch.groupValues[2]
+                val members = ArrayList<UboMember>()
+                for (rawDecl in body.split(';')) {
+                    val decl = rawDecl.trim()
+                    if (decl.isEmpty()) continue
+                    val memberMatch =
+                        memberRegex.matchEntire(decl)
+                            ?: error("Failed to parse UBO member declaration '$decl' in block '$blockName'")
+                    val explicit = memberMatch.groupValues[1].ifEmpty { null }
+                    val type = memberMatch.groupValues[2]
+                    val name = memberMatch.groupValues[3].replace(Regex("""\s+"""), "")
+                    val isIntType = type == "int" || type == "uint" || type.startsWith("ivec") || type.startsWith("uvec")
+                    val effective =
+                        explicit
+                            ?: (if (isIntType) defaultInt else defaultFloat)
+                            ?: error("No default precision for $type $name in $blockName")
+                    members += UboMember(name = name, type = type, explicitPrecision = explicit, effectivePrecision = effective)
+                }
+                blocks[blockName] = members
+            }
+            return blocks
+        }
+
+        var sharedBlockChecks = 0
+        var boneBlockChecks = 0
+        for (id in GlesShaderProgramId.entries) {
+            val es3 = GlesShaderCatalog.shaderPair(id, useEs3 = true)
+            val vsBlocks = parseUboBlocks(es3.vertexSource, isVertex = true)
+            val fsBlocks = parseUboBlocks(es3.fragmentSource, isVertex = false)
+
+            for ((blockName, vsMembers) in vsBlocks) {
+                if (blockName == "BoneUniforms") {
+                    boneBlockChecks++
+                    for (member in vsMembers) {
+                        assertEquals(
+                            "${id.name} BoneUniforms.${member.name} must declare explicit highp",
+                            "highp",
+                            member.explicitPrecision,
+                        )
+                    }
+                }
+                val fsMembers = fsBlocks[blockName] ?: continue
+                sharedBlockChecks++
+                assertEquals(
+                    "${id.name} UBO '$blockName' member count must match across VS and FS",
+                    vsMembers.size,
+                    fsMembers.size,
+                )
+                for (i in vsMembers.indices) {
+                    val vsM = vsMembers[i]
+                    val fsM = fsMembers[i]
+                    assertEquals("${id.name} UBO '$blockName'[$i] member name mismatch", vsM.name, fsM.name)
+                    assertEquals("${id.name} UBO '$blockName'.${vsM.name} type mismatch", vsM.type, fsM.type)
+                    assertEquals(
+                        "${id.name} UBO '$blockName'.${vsM.name} precision mismatch between VS (${vsM.effectivePrecision}) and FS (${fsM.effectivePrecision})",
+                        vsM.effectivePrecision,
+                        fsM.effectivePrecision,
+                    )
+                    assertEquals(
+                        "${id.name} UBO '$blockName'.${vsM.name} must declare explicit highp in VS",
+                        "highp",
+                        vsM.explicitPrecision,
+                    )
+                    assertEquals(
+                        "${id.name} UBO '$blockName'.${fsM.name} must declare explicit highp in FS",
+                        "highp",
+                        fsM.explicitPrecision,
+                    )
+                }
+            }
+        }
+        assertEquals("Expected PRIM_LIT, PRIM_UNLIT, and RIGGED_MESH to share FrameUniforms across VS/FS", 3, sharedBlockChecks)
+        assertEquals("Expected RIGGED_MESH, SHADOW_RIGGED, and SHADOW_RIGGED_MASKED to declare BoneUniforms", 3, boneBlockChecks)
+    }
+
+    @Test
+    fun riggedMeshEs2FallbackDropsBoneBudgetAndInvalidatesObjectSignature() {
+        var nextHandle = 100
+        val library =
+            GlesShaderLibrary(
+                preferEs3 = true,
+                compilerDelegate = { id ->
+                    val handle = nextHandle++
+                    if (id == GlesShaderProgramId.RIGGED_MESH) {
+                        val fallbackProgram =
+                            GlesProgram(
+                                id = id,
+                                handle = handle,
+                                glslVersionLabel = "gles20_fallback",
+                                maxBones = GlesShaderCatalog.MAX_GPU_BONES_ES2,
+                            )
+                        val record =
+                            MaterialCompileRecord(
+                                name = id.programName,
+                                source = "gles20_fallback",
+                                sizeBytes = 1024,
+                                compileMs = 1L,
+                                error = "ES3 fallback: simulated link failure",
+                            )
+                        fallbackProgram to record
+                    } else {
+                        val es3Program =
+                            GlesProgram(
+                                id = id,
+                                handle = handle,
+                                glslVersionLabel = "gles30",
+                                maxBones = GlesShaderCatalog.MAX_GPU_BONES_ES3,
+                                usesFrameUbo = id in setOf(GlesShaderProgramId.PRIM_LIT, GlesShaderProgramId.PRIM_UNLIT),
+                            )
+                        val record =
+                            MaterialCompileRecord(
+                                name = id.programName,
+                                source = "gles30",
+                                sizeBytes = 1024,
+                                compileMs = 1L,
+                                error = null,
+                            )
+                        es3Program to record
+                    }
+                },
+            )
+
+        // RIGGED_MESH remains deferred after compileCore(), so initial bone budget assumes ES 3.0 (56).
+        library.compileCore()
+        assertTrue("RIGGED_MESH must remain in DEFERRED_PROGRAMS", GlesShaderProgramId.RIGGED_MESH in GlesShaderLibrary.DEFERRED_PROGRAMS)
+        assertEquals(GlesShaderCatalog.MAX_GPU_BONES_ES3, library.maxBonesForRiggedMesh())
+
+        val riggedObj = SimObject(localId = 42L, fullId = UUID(0L, 42L), pcode = PCode.PRIM, isAnimesh = true)
+        val hudObj = SimObject(localId = 99L, fullId = UUID(0L, 99L), pcode = PCode.PRIM)
+        val initialBones = library.maxBonesForRiggedMesh()
+        val initialRiggedSig =
+            computeGlesObjectSignature(
+                o = riggedObj,
+                lod = "high_lod",
+                ownerKey = 7L,
+                gpuSkinningEnabled = true,
+                maxBonesSupported = initialBones,
+            )
+        val initialHudSig = computeGlesObjectSignature(o = hudObj, lod = null, ownerKey = 0L, gpuSkinningEnabled = true)
+
+        // Deferred warmup compiles WATER then RIGGED_MESH; fallback drops bone budget from 56 to 24.
+        library.beginFrame(maxCompilesPerFrame = GlesShaderLibrary.DEFAULT_FRAME_COMPILE_BUDGET)
+        val warmed = library.warmUpNext(maxPrograms = 2)
+        assertEquals(2, warmed)
+        val fallbackBones = library.maxBonesForRiggedMesh()
+        assertEquals(GlesShaderCatalog.MAX_GPU_BONES_ES2, fallbackBones)
+
+        val fallbackRiggedSig =
+            computeGlesObjectSignature(
+                o = riggedObj,
+                lod = "high_lod",
+                ownerKey = 7L,
+                gpuSkinningEnabled = true,
+                maxBonesSupported = fallbackBones,
+            )
+        val afterFallbackHudSig = computeGlesObjectSignature(o = hudObj, lod = null, ownerKey = 0L, gpuSkinningEnabled = true)
+
+        assertNotEquals("Rigged object signature must change when maxBonesSupported drops from 56 to 24", initialRiggedSig, fallbackRiggedSig)
+        assertEquals("Default-parameter HUD signature must remain stable across bone budget fallback", initialHudSig, afterFallbackHudSig)
+
+        val rendererSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
+        assertTrue(
+            "GlesWorldRenderer must pass maxBonesSupported into objectSignature during syncSceneObjects",
+            rendererSrc.contains(
+                "objectSignature(o, lod, ownerAv?.localId ?: 0L, maxBonesSupported, attachRoot?.attachmentPoint ?: 0)",
+            ),
+        )
+        assertTrue(
+            "GlesWorldRenderer must track lastAppliedMaxBonesSupported and trigger forceSync on change",
+            rendererSrc.contains("lastAppliedMaxBonesSupported = maxBonesSupported") &&
+                rendererSrc.contains("currentMaxBones != lastAppliedMaxBonesSupported"),
+        )
     }
 
     @Test
@@ -518,6 +751,55 @@ class GlesEngineTest {
     }
 
     @Test
+    fun glesEs3LitShaderDecodesTextureSeparatelyAndEncodesLinearPbrOnce() {
+        for (program in listOf(GlesShaderProgramId.PRIM_LIT, GlesShaderProgramId.RIGGED_MESH)) {
+            val es3Fs = GlesShaderCatalog.shaderPair(program, useEs3 = true).fragmentSource
+            val es2Fs = GlesShaderCatalog.shaderPair(program, useEs3 = false).fragmentSource
+
+            assertTrue(
+                "${program.name} ES3 must define linearToSrgb transfer helper",
+                "vec3 linearToSrgb(vec3 c)" in es3Fs,
+            )
+            assertTrue(
+                "${program.name} ES3 PBR branch must decode tex.rgb separately from linear uColor.rgb",
+                "vec3 albedoLin = srgbToLinear(clamp(tex.rgb, 0.0, 1.0)) * uColor.rgb;" in es3Fs,
+            )
+            assertFalse(
+                "${program.name} ES3 PBR branch must not double-linearize base.rgb",
+                "srgbToLinear(clamp(base.rgb" in es3Fs,
+            )
+            assertTrue(
+                "${program.name} ES3 PBR branch must compose pbrLin, fullbright albedoLin, emissive, and glow in linear space",
+                "lit = mix(pbrLin, albedoLin, clamp(uFullbright, 0.0, 1.0)) + emissive + albedoLin * (uGlow * (0.85 + uBloomStrength * 0.55));" in es3Fs,
+            )
+            assertFalse(
+                "${program.name} ES3 PBR branch must not apply linearToSrgb before fog/tone-map",
+                "lit = linearToSrgb(litLin);" in es3Fs,
+            )
+            assertTrue(
+                "${program.name} ES3 must apply acesFilm in linear space before linearToSrgb on direct path",
+                "if (uToneMapEnabled > 0.5) outCol = linearToSrgb(acesFilm(outCol));" in es3Fs,
+            )
+            assertFalse(
+                "${program.name} ES3 PBR branch must not use legacy pow(1.0 / 2.2) before emissive",
+                "pow(max(pbrLin, vec3(0.0)), vec3(1.0 / 2.2))" in es3Fs,
+            )
+
+            // ES 2.0 lit shader stays in display space with zero sRGB transfer ALU.
+            assertFalse("${program.name} ES2 must not add srgbToLinear", "srgbToLinear" in es2Fs)
+            assertFalse("${program.name} ES2 must not add linearToSrgb", "linearToSrgb" in es2Fs)
+        }
+
+        // primUnlitShader operates in linear HDR on ES 3.0 and stays in display space on ES 2.0.
+        val unlitEs3 = GlesShaderCatalog.shaderPair(GlesShaderProgramId.PRIM_UNLIT, useEs3 = true).fragmentSource
+        assertTrue("PRIM_UNLIT ES3 must decode sRGB inputs via srgbToLinear", "srgbToLinear" in unlitEs3)
+        assertTrue("PRIM_UNLIT ES3 must encode direct output via linearToSrgb", "linearToSrgb(acesFilm(col))" in unlitEs3)
+        val unlitEs2 = GlesShaderCatalog.shaderPair(GlesShaderProgramId.PRIM_UNLIT, useEs3 = false).fragmentSource
+        assertFalse("PRIM_UNLIT ES2 must not add srgbToLinear", "srgbToLinear" in unlitEs2)
+        assertFalse("PRIM_UNLIT ES2 must not add linearToSrgb", "linearToSrgb" in unlitEs2)
+    }
+
+    @Test
     fun glesPbrAndShadowPipelineContractsAreWiredEndToEnd() {
         val probe = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/RenderBackendProbe.kt")
         val glesRenderer = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
@@ -540,6 +822,10 @@ class GlesEngineTest {
         assertTrue(
             "GlesWorldRenderer must render directional sun shadow map before scene pass",
             glesRenderer.contains("env.renderSunShadowMap("),
+        )
+        assertTrue(
+            "GlesWorldRenderer must pass deviceTier to env.renderSunShadowMap",
+            Regex("""env\.renderSunShadowMap\([^)]*deviceTier\s*=\s*deviceTier""").find(glesRenderer) != null,
         )
         assertTrue(
             "GlesWorldRenderer must toggle face culling for doubleSided materials",
@@ -618,6 +904,80 @@ class GlesEngineTest {
         assertTrue(gles2.statusLine?.contains("OpenGL ES 2.0") == true)
         assertEquals(0, gles2.effectiveSelectedDetail(2))
         assertEquals(0, gles2.effectiveSelectedDetail(1))
+    }
+
+    @Test
+    fun glesTextureCachePropagatesHardwareLimitAndClampsOversizedUploads() {
+        val dummyHttp = object : app.linkpoint.core.net.Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): app.linkpoint.core.net.HttpResponse = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): app.linkpoint.core.net.HttpResponse = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+        }
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        try {
+            val fetcher = app.linkpoint.core.image.TextureFetcher(
+                http = dummyHttp,
+                scope = scope,
+                capability = { null },
+                maxDimension = 1024,
+            )
+            val cache = app.linkpoint.viewer.world.gles.GlesTextureCache(
+                fetcher = fetcher,
+                isEs3 = false,
+                sharedPool = null,
+                maxTextureSize = 256,
+            )
+            assertEquals(256, cache.maxTextureSize)
+            assertEquals(256, fetcher.hardwareMaxDimension)
+            assertEquals(256, fetcher.maxDimension)
+
+            // Oversized TextureData without mip levels must be downsampled to <= maxTextureSize.
+            val oversized = app.linkpoint.core.image.TextureData(
+                width = 512,
+                height = 256,
+                hasAlpha = true,
+                levels = listOf(ByteArray(512 * 256 * 4) { 0x40 }),
+                targetMaxDimension = 512,
+            )
+            val clamped = app.linkpoint.viewer.world.gles.clampTextureForUpload(oversized, maxTextureSize = 256)
+            assertTrue(clamped.width <= 256 && clamped.height <= 256)
+            assertEquals(256, clamped.width)
+            assertEquals(128, clamped.height)
+            assertEquals(256 * 128 * 4, clamped.rgba.size)
+
+            // Texture already within limit passes through untouched.
+            val small = app.linkpoint.core.image.TextureData(
+                width = 64,
+                height = 64,
+                hasAlpha = false,
+                levels = listOf(ByteArray(64 * 64 * 4) { 0x20 }),
+                targetMaxDimension = 64,
+            )
+            val passthrough = app.linkpoint.viewer.world.gles.clampTextureForUpload(small, maxTextureSize = 256)
+            assertEquals(64, passthrough.width)
+            assertEquals(64, passthrough.height)
+
+            // Guardrail: GlesWorldRenderer passes glContext.maxTextureSize into GlesTextureCache.
+            val rendererSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
+            assertTrue(
+                "GlesWorldRenderer must pass glContext.maxTextureSize to GlesTextureCache",
+                rendererSrc.contains("maxTextureSize = glContext.maxTextureSize"),
+            )
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test
@@ -822,7 +1182,181 @@ class GlesEngineTest {
         assertTrue(
             "GlesWorldRenderer must pass bounded shaderTimeSeconds to sky, water, weather, and god rays",
             rendererSrc.contains("timeSeconds = shaderTimeSeconds") &&
-                rendererSrc.contains("post?.drawGodRays(lib[GlesShaderProgramId.GOD_RAYS], aurora, shaderTimeSeconds, vpAspect)"),
+                rendererSrc.contains("post?.drawGodRays(") &&
+                "shaderTimeSeconds,\n                vpAspect," in rendererSrc,
         )
+    }
+
+    @Test
+    fun resolveGlesNormalTextureIdResolvesPbrLegacyBomAndRespectsEs2AndJellyGuards() {
+        val pbrNorm = UUID.fromString("11111111-1111-1111-1111-111111111111")
+        val legacyNorm = UUID.fromString("22222222-2222-2222-2222-222222222222")
+        val bakedUpperNorm = UUID.fromString("33333333-3333-3333-3333-333333333333")
+        val avatarId = UUID.fromString("44444444-4444-4444-4444-444444444444")
+
+        val pbrWithNorm = ResolvedPbr.resolve(null, null).copy(textures = mapOf(TextureSlot.NORMAL to pbrNorm))
+        val pbrWithoutNorm = ResolvedPbr.resolve(null, null)
+        val legacyWithNorm = LegacyMaterial(normMap = legacyNorm)
+        val legacyWithBomNorm = LegacyMaterial(normMap = AvatarTextureSlots.BOM_UPPER)
+        val pbrWithBomNorm =
+            ResolvedPbr.resolve(null, null).copy(textures = mapOf(TextureSlot.NORMAL to AvatarTextureSlots.BOM_UPPER))
+
+        val white = floatArrayOf(1f, 1f, 1f, 1f)
+        val ownerBakedTextures =
+            TextureEntry(
+                default = FaceAppearance(FaceAppearance.NULL_ID, white, 1f, 1f, 0f),
+                faces =
+                mapOf(
+                    AvatarTextureSlots.UPPER_BAKED to FaceAppearance(bakedUpperNorm, white, 1f, 1f, 0f),
+                ),
+            )
+        val ownerAppearance =
+            AvatarAppearanceState(
+                avatarId = avatarId,
+                textures = ownerBakedTextures,
+                authoritativeTexturesReceived = true,
+            )
+
+        // 1. glTF PBR takes strict precedence over legacy NormMap on ES 3.0.
+        assertEquals(
+            pbrNorm,
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = pbrWithNorm,
+                legacyMaterial = legacyWithNorm,
+            ),
+        )
+        assertNull(
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = pbrWithoutNorm,
+                legacyMaterial = legacyWithNorm,
+            ),
+        )
+
+        // 2. Non-PBR faces fall back to legacy RenderMaterials NormMap on ES 3.0.
+        assertEquals(
+            legacyNorm,
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = null,
+                legacyMaterial = legacyWithNorm,
+            ),
+        )
+        assertNull(
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = null,
+                legacyMaterial = null,
+            ),
+        )
+
+        // 3. BoM IMG_USE_BAKED_* sentinels resolve against the owning avatar's baked appearance.
+        assertEquals(
+            bakedUpperNorm,
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = null,
+                legacyMaterial = legacyWithBomNorm,
+                hasOwnerAvatar = true,
+                ownerAppearance = ownerAppearance,
+                ownerAvatarTextures = null,
+            ),
+        )
+        assertEquals(
+            bakedUpperNorm,
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = null,
+                legacyMaterial = legacyWithBomNorm,
+                hasOwnerAvatar = true,
+                ownerAppearance = null,
+                ownerAvatarTextures = ownerBakedTextures,
+            ),
+        )
+        assertEquals(
+            bakedUpperNorm,
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = false,
+                pbr = pbrWithBomNorm,
+                legacyMaterial = legacyWithNorm,
+                hasOwnerAvatar = true,
+                ownerAppearance = ownerAppearance,
+                ownerAvatarTextures = null,
+            ),
+        )
+
+        // 4. ARC JellyDolls suppress normal maps for both PBR and legacy/BoM faces.
+        assertNull(
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = true,
+                pbr = pbrWithNorm,
+                legacyMaterial = legacyWithNorm,
+            ),
+        )
+        assertNull(
+            resolveGlesNormalTextureId(
+                isEs3 = true,
+                isJelly = true,
+                pbr = null,
+                legacyMaterial = legacyWithBomNorm,
+                hasOwnerAvatar = true,
+                ownerAppearance = ownerAppearance,
+                ownerAvatarTextures = ownerBakedTextures,
+            ),
+        )
+
+        // 5. OpenGL ES 2.0 disables normal maps for both PBR and legacy/BoM faces.
+        assertNull(
+            resolveGlesNormalTextureId(
+                isEs3 = false,
+                isJelly = false,
+                pbr = pbrWithNorm,
+                legacyMaterial = legacyWithNorm,
+            ),
+        )
+        assertNull(
+            resolveGlesNormalTextureId(
+                isEs3 = false,
+                isJelly = false,
+                pbr = null,
+                legacyMaterial = legacyWithBomNorm,
+                hasOwnerAvatar = true,
+                ownerAppearance = ownerAppearance,
+                ownerAvatarTextures = ownerBakedTextures,
+            ),
+        )
+    }
+
+    @Test
+    fun glesSunShadowMapSizeRespectsDeviceTierAndDetailCeilings() {
+        // CONSTRAINED is always capped at 1024px even on 1080p with detail 3 and scale 1.5x.
+        for (detail in 1..3) {
+            for (scale in listOf(0.5f, 1.0f, 1.5f)) {
+                val size = resolveGlesSunShadowMapSize(
+                    viewportWidth = 1920,
+                    viewportHeight = 1080,
+                    shadowDetail = detail,
+                    shadowResolutionScale = scale,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                )
+                assertTrue("Expected CONSTRAINED shadow size in 256..1024, got $size", size in 256..1024)
+            }
+        }
+        assertEquals(1024, resolveGlesSunShadowMapSize(1920, 1080, 3, 1.5f, deviceTier = DeviceTier.CONSTRAINED))
+
+        // STANDARD and HIGH_END follow Filament's detail-scaled ceilings.
+        assertEquals(1024, resolveGlesSunShadowMapSize(1920, 1080, 1, 1.0f, deviceTier = DeviceTier.STANDARD))
+        assertEquals(1536, resolveGlesSunShadowMapSize(1920, 1080, 2, 1.0f, deviceTier = DeviceTier.STANDARD))
+        assertEquals(1936, resolveGlesSunShadowMapSize(1920, 1080, 3, 1.0f, deviceTier = DeviceTier.STANDARD))
+        assertEquals(2048, resolveGlesSunShadowMapSize(1920, 1080, 3, 1.5f, deviceTier = DeviceTier.HIGH_END))
     }
 }

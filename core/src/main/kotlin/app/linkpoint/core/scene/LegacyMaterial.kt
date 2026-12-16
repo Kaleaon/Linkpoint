@@ -4,8 +4,14 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.LlsdBinary
 import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.Http
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -54,6 +60,37 @@ enum class LegacyAlphaMode(val wireValue: Int) {
 }
 
 /**
+ * Legacy Blinn-Phong specular parameters carried through [ResolvedPbr] for Filament's lit shaders
+ * when reusing the `uMetallicRoughnessMap` sampler slot for legacy `SpecMap` sampling.
+ */
+data class LegacySpecularParams(
+    /** Specular map texture UUID from `SpecMap`, or null when absent / null UUID. */
+    val specMap: UUID? = null,
+    /** Specular map UV transform decoded from `SpecOffsetX/Y`, `SpecRepeatX/Y`, `SpecRotation`. */
+    val specTransform: TextureTransform = TextureTransform(),
+    /** Specular light tint RGB in `[0f, 1f]` decoded from `SpecColor`. */
+    val specColorR: Float = 1f,
+    val specColorG: Float = 1f,
+    val specColorB: Float = 1f,
+    /** Raw 0..255 Blinn-Phong specular exponent (`SpecExp`, Second Life default 51). */
+    val specExp: Int = LegacyMaterial.DEFAULT_SPEC_EXP,
+    /** Raw 0..255 environment reflection intensity (`EnvIntensity`, Second Life default 0). */
+    val envIntensity: Int = LegacyMaterial.DEFAULT_ENV_INTENSITY,
+) {
+    /** Normalized specular exponent in `[0f, 1f]` (`specExp / 255f`). */
+    val normalizedSpecExp: Float
+        get() = specExp.coerceIn(0, 255) / 255f
+
+    /** Normalized environment reflection intensity in `[0f, 1f]` (`envIntensity / 255f`). */
+    val normalizedEnvIntensity: Float
+        get() = envIntensity.coerceIn(0, 255) / 255f
+
+    /** Specular tint RGB as a 3-element float array in `[0f, 1f]`. */
+    val specColor: FloatArray
+        get() = floatArrayOf(specColorR, specColorG, specColorB)
+}
+
+/**
  * Legacy Blinn-Phong material decoded from the simulator's `RenderMaterials` capability
  * (`LLMaterial`). Includes alpha routing (`DiffuseAlphaMode`, `AlphaMaskCutoff`), normal/specular
  * texture UUIDs and UV transforms, specular tint/exponent (`SpecColor`, `SpecExp`), and
@@ -98,8 +135,10 @@ data class LegacyMaterial(
      * (`metallic = 0.0f`) for Filament's metallic-roughness PBR shaders when no glTF PBR material
      * or `0x4175` override is present.
      *
-     * Routes [normMap] and [normTransform] into [TextureSlot.NORMAL] and derives bounded dielectric
-     * roughness from [specExp], [envIntensity], and specular color peak.
+     * Routes [normMap] and [normTransform] into [TextureSlot.NORMAL], preserves [specMap],
+     * [specTransform], [specColorR]/[specColorG]/[specColorB], [specExp], and [envIntensity]
+     * via [ResolvedPbr.legacySpecular] for per-texel shader evaluation, and derives bounded
+     * dielectric fallback roughness from [specExp], [envIntensity], and specular color peak.
      */
     fun toDielectricPbr(): ResolvedPbr {
         val roughness = deriveDielectricRoughness(
@@ -116,6 +155,15 @@ data class LegacyMaterial(
         }
         val textures = if (normMap != null) mapOf(TextureSlot.NORMAL to normMap) else emptyMap()
         val transforms = if (normMap != null) mapOf(TextureSlot.NORMAL to normTransform) else emptyMap()
+        val legacySpecular = LegacySpecularParams(
+            specMap = specMap,
+            specTransform = specTransform,
+            specColorR = specColorR.coerceIn(0f, 1f),
+            specColorG = specColorG.coerceIn(0f, 1f),
+            specColorB = specColorB.coerceIn(0f, 1f),
+            specExp = specExp.coerceIn(0, 255),
+            envIntensity = envIntensity.coerceIn(0, 255),
+        )
         return ResolvedPbr(
             baseColor = floatArrayOf(1f, 1f, 1f, 1f),
             metallic = 0.0f,
@@ -126,6 +174,7 @@ data class LegacyMaterial(
             doubleSided = false,
             textures = textures,
             transforms = transforms,
+            legacySpecular = legacySpecular,
         )
     }
 
@@ -423,21 +472,26 @@ class LegacyMaterialFetcher(
     private val scope: CoroutineScope,
     private val capability: () -> String?,
     private val maxEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
-    maxConcurrent: Int = 2,
+    maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     private val batchDelayMs: Long = 16L,
-    private val maxBatchSize: Int = 64,
+    maxBatchSize: Int = DEFAULT_MAX_BATCH_SIZE,
     private val dispatcher: CoroutineContext = EmptyCoroutineContext,
+    maxResponseBytes: Int = Caps.MAX_CAPABILITY_RESPONSE_BYTES,
 ) {
     private data class CacheSlot(val material: LegacyMaterial?)
 
+    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
+    val maxBatchSize: Int = maxBatchSize.coerceAtLeast(1)
+    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
     private val lock = Any()
     private val generation = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _completionVersion = MutableStateFlow(0L)
     private val lru = LinkedHashMap<UUID, CacheSlot>(128, 0.75f, true)
     private val inFlight = HashSet<UUID>()
     private val pendingQueue = LinkedHashSet<UUID>()
     private var flushScheduled = false
     private var drainJob: kotlinx.coroutines.Job? = null
-    private val gate = Semaphore(maxConcurrent)
+    private val gate = Semaphore(this.maxConcurrent)
 
     /** Return the cached [LegacyMaterial] if available, or null if pending, absent, or unknown. */
     fun peek(id: UUID): LegacyMaterial? {
@@ -450,6 +504,17 @@ class LegacyMaterialFetcher(
         if (id == FaceAppearance.NULL_ID) return false
         return synchronized(lock) { id in inFlight }
     }
+
+    /** Reactive stream of [completionVersion] for event-driven observers and tests. */
+    val completionVersionFlow: StateFlow<Long> = _completionVersion.asStateFlow()
+
+    /** Monotonic version incremented whenever a material batch completes or the cache is cleared. */
+    val completionVersion: Long
+        get() = _completionVersion.value
+
+    /** Number of legacy material fetches currently queued or in flight. */
+    val pending: Int
+        get() = synchronized(lock) { inFlight.size }
 
     /** Number of entries currently retained in the bounded LRU cache. */
     val cachedCount: Int
@@ -493,55 +558,81 @@ class LegacyMaterialFetcher(
 
     private suspend fun drainBatches(batchGen: Long) {
         while (generation.get() == batchGen) {
-            val batch: List<UUID> = synchronized(lock) {
+            val workerCount = synchronized(lock) {
                 if (generation.get() != batchGen || pendingQueue.isEmpty()) {
                     if (generation.get() == batchGen) flushScheduled = false
                     return
                 }
-                val chunk = ArrayList<UUID>(minOf(pendingQueue.size, maxBatchSize))
-                val it = pendingQueue.iterator()
-                while (it.hasNext() && chunk.size < maxBatchSize) {
-                    chunk.add(it.next())
-                    it.remove()
-                }
-                chunk
+                val batchSize = maxBatchSize.coerceAtLeast(1)
+                val pendingBatches = (pendingQueue.size + batchSize - 1) / batchSize
+                minOf(maxConcurrent, pendingBatches)
             }
-            val capUrl = capability()
-            if (capUrl == null) {
-                synchronized(lock) {
-                    if (generation.get() == batchGen) {
-                        inFlight.removeAll(batch.toSet())
+            coroutineScope {
+                repeat(workerCount) {
+                    launch {
+                        while (generation.get() == batchGen) {
+                            val batch = dequeueBatch(batchGen) ?: break
+                            fetchAndStoreBatch(batch, batchGen)
+                        }
                     }
                 }
-                continue
             }
-            val decoded = gate.withPermit {
-                if (generation.get() != batchGen) return
-                runCatching {
-                    val body = LegacyMaterialCodec.encodeRequest(batch)
-                    val resp = http.post(
-                        capUrl,
-                        body,
-                        "application/llsd+xml",
-                        mapOf("Accept" to "application/llsd+xml"),
-                        30_000,
-                        maxResponseBytes = Caps.MAX_CAPABILITY_RESPONSE_BYTES,
-                    )
-                    if (!resp.ok) throw java.io.IOException("RenderMaterials HTTP ${resp.status}")
-                    LegacyMaterialCodec.decodeResponse(resp.body)
-                }.getOrNull()
-            }
+        }
+    }
+
+    private fun dequeueBatch(batchGen: Long): List<UUID>? = synchronized(lock) {
+        if (generation.get() != batchGen || pendingQueue.isEmpty()) return null
+        val batchSize = maxBatchSize.coerceAtLeast(1)
+        val chunk = ArrayList<UUID>(minOf(pendingQueue.size, batchSize))
+        val it = pendingQueue.iterator()
+        while (it.hasNext() && chunk.size < batchSize) {
+            chunk.add(it.next())
+            it.remove()
+        }
+        chunk
+    }
+
+    private suspend fun fetchAndStoreBatch(batch: List<UUID>, batchGen: Long) {
+        val capUrl = capability()
+        if (capUrl == null) {
             synchronized(lock) {
-                if (generation.get() != batchGen) return
-                for (id in batch) {
-                    inFlight.remove(id)
-                    if (decoded != null) {
-                        putBoundedLocked(id, CacheSlot(decoded[id]))
-                    } else {
-                        // Negative-cache failed requests for the session to avoid retry storms.
-                        putBoundedLocked(id, CacheSlot(null))
-                    }
+                if (generation.get() == batchGen) {
+                    inFlight.removeAll(batch.toSet())
                 }
+            }
+            return
+        }
+        val decoded = gate.withPermit {
+            if (generation.get() != batchGen) return
+            runCatching {
+                val body = LegacyMaterialCodec.encodeRequest(batch)
+                val resp = http.post(
+                    capUrl,
+                    body,
+                    "application/llsd+xml",
+                    mapOf("Accept" to "application/llsd+xml"),
+                    30_000,
+                    maxResponseBytes = maxResponseBytes,
+                )
+                if (!resp.ok) throw java.io.IOException("RenderMaterials HTTP ${resp.status}")
+                LegacyMaterialCodec.decodeResponse(resp.body)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+            }.getOrNull()
+        }
+        synchronized(lock) {
+            if (generation.get() != batchGen) return
+            for (id in batch) {
+                inFlight.remove(id)
+                if (decoded != null) {
+                    putBoundedLocked(id, CacheSlot(decoded[id]))
+                } else {
+                    // Negative-cache failed requests for the session to avoid retry storms.
+                    putBoundedLocked(id, CacheSlot(null))
+                }
+            }
+            if (batch.isNotEmpty()) {
+                _completionVersion.update { it + 1L }
             }
         }
     }
@@ -571,11 +662,35 @@ class LegacyMaterialFetcher(
             inFlight.clear()
             pendingQueue.clear()
             flushScheduled = false
+            _completionVersion.update { it + 1L }
         }
         jobToCancel?.cancel()
     }
 
     companion object {
         const val DEFAULT_MAX_CACHE_ENTRIES: Int = 2048
+        const val DEFAULT_MAX_CONCURRENT: Int = 2
+        const val DEFAULT_MAX_BATCH_SIZE: Int = 64
+
+        /** Construct a [LegacyMaterialFetcher] configured with the limits of [tier]. */
+        fun forStreamingTier(
+            tier: AssetStreamingTier,
+            http: Http,
+            scope: CoroutineScope,
+            capability: () -> String?,
+            maxEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
+            batchDelayMs: Long = 16L,
+            dispatcher: CoroutineContext = EmptyCoroutineContext,
+        ): LegacyMaterialFetcher = LegacyMaterialFetcher(
+            http = http,
+            scope = scope,
+            capability = capability,
+            maxEntries = maxEntries,
+            maxConcurrent = tier.legacyMaterialMaxConcurrent,
+            batchDelayMs = batchDelayMs,
+            maxBatchSize = tier.legacyMaterialMaxBatchSize,
+            dispatcher = dispatcher,
+            maxResponseBytes = tier.legacyMaterialMaxResponseBytes,
+        )
     }
 }

@@ -4,6 +4,31 @@ import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.HudLayout
 import app.linkpoint.core.scene.HudPick
 import app.linkpoint.core.scene.Vec3
+import java.util.UUID
+
+/** Stable identity key for a worn HUD across region transitions where simulator local IDs change. */
+sealed interface HudStableKey {
+    data class AttachItem(val attachItemId: UUID) : HudStableKey
+    data class ObjectUuid(val fullId: UUID) : HudStableKey
+    data class Local(val localId: Long) : HudStableKey
+}
+
+/** Identity metadata for a worn HUD root prim in the current region. */
+data class WornHudIdentity(
+    val localId: Long,
+    val attachItemId: UUID? = null,
+    val fullId: UUID? = null,
+) {
+    fun stableKey(): HudStableKey = when {
+        attachItemId != null && attachItemId != ZERO_UUID -> HudStableKey.AttachItem(attachItemId)
+        fullId != null && fullId != ZERO_UUID -> HudStableKey.ObjectUuid(fullId)
+        else -> HudStableKey.Local(localId)
+    }
+
+    private companion object {
+        val ZERO_UUID = UUID(0L, 0L)
+    }
+}
 
 /** Per-HUD layout transform (effective scale factor, pan offsets, and viewport edge padding). */
 data class HudLayoutTransform(
@@ -28,7 +53,9 @@ data class HudPickHit(
  * `WorldRenderer` (Filament) and `GlesWorldRenderer` (GLES).
  *
  * - Maintains an ordered set of visible HUD root local IDs (`visibleHudIds`).
- * - Stores independent [HudLayoutTransform] overrides per HUD local ID.
+ * - Stores independent [HudLayoutTransform] overrides and manual-hide choices keyed by
+ *   [HudStableKey] so preferences survive teleports and region crossings when simulator
+ *   local IDs change.
  * - Tracks `activeEditHudId` for Adjust HUD mode (falls back to the topmost visible HUD).
  * - Auto-displays all newly worn non-hidden HUDs (including multiple HUDs at login) while
  *   respecting manual hides for already-worn HUDs and removing detached HUDs automatically.
@@ -40,8 +67,10 @@ class MultiHudState(
 ) {
     private val lock = Any()
     private val visible = LinkedHashSet<Long>()
-    private val layouts = HashMap<Long, HudLayoutTransform>()
-    private var lastWornIds: Set<Long> = emptySet()
+    private val layouts = HashMap<HudStableKey, HudLayoutTransform>()
+    private val manuallyHiddenKeys = HashSet<HudStableKey>()
+    private var lastWornKeys: Set<HudStableKey> = emptySet()
+    private val localIdToKey = HashMap<Long, HudStableKey>()
     private var globalScaleFactor: Float = 1f
     private var globalPaddingH: Float = 0f
     private var globalPaddingTop: Float = 0f
@@ -60,8 +89,16 @@ class MultiHudState(
     val displayedHudId: Long?
         get() = activeEditHudId ?: visibleHudIds.lastOrNull()
 
+    private fun keyFor(localId: Long): HudStableKey = localIdToKey[localId] ?: HudStableKey.Local(localId)
+
+    private fun canUpgradeKey(from: HudStableKey, to: HudStableKey): Boolean = when (from) {
+        is HudStableKey.Local -> to is HudStableKey.ObjectUuid || to is HudStableKey.AttachItem
+        is HudStableKey.ObjectUuid -> to is HudStableKey.AttachItem
+        is HudStableKey.AttachItem -> false
+    }
+
     fun transformFor(id: Long): HudLayoutTransform = synchronized(lock) {
-        val raw = layouts[id] ?: HudLayoutTransform()
+        val raw = layouts[keyFor(id)] ?: HudLayoutTransform()
         val effectiveScale = (raw.scaleFactor * globalScaleFactor).coerceIn(minScale, maxScale)
         HudLayoutTransform(
             scaleFactor = effectiveScale,
@@ -74,7 +111,19 @@ class MultiHudState(
     }
 
     fun layoutSnapshots(): Map<Long, HudLayoutTransform> = synchronized(lock) {
-        HashMap(layouts)
+        val result = HashMap<Long, HudLayoutTransform>(layouts.size)
+        for ((localId, key) in localIdToKey) {
+            val transform = layouts[key]
+            if (transform != null) {
+                result[localId] = transform
+            }
+        }
+        for ((key, transform) in layouts) {
+            if (key is HudStableKey.Local && key.localId !in result) {
+                result[key.localId] = transform
+            }
+        }
+        result
     }
 
     fun activeTransform(): HudLayoutTransform {
@@ -117,39 +166,103 @@ class MultiHudState(
 
     /**
      * Reconcile the set of currently worn HUD root IDs with visibility state:
-     * - Newly worn HUDs (`id !in lastWornIds`) are auto-shown in deterministic order.
-     * - Detached HUDs (`id !in wornSet`) are removed from [visibleHudIds] and [activeEditHudId].
+     * - Newly worn HUDs (`key !in lastWornKeys`) are auto-shown in deterministic order.
+     * - Detached HUDs (`key in lastWornKeys && key !in incomingKeys`) are removed from
+     *   [visibleHudIds], [activeEditHudId], saved layouts, and manual-hide memory.
      * - Previously worn HUDs that the resident manually hid stay hidden.
      *
      * Returns `true` if visibility or active target changed.
      */
-    fun reconcileWornHuds(wornIds: List<Long>): Boolean = synchronized(lock) {
-        val wornSet = wornIds.toHashSet()
+    fun reconcileWornHuds(wornIds: List<Long>): Boolean = reconcileWornHuds(wornIds.map { WornHudIdentity(localId = it) })
+
+    /**
+     * Reconcile the set of currently worn HUDs (carrying stable attachment/object identity) with
+     * visibility and per-HUD layout state.
+     *
+     * Returns `true` if visibility or active target changed.
+     */
+    @JvmName("reconcileWornHudIdentities")
+    fun reconcileWornHuds(wornHuds: List<WornHudIdentity>): Boolean = synchronized(lock) {
+        val activeLastWornKeys = HashSet(lastWornKeys)
+        val nextLocalIdToKey = HashMap<Long, HudStableKey>(wornHuds.size)
+        val nextKeyToLocalId = HashMap<HudStableKey, Long>(wornHuds.size)
+        val incomingKeys = HashSet<HudStableKey>(wornHuds.size)
+        val resolved = ArrayList<Pair<Long, HudStableKey>>(wornHuds.size)
+
+        for (hud in wornHuds) {
+            val key = hud.stableKey()
+            val prevKey = localIdToKey[hud.localId]
+            if (prevKey != null && prevKey != key && canUpgradeKey(prevKey, key)) {
+                val prevLayout = layouts.remove(prevKey)
+                if (prevLayout != null) {
+                    layouts[key] = prevLayout
+                }
+                if (manuallyHiddenKeys.remove(prevKey)) {
+                    manuallyHiddenKeys.add(key)
+                }
+                if (activeLastWornKeys.remove(prevKey)) {
+                    activeLastWornKeys.add(key)
+                }
+            }
+            nextLocalIdToKey[hud.localId] = key
+            nextKeyToLocalId.putIfAbsent(key, hud.localId)
+            incomingKeys.add(key)
+            resolved.add(hud.localId to key)
+        }
+
         var changed = false
 
-        // Remove any HUD that is no longer worn.
-        val iter = visible.iterator()
-        while (iter.hasNext()) {
-            if (iter.next() !in wornSet) {
-                iter.remove()
-                changed = true
+        // Rebuild visible list: drop detached HUDs (or HUDs whose upgraded key is manually hidden),
+        // and remap any already-visible stable key whose localId changed in place.
+        val nextVisible = LinkedHashSet<Long>(visible.size + wornHuds.size)
+        var nextActive = activeEditHudId
+        for (visibleId in visible) {
+            val directKey = nextLocalIdToKey[visibleId]
+            if (directKey != null) {
+                if (directKey !in manuallyHiddenKeys) {
+                    nextVisible.add(visibleId)
+                } else {
+                    changed = true
+                }
+            } else {
+                val prevKey = localIdToKey[visibleId]
+                val remappedLocalId = prevKey?.let { nextKeyToLocalId[it] }
+                if (remappedLocalId != null && prevKey !in manuallyHiddenKeys) {
+                    nextVisible.add(remappedLocalId)
+                    if (nextActive == visibleId) {
+                        nextActive = remappedLocalId
+                    }
+                    changed = true
+                } else {
+                    changed = true
+                }
             }
         }
-        val layoutIter = layouts.keys.iterator()
-        while (layoutIter.hasNext()) {
-            if (layoutIter.next() !in wornSet) {
-                layoutIter.remove()
+        if (changed) {
+            visible.clear()
+            visible.addAll(nextVisible)
+        }
+
+        // Prune layouts and manual-hide memory ONLY for keys that were actively worn and are now absent.
+        for (prevWornKey in activeLastWornKeys) {
+            if (prevWornKey !in incomingKeys) {
+                layouts.remove(prevWornKey)
+                manuallyHiddenKeys.remove(prevWornKey)
             }
         }
-        if (activeEditHudId != null && activeEditHudId !in visible) {
-            activeEditHudId = visible.lastOrNull()
+
+        if (nextActive != null && nextActive !in visible) {
+            nextActive = visible.lastOrNull()
+        }
+        if (nextActive != activeEditHudId) {
+            activeEditHudId = nextActive
             changed = true
         }
 
-        // Auto-show every newly worn HUD (including multiple HUDs at login).
-        for (id in wornIds) {
-            if (id !in lastWornIds) {
-                if (visible.add(id)) {
+        // Auto-show every newly worn HUD (including multiple HUDs at login) unless manually hidden.
+        for ((localId, key) in resolved) {
+            if (key !in activeLastWornKeys && key !in manuallyHiddenKeys) {
+                if (visible.add(localId)) {
                     changed = true
                 }
             }
@@ -159,7 +272,9 @@ class MultiHudState(
             changed = true
         }
 
-        lastWornIds = wornSet
+        localIdToKey.clear()
+        localIdToKey.putAll(nextLocalIdToKey)
+        lastWornKeys = incomingKeys
         if (changed) {
             visibleHudIds = visible.toList()
             stateRevision++
@@ -167,17 +282,35 @@ class MultiHudState(
         changed
     }
 
-    /** Clear worn-HUD tracking when own avatar is not yet present. */
-    fun clearWornTracking() = synchronized(lock) {
-        lastWornIds = emptySet()
+    /**
+     * Clear active worn-HUD visibility and tracking when own avatar is not present or changes
+     * regions. Preserves manually hidden HUD choices and layout overrides keyed by [HudStableKey]
+     * so they survive teleports and region crossings.
+     *
+     * Returns `true` if visibility or active target changed.
+     */
+    fun clearWornTracking(): Boolean = synchronized(lock) {
+        val changed = visible.isNotEmpty() || activeEditHudId != null
+        visible.clear()
+        activeEditHudId = null
+        lastWornKeys = emptySet()
+        localIdToKey.clear()
+        if (changed) {
+            visibleHudIds = emptyList()
+            stateRevision++
+        }
+        changed
     }
 
     fun setVisible(id: Long, show: Boolean): Boolean = synchronized(lock) {
+        val key = keyFor(id)
         val changed = if (show) {
+            manuallyHiddenKeys.remove(key)
             val added = visible.add(id)
             if (activeEditHudId == null) activeEditHudId = id
             added
         } else {
+            manuallyHiddenKeys.add(key)
             val removed = visible.remove(id)
             if (activeEditHudId == id) {
                 activeEditHudId = visible.lastOrNull()
@@ -198,6 +331,7 @@ class MultiHudState(
     fun showAll(wornIds: List<Long>): Boolean = synchronized(lock) {
         var changed = false
         for (id in wornIds) {
+            manuallyHiddenKeys.remove(keyFor(id))
             if (visible.add(id)) changed = true
         }
         if (activeEditHudId == null && visible.isNotEmpty()) {
@@ -211,7 +345,63 @@ class MultiHudState(
         changed
     }
 
+    /** Snapshot of visible HUD order and active edit target for temporary suppression (e.g. snapshot capture). */
+    data class HudVisibilitySnapshot(
+        val visibleIds: List<Long>,
+        val activeEditHudId: Long?,
+    )
+
+    /**
+     * Atomically hide all currently visible HUDs without modifying [manuallyHiddenKeys], returning
+     * a [HudVisibilitySnapshot] that [restoreTemporarySuppression] can restore verbatim.
+     */
+    fun suppressAllTemporarily(): HudVisibilitySnapshot = synchronized(lock) {
+        val snapshot = HudVisibilitySnapshot(
+            visibleIds = visible.toList(),
+            activeEditHudId = activeEditHudId,
+        )
+        if (visible.isNotEmpty() || activeEditHudId != null) {
+            visible.clear()
+            activeEditHudId = null
+            visibleHudIds = emptyList()
+            stateRevision++
+        }
+        snapshot
+    }
+
+    /**
+     * Restore the exact HUD visibility order and active HUD from a [HudVisibilitySnapshot] captured
+     * by [suppressAllTemporarily], without modifying [manuallyHiddenKeys].
+     *
+     * Returns `true` if visibility or active target changed.
+     */
+    fun restoreTemporarySuppression(snapshot: HudVisibilitySnapshot): Boolean = synchronized(lock) {
+        val nextVisible = LinkedHashSet<Long>(snapshot.visibleIds.size)
+        val filterByWorn = lastWornKeys.isNotEmpty()
+        for (id in snapshot.visibleIds) {
+            if (!filterByWorn || id in localIdToKey) {
+                nextVisible.add(id)
+            }
+        }
+        val nextActive = snapshot.activeEditHudId?.takeIf { it in nextVisible } ?: nextVisible.lastOrNull()
+        val prevVisibleList = visible.toList()
+        val nextVisibleList = nextVisible.toList()
+        val changed = prevVisibleList != nextVisibleList || activeEditHudId != nextActive
+        if (changed) {
+            visible.clear()
+            visible.addAll(nextVisible)
+            activeEditHudId = nextActive
+            visibleHudIds = nextVisibleList
+            stateRevision++
+        }
+        changed
+    }
+
     fun hideAll(): Boolean = synchronized(lock) {
+        manuallyHiddenKeys.addAll(lastWornKeys)
+        for (id in visible) {
+            manuallyHiddenKeys.add(keyFor(id))
+        }
         if (visible.isEmpty() && activeEditHudId == null) return false
         visible.clear()
         activeEditHudId = null
@@ -222,6 +412,7 @@ class MultiHudState(
 
     /** Ensure [id] is visible and select it as the active HUD for Adjust mode. */
     fun focusForEdit(id: Long) = synchronized(lock) {
+        manuallyHiddenKeys.remove(keyFor(id))
         val added = visible.add(id)
         val activeChanged = activeEditHudId != id
         activeEditHudId = id
@@ -236,6 +427,10 @@ class MultiHudState(
     /** Legacy single-HUD selector compatibility: `null` hides all; non-null shows and focuses [id]. */
     fun selectHud(id: Long?) = synchronized(lock) {
         if (id == null) {
+            manuallyHiddenKeys.addAll(lastWornKeys)
+            for (visibleId in visible) {
+                manuallyHiddenKeys.add(keyFor(visibleId))
+            }
             if (visible.isNotEmpty() || activeEditHudId != null) {
                 visible.clear()
                 activeEditHudId = null
@@ -243,6 +438,7 @@ class MultiHudState(
                 stateRevision++
             }
         } else {
+            manuallyHiddenKeys.remove(keyFor(id))
             val added = visible.add(id)
             val activeChanged = activeEditHudId != id
             activeEditHudId = id
@@ -258,11 +454,12 @@ class MultiHudState(
     /** Adjust scale of the active HUD by additive [delta]; returns new scale or null if no active HUD. */
     fun adjustScale(delta: Float): Pair<Float, Boolean>? = synchronized(lock) {
         val target = activeEditHudId ?: visible.lastOrNull() ?: return null
-        val cur = layouts[target] ?: HudLayoutTransform()
+        val key = keyFor(target)
+        val cur = layouts[key] ?: HudLayoutTransform()
         val next = (cur.scaleFactor + delta).coerceIn(minScale, maxScale)
         val changed = next != cur.scaleFactor
         if (changed) {
-            layouts[target] = cur.copy(scaleFactor = next)
+            layouts[key] = cur.copy(scaleFactor = next)
             stateRevision++
         }
         next to changed
@@ -272,10 +469,11 @@ class MultiHudState(
     fun multiplyScale(ratio: Float) {
         synchronized(lock) {
             val target = activeEditHudId ?: visible.lastOrNull() ?: return
-            val cur = layouts[target] ?: HudLayoutTransform()
+            val key = keyFor(target)
+            val cur = layouts[key] ?: HudLayoutTransform()
             val next = (cur.scaleFactor * ratio).coerceIn(minScale, maxScale)
             if (next != cur.scaleFactor) {
-                layouts[target] = cur.copy(scaleFactor = next)
+                layouts[key] = cur.copy(scaleFactor = next)
                 stateRevision++
             }
         }
@@ -285,11 +483,12 @@ class MultiHudState(
     fun nudgeOffset(deltaX: Float, deltaY: Float) {
         synchronized(lock) {
             val target = activeEditHudId ?: visible.lastOrNull() ?: return
-            val cur = layouts[target] ?: HudLayoutTransform()
+            val key = keyFor(target)
+            val cur = layouts[key] ?: HudLayoutTransform()
             val nextX = (cur.offsetX + deltaX).coerceIn(-maxOffset, maxOffset)
             val nextY = (cur.offsetY + deltaY).coerceIn(-maxOffset, maxOffset)
             if (nextX != cur.offsetX || nextY != cur.offsetY) {
-                layouts[target] = cur.copy(offsetX = nextX, offsetY = nextY)
+                layouts[key] = cur.copy(offsetX = nextX, offsetY = nextY)
                 stateRevision++
             }
         }
@@ -299,9 +498,10 @@ class MultiHudState(
     fun resetActiveLayout() {
         synchronized(lock) {
             val target = activeEditHudId ?: visible.lastOrNull() ?: return
+            val key = keyFor(target)
             val defaultTransform = HudLayoutTransform()
-            val prev = layouts[target] ?: defaultTransform
-            layouts[target] = defaultTransform
+            val prev = layouts[key] ?: defaultTransform
+            layouts[key] = defaultTransform
             if (prev != defaultTransform) {
                 stateRevision++
             }
@@ -322,28 +522,52 @@ class MultiHudState(
             visible.clear()
             for (id in visibleIds) visible.add(id)
             if (displayedHudId != null) visible.add(displayedHudId)
+            localIdToKey.clear()
             layouts.clear()
             for ((id, t) in savedLayouts) {
-                layouts[id] = HudLayoutTransform(
+                val key = HudStableKey.Local(id)
+                localIdToKey[id] = key
+                layouts[key] = HudLayoutTransform(
                     scaleFactor = t.scaleFactor.coerceIn(minScale, maxScale),
                     offsetX = t.offsetX.coerceIn(-maxOffset, maxOffset),
                     offsetY = t.offsetY.coerceIn(-maxOffset, maxOffset),
                 )
             }
-            if (displayedHudId != null && displayedHudId !in layouts) {
-                layouts[displayedHudId] = HudLayoutTransform(
-                    scaleFactor = scaleFactor.coerceIn(minScale, maxScale),
-                    offsetX = offsetX.coerceIn(-maxOffset, maxOffset),
-                    offsetY = offsetY.coerceIn(-maxOffset, maxOffset),
-                )
+            if (displayedHudId != null) {
+                val displayedKey = HudStableKey.Local(displayedHudId)
+                localIdToKey[displayedHudId] = displayedKey
+                if (displayedKey !in layouts) {
+                    val clampedScale = if (scaleFactor.isFinite()) scaleFactor.coerceIn(minScale, maxScale) else 1f
+                    val clampedOffsetX = if (offsetX.isFinite()) offsetX.coerceIn(-maxOffset, maxOffset) else 0f
+                    val clampedOffsetY = if (offsetY.isFinite()) offsetY.coerceIn(-maxOffset, maxOffset) else 0f
+                    if (clampedScale != 1f || clampedOffsetX != 0f || clampedOffsetY != 0f) {
+                        layouts[displayedKey] = HudLayoutTransform(
+                            scaleFactor = clampedScale,
+                            offsetX = clampedOffsetX,
+                            offsetY = clampedOffsetY,
+                        )
+                    }
+                }
+            }
+            manuallyHiddenKeys.clear()
+            for (id in knownWornIds) {
+                val key = HudStableKey.Local(id)
+                localIdToKey[id] = key
+                if (id !in visible) {
+                    manuallyHiddenKeys.add(key)
+                }
+            }
+            for (id in visible) {
+                localIdToKey.putIfAbsent(id, HudStableKey.Local(id))
             }
             activeEditHudId = displayedHudId ?: visible.lastOrNull()
             visibleHudIds = visible.toList()
-            lastWornIds = if (knownWornIds.isNotEmpty()) {
+            val allWornIds = if (knownWornIds.isNotEmpty()) {
                 (knownWornIds + visible).toHashSet()
             } else {
                 visible.toHashSet()
             }
+            lastWornKeys = allWornIds.mapTo(HashSet(allWornIds.size)) { HudStableKey.Local(it) }
             stateRevision++
         }
     }

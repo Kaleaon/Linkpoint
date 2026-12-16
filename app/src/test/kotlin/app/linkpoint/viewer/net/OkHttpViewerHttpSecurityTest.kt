@@ -6,6 +6,7 @@ import app.linkpoint.core.net.EndpointBlockedException
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.viewer.ui.selectHttpsSplashUrl
 import app.linkpoint.viewer.ui.shouldBlockSplashNavigation
+import app.linkpoint.viewer.ui.shouldBlockSplashSubresource
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -126,17 +127,84 @@ class OkHttpViewerHttpSecurityTest {
     fun splashWebViewHelpersEnforceHttpsOnlyAndManifestUsesNetworkSecurityConfig() {
         assertEquals(
             "https://viewer-splash.secondlife.com/",
-            selectHttpsSplashUrl("http://insecure.example.org/welcome", "https://viewer-splash.secondlife.com/"),
+            selectHttpsSplashUrl(
+                "http://insecure.example.org/welcome",
+                "https://127.0.0.1:8443/probe",
+                "https://localhost:8443/probe",
+                "https://[::1]:8443/probe",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://192.168.1.1/admin",
+                "https://viewer-splash.secondlife.com/",
+            ),
         )
         assertEquals(
             "",
-            selectHttpsSplashUrl("http://insecure.example.org/welcome", "javascript:alert(1)", "file:///etc/passwd"),
+            selectHttpsSplashUrl(
+                "http://insecure.example.org/welcome",
+                "javascript:alert(1)",
+                "file:///etc/passwd",
+                "https://127.0.0.1:8443/probe",
+                "https://localhost:8443/probe",
+                "https://[::1]:8443/probe",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://192.168.1.1/admin",
+            ),
         )
 
         assertFalse(shouldBlockSplashNavigation("https://www.osgrid.org/index.php/welcome"))
         assertTrue(shouldBlockSplashNavigation("http://www.osgrid.org/index.php/welcome"))
         assertTrue(shouldBlockSplashNavigation("https://user:pass@www.osgrid.org/"))
         assertTrue(shouldBlockSplashNavigation("javascript:alert(1)"))
+        for (nonPublic in listOf(
+            "https://127.0.0.1:8443/probe",
+            "https://localhost:8443/probe",
+            "https://[::1]:8443/probe",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/admin",
+            "https://10.0.2.2/internal",
+            "https://100.64.0.1/cgnat",
+            "https://printer.local/status",
+        )) {
+            assertTrue("Expected splash navigation block for $nonPublic", shouldBlockSplashNavigation(nonPublic))
+        }
+
+        val dnsLookups = AtomicInteger(0)
+        val publicResolverPolicy = EndpointPolicy.withResolver(allowsLocal = false) { host ->
+            dnsLookups.incrementAndGet()
+            when (host) {
+                "viewer-splash.secondlife.com" -> listOf(InetAddress.getByAddress(host, byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+
+                "rebind-loopback.example.test" -> listOf(InetAddress.getByAddress(host, byteArrayOf(127, 0, 0, 1)))
+
+                "rebind-mixed.example.test" -> listOf(
+                    InetAddress.getByAddress(host, byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
+                    InetAddress.getByAddress(host, byteArrayOf(192.toByte(), 168.toByte(), 1, 1)),
+                )
+
+                "metadata.example.test" -> listOf(InetAddress.getByAddress(host, byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())))
+
+                else -> throw java.net.UnknownHostException(host)
+            }
+        }
+        assertFalse(shouldBlockSplashSubresource("https://viewer-splash.secondlife.com/index.html", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://rebind-loopback.example.test/beacon", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://rebind-mixed.example.test/beacon", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://metadata.example.test/latest/meta-data/", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://unresolvable.example.invalid/script.js", publicResolverPolicy))
+
+        val lookupsBeforeLiteralChecks = dnsLookups.get()
+        assertTrue(shouldBlockSplashSubresource("https://127.0.0.1:8443/probe", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://localhost:8443/probe", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://[::1]:8443/probe", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://169.254.169.254/latest/meta-data/", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("https://192.168.1.1/admin", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource("http://viewer-splash.secondlife.com/insecure.js", publicResolverPolicy))
+        assertTrue(shouldBlockSplashSubresource(null, publicResolverPolicy))
+        assertEquals(
+            "Syntactically blocked literals and non-HTTPS URLs must fail before DNS resolution",
+            lookupsBeforeLiteralChecks,
+            dnsLookups.get(),
+        )
 
         val manifest = readRepoFile("app/src/main/AndroidManifest.xml")
         assertFalse(manifest.contains("usesCleartextTraffic=\"true\""))

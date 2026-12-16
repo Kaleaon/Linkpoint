@@ -3,7 +3,13 @@ package app.linkpoint.viewer.locale
 import android.content.SharedPreferences
 import app.linkpoint.viewer.LoginFormDraft
 import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.data.PrefsKeyRegistry
+import app.linkpoint.viewer.ui.SETTINGS_CONNECTION_PANEL_KEY
+import app.linkpoint.viewer.ui.SETTINGS_MATURITY_PANEL_KEY
+import app.linkpoint.viewer.ui.SETTINGS_NOTIFICATIONS_PANEL_KEY
+import app.linkpoint.viewer.ui.SETTINGS_PANEL_DESCRIPTORS
 import app.linkpoint.viewer.ui.resolveRestoredDestination
+import app.linkpoint.viewer.ui.resolveSettingsPanelIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -152,24 +158,46 @@ class AppLanguageAndPickerContractTest {
 
     @Test
     fun loginScreenAndSettingsScreenShareLanguagePickerAndKeepScrollIndicesAccurate() {
-        val loginSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt")
+        val loginSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt") +
+            "\n" + readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreenLogic.kt")
         assertTrue(loginSrc.contains("login_language_button"))
         assertTrue(loginSrc.contains("Icons.Filled.Language"))
         assertTrue(loginSrc.contains("LanguagePickerSheet(host = host"))
         assertTrue(loginSrc.contains("LoginSubmitBlocker"))
 
-        val moreSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val moreSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt")
         assertTrue(moreSrc.contains("item(key = \"settings_language_panel\")"))
         assertTrue(moreSrc.contains("settings_language_picker_button"))
         assertTrue(moreSrc.contains("LanguagePickerSheet(host = host"))
+        val notificationsIdx = resolveSettingsPanelIndex(SETTINGS_PANEL_DESCRIPTORS, SETTINGS_NOTIFICATIONS_PANEL_KEY)
+        val connectionIdx = resolveSettingsPanelIndex(SETTINGS_PANEL_DESCRIPTORS, SETTINGS_CONNECTION_PANEL_KEY)
+        val maturityIdx = resolveSettingsPanelIndex(SETTINGS_PANEL_DESCRIPTORS, SETTINGS_MATURITY_PANEL_KEY)
         assertTrue(
-            "SETTINGS_NOTIFICATIONS_PANEL_KEY scroll index must be updated to 4",
-            moreSrc.contains("SETTINGS_NOTIFICATIONS_PANEL_KEY -> 4"),
+            "SETTINGS_NOTIFICATIONS_PANEL_KEY must resolve via SETTINGS_PANEL_DESCRIPTORS",
+            notificationsIdx >= 0,
         )
         assertTrue(
-            "SETTINGS_CONNECTION_PANEL_KEY scroll index must be updated to 5",
-            moreSrc.contains("SETTINGS_CONNECTION_PANEL_KEY -> 5"),
+            "SETTINGS_CONNECTION_PANEL_KEY must resolve via SETTINGS_PANEL_DESCRIPTORS",
+            connectionIdx >= 0,
         )
+        assertTrue(
+            "SETTINGS_MATURITY_PANEL_KEY must resolve via SETTINGS_PANEL_DESCRIPTORS",
+            maturityIdx >= 0,
+        )
+        assertEquals(
+            SETTINGS_PANEL_DESCRIPTORS.indexOfFirst { it.key == SETTINGS_NOTIFICATIONS_PANEL_KEY },
+            notificationsIdx,
+        )
+        assertEquals(
+            SETTINGS_PANEL_DESCRIPTORS.indexOfFirst { it.key == SETTINGS_CONNECTION_PANEL_KEY },
+            connectionIdx,
+        )
+        assertEquals(
+            SETTINGS_PANEL_DESCRIPTORS.indexOfFirst { it.key == SETTINGS_MATURITY_PANEL_KEY },
+            maturityIdx,
+        )
+        assertEquals(notificationsIdx + 1, connectionIdx)
+        assertEquals(connectionIdx + 1, maturityIdx)
 
         val mainActivitySrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/MainActivity.kt")
         assertTrue(mainActivitySrc.contains("override fun attachBaseContext"))
@@ -245,7 +273,8 @@ class AppLanguageAndPickerContractTest {
     fun loginScreenAndLanguagePickerObserveConfigurationLocaleAndExposeA11yAndDraftLifecycle() {
         val loginSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt")
         assertTrue(loginSrc.contains("LocalConfiguration.current"))
-        assertTrue(loginSrc.contains("configuration.locales.isEmpty"))
+        assertTrue(loginSrc.contains("AppLocaleController.resolveSystemLocale("))
+        assertFalse(loginSrc.contains("configuration.locales.isEmpty"))
         assertTrue(loginSrc.contains("remember(appLanguageTag, systemLocale)"))
         assertTrue(loginSrc.contains("AppLanguages.pillCode(appLanguageTag, systemLocale)"))
         assertTrue(loginSrc.contains("R.string.shell_login_language_cd"))
@@ -261,9 +290,27 @@ class AppLanguageAndPickerContractTest {
 
         val pickerSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LanguagePicker.kt")
         assertTrue(pickerSrc.contains("LocalConfiguration.current"))
-        assertTrue(pickerSrc.contains("configuration.locales.isEmpty"))
+        assertTrue(pickerSrc.contains("AppLocaleController.resolveSystemLocale("))
+        assertFalse(pickerSrc.contains("configuration.locales.isEmpty"))
         assertTrue(pickerSrc.contains("remember(systemLocale) { AppLanguages.systemDefaultNativeName(systemLocale) }"))
         assertTrue(pickerSrc.contains("systemLocale = systemLocale"))
+
+        val moreSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt") +
+            "\n" + readAppFile("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt")
+        assertTrue(moreSrc.contains("LocalConfiguration.current"))
+        assertTrue(moreSrc.contains("AppLocaleController.resolveSystemLocale("))
+        assertTrue(moreSrc.contains("AppLanguages.systemDefaultNativeName(systemLocale)"))
+        assertFalse(
+            "Settings language panel must pass resolved OS locale to systemDefaultNativeName",
+            moreSrc.contains("systemDefaultNativeName()"),
+        )
+
+        val controllerSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/locale/AppLocaleController.kt")
+        assertFalse(
+            "AppLocaleController must not cache a stale startup locale",
+            controllerSrc.contains("initialSystemLocale"),
+        )
+        assertTrue(controllerSrc.contains("resolveSystemLocale(context)"))
 
         val viewerHostSrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt")
         assertTrue(viewerHostSrc.contains("private var loginFormDraft: LoginFormDraft? = null"))
@@ -279,6 +326,300 @@ class AppLanguageAndPickerContractTest {
         val baseStringsShell = readAppFile("src/main/res/values/strings_shell.xml")
         assertTrue(baseStringsShell.contains("name=\"shell_login_language_cd\""))
         assertTrue(baseStringsShell.contains("%1\$s"))
+
+        val bubbleActivitySrc = readAppFile("src/main/kotlin/app/linkpoint/viewer/BubbleChatActivity.kt")
+        assertTrue(
+            "BubbleChatActivity must read active locale via AppLocaleController.readActiveTag when host is null",
+            bubbleActivitySrc.contains("AppLocaleController.readActiveTag(this@BubbleChatActivity)"),
+        )
+    }
+
+    @Test
+    fun api33FirstLaunchMigratesStoredLocaleOnceAndMarksFlag() {
+        val written = mutableListOf<String>()
+        var migrated = false
+
+        val resolved = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "fr-FR",
+            migratedToPlatform = migrated,
+            readPlatformTag = { "" },
+            writePlatformTag = { tag ->
+                written += tag
+                true
+            },
+            markMigrated = { migrated = true },
+        )
+
+        assertEquals("fr", resolved)
+        assertEquals(listOf("fr"), written)
+        assertTrue(migrated)
+    }
+
+    @Test
+    fun api33MigrationDoesNotMarkCompleteWhenLocaleManagerUnavailableOrWriteFails() {
+        var migratedAfterNull = false
+        val writeCallsAfterNull = mutableListOf<String>()
+        val resolvedNull = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "ar-SA",
+            migratedToPlatform = false,
+            readPlatformTag = { null },
+            writePlatformTag = { tag ->
+                writeCallsAfterNull += tag
+                true
+            },
+            markMigrated = { migratedAfterNull = true },
+        )
+        assertEquals("ar", resolvedNull)
+        assertTrue(writeCallsAfterNull.isEmpty())
+        assertFalse(migratedAfterNull)
+
+        var migratedAfterWriteFailure = false
+        val writeCallsAfterFailure = mutableListOf<String>()
+        val resolvedWriteFailure = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "ar",
+            migratedToPlatform = false,
+            readPlatformTag = { "" },
+            writePlatformTag = { tag ->
+                writeCallsAfterFailure += tag
+                false
+            },
+            markMigrated = { migratedAfterWriteFailure = true },
+        )
+        assertEquals("ar", resolvedWriteFailure)
+        assertEquals(listOf("ar"), writeCallsAfterFailure)
+        assertFalse(migratedAfterWriteFailure)
+    }
+
+    @Test
+    fun api33SystemResetAfterMigrationPreservesSystemDefaultWithoutWritingBack() {
+        val written = mutableListOf<String>()
+        var markCalls = 0
+
+        val resolved = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "ar",
+            migratedToPlatform = true,
+            readPlatformTag = { "" },
+            writePlatformTag = { tag ->
+                written += tag
+                true
+            },
+            markMigrated = { markCalls++ },
+        )
+
+        assertEquals("", resolved)
+        assertTrue(written.isEmpty())
+        assertEquals(0, markCalls)
+    }
+
+    @Test
+    fun api33PlatformLocaleOverridesStoredTagAndMarksMigrated() {
+        val written = mutableListOf<String>()
+        var migrated = false
+
+        val resolved = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "es",
+            migratedToPlatform = migrated,
+            readPlatformTag = { "ja" },
+            writePlatformTag = { tag ->
+                written += tag
+                true
+            },
+            markMigrated = { migrated = true },
+        )
+
+        assertEquals("ja", resolved)
+        assertTrue(written.isEmpty())
+        assertTrue(migrated)
+
+        val legacyWritten = mutableListOf<String>()
+        var legacyMigrated = false
+        val migratedLegacy = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "es",
+            migratedToPlatform = legacyMigrated,
+            readPlatformTag = { "zh-Hans" },
+            writePlatformTag = { tag ->
+                legacyWritten += tag
+                true
+            },
+            markMigrated = { legacyMigrated = true },
+        )
+
+        assertEquals("zh-CN", migratedLegacy)
+        assertEquals(listOf("zh-CN"), legacyWritten)
+        assertTrue(legacyMigrated)
+    }
+
+    @Test
+    fun api33FreshInstallMarksMigratedSoLaterSystemResetStaysEmpty() {
+        val written = mutableListOf<String>()
+        var migrated = false
+
+        val firstLaunch = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "",
+            migratedToPlatform = migrated,
+            readPlatformTag = { "" },
+            writePlatformTag = { tag ->
+                written += tag
+                true
+            },
+            markMigrated = { migrated = true },
+        )
+        assertEquals("", firstLaunch)
+        assertTrue(written.isEmpty())
+        assertTrue(migrated)
+
+        val afterReset = AppLocaleController.readInitialTagInternal(
+            sdkInt = 33,
+            storedTag = "de",
+            migratedToPlatform = migrated,
+            readPlatformTag = { "" },
+            writePlatformTag = { tag ->
+                written += tag
+                true
+            },
+            markMigrated = { migrated = true },
+        )
+        assertEquals("", afterReset)
+        assertTrue(written.isEmpty())
+    }
+
+    @Test
+    fun api32FallsBackToStoredTagWithoutTouchingPlatformLocaleManager() {
+        var markCalls = 0
+        val resolved = AppLocaleController.readInitialTagInternal(
+            sdkInt = 32,
+            storedTag = "zh-Hans",
+            migratedToPlatform = false,
+            readPlatformTag = { error("LocaleManager must not be queried below API 33") },
+            writePlatformTag = { error("LocaleManager must not be written below API 33") },
+            markMigrated = { markCalls++ },
+        )
+
+        assertEquals("zh-CN", resolved)
+        assertEquals(0, markCalls)
+    }
+
+    @Test
+    fun readActiveTagClearsStaleRtlAfterApi33SystemResetAndFallsBackOnApi32() {
+        val resetTag = AppLocaleController.readActiveTagInternal(
+            sdkInt = 33,
+            readPlatformTag = { "" },
+            readStoredTag = { "ar" },
+        )
+        assertEquals("", resetTag)
+        assertFalse(AppLanguages.isRtl(resetTag, Locale.US))
+
+        val platformRtlTag = AppLocaleController.readActiveTagInternal(
+            sdkInt = 33,
+            readPlatformTag = { "ar-SA" },
+            readStoredTag = { "en" },
+        )
+        assertEquals("ar", platformRtlTag)
+        assertTrue(AppLanguages.isRtl(platformRtlTag, Locale.US))
+
+        val nullManagerFallback = AppLocaleController.readActiveTagInternal(
+            sdkInt = 33,
+            readPlatformTag = { null },
+            readStoredTag = { "fr-FR" },
+        )
+        assertEquals("fr", nullManagerFallback)
+
+        val api32Tag = AppLocaleController.readActiveTagInternal(
+            sdkInt = 32,
+            readPlatformTag = { error("LocaleManager must not be queried below API 33") },
+            readStoredTag = { "ar" },
+        )
+        assertEquals("ar", api32Tag)
+        assertTrue(AppLanguages.isRtl(api32Tag, Locale.US))
+    }
+
+    @Test
+    fun resolveSystemLocaleUsesLocaleManagerOnApi33AndFallsBackToSystemResourcesAndDefault() {
+        val api33PlatformLocale = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 33,
+            readPlatformSystemLocale = { Locale.US },
+            readSystemResourcesLocale = { error("Resources.getSystem() must not be read when LocaleManager provides a system locale") },
+            fallbackLocale = { Locale.JAPAN },
+        )
+        assertEquals(Locale.US, api33PlatformLocale)
+
+        val api33UnavailableManagerFallback = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 33,
+            readPlatformSystemLocale = { null },
+            readSystemResourcesLocale = { Locale.FRANCE },
+            fallbackLocale = { Locale.JAPAN },
+        )
+        assertEquals(Locale.FRANCE, api33UnavailableManagerFallback)
+
+        val api32SystemResources = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 32,
+            readPlatformSystemLocale = { error("LocaleManager must not be queried below API 33") },
+            readSystemResourcesLocale = { Locale.GERMANY },
+            fallbackLocale = { Locale.JAPAN },
+        )
+        assertEquals(Locale.GERMANY, api32SystemResources)
+
+        val api26SystemResources = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 26,
+            readPlatformSystemLocale = { error("LocaleManager must not be queried below API 33") },
+            readSystemResourcesLocale = { Locale.ITALY },
+            fallbackLocale = { Locale.JAPAN },
+        )
+        assertEquals(Locale.ITALY, api26SystemResources)
+
+        val api33EmptyFallback = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 33,
+            readPlatformSystemLocale = { null },
+            readSystemResourcesLocale = { null },
+            fallbackLocale = { Locale.UK },
+        )
+        assertEquals(Locale.UK, api33EmptyFallback)
+
+        val api32EmptyFallback = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 32,
+            readPlatformSystemLocale = { error("LocaleManager must not be queried below API 33") },
+            readSystemResourcesLocale = { null },
+            fallbackLocale = { Locale.CANADA_FRENCH },
+        )
+        assertEquals(Locale.CANADA_FRENCH, api32EmptyFallback)
+    }
+
+    @Test
+    fun languageRecoveryUsesLiveSystemLocaleWhenActiveAppLanguageDiffers() {
+        val liveSystemLocale = AppLocaleController.resolveSystemLocaleInternal(
+            sdkInt = 33,
+            readPlatformSystemLocale = { Locale.US },
+            readSystemResourcesLocale = { Locale.JAPAN },
+            fallbackLocale = { Locale.JAPAN },
+        )
+        assertEquals("English", AppLanguages.systemDefaultNativeName(liveSystemLocale))
+        val (includeSystemDefault, matches) = AppLanguages.filter(
+            query = "English",
+            systemDefaultLabel = "システムのデフォルト",
+            systemLocale = liveSystemLocale,
+        )
+        assertTrue(includeSystemDefault)
+        assertEquals(listOf("en"), matches.map { it.tag })
+    }
+
+    @Test
+    fun migrationFlagPersistsInPrefsAndIsExcludedFromBackupRegistry() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+        assertFalse(prefs.appLocaleMigratedToPlatform)
+
+        prefs.appLocaleMigratedToPlatform = true
+        assertTrue(Prefs(sp).appLocaleMigratedToPlatform)
+
+        assertTrue(PrefsKeyRegistry.isExcludedKey(Prefs.KEY_APP_LOCALE_MIGRATED_TO_PLATFORM))
+        assertNull(PrefsKeyRegistry.resolve(Prefs.KEY_APP_LOCALE_MIGRATED_TO_PLATFORM))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

@@ -6,12 +6,12 @@ import app.linkpoint.core.scene.composeTrsMatrix
 import app.linkpoint.core.scene.computeSmoothNormals
 import app.linkpoint.core.scene.normalizeVec3Array
 import app.linkpoint.core.scene.smoothstep
-import kotlin.math.PI
-import kotlin.math.sqrt
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.sqrt
 
 class MathTest {
 

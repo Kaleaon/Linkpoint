@@ -19,13 +19,17 @@ data class Vec3(val x: Float, val y: Float, val z: Float) {
         val l = length()
         return if (l > eps) Vec3(x / l, y / l, z / l) else fallback
     }
-    companion object { val ZERO = Vec3(0f, 0f, 0f) }
+    companion object {
+        val ZERO = Vec3(0f, 0f, 0f)
+    }
 }
 
 /** 4-component vector, used for simulator collision planes `(nx, ny, nz, d)` where `n · p + d = 0`. */
 data class Vec4(val x: Float, val y: Float, val z: Float, val w: Float) {
     fun normalLength(): Float = sqrt(x * x + y * y + z * z)
-    companion object { val ZERO = Vec4(0f, 0f, 0f, 0f) }
+    companion object {
+        val ZERO = Vec4(0f, 0f, 0f, 0f)
+    }
 }
 
 data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
@@ -303,16 +307,31 @@ fun normalizeVec3Array(
     return vectors
 }
 
-/** Compute area-weighted smooth vertex normals for triangle [indices] over packed [positions]. */
-fun computeSmoothNormals(
+private val DEFAULT_NORMAL_FALLBACK = Vec3(0f, 0f, 1f)
+
+/**
+ * Compute area-weighted smooth vertex normals for triangle [indices] over packed [positions],
+ * writing results in-place into [outNormals] (which must have size `>= vertexCount * 3`) with
+ * zero heap allocations.
+ */
+fun computeSmoothNormalsInto(
     positions: FloatArray,
     indices: IntArray,
+    outNormals: FloatArray,
+    vertexCount: Int = positions.size / 3,
     eps: Float = 1e-12f,
-    fallback: Vec3 = Vec3(0f, 0f, 1f),
+    fallback: Vec3 = DEFAULT_NORMAL_FALLBACK,
     fallbackNormals: FloatArray? = null,
-): FloatArray {
-    val vertexCount = positions.size / 3
-    val normals = FloatArray(positions.size)
+) {
+    val floatCount = vertexCount * 3
+    if (floatCount <= 0) return
+    require(positions.size >= floatCount) {
+        "positions too small: ${positions.size} < $floatCount"
+    }
+    require(outNormals.size >= floatCount) {
+        "outNormals too small: ${outNormals.size} < $floatCount"
+    }
+    outNormals.fill(0f, 0, floatCount)
     var i = 0
     while (i + 2 < indices.size) {
         val ia = indices[i]
@@ -331,35 +350,79 @@ fun computeSmoothNormals(
             val nx = uy * vz - uz * vy
             val ny = uz * vx - ux * vz
             val nz = ux * vy - uy * vx
-            normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz
-            normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz
-            normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz
+            outNormals[a] += nx
+            outNormals[a + 1] += ny
+            outNormals[a + 2] += nz
+            outNormals[b] += nx
+            outNormals[b + 1] += ny
+            outNormals[b + 2] += nz
+            outNormals[c] += nx
+            outNormals[c + 1] += ny
+            outNormals[c + 2] += nz
         }
         i += 3
     }
     if (fallbackNormals == null) {
-        return normalizeVec3Array(normals, eps = eps, fallback = fallback)
+        var k = 0
+        while (k + 2 < floatCount) {
+            val x = outNormals[k]
+            val y = outNormals[k + 1]
+            val z = outNormals[k + 2]
+            val len = sqrt(x * x + y * y + z * z)
+            if (len > eps) {
+                outNormals[k] = x / len
+                outNormals[k + 1] = y / len
+                outNormals[k + 2] = z / len
+            } else {
+                outNormals[k] = fallback.x
+                outNormals[k + 1] = fallback.y
+                outNormals[k + 2] = fallback.z
+            }
+            k += 3
+        }
+        return
     }
+    val fbSize = fallbackNormals.size
     var k = 0
-    while (k + 2 < normals.size) {
-        val x = normals[k]
-        val y = normals[k + 1]
-        val z = normals[k + 2]
+    while (k + 2 < floatCount) {
+        val x = outNormals[k]
+        val y = outNormals[k + 1]
+        val z = outNormals[k + 2]
         val len = sqrt(x * x + y * y + z * z)
         if (len > eps) {
-            normals[k] = x / len
-            normals[k + 1] = y / len
-            normals[k + 2] = z / len
+            outNormals[k] = x / len
+            outNormals[k + 1] = y / len
+            outNormals[k + 2] = z / len
         } else {
-            val fx = fallbackNormals.getOrElse(k) { fallback.x }
-            val fy = fallbackNormals.getOrElse(k + 1) { fallback.y }
-            val fz = fallbackNormals.getOrElse(k + 2) { fallback.z }
+            val fx = if (k < fbSize) fallbackNormals[k] else fallback.x
+            val fy = if (k + 1 < fbSize) fallbackNormals[k + 1] else fallback.y
+            val fz = if (k + 2 < fbSize) fallbackNormals[k + 2] else fallback.z
             val fLen = sqrt(fx * fx + fy * fy + fz * fz).coerceAtLeast(eps)
-            normals[k] = fx / fLen
-            normals[k + 1] = fy / fLen
-            normals[k + 2] = fz / fLen
+            outNormals[k] = fx / fLen
+            outNormals[k + 1] = fy / fLen
+            outNormals[k + 2] = fz / fLen
         }
         k += 3
     }
+}
+
+/** Compute area-weighted smooth vertex normals for triangle [indices] over packed [positions]. */
+fun computeSmoothNormals(
+    positions: FloatArray,
+    indices: IntArray,
+    eps: Float = 1e-12f,
+    fallback: Vec3 = DEFAULT_NORMAL_FALLBACK,
+    fallbackNormals: FloatArray? = null,
+): FloatArray {
+    val normals = FloatArray(positions.size)
+    computeSmoothNormalsInto(
+        positions = positions,
+        indices = indices,
+        outNormals = normals,
+        vertexCount = positions.size / 3,
+        eps = eps,
+        fallback = fallback,
+        fallbackNormals = fallbackNormals,
+    )
     return normals
 }

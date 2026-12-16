@@ -3,6 +3,7 @@ package app.linkpoint.viewer.ui
 import android.content.SharedPreferences
 import app.linkpoint.core.login.AccountKey
 import app.linkpoint.core.login.Grid
+import app.linkpoint.viewer.LOCAL_GRID_BACKGROUND_START_MESSAGE
 import app.linkpoint.viewer.LOCAL_GRID_START_TIMEOUT_MS
 import app.linkpoint.viewer.LocalGridStatus
 import app.linkpoint.viewer.LoginUi
@@ -390,6 +391,43 @@ class LoginMfaFlowTest {
             stuckFlow.value = LocalGridStatus.Starting
         }
         assertTrue(ready4 is LocalGridStatus.Failed)
+
+        // 5. Stopped or Failed in background (canStartInForeground = false) -> skips startLocalGrid
+        val backgroundStoppedFlow = MutableStateFlow<LocalGridStatus>(LocalGridStatus.Stopped)
+        startCalls = 0
+        val ready5 = ensureLocalGridReady(
+            statusFlow = backgroundStoppedFlow,
+            timeoutMs = 500L,
+            canStartInForeground = false,
+        ) {
+            startCalls++
+        }
+        assertEquals(0, startCalls)
+        assertEquals(LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE), ready5)
+
+        val backgroundFailedFlow = MutableStateFlow<LocalGridStatus>(LocalGridStatus.Failed("stale error"))
+        startCalls = 0
+        val ready6 = ensureLocalGridReady(
+            statusFlow = backgroundFailedFlow,
+            timeoutMs = 500L,
+            canStartInForeground = false,
+        ) {
+            startCalls++
+        }
+        assertEquals(0, startCalls)
+        assertEquals(LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE), ready6)
+
+        // 6. Already Hosting in background (canStartInForeground = false) -> returns Hosting immediately
+        startCalls = 0
+        val ready7 = ensureLocalGridReady(
+            statusFlow = alreadyHostingFlow,
+            timeoutMs = 500L,
+            canStartInForeground = false,
+        ) {
+            startCalls++
+        }
+        assertEquals(0, startCalls)
+        assertEquals(hosting, ready7)
     }
 
     @Test

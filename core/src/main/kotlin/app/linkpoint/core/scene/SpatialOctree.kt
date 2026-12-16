@@ -233,6 +233,198 @@ class SpatialOctree(
         }
     }
 
+    /**
+     * Collect IDs of indexed objects whose bounding sphere intersects the ray segment
+     * `origin + t * dir` for `t` overlapping `[minDist, maxDist]`.
+     *
+     * `[dirX]`, `[dirY]`, `[dirZ]` must form a unit-length direction vector.
+     */
+    fun queryRay(
+        originX: Float,
+        originY: Float,
+        originZ: Float,
+        dirX: Float,
+        dirY: Float,
+        dirZ: Float,
+        minDist: Float,
+        maxDist: Float,
+        outIds: MutableList<Long>,
+    ) {
+        if (!originX.isFinite() || !originY.isFinite() || !originZ.isFinite() ||
+            !dirX.isFinite() || !dirY.isFinite() || !dirZ.isFinite() ||
+            !minDist.isFinite() || !maxDist.isFinite() || maxDist < minDist
+        ) {
+            return
+        }
+        val invDx = if (abs(dirX) < RAY_DIR_EPS) Float.NaN else 1f / dirX
+        val invDy = if (abs(dirY) < RAY_DIR_EPS) Float.NaN else 1f / dirY
+        val invDz = if (abs(dirZ) < RAY_DIR_EPS) Float.NaN else 1f / dirZ
+
+        if (overflowBoundsDirty) {
+            lock.write {
+                if (overflowBoundsDirty) {
+                    recomputeOverflowBoundsLocked()
+                }
+            }
+        }
+        lock.read {
+            if (overflow.isNotEmpty()) {
+                val scanOverflow = overflowBoundsDirty || rayIntersectsAabb(
+                    originX, originY, originZ,
+                    invDx, invDy, invDz,
+                    minDist, maxDist,
+                    overflowMinX, overflowMinY, overflowMinZ,
+                    overflowMaxX, overflowMaxY, overflowMaxZ,
+                )
+                if (scanOverflow) {
+                    for (i in 0 until overflow.size) {
+                        testRayAndEmit(overflow[i], originX, originY, originZ, dirX, dirY, dirZ, minDist, maxDist, outIds)
+                    }
+                }
+            }
+            if (root.totalCount > 0) {
+                queryRayNodeLocked(
+                    root,
+                    originX, originY, originZ,
+                    dirX, dirY, dirZ,
+                    invDx, invDy, invDz,
+                    minDist, maxDist,
+                    outIds,
+                )
+            }
+        }
+    }
+
+    private fun queryRayNodeLocked(
+        node: Node,
+        ox: Float,
+        oy: Float,
+        oz: Float,
+        dx: Float,
+        dy: Float,
+        dz: Float,
+        invDx: Float,
+        invDy: Float,
+        invDz: Float,
+        minDist: Float,
+        maxDist: Float,
+        outIds: MutableList<Long>,
+    ) {
+        if (node.totalCount <= 0) return
+        if (!rayIntersectsAabb(
+                ox, oy, oz,
+                invDx, invDy, invDz,
+                minDist, maxDist,
+                node.minX, node.minY, node.minZ,
+                node.maxX, node.maxY, node.maxZ,
+            )
+        ) {
+            return
+        }
+        val list = node.entries
+        for (i in 0 until list.size) {
+            testRayAndEmit(list[i], ox, oy, oz, dx, dy, dz, minDist, maxDist, outIds)
+        }
+        val kids = node.children ?: return
+        for (k in 0 until 8) {
+            val child = kids[k] ?: continue
+            if (child.totalCount > 0) {
+                queryRayNodeLocked(child, ox, oy, oz, dx, dy, dz, invDx, invDy, invDz, minDist, maxDist, outIds)
+            }
+        }
+    }
+
+    private fun testRayAndEmit(
+        e: Entry,
+        ox: Float,
+        oy: Float,
+        oz: Float,
+        dx: Float,
+        dy: Float,
+        dz: Float,
+        minDist: Float,
+        maxDist: Float,
+        outIds: MutableList<Long>,
+    ) {
+        val toX = e.cx - ox
+        val toY = e.cy - oy
+        val toZ = e.cz - oz
+        val proj = toX * dx + toY * dy + toZ * dz
+        val r = e.radius
+        if (proj + r < minDist || proj - r > maxDist) return
+        val perpSq = (toX * toX + toY * toY + toZ * toZ) - proj * proj
+        val rSq = r * r
+        if (perpSq > rSq * 1.001f + 1e-5f) return
+        outIds += e.id
+    }
+
+    private fun rayIntersectsAabb(
+        ox: Float,
+        oy: Float,
+        oz: Float,
+        invDx: Float,
+        invDy: Float,
+        invDz: Float,
+        minDist: Float,
+        maxDist: Float,
+        minX: Float,
+        minY: Float,
+        minZ: Float,
+        maxX: Float,
+        maxY: Float,
+        maxZ: Float,
+    ): Boolean {
+        var tMin = minDist
+        var tMax = maxDist
+
+        if (invDx.isNaN()) {
+            if (ox < minX || ox > maxX) return false
+        } else {
+            var t1 = (minX - ox) * invDx
+            var t2 = (maxX - ox) * invDx
+            if (t1 > t2) {
+                val tmp = t1
+                t1 = t2
+                t2 = tmp
+            }
+            if (t1 > tMin) tMin = t1
+            if (t2 < tMax) tMax = t2
+            if (tMin > tMax) return false
+        }
+
+        if (invDy.isNaN()) {
+            if (oy < minY || oy > maxY) return false
+        } else {
+            var t1 = (minY - oy) * invDy
+            var t2 = (maxY - oy) * invDy
+            if (t1 > t2) {
+                val tmp = t1
+                t1 = t2
+                t2 = tmp
+            }
+            if (t1 > tMin) tMin = t1
+            if (t2 < tMax) tMax = t2
+            if (tMin > tMax) return false
+        }
+
+        if (invDz.isNaN()) {
+            if (oz < minZ || oz > maxZ) return false
+        } else {
+            var t1 = (minZ - oz) * invDz
+            var t2 = (maxZ - oz) * invDz
+            if (t1 > t2) {
+                val tmp = t1
+                t1 = t2
+                t2 = tmp
+            }
+            if (t1 > tMin) tMin = t1
+            if (t2 < tMax) tMax = t2
+            if (tMin > tMax) return false
+        }
+
+        return true
+    }
+
     private fun queryNodeLocked(
         node: Node,
         camX: Float,
@@ -463,5 +655,6 @@ class SpatialOctree(
         const val MIN_RADIUS = 0.25f
         const val EPSILON = 0.05f
         const val DEFAULT_NEAR_GUARD_DIST_SQ = 64f
+        private const val RAY_DIR_EPS = 1e-7f
     }
 }

@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.audio.StreamUrlResolver
 import app.linkpoint.core.inventory.AisClient
 import app.linkpoint.core.inventory.HttpAisTransport
 import app.linkpoint.core.llsd.Llsd
@@ -16,15 +17,6 @@ import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.SimEvent
 import app.linkpoint.core.net.UrlConnectionHttp
 import com.sun.net.httpserver.HttpServer
-import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.URI
-import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,6 +30,15 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.URI
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 
 class EndpointPolicyAndTransportSecurityTest {
 
@@ -177,7 +178,10 @@ class EndpointPolicyAndTransportSecurityTest {
                     if (localUdp.isClosed) break
                 }
             }
-        }.apply { isDaemon = true; start() }
+        }.apply {
+            isDaemon = true
+            start()
+        }
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
@@ -307,5 +311,134 @@ class EndpointPolicyAndTransportSecurityTest {
         val liveInfo = GridInfoClient.fetchLiveInfo(http, insecureGrid)
         assertNotNull(liveInfo.error)
         assertTrue(http.requests.isEmpty())
+    }
+
+    @Test
+    fun publicOnlyPolicyBlocksEmbeddedNonPublicIpv4InIpv6Prefixes() {
+        val blockedHosts = listOf(
+            // NAT64 well-known prefix (64:ff9b::/96) embedding non-public IPv4
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::100.64.0.1",
+            // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215)
+            "64:ff9b:1::1",
+            "64:ff9b:1::93.184.216.34",
+            // IPv4-translated prefix (::ffff:0:0:0/96)
+            "::ffff:0:127.0.0.1",
+            "0:0:0:0:ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            // IPv4-compatible prefix (::/96)
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "0:0:0:0:0:0:10.0.0.1",
+        )
+        val redirectOrigin = URI("https://grid.example/cap")
+
+        for (host in blockedHosts) {
+            val url = "https://[$host]/test"
+            assertThrows("Expected validateUrl to block $url", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateUrl(url, allowUnresolvedHost = true)
+            }
+            assertThrows("Expected validateRedirectUri to block $url", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateRedirectUri("GET", redirectOrigin, url)
+            }
+            assertThrows("Expected resolveAndValidate to block $host", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.resolveAndValidate(host)
+            }
+            assertTrue("Expected isExplicitLocalUrl($url) to be true", EndpointPolicy.isExplicitLocalUrl(url))
+            assertTrue(
+                "Expected ALLOW_LOCAL to permit $host",
+                EndpointPolicy.ALLOW_LOCAL.resolveAndValidate(host).isNotEmpty(),
+            )
+        }
+
+        // Compressed and expanded IPv4-mapped IPv6 literals (::ffff:0:0/96) must remain blocked
+        val mappedVariants = listOf(
+            "::ffff:93.184.216.34",
+            "0:0::ffff:93.184.216.34",
+            "::0:ffff:93.184.216.34",
+            "00:00:00:00:00:ffff:127.0.0.1",
+            "0000:0000:0000:0000:0000:FFFF:5db8:d822",
+        )
+        for (host in mappedVariants) {
+            val url = "https://[$host]/test"
+            assertThrows("Expected validateUrl to block mapped literal $url", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateUrl(url, allowUnresolvedHost = true)
+            }
+            assertThrows("Expected validateRedirectUri to block mapped literal $url", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateRedirectUri("GET", redirectOrigin, url)
+            }
+        }
+
+        // Ambiguous leading-zero octets in embedded IPv4-in-IPv6 literals must be rejected fail-closed
+        val ambiguousEmbeddedIpv4Hosts = listOf(
+            "::ffff:0177.0.0.1",
+            "64:ff9b::0177.0.0.1",
+            "64:ff9b::093.184.216.34",
+        )
+        for (host in ambiguousEmbeddedIpv4Hosts) {
+            val httpUrl = "http://[$host]/stream"
+            val httpsUrl = "https://[$host]/stream"
+            assertNull("Expected parseIpv6LiteralBytes to reject ambiguous literal $host", EndpointPolicy.parseIpv6LiteralBytes(host))
+            assertThrows("Expected validateHostLiteral to block ambiguous literal $host", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateHostLiteral(host)
+            }
+            assertThrows("Expected validateUrl to block ambiguous literal $httpUrl", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateUrl(httpUrl, allowUnresolvedHost = true)
+            }
+            assertThrows("Expected validateRedirectUri to block ambiguous literal $httpsUrl", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.validateRedirectUri("GET", redirectOrigin, httpsUrl)
+            }
+            assertThrows("Expected resolveAndValidate to block ambiguous literal $host", EndpointBlockedException::class.java) {
+                EndpointPolicy.PUBLIC_ONLY.resolveAndValidate(host)
+            }
+        }
+
+        // Raw 16-byte AAAA DNS responses carrying embedded non-public IPv4 or local-use NAT64 must be blocked
+        val rawBlockedAddresses = listOf(
+            // 64:ff9b::169.254.169.254
+            byteArrayOf(0x00, 0x64, 0xFF.toByte(), 0x9B.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 169.toByte(), 254.toByte(), 169.toByte(), 254.toByte()),
+            // 64:ff9b::10.0.0.1
+            byteArrayOf(0x00, 0x64, 0xFF.toByte(), 0x9B.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1),
+            // 64:ff9b:1::1
+            byteArrayOf(0x00, 0x64, 0xFF.toByte(), 0x9B.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            // 0:0:0:0:ffff:0:127.0.0.1 (::ffff:0:127.0.0.1)
+            byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFF.toByte(), 0, 0, 127, 0, 0, 1),
+            // ::127.0.0.1
+            byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1),
+        )
+        for (rawBytes in rawBlockedAddresses) {
+            val addr = InetAddress.getByAddress("evil.example", rawBytes)
+            assertTrue("Expected isDisallowedPublicAddress to reject ${addr.hostAddress}", EndpointPolicy.isDisallowedPublicAddress(addr))
+            assertFalse("Expected StreamUrlResolver.isPublicAddress to reject ${addr.hostAddress}", StreamUrlResolver.isPublicAddress(addr))
+
+            val mockedPolicy = EndpointPolicy.withResolver(allowsLocal = false) { listOf(addr) }
+            assertThrows(EndpointBlockedException::class.java) {
+                mockedPolicy.resolveAndValidate("evil.example")
+            }
+            assertThrows(EndpointBlockedException::class.java) {
+                mockedPolicy.validateUrl("https://evil.example/cap")
+            }
+        }
+
+        // Control: global IPv6 and public NAT64 addresses remain permitted under PUBLIC_ONLY
+        val allowedHosts = listOf(
+            "2606:4700:4700::1111",
+            "64:ff9b::93.184.216.34",
+            "64:ff9b::1.1.1.1",
+        )
+        for (host in allowedHosts) {
+            val url = "https://[$host]/test"
+            val uri = EndpointPolicy.PUBLIC_ONLY.validateUrl(url, allowUnresolvedHost = true)
+            assertEquals("[$host]", uri.host)
+            val redirectUri = EndpointPolicy.PUBLIC_ONLY.validateRedirectUri("GET", redirectOrigin, url)
+            assertEquals("[$host]", redirectUri.host)
+            val resolved = EndpointPolicy.PUBLIC_ONLY.resolveAndValidate(host)
+            assertTrue(resolved.isNotEmpty())
+            assertFalse(EndpointPolicy.isDisallowedPublicAddress(resolved.first()))
+            assertTrue(StreamUrlResolver.isPublicAddress(resolved.first()))
+            assertFalse(EndpointPolicy.isExplicitLocalUrl(url))
+        }
     }
 }

@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks2
 import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.diagnostics.DiagnosticPickHit
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.diagnostics.SceneDiagnosticsSnapshot
@@ -26,8 +27,10 @@ import app.linkpoint.core.scene.CinematicLookSettings
 import app.linkpoint.core.scene.PickHit
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldBeacon
+import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.world.AntiAliasingMode
 import app.linkpoint.viewer.world.FrameRateCap
+import app.linkpoint.viewer.world.GraphicsPreset
 import app.linkpoint.viewer.world.HudLayoutTransform
 import app.linkpoint.viewer.world.HudOption
 import app.linkpoint.viewer.world.PendingTrimSignal
@@ -74,6 +77,19 @@ class MemoryTrimPipelineTest {
         assertEquals(MemoryTrimTier.MODERATE, mapTrimMemoryLevel(5))
         assertEquals(MemoryTrimTier.NORMAL, mapTrimMemoryLevel(10))
         assertEquals(MemoryTrimTier.NORMAL, mapTrimMemoryLevel(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
+        assertEquals(
+            MemoryTrimTier.NORMAL,
+            mapTrimMemoryLevel(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, DeviceTier.STANDARD),
+        )
+        assertEquals(
+            MemoryTrimTier.NORMAL,
+            mapTrimMemoryLevel(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, DeviceTier.HIGH_END),
+        )
+        assertEquals(
+            MemoryTrimTier.AGGRESSIVE,
+            mapTrimMemoryLevel(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, DeviceTier.CONSTRAINED),
+        )
+        assertEquals(MemoryTrimTier.NORMAL, mapTrimMemoryLevel(10, DeviceTier.CONSTRAINED))
         assertEquals(MemoryTrimTier.AGGRESSIVE, mapTrimMemoryLevel(15))
         assertEquals(MemoryTrimTier.AGGRESSIVE, mapTrimMemoryLevel(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
         assertEquals(MemoryTrimTier.AGGRESSIVE, mapTrimMemoryLevel(80)) // TRIM_MEMORY_COMPLETE
@@ -132,15 +148,23 @@ class MemoryTrimPipelineTest {
             host.sharedRenderPool.putTexture(texId, sample)
             assertTrue(host.sharedRenderPool.textureCount >= 1)
 
-            // Verify source wiring for streamingCache, animations, and soundController plus runtime execution.
+            // Verify source wiring for streamingCache, animations, soundController, and navigation caches plus runtime execution.
             val hostSource = readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt")
             assertTrue(hostSource.contains("streamingCache.clearMemoryCache()"))
             assertTrue(hostSource.contains("animations.trimMemory()"))
             assertTrue(hostSource.contains("soundController.trimMemory(aggressive)"))
+            assertTrue(hostSource.contains("session.trimNavigationCaches(tier)"))
 
+            val trimSignalBefore = host.mapTileCacheTrimSignal.value
             host.trimMemory(MemoryTrimTier.MODERATE)
             host.trimMemory(MemoryTrimTier.NORMAL)
             host.trimMemory(MemoryTrimTier.AGGRESSIVE)
+
+            assertEquals(
+                "ViewerHost.trimMemory must signal map tile bitmap cache clears on each trim",
+                trimSignalBefore + 3L,
+                host.mapTileCacheTrimSignal.value,
+            )
 
             assertEquals(
                 listOf(MemoryTrimTier.MODERATE, MemoryTrimTier.NORMAL, MemoryTrimTier.AGGRESSIVE),
@@ -153,6 +177,30 @@ class MemoryTrimPipelineTest {
             )
         } finally {
             host.unregisterActiveRenderEngine(recorder)
+        }
+    }
+
+    @Test
+    fun viewerHostInitDoesNotClearSharedRenderPoolOnInitialDisconnectedReplay() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val freshHost = ViewerHost(app, Prefs(app, app.deviceTierDefaults), app.bugReporter)
+        try {
+            val sample = TextureData(
+                width = 16,
+                height = 16,
+                hasAlpha = false,
+                levels = listOf(ByteArray(16 * 16 * 4) { 0x55 }),
+            )
+            freshHost.sharedRenderPool.putTexture(UUID.randomUUID(), sample)
+            // Wait briefly for ViewerHost.init's Dispatchers.Default session.state collector to run.
+            Thread.sleep(100L)
+            assertTrue(
+                "Initial DISCONNECTED replay in ViewerHost.init must not asynchronously clear sharedRenderPool",
+                freshHost.sharedRenderPool.textureCount >= 1,
+            )
+        } finally {
+            freshHost.scope.cancel()
+            freshHost.sharedRenderPool.shutdown()
         }
     }
 
@@ -249,6 +297,63 @@ class MemoryTrimPipelineTest {
         }
     }
 
+    @Test
+    fun maxTextureDimensionChangesDispatchGpuTextureInvalidationOnlyOnEffectiveChange() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val recorder = TierRecordingRenderEngine()
+        host.registerActiveRenderEngine(recorder)
+        try {
+            // Establish known 512px baseline.
+            host.setMaxTextureDimension(512)
+            recorder.gpuInvalidations.clear()
+
+            // No-op setMaxTextureDimension with same effective cap does not flush GPU textures.
+            host.setMaxTextureDimension(512)
+            assertTrue(
+                "Identical maxTextureDimension must not dispatch GPU cache invalidation",
+                recorder.gpuInvalidations.isEmpty(),
+            )
+
+            // Lowering effective cap dispatches texture-only GPU invalidation.
+            host.setMaxTextureDimension(256)
+            assertEquals(listOf(true to false), recorder.gpuInvalidations)
+            recorder.gpuInvalidations.clear()
+
+            // Raising effective cap dispatches texture-only GPU invalidation.
+            host.setMaxTextureDimension(512)
+            assertEquals(listOf(true to false), recorder.gpuInvalidations)
+            recorder.gpuInvalidations.clear()
+
+            // Switching between presets with identical texture caps (MID 512 -> MID_HIGH 512) does not flush.
+            host.applyGraphicsPreset(GraphicsPreset.MID)
+            host.applyGraphicsPreset(GraphicsPreset.MID_HIGH)
+            assertTrue(
+                "Preset switches with unchanged maxTextureDimension must not flush GPU textures",
+                recorder.gpuInvalidations.isEmpty(),
+            )
+
+            // Switching to a preset with a lower texture cap (MID_HIGH 512 -> LOW 256) flushes GPU textures only.
+            host.applyGraphicsPreset(GraphicsPreset.LOW)
+            assertEquals(listOf(true to false), recorder.gpuInvalidations)
+            recorder.gpuInvalidations.clear()
+
+            // Reloading preferences with unchanged cap does not flush GPU textures.
+            host.reloadPreferencesFromStore()
+            assertTrue(
+                "Reloading preferences with unchanged maxTextureDimension must not flush GPU textures",
+                recorder.gpuInvalidations.isEmpty(),
+            )
+
+            // Reloading preferences after backing store changes cap dispatches texture-only GPU invalidation.
+            host.prefs.maxTextureDimension = 512
+            host.reloadPreferencesFromStore()
+            assertEquals(listOf(true to false), recorder.gpuInvalidations)
+        } finally {
+            host.unregisterActiveRenderEngine(recorder)
+        }
+    }
+
     private fun readAppSource(relPath: String): String {
         val candidates = listOf(File(relPath), File("app", relPath))
         val file = candidates.firstOrNull { it.exists() }
@@ -276,6 +381,7 @@ class MemoryTrimPipelineTest {
 
     private class TierRecordingRenderEngine : WorldRenderEngine {
         val tiers = CopyOnWriteArrayList<MemoryTrimTier>()
+        val gpuInvalidations = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
 
         override val backend: RenderEngineBackend = RenderEngineBackend.FILAMENT
         override val cameraRig = CameraRig()
@@ -316,6 +422,7 @@ class MemoryTrimPipelineTest {
         override var onCameraPoseUpdated: ((eye: Vec3, center: Vec3) -> Unit)? = null
         override var onSpatialPoseUpdated: ((eye: Vec3, center: Vec3, avatarPos: Vec3) -> Unit)? = null
         override var onWorldPick: ((PickHit) -> Unit)? = null
+        override var onHudMediaPick: ((PickHit) -> Unit)? = null
         override var diagnosticPickMode: Boolean = false
         override var onDiagnosticPick: ((List<DiagnosticPickHit>) -> Unit)? = null
         override var renderDebugFilter: RenderDebugFilter = RenderDebugFilter()
@@ -377,6 +484,9 @@ class MemoryTrimPipelineTest {
         }
         override fun trimMemory(tier: MemoryTrimTier) {
             tiers += tier
+        }
+        override fun invalidateGpuCaches(flushTextures: Boolean, flushGeometry: Boolean) {
+            gpuInvalidations += flushTextures to flushGeometry
         }
         override fun destroy() = Unit
     }

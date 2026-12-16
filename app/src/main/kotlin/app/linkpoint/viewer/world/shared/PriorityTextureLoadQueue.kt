@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world.shared
 
+import app.linkpoint.core.scene.PredictiveTextureUsageHint
 import java.util.PriorityQueue
 import java.util.UUID
 
@@ -18,6 +19,7 @@ class PriorityTextureLoadQueue {
         val targetMaxDimension: Int,
         val highPriority: Boolean,
         val generation: Long,
+        val usageHint: PredictiveTextureUsageHint? = null,
     ) : Comparable<Request> {
         override fun compareTo(other: Request): Int {
             val tierCmp = priorityTier.compareTo(other.priorityTier)
@@ -42,14 +44,21 @@ class PriorityTextureLoadQueue {
         distanceSq: Float,
         targetMaxDimension: Int,
         highPriority: Boolean = priorityTier <= TIER_OTHER_AVATAR_OR_HUD,
+        usageHint: PredictiveTextureUsageHint? = null,
     ) {
         val safeDistSq = if (distanceSq.isFinite() && distanceSq >= 0f) distanceSq else 0f
         synchronized(lock) {
             val existing = latestById[id]
+            val mergedHint = when {
+                existing?.usageHint != null && usageHint != null -> existing.usageHint.merge(usageHint)
+                usageHint != null -> usageHint
+                else -> existing?.usageHint
+            }
             if (existing != null &&
                 existing.priorityTier <= priorityTier &&
                 existing.distanceSq <= safeDistSq * 1.15f &&
-                existing.targetMaxDimension >= targetMaxDimension
+                existing.targetMaxDimension >= targetMaxDimension &&
+                existing.usageHint == mergedHint
             ) {
                 return
             }
@@ -57,9 +66,9 @@ class PriorityTextureLoadQueue {
             val mergedTier = if (existing != null) minOf(existing.priorityTier, priorityTier) else priorityTier
             val mergedTarget = if (existing != null) maxOf(existing.targetMaxDimension, targetMaxDimension) else targetMaxDimension
             val mergedHigh = highPriority || (existing?.highPriority == true)
-            val req = Request(id, mergedTier, safeDistSq, mergedTarget, mergedHigh, gen)
+            val req = Request(id, mergedTier, safeDistSq, mergedTarget, mergedHigh, gen, mergedHint)
             latestById[id] = req
-            heap.add(req)
+            val _ = heap.add(req)
         }
     }
 

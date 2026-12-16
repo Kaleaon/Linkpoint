@@ -17,11 +17,20 @@ data class PickHit(
     val worldPoint: Vec3,
     val localPoint: Vec3,
     val faceIndex: Int,
+    /** Texture coordinates `(u, v, 0)` after applying the hit face's TextureEntry transform. */
     val uv: Vec3,
     val isAvatar: Boolean,
     val fullId: UUID?,
-    /** Texture coordinates `(s, t, 0)` after applying the hit face's TextureEntry transform. */
+    /** Raw surface coordinates `(s, t, 0)` before applying the hit face's TextureEntry transform. */
     val st: Vec3 = Vec3.ZERO,
+    /** Surface normal in region (world) space (unit vector, or [Vec3.ZERO] when unavailable). */
+    val normal: Vec3 = Vec3.ZERO,
+    /** Surface binormal in region (world) space (unit vector along increasing t, or [Vec3.ZERO] when unavailable). */
+    val binormal: Vec3 = Vec3.ZERO,
+    /** Viewport tap X coordinate in pixels, or null when not triggered by a pointer tap. */
+    val screenX: Float? = null,
+    /** Viewport tap Y coordinate in pixels, or null when not triggered by a pointer tap. */
+    val screenY: Float? = null,
 )
 
 /**
@@ -68,19 +77,19 @@ object WorldPicker {
         distance: Float,
         faceIndex: Int = 0,
     ): PickHit {
-        val u = 0.5f
-        val v = 0.5f
-        val st = if (obj.isAvatar) Vec3(u, v, 0f) else HudLayout.stCoords(u, v, obj.textures?.face(faceIndex))
+        val s = 0.5f
+        val t = 0.5f
+        val uv = if (obj.isAvatar) Vec3(s, t, 0f) else HudLayout.stCoords(s, t, obj.textures?.face(faceIndex))
         return PickHit(
             obj = obj,
             distance = distance,
             worldPoint = worldPos,
             localPoint = Vec3.ZERO,
             faceIndex = faceIndex,
-            uv = Vec3(u, v, 0f),
+            uv = uv,
             isAvatar = obj.isAvatar,
             fullId = obj.fullId,
-            st = st,
+            st = Vec3(s, t, 0f),
         )
     }
 
@@ -133,6 +142,7 @@ object WorldPicker {
 
     private class ObbCandidate(
         val obj: SimObject,
+        val worldRot: Quat,
         val localOrigin: Vec3,
         val localDir: Vec3,
         val boxHit: BoxHit,
@@ -158,7 +168,7 @@ object WorldPicker {
     ): PickHit? {
         val candidates = ArrayList<ObbCandidate>()
 
-        for (obj in scene.snapshot()) {
+        for (obj in scene.queryPickCandidates(ray, MIN_PICK_DIST, maxDistance, ignoreLocalId)) {
             if (obj.localId == ignoreLocalId) continue
             if (derenderedIds.isNotEmpty() && AssetBlacklistStore.isObjectDerendered(obj, scene, derenderedIds, selfAvatarId)) {
                 continue
@@ -211,7 +221,7 @@ object WorldPicker {
             val boxHit = intersectBox(localOrigin, localDir, halfExtents) ?: continue
             if (boxHit.tMax < MIN_PICK_DIST || boxHit.tMin > maxDistance) continue
             val entryT = boxHit.tMin.coerceAtLeast(0f)
-            candidates += ObbCandidate(obj, localOrigin, localDir, boxHit, entryT)
+            candidates += ObbCandidate(obj, worldRot, localOrigin, localDir, boxHit, entryT)
         }
 
         if (candidates.isEmpty()) return null
@@ -246,17 +256,30 @@ object WorldPicker {
                         cand.localOrigin.y + cand.localDir.y * triHit.t,
                         cand.localOrigin.z + cand.localDir.z * triHit.t,
                     )
-                    val st = HudLayout.stCoords(triHit.u, triHit.v, obj.textures?.face(triHit.faceIndex))
+                    val uv = HudLayout.stCoords(triHit.u, triHit.v, obj.textures?.face(triHit.faceIndex))
+                    val st = Vec3(triHit.u, triHit.v, 0f)
+                    val worldNormal = if (triHit.localNormal != Vec3.ZERO) {
+                        cand.worldRot.rotate(triHit.localNormal).normalized(1e-6f, Vec3.ZERO)
+                    } else {
+                        Vec3.ZERO
+                    }
+                    val worldBinormal = if (triHit.localBinormal != Vec3.ZERO) {
+                        cand.worldRot.rotate(triHit.localBinormal).normalized(1e-6f, Vec3.ZERO)
+                    } else {
+                        Vec3.ZERO
+                    }
                     best = PickHit(
                         obj = obj,
                         distance = triHit.t,
                         worldPoint = worldPt,
                         localPoint = localPt,
                         faceIndex = triHit.faceIndex,
-                        uv = Vec3(triHit.u, triHit.v, 0f),
+                        uv = uv,
                         isAvatar = false,
                         fullId = obj.fullId,
                         st = st,
+                        normal = worldNormal,
+                        binormal = worldBinormal,
                     )
                 }
                 // Note: if faces are present and no triangle was hit (e.g. hollow opening, cut
@@ -271,21 +294,26 @@ object WorldPicker {
                         cand.localOrigin.y + cand.localDir.y * t,
                         cand.localOrigin.z + cand.localDir.z * t,
                     )
-                    val st = if (obj.isAvatar) {
+                    val uv = if (obj.isAvatar) {
                         Vec3(cand.boxHit.u, cand.boxHit.v, 0f)
                     } else {
                         HudLayout.stCoords(cand.boxHit.u, cand.boxHit.v, obj.textures?.face(cand.boxHit.faceIndex))
                     }
+                    val st = Vec3(cand.boxHit.u, cand.boxHit.v, 0f)
+                    val worldNormal = cand.worldRot.rotate(cand.boxHit.localNormal).normalized(1e-6f, Vec3.ZERO)
+                    val worldBinormal = cand.worldRot.rotate(cand.boxHit.localBinormal).normalized(1e-6f, Vec3.ZERO)
                     best = PickHit(
                         obj = obj,
                         distance = t,
                         worldPoint = worldPt,
                         localPoint = localPt,
                         faceIndex = cand.boxHit.faceIndex,
-                        uv = Vec3(cand.boxHit.u, cand.boxHit.v, 0f),
+                        uv = uv,
                         isAvatar = obj.isAvatar,
                         fullId = obj.fullId,
                         st = st,
+                        normal = worldNormal,
+                        binormal = worldBinormal,
                     )
                 }
             }
@@ -293,14 +321,22 @@ object WorldPicker {
         return best
     }
 
-    private class TriHit(val t: Float, val faceIndex: Int, val u: Float, val v: Float)
+    internal class TriHit(
+        val t: Float,
+        val faceIndex: Int,
+        val u: Float,
+        val v: Float,
+        val localNormal: Vec3 = Vec3.ZERO,
+        val localBinormal: Vec3 = Vec3.ZERO,
+    )
 
-    private fun intersectMeshFaces(
+    internal fun intersectMeshFaces(
         localOrigin: Vec3,
         localDir: Vec3,
         scale: Vec3,
         faces: List<MeshFace>,
         maxT: Float,
+        minDist: Float = MIN_PICK_DIST,
     ): TriHit? {
         val sx = if (abs(scale.x) < 0.001f) if (scale.x < 0f) -0.001f else 0.001f else scale.x
         val sy = if (abs(scale.y) < 0.001f) if (scale.y < 0f) -0.001f else 0.001f else scale.y
@@ -318,6 +354,13 @@ object WorldPicker {
         var bestFace = 0
         var bestU = 0f
         var bestV = 0f
+        var bestHitFace: MeshFace? = null
+        var bestI0 = 0
+        var bestI1 = 0
+        var bestI2 = 0
+        var bestW0 = 0f
+        var bestBu = 0f
+        var bestBv = 0f
         var hitAny = false
 
         for (face in faces) {
@@ -360,7 +403,7 @@ object WorldPicker {
                             val bv = (dx * qx + dy * qy + dz * qz) * invDet
                             if (bv >= -1e-5f && bu + bv <= 1f + 1e-5f) {
                                 val t = (e2x * qx + e2y * qy + e2z * qz) * invDet
-                                if (t >= MIN_PICK_DIST && t < bestT) {
+                                if (t >= minDist && t < bestT) {
                                     bestT = t
                                     bestFace = face.faceIndex
                                     val w0 = 1f - bu - bv
@@ -374,6 +417,13 @@ object WorldPicker {
                                         bestU = bu.coerceIn(0f, 1f)
                                         bestV = bv.coerceIn(0f, 1f)
                                     }
+                                    bestHitFace = face
+                                    bestI0 = i0
+                                    bestI1 = i1
+                                    bestI2 = i2
+                                    bestW0 = w0
+                                    bestBu = bu
+                                    bestBv = bv
                                     hitAny = true
                                 }
                             }
@@ -383,10 +433,32 @@ object WorldPicker {
                 i += 3
             }
         }
-        return if (hitAny) TriHit(bestT, bestFace, bestU, bestV) else null
+        if (!hitAny) return null
+        val (localNormal, localBinormal) = computeTriangleSurfaceFrame(
+            face = bestHitFace!!,
+            i0 = bestI0,
+            i1 = bestI1,
+            i2 = bestI2,
+            w0 = bestW0,
+            bu = bestBu,
+            bv = bestBv,
+            sx = sx,
+            sy = sy,
+            sz = sz,
+        )
+        return TriHit(bestT, bestFace, bestU, bestV, localNormal, localBinormal)
     }
 
-    private data class BoxHit(val t: Float, val tMin: Float, val tMax: Float, val faceIndex: Int, val u: Float, val v: Float)
+    private data class BoxHit(
+        val t: Float,
+        val tMin: Float,
+        val tMax: Float,
+        val faceIndex: Int,
+        val u: Float,
+        val v: Float,
+        val localNormal: Vec3,
+        val localBinormal: Vec3,
+    )
 
     private fun intersectBox(origin: Vec3, dir: Vec3, half: Vec3): BoxHit? {
         var tMin = -Float.MAX_VALUE
@@ -458,6 +530,11 @@ object WorldPicker {
                 Triple(4, (px / (2f * half.x) + 0.5f).coerceIn(0f, 1f), (pz / (2f * half.z) + 0.5f).coerceIn(0f, 1f))
             }
         }
-        return BoxHit(t, tMin, tMax, face, u, v)
+        val (localNormal, localBinormal) = when (hitAxis) {
+            2 -> Vec3(0f, 0f, hitSign.toFloat()) to Vec3(0f, 1f, 0f)
+            0 -> Vec3(hitSign.toFloat(), 0f, 0f) to Vec3(0f, 0f, 1f)
+            else -> Vec3(0f, hitSign.toFloat(), 0f) to Vec3(0f, 0f, 1f)
+        }
+        return BoxHit(t, tMin, tMax, face, u, v, localNormal, localBinormal)
     }
 }

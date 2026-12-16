@@ -58,8 +58,7 @@ enum class GridPlatform {
         }
 
         /** True only for official Second Life grid keys (`agni`, `aditi`). */
-        fun isSecondLifeKey(gridKey: String?): Boolean =
-            gridKey?.trim()?.lowercase(Locale.US) in SECOND_LIFE_KEYS
+        fun isSecondLifeKey(gridKey: String?): Boolean = gridKey?.trim()?.lowercase(Locale.US) in SECOND_LIFE_KEYS
     }
 }
 

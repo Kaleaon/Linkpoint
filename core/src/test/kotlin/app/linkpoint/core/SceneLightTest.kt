@@ -29,7 +29,8 @@ class SceneLightTest {
 
     @Test fun sunUpTakesSunDirectionAndDiffuse() {
         val st = Env.skyState(Env.DEFAULT_SKY, up, down)
-        assertTrue(st.sunUp); assertFalse(st.moonUp)
+        assertTrue(st.sunUp)
+        assertFalse(st.moonUp)
         near("lightDirection", norm(up), st.lightDirection)
         near("lightDiffuse", st.sunDiffuse, st.lightDiffuse)
         assertTrue("daylight should be bright", st.lightDiffuse.sum() > 1.0)
@@ -37,7 +38,8 @@ class SceneLightTest {
 
     @Test fun moonOnlyTakesMoonDirectionAndDiffuse() {
         val st = Env.skyState(Env.DEFAULT_SKY, down, up)
-        assertFalse(st.sunUp); assertTrue(st.moonUp)
+        assertFalse(st.sunUp)
+        assertTrue(st.moonUp)
         near("lightDirection", norm(up), st.lightDirection)
         near("lightDiffuse", st.moonDiffuse, st.lightDiffuse)
         // Moon diffuse is the attenuated sunlight × moon brightness (0.5 default).
@@ -47,7 +49,8 @@ class SceneLightTest {
 
     @Test fun neitherUpIsStraightDownAndBlack() {
         val st = Env.skyState(Env.DEFAULT_SKY, down, down)
-        assertFalse(st.sunUp); assertFalse(st.moonUp)
+        assertFalse(st.sunUp)
+        assertFalse(st.moonUp)
         near("lightDirection", doubleArrayOf(0.0, 0.0, -1.0), st.lightDirection)
         near("lightDiffuse", doubleArrayOf(0.0, 0.0, 0.0), st.lightDiffuse)
         assertEquals(0.0, st.sunMoonGlowFactor, 0.0)

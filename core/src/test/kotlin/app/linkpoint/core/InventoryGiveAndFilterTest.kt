@@ -539,4 +539,147 @@ class InventoryGiveAndFilterTest {
         assertEquals(listOf(cycleAId), state.searchItems(query = "Cycle Alpha").map { it.id })
         assertEquals(listOf(cycleBId), state.searchItems(query = "Cycle Beta").map { it.id })
     }
+
+    @Test
+    fun searchAndRecentMatchItemAssetCreatorUuidsCachedCreatorNamesLinksAndSkipZeroUuids() {
+        val outfitFolder = UUID.fromString("a0a0a0a0-0000-4000-8000-00000000002e")
+        val aliceCreatorId = UUID.fromString("12345678-9abc-4def-8123-456789abcdef")
+        val uncachedCreatorId = UUID.fromString("fedcba98-7654-4321-8fed-cba987654321")
+        val targetItemId = UUID.fromString("11111111-2222-4333-8444-555555555551")
+        val targetAssetId = UUID.fromString("22222222-3333-4444-8555-666666666662")
+        val linkItemId = UUID.fromString("33333333-4444-4555-8666-777777777773")
+        val danglingTargetId = UUID.fromString("44444444-5555-4666-8777-888888888884")
+        val danglingLinkId = UUID.fromString("55555555-6666-4777-8888-999999999995")
+        val zeroUuidItemId = UUID.fromString("66666666-7777-4888-8999-aaaaaaaaaaa6")
+
+        val jacket = InventoryItem(
+            id = targetItemId,
+            parentId = clothingFolder,
+            name = "Velvet Coat",
+            assetType = 5,
+            invType = 18,
+            description = "Tailored jacket",
+            assetId = targetAssetId,
+            creatorId = aliceCreatorId,
+            creationDate = 1_765_000_800,
+        )
+        val jacketLink = InventoryItem(
+            id = linkItemId,
+            parentId = outfitFolder,
+            name = "Outfit Coat Slot",
+            assetType = 24,
+            invType = 18,
+            description = "",
+            assetId = targetItemId,
+            creatorId = UUID(0L, 0L),
+            creationDate = 1_765_000_850,
+        )
+        val danglingLink = InventoryItem(
+            id = danglingLinkId,
+            parentId = outfitFolder,
+            name = "Missing Slot",
+            assetType = 24,
+            invType = 18,
+            description = "",
+            assetId = danglingTargetId,
+            creatorId = UUID(0L, 0L),
+            creationDate = 1_765_000_860,
+        )
+        val zeroUuidItem = InventoryItem(
+            id = zeroUuidItemId,
+            parentId = objectsFolder,
+            name = "Plain Cube",
+            assetType = 6,
+            invType = 6,
+            description = "Basic prim",
+            assetId = UUID(0L, 0L),
+            creatorId = UUID(0L, 0L),
+            creationDate = 1_765_000_700,
+        )
+        val uncachedCreatorItem = InventoryItem(
+            id = UUID.fromString("77777777-8888-4999-8aaa-bbbbbbbbbbb7"),
+            parentId = landmarksFolder,
+            name = "Hidden Cove",
+            assetType = 3,
+            invType = 3,
+            description = "Quiet beach",
+            assetId = UUID.fromString("88888888-9999-4aaa-8bbb-ccccccccccc8"),
+            creatorId = uncachedCreatorId,
+            creationDate = 1_765_000_900,
+        )
+
+        val state = InventoryState(
+            rootId = invRoot,
+            folders = listOf(
+                InventoryFolder(invRoot, null, "My Inventory", 8, 1),
+                InventoryFolder(clothingFolder, invRoot, "Clothing", 5, 1),
+                InventoryFolder(landmarksFolder, invRoot, "Landmarks", 3, 1),
+                InventoryFolder(objectsFolder, invRoot, "Objects", 6, 1),
+                InventoryFolder(outfitFolder, invRoot, "Evening Outfit", 47, 1),
+                InventoryFolder(trashFolder, invRoot, "Trash", 14, 1),
+            ).associateBy { it.id },
+            items = mapOf(
+                clothingFolder to listOf(jacket),
+                outfitFolder to listOf(jacketLink, danglingLink),
+                objectsFolder to listOf(zeroUuidItem),
+                landmarksFolder to listOf(uncachedCreatorItem),
+            ),
+            loaded = setOf(invRoot, clothingFolder, landmarksFolder, objectsFolder, outfitFolder),
+        )
+        val knownNames = mapOf(aliceCreatorId to "Alice Builder")
+
+        // Full and partial item UUID match both target item and AT_LINK pointing to it
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.searchItems(query = targetItemId.toString().uppercase()).map { it.id }.toSet(),
+        )
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.searchItems(query = "555555555551").map { it.id }.toSet(),
+        )
+
+        // Full and partial asset UUID match both target item and AT_LINK resolving to it
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.searchItems(query = targetAssetId.toString()).map { it.id }.toSet(),
+        )
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.searchItems(query = "666666666662").map { it.id }.toSet(),
+        )
+
+        // Raw AT_LINK item UUID and dangling AT_LINK target UUID match
+        assertEquals(listOf(linkItemId), state.searchItems(query = linkItemId.toString()).map { it.id })
+        assertEquals(listOf(danglingLinkId), state.searchItems(query = danglingTargetId.toString()).map { it.id })
+
+        // Creator UUID matches both cached and uncached creators (and AT_LINK to creator's item)
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.searchItems(query = aliceCreatorId.toString()).map { it.id }.toSet(),
+        )
+        assertEquals(
+            listOf(uncachedCreatorItem.id),
+            state.searchItems(query = "fedcba98-7654", knownNames = knownNames).map { it.id },
+        )
+
+        // Cached creator name matches item and AT_LINK to it via searchItems and recentItems
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.searchItems(query = "alice builder", knownNames = knownNames).map { it.id }.toSet(),
+        )
+        assertTrue(state.searchItems(query = "alice builder").isEmpty())
+        assertEquals(
+            setOf(targetItemId, linkItemId),
+            state.recentItems(minCreationDateSec = 1_765_000_000, query = "Builder", knownNames = knownNames).map { it.id }.toSet(),
+        )
+        assertEquals(
+            listOf(uncachedCreatorItem.id),
+            state.recentItems(minCreationDateSec = 1_765_000_000, query = uncachedCreatorId.toString()).map { it.id },
+        )
+
+        // Zero UUIDs on creatorId and assetId are excluded so "0000" does not match
+        assertFalse(state.matchesSearchQuery(zeroUuidItem, "0000", knownNames))
+        assertTrue(state.searchItems(query = "0000", knownNames = knownNames).isEmpty())
+        assertTrue(state.recentItems(minCreationDateSec = 1_765_000_000, query = "0000", knownNames = knownNames).isEmpty())
+    }
 }

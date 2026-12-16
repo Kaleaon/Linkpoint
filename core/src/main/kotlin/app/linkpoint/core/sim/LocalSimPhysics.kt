@@ -126,9 +126,9 @@ object LocalSimPhysics {
         val localX = if (hasCustomOffset) offsetX else 0f
         val localY = if (hasCustomOffset) offsetY else 0f
         val localZ = if (hasCustomOffset) offsetZ else 0.55f
-        val savedStandX = if (state.seatedOnLocalId != 0L) state.standX else state.x
-        val savedStandY = if (state.seatedOnLocalId != 0L) state.standY else state.y
-        val savedStandZ = if (state.seatedOnLocalId != 0L) state.standZ else state.z
+        val savedStandX = if (state.isSeated) state.standX else state.x
+        val savedStandY = if (state.isSeated) state.standY else state.y
+        val savedStandZ = if (state.isSeated) state.standZ else state.z
         return state.copy(
             x = localX,
             y = localY,
@@ -163,10 +163,11 @@ object LocalSimPhysics {
         if ((flags and AgentControl.STAND_UP) != 0L && state.isSeated) {
             val baseX = (if (state.seatedOnLocalId != 0L) state.standX else state.x).coerceIn(REGION_MIN, REGION_MAX)
             val baseY = (if (state.seatedOnLocalId != 0L) state.standY else state.y).coerceIn(REGION_MIN, REGION_MAX)
-            val baseZ = max(
-                if (state.seatedOnLocalId != 0L) state.standZ else terrainHeight + STANDING_HALF_HEIGHT,
-                terrainHeight + STANDING_HALF_HEIGHT,
-            ).coerceAtMost(MAX_ALTITUDE)
+            val supportRefZ = if (state.seatedOnLocalId != 0L) state.standZ else state.z
+            val supportRefHalfH = if (state.seatedOnLocalId != 0L) STANDING_HALF_HEIGHT else state.halfHeight
+            val supportHeight = computeSupportHeight(baseX, baseY, supportRefZ, supportRefHalfH, terrainHeight, colliders)
+            val minStandZ = supportHeight + STANDING_HALF_HEIGHT
+            val baseZ = max(state.standZ, minStandZ).coerceAtMost(MAX_ALTITUDE)
             return state.copy(
                 x = baseX,
                 y = baseY,
@@ -176,7 +177,7 @@ object LocalSimPhysics {
                 vz = 0f,
                 angularVelZ = 0f,
                 flying = false,
-                grounded = baseZ <= terrainHeight + STANDING_HALF_HEIGHT + 0.01f,
+                grounded = baseZ <= minStandZ + 0.01f,
                 crouching = false,
                 seatedOnLocalId = 0L,
                 sittingOnGround = false,
@@ -186,11 +187,17 @@ object LocalSimPhysics {
             )
         }
 
-        // 2. Handle SIT_ON_GROUND when standing.
-        if ((flags and AgentControl.SIT_ON_GROUND) != 0L && !state.isSeated) {
-            val groundSitZ = terrainHeight + SIT_GROUND_HALF_HEIGHT
+        // 2. Handle SIT_ON_GROUND when grounded and not flying.
+        if ((flags and AgentControl.SIT_ON_GROUND) != 0L &&
+            !state.isSeated &&
+            state.grounded &&
+            !state.flying &&
+            (flags and AgentControl.FLY) == 0L
+        ) {
+            val supportHeight = computeSupportHeight(state.x, state.y, state.z, state.halfHeight, terrainHeight, colliders)
+            val groundSitZ = supportHeight + SIT_GROUND_HALF_HEIGHT
             return state.copy(
-                z = if (state.grounded) groundSitZ else state.z,
+                z = groundSitZ,
                 vx = 0f,
                 vy = 0f,
                 vz = 0f,
@@ -202,7 +209,7 @@ object LocalSimPhysics {
                 sittingOnGround = true,
                 standX = state.x,
                 standY = state.y,
-                standZ = max(state.z, terrainHeight + STANDING_HALF_HEIGHT),
+                standZ = max(state.z, supportHeight + STANDING_HALF_HEIGHT),
             )
         }
 
@@ -380,19 +387,18 @@ object LocalSimPhysics {
         return aMaxZ > c.minZ + VERTICAL_OVERLAP_EPSILON && aMinZ < c.maxZ - VERTICAL_OVERLAP_EPSILON
     }
 
-    private fun horizontalOverlaps(x: Float, y: Float, c: PrimCollider): Boolean =
-        (x + AVATAR_RADIUS) > c.minX && (x - AVATAR_RADIUS) < c.maxX &&
-            (y + AVATAR_RADIUS) > c.minY && (y - AVATAR_RADIUS) < c.maxY
+    private fun horizontalOverlaps(x: Float, y: Float, c: PrimCollider): Boolean = (x + AVATAR_RADIUS) > c.minX && (x - AVATAR_RADIUS) < c.maxX &&
+        (y + AVATAR_RADIUS) > c.minY && (y - AVATAR_RADIUS) < c.maxY
 
-    private fun resolveAxis(oldPos: Float, newPos: Float, vel: Float, cMin: Float, cMax: Float): Float {
-        return when {
-            vel > 0f -> min(newPos, cMin - AVATAR_RADIUS)
-            vel < 0f -> max(newPos, cMax + AVATAR_RADIUS)
-            else -> {
-                val pushNeg = abs(oldPos - (cMin - AVATAR_RADIUS))
-                val pushPos = abs(oldPos - (cMax + AVATAR_RADIUS))
-                if (pushNeg <= pushPos) cMin - AVATAR_RADIUS else cMax + AVATAR_RADIUS
-            }
+    private fun resolveAxis(oldPos: Float, newPos: Float, vel: Float, cMin: Float, cMax: Float): Float = when {
+        vel > 0f -> min(newPos, cMin - AVATAR_RADIUS)
+
+        vel < 0f -> max(newPos, cMax + AVATAR_RADIUS)
+
+        else -> {
+            val pushNeg = abs(oldPos - (cMin - AVATAR_RADIUS))
+            val pushPos = abs(oldPos - (cMax + AVATAR_RADIUS))
+            if (pushNeg <= pushPos) cMin - AVATAR_RADIUS else cMax + AVATAR_RADIUS
         }
     }
 

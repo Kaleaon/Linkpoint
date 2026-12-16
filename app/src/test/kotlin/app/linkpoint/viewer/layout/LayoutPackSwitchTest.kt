@@ -114,7 +114,8 @@ class LayoutPackSwitchTest {
         assertTrue("paletteKey identical across all ordered pack pairs", pairsOk)
         val switched = switcher.switchPack(
             model.defaultState("polished", vp).copy(paletteKey = "amber"),
-            "lcars", emptyMap(),
+            "lcars",
+            emptyMap(),
         )
         assertEquals("amber", switched.state.paletteKey)
     }
@@ -179,11 +180,15 @@ class LayoutPackSwitchTest {
             return raw
         }
         val pulled = switcher.switchPack(
-            model.defaultState("polished", vp), "lcars", writeRaw(1800, 900, 600, 400),
+            model.defaultState("polished", vp),
+            "lcars",
+            writeRaw(1800, 900, 600, 400),
         )
         assertEquals(LpRect(1320, 680, 600, 400), pulled.state.panels["teleport"]?.floatRectDp)
         val shrunk = switcher.switchPack(
-            model.defaultState("polished", vp), "lcars", writeRaw(-100, -50, 2500, 1400),
+            model.defaultState("polished", vp),
+            "lcars",
+            writeRaw(-100, -50, 2500, 1400),
         )
         assertEquals(LpRect(0, 0, 1920, 1080), shrunk.state.panels["teleport"]?.floatRectDp)
     }
@@ -192,7 +197,9 @@ class LayoutPackSwitchTest {
     fun aO5_9_narrowViewportSwitch() {
         val narrow = LpViewport(700, 1080)
         val outcome = switcher.switchPack(
-            model.defaultState("polished", narrow), "lcars", emptyMap(),
+            model.defaultState("polished", narrow),
+            "lcars",
+            emptyMap(),
         )
         assertEquals(model.defaultState("lcars", narrow), outcome.state)
         assertEquals(240, outcome.state.panels["friends"]?.widthDp)
@@ -220,8 +227,14 @@ class LayoutPackSwitchTest {
         // The mapping is keyed by navChrome NAME, not pack key (O5 §4.2);
         // the names are LayoutPacks.NavChrome entry names (LayoutPacks.kt).
         val placements = listOf(
-            "BOTTOM_DOCK", "BOTTOM_TERMINAL", "LCARS_SPLIT_FRAME", "TOP_PIVOT",
-            "LEFT_RAIL", "BOTTOM_EDITORIAL", "ORBITAL_HUD", "COMPACT_DOCK",
+            "BOTTOM_DOCK",
+            "BOTTOM_TERMINAL",
+            "LCARS_SPLIT_FRAME",
+            "TOP_PIVOT",
+            "LEFT_RAIL",
+            "BOTTOM_EDITORIAL",
+            "ORBITAL_HUD",
+            "COMPACT_DOCK",
         ).map { switcher.chromePlacementFor(it) }
         assertEquals(8, placements.toSet().size)
         assertEquals(

@@ -57,7 +57,8 @@ class FormInputAccessibilityTest {
 
     @Test
     fun loginScreenWiresAutofillContentTypesAndCustomGridFieldErrors() {
-        val src = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt").readText()
+        val src = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt").readText() +
+            "\n" + resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/AddCustomGridDialog.kt").readText()
         assertTrue(src.contains(".linkpointAutofill(ContentType.Username)"))
         assertTrue(src.contains(".linkpointAutofill(ContentType.Password)"))
         assertTrue(src.contains(".linkpointAutofill(ContentType.SmsOtpCode)"))
@@ -207,7 +208,8 @@ class FormInputAccessibilityTest {
         assertNull(valid.minutesError)
         assertEquals(60L, valid.durationMinutes)
 
-        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt").readText()
+        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/CalendarScreen.kt").readText() +
+            "\n" + resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/BlockedListScreen.kt").readText()
         assertTrue(moreSrc.contains(".linkpointFieldError(titleError)"))
         assertTrue(moreSrc.contains(".linkpointFieldError(startError)"))
         assertTrue(moreSrc.contains(".linkpointFieldError(minutesError)"))

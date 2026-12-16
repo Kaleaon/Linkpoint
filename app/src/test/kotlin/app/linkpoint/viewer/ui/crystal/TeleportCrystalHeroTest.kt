@@ -5,12 +5,12 @@ import androidx.compose.animation.ExitTransition
 import app.linkpoint.core.model.TeleportPhase
 import app.linkpoint.core.model.TeleportPresentationMode
 import app.linkpoint.core.model.TeleportSessionState
-import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class TeleportCrystalHeroTest {
 
@@ -85,8 +85,7 @@ class TeleportCrystalHeroTest {
         assertEquals("Arrive", TELEPORT_MILESTONES[3].label)
         assertEquals(90, TELEPORT_MILESTONES[3].minPercent)
 
-        fun reachedCount(percent: Int): Int =
-            TELEPORT_MILESTONES.count { percent >= it.minPercent }
+        fun reachedCount(percent: Int): Int = TELEPORT_MILESTONES.count { percent >= it.minPercent }
 
         // Below 15%
         assertEquals(0, reachedCount(10))

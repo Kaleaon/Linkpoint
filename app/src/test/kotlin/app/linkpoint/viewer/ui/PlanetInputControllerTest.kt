@@ -99,6 +99,31 @@ class PlanetInputControllerTest {
     }
 
     @Test
+    fun hardwarePrimaryFireDrivesJumpAndFlightAscendUntilReleased() {
+        val controller = PlanetInputController()
+
+        controller.updateHardwareInput(
+            axes = InputAxesState(primaryFire = true),
+            config = InputConfig.DEFAULT,
+        )
+        assertTrue("PRIMARY_FIRE must set MoveInput.jump when grounded", controller.consumeForTick().jump)
+
+        controller.setFly(true)
+        val ascendingFirst = controller.consumeForTick()
+        assertTrue("Holding PRIMARY_FIRE while flying must keep jump/ascend active", ascendingFirst.fly && ascendingFirst.jump)
+        val ascendingSecond = controller.consumeForTick()
+        assertTrue("Holding PRIMARY_FIRE across frames must keep ascend active", ascendingSecond.fly && ascendingSecond.jump)
+
+        controller.updateHardwareInput(
+            axes = InputAxesState(primaryFire = false),
+            config = InputConfig.DEFAULT,
+        )
+        val released = controller.consumeForTick()
+        assertTrue(released.fly)
+        assertFalse("Releasing PRIMARY_FIRE must clear MoveInput.jump", released.jump)
+    }
+
+    @Test
     fun resetForPauseClearsInputRefAndHeldControls() {
         val controller = PlanetInputController()
         controller.setFly(true)

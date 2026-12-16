@@ -133,6 +133,7 @@ data class ResolvedCinematicGrade(
     val dofEnabled: Boolean,
     val dofFocusDistanceMeters: Float,
     val dofCocScale: Float,
+    val dofApertureFStop: Float = 2.8f,
 )
 
 /** Filament `ColorGrading.Builder.shadowsMidtonesHighlights` 4-float parameters. */
@@ -187,6 +188,7 @@ object CinematicLook {
             dofEnabled = safe.dofEnabled,
             dofFocusDistanceMeters = focusDist,
             dofCocScale = cocScale,
+            dofApertureFStop = fStop,
         )
     }
 
@@ -195,13 +197,12 @@ object CinematicLook {
      * RGB channel multipliers centered at `1.0` plus luminance weight `w` centered at `0.0`.
      * Negative values shift toward cool/deep teal; positive values shift toward warm/lifted amber.
      */
-    fun threeWayWeights(grade: ResolvedCinematicGrade): ThreeWayColorGradeArrays =
-        ThreeWayColorGradeArrays(
-            shadows = balanceToFloat4(grade.shadowsBalance),
-            midtones = balanceToFloat4(grade.midtonesBalance),
-            highlights = balanceToFloat4(grade.highlightsBalance),
-            ranges = floatArrayOf(0f, 0.333f, 0.550f, 1f),
-        )
+    fun threeWayWeights(grade: ResolvedCinematicGrade): ThreeWayColorGradeArrays = ThreeWayColorGradeArrays(
+        shadows = balanceToFloat4(grade.shadowsBalance),
+        midtones = balanceToFloat4(grade.midtonesBalance),
+        highlights = balanceToFloat4(grade.highlightsBalance),
+        ranges = floatArrayOf(0f, 0.333f, 0.550f, 1f),
+    )
 
     private fun balanceToFloat4(balance: Float): FloatArray {
         val b = if (balance.isFinite()) balance.coerceIn(-1f, 1f) else 0f
@@ -219,8 +220,7 @@ object CinematicLook {
 object CinematicLookCodec {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun encodeSettings(settings: CinematicLookSettings): String =
-        settingsToJsonObject(settings.sanitized()).toString()
+    fun encodeSettings(settings: CinematicLookSettings): String = settingsToJsonObject(settings.sanitized()).toString()
 
     fun decodeSettings(raw: String?): CinematicLookSettings {
         if (raw.isNullOrBlank()) return CinematicLookSettings.DEFAULT
@@ -309,12 +309,9 @@ object CinematicLookCodec {
         ).sanitized()
     }
 
-    private fun JsonObject.stringOrNull(key: String): String? =
-        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    private fun JsonObject.stringOrNull(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-    private fun JsonObject.floatOrNull(key: String): Float? =
-        (this[key] as? JsonPrimitive)?.floatOrNull?.takeIf { it.isFinite() }
+    private fun JsonObject.floatOrNull(key: String): Float? = (this[key] as? JsonPrimitive)?.floatOrNull?.takeIf { it.isFinite() }
 
-    private fun JsonObject.booleanOrNull(key: String): Boolean? =
-        (this[key] as? JsonPrimitive)?.booleanOrNull
+    private fun JsonObject.booleanOrNull(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 }

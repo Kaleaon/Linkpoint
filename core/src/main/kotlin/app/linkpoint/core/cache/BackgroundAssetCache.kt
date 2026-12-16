@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
@@ -81,12 +83,17 @@ class BackgroundAssetCacheEngine(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val sweepIntervalMs: Long = DEFAULT_SWEEP_INTERVAL_MS,
     private val writePurgeThresholdBytes: Long = DEFAULT_WRITE_PURGE_THRESHOLD_BYTES,
+    maxPendingWriteBytes: Long = MAX_PENDING_WRITE_BYTES,
     private val onOverviewChanged: ((CacheOverview) -> Unit)? = null,
+    private val sweepMutex: Mutex? = null,
 ) {
+    /** Maximum cumulative in-flight write-behind payload bytes retained in JVM memory. */
+    val maxPendingWriteBytes: Long = maxPendingWriteBytes.coerceAtLeast(0L)
     private data class PendingKey(val generation: Long, val bucket: CacheBucket, val key: String)
 
     private data class WriteRequest(
         val generation: Long,
+        val dirGeneration: Long,
         val bucket: CacheBucket,
         val cache: DiskByteCache,
         val key: String,
@@ -120,6 +127,8 @@ class BackgroundAssetCacheEngine(
 
     @Volatile private var indexedSignal: CompletableDeferred<Unit> = CompletableDeferred()
 
+    @Volatile internal var beforeDiskWrite: ((CacheBucket, String) -> Unit)? = null
+
     /**
      * Attach non-blocking write-behind hooks to every managed [DiskByteCache] and start the
      * background writer and periodic disk-space auto-purge monitor.
@@ -134,11 +143,19 @@ class BackgroundAssetCacheEngine(
                 try {
                     // Drop stale writes queued before a grid switch or full cache clear so they never land in the new grid.
                     if (req.generation != cacheGeneration.get()) continue
-                    req.cache.putImmediate(req.key, req.data, req.timestampMs)
-                    completedWrites.incrementAndGet()
-                    bytesWrittenTotal.addAndGet(req.data.size.toLong())
-                    if (req.bucket == CacheBucket.GLTF_ASSETS) {
-                        gltfCachedTotal.incrementAndGet()
+                    beforeDiskWrite?.invoke(req.bucket, req.key)
+                    val committed = req.cache.putImmediate(
+                        key = req.key,
+                        data = req.data,
+                        timestampMs = req.timestampMs,
+                        expectedDirGeneration = req.dirGeneration,
+                    )
+                    if (committed) {
+                        completedWrites.incrementAndGet()
+                        bytesWrittenTotal.addAndGet(req.data.size.toLong())
+                        if (req.bucket == CacheBucket.GLTF_ASSETS) {
+                            gltfCachedTotal.incrementAndGet()
+                        }
                     }
                 } finally {
                     if (pendingWrites.remove(pk, req.data)) {
@@ -160,7 +177,7 @@ class BackgroundAssetCacheEngine(
             }
             // Initial startup sweep clears stale assets or low-disk overflow from previous sessions
             // and emits an updated CacheOverview once indexed usage is known.
-            runSweepInternal(force = false)
+            runSweepWithOptionalLock(force = false)
             while (isActive) {
                 var force = false
                 val signaled = kotlinx.coroutines.withTimeoutOrNull(sweepIntervalMs) {
@@ -169,7 +186,7 @@ class BackgroundAssetCacheEngine(
                 if (signaled != null) {
                     force = signaled
                 }
-                runSweepInternal(force = force)
+                runSweepWithOptionalLock(force = force)
             }
         }
 
@@ -190,7 +207,9 @@ class BackgroundAssetCacheEngine(
         hooks: AvatarPrefetchHooks,
         pollIntervalMs: Long = DEFAULT_PREFETCH_POLL_MS,
         enabled: StateFlow<Boolean> = ALWAYS_ENABLED,
+        maxAvatars: Int = DEFAULT_PREFETCH_MAX_AVATARS,
     ) {
+        val safeMaxAvatars = maxAvatars.coerceAtLeast(0)
         prefetchJob?.cancel()
         prefetchJob = scope.launch(ioDispatcher) {
             var lastVersion = -1L
@@ -199,12 +218,19 @@ class BackgroundAssetCacheEngine(
                     val _ = enabled.first { it }
                 }
                 if (!isActive) break
-                val scene = sceneProvider()
-                if (scene != null) {
-                    val v = scene.structuralVersion
-                    if (v != lastVersion) {
-                        lastVersion = v
-                        val _ = prefetchAvatarAssets(scene, selfIdProvider(), hooks)
+                if (!cacheManager.isDiskPressureActive()) {
+                    val scene = sceneProvider()
+                    if (scene != null) {
+                        val v = scene.structuralVersion
+                        if (v != lastVersion) {
+                            lastVersion = v
+                            val _ = prefetchAvatarAssets(
+                                scene = scene,
+                                selfId = selfIdProvider(),
+                                hooks = hooks,
+                                maxAvatars = safeMaxAvatars,
+                            )
+                        }
                     }
                 }
                 if (enabled.value) {
@@ -228,6 +254,7 @@ class BackgroundAssetCacheEngine(
         hooks: AvatarPrefetchHooks,
         maxAvatars: Int = DEFAULT_PREFETCH_MAX_AVATARS,
     ): Int {
+        if (cacheManager.isDiskPressureActive()) return 0
         val all = scene.snapshot()
         if (all.isEmpty()) return 0
 
@@ -357,6 +384,15 @@ class BackgroundAssetCacheEngine(
 
     /** Trigger an immediate background disk-space / high-water purge sweep. */
     suspend fun runMaintenanceNow(forceSweep: Boolean = true): AutoPurgeSummary = withContext(ioDispatcher) {
+        runSweepWithOptionalLock(force = forceSweep)
+    }
+
+    /**
+     * Trigger an immediate background disk-space / high-water purge sweep when the caller already
+     * holds [sweepMutex]. Because Kotlin [Mutex] is not reentrant, callers holding [sweepMutex]
+     * must invoke this helper instead of [runMaintenanceNow].
+     */
+    suspend fun runMaintenanceNowLocked(forceSweep: Boolean = true): AutoPurgeSummary = withContext(ioDispatcher) {
         runSweepInternal(force = forceSweep)
     }
 
@@ -389,6 +425,26 @@ class BackgroundAssetCacheEngine(
         publishTelemetry()
     }
 
+    /**
+     * Release queued write-behind heap copies under Android memory pressure.
+     *
+     * On [aggressive] trims, invalidates pending write-behind entries and drains buffered
+     * [WriteRequest] payloads from [writeQueue] so their `ByteArray` copies can be garbage-collected
+     * immediately without waiting for the writer coroutine to dequeue them.
+     */
+    fun trimMemory(aggressive: Boolean) {
+        if (!aggressive) return
+        resetPendingWrites()
+        while (true) {
+            val req = writeQueue.tryReceive().getOrNull() ?: break
+            val pk = PendingKey(req.generation, req.bucket, req.key)
+            if (pendingWrites.remove(pk, req.data)) {
+                pendingWriteBytes.addAndGet(-req.data.size.toLong())
+            }
+        }
+        publishTelemetry()
+    }
+
     /** Detach hooks and cancel background coroutines cleanly. */
     fun stop() {
         detachCacheHooks()
@@ -407,7 +463,9 @@ class BackgroundAssetCacheEngine(
     private fun attachCacheHooks() {
         for ((bucket, cache) in cacheManager.allDiskCaches()) {
             cache.pendingReader = { key -> pendingWrites[PendingKey(cacheGeneration.get(), bucket, key)] }
-            cache.backgroundWriter = { key, data, ts -> enqueueWrite(bucket, cache, key, data, ts) }
+            cache.backgroundWriter = { key, data, ts, expectedDirGen ->
+                enqueueWrite(bucket, cache, key, data, ts, expectedDirGen)
+            }
             cache.onBytesWritten = ::recordPersistedBytes
         }
     }
@@ -418,6 +476,14 @@ class BackgroundAssetCacheEngine(
             cache.backgroundWriter = null
             cache.onBytesWritten = null
         }
+    }
+
+    /**
+     * Record bytes written by external caches (e.g. Media3 SimpleCache or OkHttp HTTP cache) so
+     * cumulative external writes trigger background purge sweeps at [writePurgeThresholdBytes].
+     */
+    fun recordExternalBytesWritten(bytesWritten: Long) {
+        recordPersistedBytes(bytesWritten)
     }
 
     private fun recordPersistedBytes(bytesWritten: Long) {
@@ -434,19 +500,24 @@ class BackgroundAssetCacheEngine(
         key: String,
         data: ByteArray,
         timestampMs: Long,
+        expectedDirGeneration: Long? = null,
     ): Boolean {
+        if (cacheManager.isDiskPressureActive()) return true
+        val currentDirGen = cache.dirGeneration()
+        if (expectedDirGeneration != null && expectedDirGeneration != currentDirGen) return true
         if (writerJob?.isActive != true) return false
         val limit = cache.maxBytes()
         val payloadSize = data.size.toLong()
         if (limit <= 0L || payloadSize > limit) return false
-        if (pendingWriteBytes.get() + payloadSize > MAX_PENDING_WRITE_BYTES) return false
+        if (pendingWriteBytes.get() + payloadSize > maxPendingWriteBytes) return false
         val copy = data.copyOf()
         val generation = cacheGeneration.get()
+        val dirGeneration = expectedDirGeneration ?: currentDirGen
         val pk = PendingKey(generation, bucket, key)
         val previous = pendingWrites.put(pk, copy)
         if (previous != null) pendingWriteBytes.addAndGet(-previous.size.toLong())
         pendingWriteBytes.addAndGet(payloadSize)
-        val sent = writeQueue.trySend(WriteRequest(generation, bucket, cache, key, copy, timestampMs))
+        val sent = writeQueue.trySend(WriteRequest(generation, dirGeneration, bucket, cache, key, copy, timestampMs))
         if (sent.isSuccess) {
             publishTelemetry()
             return true
@@ -456,6 +527,15 @@ class BackgroundAssetCacheEngine(
             pendingWriteBytes.addAndGet(-payloadSize)
         }
         return false
+    }
+
+    private suspend fun runSweepWithOptionalLock(force: Boolean): AutoPurgeSummary {
+        val mutex = sweepMutex
+        return if (mutex != null) {
+            mutex.withLock { runSweepInternal(force = force) }
+        } else {
+            runSweepInternal(force = force)
+        }
     }
 
     private fun runSweepInternal(force: Boolean): AutoPurgeSummary {
@@ -499,6 +579,7 @@ class BackgroundAssetCacheEngine(
         const val MAX_PENDING_WRITE_QUEUE: Int = 128
         const val MAX_PENDING_WRITE_BYTES: Long = 12L * 1024L * 1024L
         const val DEFAULT_PREFETCH_MAX_AVATARS: Int = 24
+        const val CONSTRAINED_PREFETCH_MAX_AVATARS: Int = 8
         private val ALWAYS_ENABLED: StateFlow<Boolean> = MutableStateFlow(true)
 
         private val BAKED_SLOTS_TO_PREFETCH = intArrayOf(

@@ -263,8 +263,7 @@ object McpRelayProtocol {
     }
 
     /** Returns true if [clientName] represents an unverified/untrusted relay-supplied identity. */
-    fun isUntrustedRelayClientName(clientName: String): Boolean =
-        clientName.startsWith(UNTRUSTED_RELAY_PREFIX) || clientName.contains("(untrusted)", ignoreCase = true)
+    fun isUntrustedRelayClientName(clientName: String): Boolean = clientName.startsWith(UNTRUSTED_RELAY_PREFIX) || clientName.contains("(untrusted)", ignoreCase = true)
 
     private const val UNTRUSTED_RELAY_PREFIX = "Relay (untrusted: "
 
@@ -277,10 +276,13 @@ object McpRelayProtocol {
         val rpcErr = buildJsonObject {
             put("jsonrpc", "2.0")
             if (rpcId != null) put("id", rpcId) else put("id", kotlinx.serialization.json.JsonNull)
-            put("error", buildJsonObject {
-                put("code", code)
-                put("message", message)
-            })
+            put(
+                "error",
+                buildJsonObject {
+                    put("code", code)
+                    put("message", message)
+                },
+            )
         }
         return if (correlationId != null) {
             buildJsonObject {

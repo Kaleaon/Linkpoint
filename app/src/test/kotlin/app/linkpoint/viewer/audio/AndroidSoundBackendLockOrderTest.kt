@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.audio
 
 import app.linkpoint.core.audio.SoundFetcher
+import app.linkpoint.core.cache.PurgeResult
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import kotlinx.coroutines.CoroutineScope
@@ -128,6 +129,18 @@ class AndroidSoundBackendLockOrderTest {
                 assertFalse(
                     "Line ${idx + 1} calls delete() while holding synchronized(lock): $rawLine",
                     code.contains("delete()"),
+                )
+                assertFalse(
+                    "Line ${idx + 1} calls pauseAndFlush() while holding synchronized(lock): $rawLine",
+                    code.contains(".pauseAndFlush()"),
+                )
+                assertFalse(
+                    "Line ${idx + 1} calls stopAllVoices() while holding synchronized(lock): $rawLine",
+                    code.contains(".stopAllVoices()"),
+                )
+                assertFalse(
+                    "Line ${idx + 1} calls headTracker/tracker stop() while holding synchronized(lock): $rawLine",
+                    code.contains("tracker.stop()") || code.contains("headTracker?.stop()"),
                 )
             }
         }
@@ -512,9 +525,372 @@ class AndroidSoundBackendLockOrderTest {
         }
     }
 
+    @Test
+    fun `sound_stage enforces LRU byte cap across MediaPlayer paths and protects active channels`() {
+        // Each padded long Ogg payload is 180 bytes; cap at 400 bytes allows 2 files, not 3.
+        val harness = TestHarness(maxStagedBytes = 400L)
+        val newGridDir = Files.createTempDirectory("android-sound-backend-next-grid").toFile()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            val s3 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+            harness.seedSound(s3, longOggBytes(3))
+
+            // Play and stop s1 so it is staged on disk but inactive.
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            val file1 = File(harness.dir, "$s1.ogg")
+            assertTrue("s1.ogg must be staged", file1.isFile)
+            harness.backend.stop(channel = 1)
+            harness.drainAll()
+
+            // Play s2 and keep channel 2 active.
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = true)
+            harness.drainAll()
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue("s2.ogg must be staged", file2.isFile)
+            assertEquals(360L, harness.backend.stagedBytesUsed())
+
+            // Play s3: total would be 540B > 400B -> oldest inactive (s1) must be evicted, active s2 kept.
+            harness.backend.play(channel = 3, soundId = s3, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            val file3 = File(harness.dir, "$s3.ogg")
+            assertFalse("Oldest inactive staged sound s1.ogg must be evicted", file1.exists())
+            assertTrue("Active channel sound s2.ogg must never be evicted", file2.isFile)
+            assertTrue("Newly staged sound s3.ogg must exist", file3.isFile)
+            assertTrue(
+                "stagedBytesUsed() (${harness.backend.stagedBytesUsed()}) must stay within 400B cap",
+                harness.backend.stagedBytesUsed() <= 400L,
+            )
+
+            // Grid switch with clearOldDir = true must wipe old staged sounds.
+            harness.backend.resetForGridSwitch(newDir = newGridDir, clearOldDir = true)
+            harness.drainAll()
+            assertFalse("Old grid s2.ogg must be cleared on grid switch", file2.exists())
+            assertFalse("Old grid s3.ogg must be cleared on grid switch", file3.exists())
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+        } finally {
+            harness.close()
+            newGridDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `resetForGridSwitch with clearOldDir false preserves previous grid staged files`() {
+        val harness = TestHarness()
+        val gridBDir = Files.createTempDirectory("android-sound-backend-grid-b").toFile()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = true)
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue(file1.isFile)
+            assertTrue(file2.isFile)
+            assertEquals(360L, harness.backend.stagedBytesUsed())
+
+            // Switch to grid B without clearing old dir: active playback stops, old files stay on disk.
+            harness.backend.resetForGridSwitch(newDir = gridBDir, clearOldDir = false)
+            harness.drainAll()
+            assertTrue("Active MediaPlayer must be released on grid switch", harness.players.all { it.released })
+            assertTrue("Grid A s1.ogg must be preserved across grid switch", file1.isFile)
+            assertTrue("Grid A s2.ogg must be preserved across grid switch", file2.isFile)
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+
+            // Switch back to grid A: preserved staged files are immediately accounted for.
+            harness.backend.resetForGridSwitch(newDir = harness.dir, clearOldDir = false)
+            harness.drainAll()
+            assertEquals(360L, harness.backend.stagedBytesUsed())
+        } finally {
+            harness.close()
+            gridBDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `rapid switch back aborts queued clearOldDir task and preserves staged sounds`() {
+        val harness = TestHarness()
+        val gridBDir = Files.createTempDirectory("android-sound-backend-rapid-b").toFile()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.drainAll()
+            val file1 = File(harness.dir, "$s1.ogg")
+            assertTrue(file1.isFile)
+
+            // Hold IO executor so the clearOldDir task queued by A -> B waits behind the gate.
+            val ioGate = CountDownLatch(1)
+            val ioEntered = CountDownLatch(1)
+            harness.ioExecutor.execute {
+                ioEntered.countDown()
+                val _ = ioGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
+
+            // Switch A -> B (with clearOldDir = true), then rapidly switch back B -> A and play s2.
+            harness.backend.resetForGridSwitch(newDir = gridBDir, clearOldDir = true)
+            harness.backend.resetForGridSwitch(newDir = harness.dir, clearOldDir = false)
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = true)
+
+            ioGate.countDown()
+            harness.drainAll()
+
+            assertTrue("Stale clearOldDir task must not delete existing grid A file after switch-back", file1.isFile)
+            assertTrue(
+                "Stale clearOldDir task must not delete newly staged grid A file after switch-back",
+                File(harness.dir, "$s2.ogg").isFile,
+            )
+        } finally {
+            harness.close()
+            gridBDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `clearStagedSounds preserves sounds newly played or staged before queued clear runs`() {
+        val harness = TestHarness()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue(file1.isFile)
+            assertTrue(file2.isFile)
+
+            // Hold IO executor so clearStagedSounds() queues behind the gate.
+            val ioGate = CountDownLatch(1)
+            val ioEntered = CountDownLatch(1)
+            harness.ioExecutor.execute {
+                ioEntered.countDown()
+                val _ = ioGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
+
+            harness.backend.clearStagedSounds()
+            // Start playing s2 before the queued clear task executes on ioExecutor.
+            harness.backend.play(channel = 3, soundId = s2, left = 0.8f, right = 0.8f, loop = true)
+
+            ioGate.countDown()
+            harness.drainAll()
+
+            assertFalse("Inactive s1.ogg must be deleted by clearStagedSounds", file1.exists())
+            assertTrue("Concurrently active s2.ogg must be preserved by clearStagedSounds", file2.isFile)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `reclaimStagedBytes defers while clearStagedSounds is pending and does not shield stale files`() {
+        val harness = TestHarness()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            val s3 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+            harness.seedSound(s3, longOggBytes(3))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue(file1.isFile)
+            assertTrue(file2.isFile)
+
+            // Hold IO executor so clearStagedSounds() remains pending while reclaimStagedBytes() runs off-executor.
+            val ioGate = CountDownLatch(1)
+            val ioEntered = CountDownLatch(1)
+            harness.ioExecutor.execute {
+                ioEntered.countDown()
+                val _ = ioGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
+
+            harness.backend.clearStagedSounds()
+
+            // Concurrent reclaim must bail out without seeding pre-clear files back into stagedFiles.
+            assertEquals(PurgeResult(0, 0L), harness.backend.reclaimStagedBytes(180L))
+
+            ioGate.countDown()
+            harness.drainAll()
+
+            assertFalse("Pre-clear s1.ogg must be deleted by clearStagedSounds", file1.exists())
+            assertFalse("Pre-clear s2.ogg must be deleted by clearStagedSounds", file2.exists())
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+
+            // Once clear finishes, pendingClearGeneration is cleared and reclaimStagedBytes works normally.
+            harness.backend.play(channel = 3, soundId = s3, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 3)
+            harness.drainAll()
+
+            val file3 = File(harness.dir, "$s3.ogg")
+            assertTrue(file3.isFile)
+            assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), harness.backend.reclaimStagedBytes(180L))
+            assertFalse("Newly staged s3.ogg must be reclaimable after clear completes", file3.exists())
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `reclaimStagedBytes evicts oldest inactive sounds protects active channels and tracks delete failures`() {
+        val harness = TestHarness(maxStagedBytes = 4096L)
+        val coldGridDir = Files.createTempDirectory("android-sound-backend-cold-reclaim").toFile()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            val s3 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+            harness.seedSound(s3, longOggBytes(3))
+
+            // Stage s1 (oldest, inactive), s2 (middle, active), s3 (newest, inactive).
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.drainAll()
+
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = true)
+            harness.drainAll()
+
+            harness.backend.play(channel = 3, soundId = s3, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 3)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            val file2 = File(harness.dir, "$s2.ogg")
+            val file3 = File(harness.dir, "$s3.ogg")
+            assertEquals(540L, harness.backend.stagedBytesUsed())
+
+            assertEquals(PurgeResult(0, 0L), harness.backend.reclaimStagedBytes(0L))
+
+            // First reclaim of 180B must evict oldest inactive sound s1.
+            val r1 = harness.backend.reclaimStagedBytes(180L)
+            assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), r1)
+            assertFalse("Oldest inactive s1.ogg must be reclaimed first", file1.exists())
+            assertTrue("Active s2.ogg must be protected", file2.isFile)
+            assertTrue("Newer inactive s3.ogg must remain", file3.isFile)
+
+            // Second reclaim of 180B must skip active s2 and evict s3.
+            val r2 = harness.backend.reclaimStagedBytes(180L)
+            assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), r2)
+            assertTrue("Active s2.ogg must still be protected", file2.isFile)
+            assertFalse("Inactive s3.ogg must be reclaimed when s2 is active", file3.exists())
+
+            // When only active s2 remains, reclaim returns PurgeResult(0, 0L).
+            assertEquals(PurgeResult(0, 0L), harness.backend.reclaimStagedBytes(180L))
+            assertTrue("Active s2.ogg must remain on disk", file2.isFile)
+
+            // Stop s2 and verify failed File.delete() keeps tracking accurate and reports 0 freed.
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+            val madeReadOnly = harness.dir.setWritable(false)
+            try {
+                if (madeReadOnly && !harness.dir.canWrite()) {
+                    val failed = harness.backend.reclaimStagedBytes(180L)
+                    assertEquals(PurgeResult(0, 0L), failed)
+                    assertTrue("Un-deletable s2.ogg must still exist", file2.isFile)
+                }
+            } finally {
+                val _ = harness.dir.setWritable(true)
+            }
+            val r3 = harness.backend.reclaimStagedBytes(180L)
+            assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), r3)
+            assertFalse("s2.ogg must be reclaimed once directory is writable again", file2.exists())
+
+            // Cold-directory seeding: switch to a directory with pre-existing .ogg files and reclaim oldest first.
+            val oldId = UUID.randomUUID()
+            val newerId = UUID.randomUUID()
+            val oldFile = File(coldGridDir, "$oldId.ogg").apply {
+                writeBytes(longOggBytes(4))
+                val _ = setLastModified(10_000L)
+            }
+            val newerFile = File(coldGridDir, "$newerId.ogg").apply {
+                writeBytes(longOggBytes(5))
+                val _ = setLastModified(20_000L)
+            }
+            harness.backend.resetForGridSwitch(newDir = coldGridDir, clearOldDir = false)
+            harness.drainAll()
+            val coldReclaim = harness.backend.reclaimStagedBytes(100L)
+            assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), coldReclaim)
+            assertFalse("Oldest pre-existing file must be reclaimed first on cold dir", oldFile.exists())
+            assertTrue("Newer pre-existing file must survive", newerFile.isFile)
+        } finally {
+            val _ = harness.dir.setWritable(true)
+            harness.close()
+            coldGridDir.deleteRecursively()
+        }
+    }
+
     // ---- Test doubles and helpers ----
 
-    private class TestHarness {
+    private class TestHarness(
+        maxStagedBytes: Long = AndroidSoundBackend.DEFAULT_MAX_STAGED_BYTES,
+    ) {
         val dir: File = Files.createTempDirectory("android-sound-backend-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         private val soundPayloads = HashMap<UUID, ByteArray>()
@@ -563,6 +939,7 @@ class AndroidSoundBackendLockOrderTest {
                 callbackScheduler = scheduler,
                 ioExecutor = ioExecutor,
                 shutdownIoExecutorOnRelease = true,
+                maxStagedBytes = maxStagedBytes,
             ).also { b ->
                 b.onFinished = { ch -> finishedChannels += ch }
             }

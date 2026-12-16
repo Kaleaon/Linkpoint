@@ -1404,6 +1404,10 @@ class OfflineImTest {
                 ),
             ).toByteArray()
 
+            // connect() resets presence status to ONLINE (resetPresenceState), so Busy must be
+            // applied after connect; gate the offline fetch so the historical IMs are still
+            // routed while Busy, which is what the suppression assertions below exercise.
+            val offlineGate = CompletableDeferred<Unit>()
             val http = FakeHttp { url, _ ->
                 when (url) {
                     "http://caps.test/seed" -> HttpResponse(
@@ -1411,7 +1415,10 @@ class OfflineImTest {
                         Llsd.toXml(mapOf("ReadOfflineMsgs" to "http://caps.test/read-offline")).toByteArray(),
                     )
 
-                    "http://caps.test/read-offline" -> HttpResponse(200, offlineXml)
+                    "http://caps.test/read-offline" -> {
+                        offlineGate.await()
+                        HttpResponse(200, offlineXml)
+                    }
 
                     else -> HttpResponse(404, ByteArray(0))
                 }
@@ -1419,6 +1426,7 @@ class OfflineImTest {
 
             val sc = scope()
             val s = ViewerSession(http, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, seed = "http://caps.test/seed"))
             s.updatePresenceConfig(
                 PresenceConfig(
                     status = PresenceStatus.BUSY,
@@ -1426,7 +1434,7 @@ class OfflineImTest {
                     busyAutoDeclineTp = true,
                 ),
             )
-            s.connect(login(sim, seed = "http://caps.test/seed"))
+            offlineGate.complete(Unit)
 
             val _ = s.chat.awaitState(what = "historical offline IM") { it.any { c -> c.fromId == palId && c.text == "Historical message" } }
             val _ = s.offers.awaitState(what = "offline Lure") { it.filterIsInstance<PendingOffer.Lure>().any { o -> o.fromAgentId == lureSenderId } }

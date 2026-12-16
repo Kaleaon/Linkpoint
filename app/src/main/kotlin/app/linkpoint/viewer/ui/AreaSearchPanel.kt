@@ -3,6 +3,7 @@ package app.linkpoint.viewer.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,12 +22,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachMoney
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.EventSeat
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,6 +40,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -47,29 +52,38 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.scene.AreaSearchEngine
 import app.linkpoint.core.scene.AreaSearchItem
 import app.linkpoint.core.scene.AreaSearchQuery
+import app.linkpoint.core.scene.CameraFocusTarget
 import app.linkpoint.core.scene.PickHit
+import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldBeacon
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.rememberFrozenOrderList
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -77,10 +91,47 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import kotlin.math.floor
+import kotlin.math.roundToInt
 
 internal const val AREA_SEARCH_DEBOUNCE_MS = 150L
+internal const val AREA_SEARCH_FALLBACK_POLL_MS = 3_000L
 internal val DEFAULT_AREA_SEARCH_REFERENCE_POS = Vec3(128f, 128f, 30f)
+
+internal enum class AreaSearchRange(
+    val maxDistanceMeters: Float,
+    val capMeters: Int?,
+    val testTag: String,
+) {
+    REGION(Float.POSITIVE_INFINITY, null, "area_filter_range_region"),
+    RANGE_256M(256f, 256, "area_filter_range_256m"),
+    RANGE_512M(512f, 512, "area_filter_range_512m"),
+}
+
+internal enum class AreaSearchTeleportFailure {
+    DISCONNECTED,
+    RLVA_RESTRICTED,
+    UNAVAILABLE,
+}
+
+/** Formats world coordinates as rounded integer `(x, y, z)` for Area Search result metadata. */
+internal fun formatAreaSearchCoordinates(pos: Vec3): String {
+    val x = if (pos.x.isFinite()) pos.x.roundToInt() else 0
+    val y = if (pos.y.isFinite()) pos.y.roundToInt() else 0
+    val z = if (pos.z.isFinite()) pos.z.roundToInt() else 0
+    return "($x, $y, $z)"
+}
+
+/** Classifies why [app.linkpoint.core.ViewerSession.teleportLocal] returned `false` for status feedback. */
+internal fun resolveAreaSearchTeleportFailureReason(
+    isConnected: Boolean,
+    canTeleportLocation: Boolean,
+): AreaSearchTeleportFailure = when {
+    !isConnected -> AreaSearchTeleportFailure.DISCONNECTED
+    !canTeleportLocation -> AreaSearchTeleportFailure.RLVA_RESTRICTED
+    else -> AreaSearchTeleportFailure.UNAVAILABLE
+}
 
 private fun normalizeZero(value: Float): Float = if (value == 0f) 0f else value
 
@@ -140,7 +191,7 @@ internal fun <T> rememberDebouncedValue(
 fun AreaSearchPanel(
     host: ViewerHost,
     modifier: Modifier = Modifier,
-    onFocusTarget: (Vec3) -> Unit = { host.focusCameraTarget.value = it },
+    onFocusTarget: (CameraFocusTarget) -> Unit = { host.focusCameraTarget.value = it },
     onClose: (() -> Unit)? = null,
 ) {
     val session = host.session
@@ -152,12 +203,39 @@ fun AreaSearchPanel(
     val showInlineInspect = onClose == null && activeSubView == "inspect"
     var resolvingCount by remember { mutableIntStateOf(0) }
     var sitStandStatus by remember { mutableStateOf<String?>(null) }
+    val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
+    var teleportStatus by remember { mutableStateOf<String?>(null) }
     var detailsHit by remember { mutableStateOf<PickHit?>(null) }
+    val teleportLabel = stringResource(R.string.world_area_search_action_teleport)
+    val teleportBlockedRlvaMessage = stringResource(R.string.world_area_search_teleport_blocked_rlva)
+    val teleportDisconnectedMessage = stringResource(R.string.world_area_search_teleport_disconnected)
+    val teleportFailedMessage = stringResource(R.string.world_area_search_teleport_failed)
+    val performLocalTeleport: (Vec3) -> Unit = { targetPos ->
+        val ok = session.teleportLocal(targetPos.x, targetPos.y, targetPos.z)
+        teleportStatus = if (ok) {
+            null
+        } else {
+            when (
+                resolveAreaSearchTeleportFailureReason(
+                    isConnected = session.state.value == ConnectionState.CONNECTED,
+                    canTeleportLocation = session.rlva.canTeleportLocation(),
+                )
+            ) {
+                AreaSearchTeleportFailure.DISCONNECTED -> teleportDisconnectedMessage
+                AreaSearchTeleportFailure.RLVA_RESTRICTED -> teleportBlockedRlvaMessage
+                AreaSearchTeleportFailure.UNAVAILABLE -> teleportFailedMessage
+            }
+        }
+    }
 
     // Prefetch missing object names so rows resolve from placeholders to real names.
     LaunchedEffect(Unit) {
-        val _ = runCatching {
-            session.prefetchMissingObjectNames { remaining -> resolvingCount = remaining }
+        try {
+            val _ = session.prefetchMissingObjectNames { remaining -> resolvingCount = remaining }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Keep Area Search usable if prefetch fails transiently.
         }
         resolvingCount = 0
     }
@@ -169,24 +247,30 @@ fun AreaSearchPanel(
     var onlyScripted by remember { mutableStateOf(false) }
     var onlyHoverText by remember { mutableStateOf(false) }
     var onlyLights by remember { mutableStateOf(false) }
+    var selectedRange by rememberSaveable { mutableStateOf(AreaSearchRange.REGION) }
     var freezeOrder by rememberSaveable { mutableStateOf(false) }
     var listHasFocus by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
-    var tick by remember { mutableIntStateOf(0) }
+    val refPos by rememberQuantizedAgentPosition(session.agentPosition)
+    val structuralRevision by session.scene.structuralRevision.collectAsState()
+    var observedSceneVersion by remember { mutableLongStateOf(session.scene.version) }
+    var sceneVersionTick by remember { mutableIntStateOf(0) }
 
-    // Refresh results once per second while open in search mode so moving objects/avatars update distances.
+    // Slow fallback refresh while visible in search mode: only triggers re-search when scene.version advances
+    // (for example, moving objects or avatars that do not bump structuralRevision).
     LaunchedEffect(showInlineInspect) {
         if (!showInlineInspect) {
             while (true) {
-                delay(1000)
-                tick++
+                delay(AREA_SEARCH_FALLBACK_POLL_MS)
+                val currentVersion = session.scene.version
+                if (currentVersion != observedSceneVersion) {
+                    observedSceneVersion = currentVersion
+                    sceneVersionTick++
+                }
             }
         }
     }
 
-    val refPos = remember(tick) {
-        session.agentPosition.value ?: DEFAULT_AREA_SEARCH_REFERENCE_POS
-    }
     val debouncedQueryText by rememberDebouncedValue(queryText, AREA_SEARCH_DEBOUNCE_MS)
     val debouncedKnownNames by rememberDebouncedValue(knownNames, AREA_SEARCH_DEBOUNCE_MS)
 
@@ -199,10 +283,14 @@ fun AreaSearchPanel(
             onlyScripted,
             onlyHoverText,
             onlyLights,
-            tick,
+            selectedRange,
+            refPos,
+            structuralRevision,
+            sceneVersionTick,
             debouncedKnownNames,
         ),
     ) {
+        observedSceneVersion = session.scene.version
         value = withContext(Dispatchers.Default) {
             AreaSearchEngine.search(
                 scene = session.scene,
@@ -214,6 +302,7 @@ fun AreaSearchPanel(
                     onlyScripted = onlyScripted,
                     onlyWithHoverText = onlyHoverText,
                     onlyLights = onlyLights,
+                    maxDistanceMeters = selectedRange.maxDistanceMeters,
                 ),
                 nameLookup = { session.knownName(it) },
             )
@@ -226,6 +315,13 @@ fun AreaSearchPanel(
         frozen = isOrderFrozen,
         keySelector = { it.localId },
     )
+    val seatedObjectLocalId = remember(isSeated, structuralRevision, sceneVersionTick, results) {
+        resolveSeatedObjectLocalId(session.scene, session.selfId, isSeated)
+    }
+
+    val matchSummary = selectedRange.capMeters?.let { cap ->
+        stringResource(R.string.world_area_search_matches_within, displayedResults.size, cap)
+    } ?: stringResource(R.string.world_area_search_matches_in_region, displayedResults.size)
 
     ThemedToolPanel(
         title = if (showInlineInspect) "Object Inspector" else "Area Search",
@@ -234,7 +330,7 @@ fun AreaSearchPanel(
                 resolveObjectDisplayName(hit.obj, session.objectPropertiesFor(hit.obj.localId, hit.fullId ?: hit.obj.fullId), knownNames)
             } ?: "Select an object from Nearby to inspect"
         } else {
-            "${displayedResults.size} matches in region" +
+            matchSummary +
                 (if (isOrderFrozen) " · Order frozen" else "") +
                 (activeBeacon?.let { " · Beacon: ${it.label}" } ?: "")
         },
@@ -329,6 +425,18 @@ fun AreaSearchPanel(
                         mediaFace = mediaFace,
                         mediaImpl = mediaImpl,
                     )
+                    val inspectDisplayName = resolveObjectDisplayName(obj, props, knownNames)
+                    val isInspectSelfAvatar = inspectHit.isAvatar && (inspectHit.fullId ?: obj.fullId) == session.selfId
+                    teleportStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.error,
+                            modifier = Modifier
+                                .linkpointPoliteStatus()
+                                .testTag("area_search_teleport_status"),
+                        )
+                    }
                     @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -336,14 +444,53 @@ fun AreaSearchPanel(
                     ) {
                         ThemedButton(
                             onClick = {
-                                session.touchObject(obj.localId, inspectHit.faceIndex, inspectHit.worldPoint, inspectHit.uv, inspectHit.st)
+                                if (runConnectedSessionAction(session, disconnectedMsg, { sitStandStatus = it }) {
+                                        val _ = session.touchObject(
+                                            obj.localId,
+                                            inspectHit.faceIndex,
+                                            inspectHit.worldPoint,
+                                            inspectHit.uv,
+                                            inspectHit.st,
+                                            inspectHit.normal,
+                                            inspectHit.binormal,
+                                        )
+                                    }
+                                ) {
+                                    sitStandStatus = null
+                                }
                             },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("area_search_inspect_touch"),
                         ) {
                             Text(props?.touchName?.takeIf { it.isNotBlank() } ?: "Touch")
                         }
+                        if (!isInspectSelfAvatar) {
+                            ThemedButton(
+                                onClick = { performLocalTeleport(inspectHit.worldPoint) },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .semantics {
+                                        contentDescription = AccessibleControlsDefaults.formatEntityActionLabel(
+                                            teleportLabel,
+                                            inspectDisplayName,
+                                        )
+                                    }
+                                    .testTag("area_search_inspect_teleport"),
+                                variant = ThemedButtonVariant.OUTLINED,
+                            ) {
+                                Text(teleportLabel)
+                            }
+                        }
                         ThemedButton(
-                            onClick = { onFocusTarget(inspectHit.worldPoint) },
+                            onClick = {
+                                onFocusTarget(
+                                    CameraFocusTarget(
+                                        fallbackPosition = inspectHit.worldPoint,
+                                        localId = obj.localId,
+                                        fullId = inspectHit.fullId ?: obj.fullId,
+                                        displayName = inspectDisplayName,
+                                    ),
+                                )
+                            },
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                             variant = ThemedButtonVariant.OUTLINED,
                         ) {
@@ -357,6 +504,14 @@ fun AreaSearchPanel(
                             Text("Back to Nearby")
                         }
                     }
+                    sitStandStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.primary,
+                            modifier = Modifier.linkpointPoliteStatus(),
+                        )
+                    }
                 }
             }
         } else {
@@ -368,7 +523,7 @@ fun AreaSearchPanel(
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (queryText.isNotEmpty()) {
-                        IconButton(onClick = { queryText = "" }) {
+                        ThemedIconButton(onClick = { queryText = "" }) {
                             Icon(Icons.Filled.Clear, contentDescription = "Clear search")
                         }
                     }
@@ -422,6 +577,30 @@ fun AreaSearchPanel(
                     label = { Text(stringResource(R.string.world_area_search_freeze_order)) },
                     modifier = Modifier.testTag("area_filter_freeze_order"),
                 )
+                ThemedChip(
+                    selected = selectedRange == AreaSearchRange.REGION,
+                    onClick = { selectedRange = AreaSearchRange.REGION },
+                    label = { Text(stringResource(R.string.world_area_search_range_region)) },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag(AreaSearchRange.REGION.testTag),
+                )
+                ThemedChip(
+                    selected = selectedRange == AreaSearchRange.RANGE_256M,
+                    onClick = { selectedRange = AreaSearchRange.RANGE_256M },
+                    label = { Text(stringResource(R.string.world_area_search_range_256m)) },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag(AreaSearchRange.RANGE_256M.testTag),
+                )
+                ThemedChip(
+                    selected = selectedRange == AreaSearchRange.RANGE_512M,
+                    onClick = { selectedRange = AreaSearchRange.RANGE_512M },
+                    label = { Text(stringResource(R.string.world_area_search_range_512m)) },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag(AreaSearchRange.RANGE_512M.testTag),
+                )
             }
 
             if (activeBeacon != null) {
@@ -454,6 +633,17 @@ fun AreaSearchPanel(
                 )
             }
 
+            teleportStatus?.let { status ->
+                Text(
+                    text = status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.error,
+                    modifier = Modifier
+                        .linkpointPoliteStatus()
+                        .testTag("area_search_teleport_status"),
+                )
+            }
+
             if (displayedResults.isEmpty()) {
                 Text(
                     text = stringResource(R.string.world_area_search_no_matching_objects_or_residents),
@@ -469,11 +659,13 @@ fun AreaSearchPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 320.dp)
-                        .onFocusChanged { focusState -> listHasFocus = focusState.hasFocus },
+                        .onFocusChanged { focusState -> listHasFocus = focusState.hasFocus }
+                        .testTag("area_search_results_list"),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(displayedResults.take(150), key = { it.localId }) { item ->
-                        val canPay = item.fullId != null && (!item.isAvatar || item.fullId != session.selfId)
+                        val isSelfAvatar = item.isAvatar && item.fullId == session.selfId
+                        val canPay = item.fullId != null && !isSelfAvatar
                         val sceneOwnerId = session.scene.get(item.localId)?.ownerId?.takeUnless { it == Messages.NULL_UUID }
                         val profileTarget = when {
                             item.isAvatar && item.fullId != null && item.fullId != Messages.NULL_UUID ->
@@ -494,11 +686,30 @@ fun AreaSearchPanel(
                                     host.setActiveBeacon(WorldBeacon(item.name, item.worldPos, item.localId))
                                 }
                             },
-                            onFocus = { onFocusTarget(item.worldPos) },
-                            onTouch = {
-                                session.touchObject(item.localId, 0, item.worldPos, Vec3.ZERO, Vec3.ZERO)
+                            onFocus = {
+                                onFocusTarget(
+                                    CameraFocusTarget(
+                                        fallbackPosition = item.worldPos,
+                                        localId = item.localId,
+                                        fullId = item.fullId,
+                                        displayName = item.name,
+                                    ),
+                                )
                             },
-                            isSeated = isSeated,
+                            onTeleport = if (!isSelfAvatar) {
+                                { performLocalTeleport(item.worldPos) }
+                            } else {
+                                null
+                            },
+                            onTouch = {
+                                if (runConnectedSessionAction(session, disconnectedMsg, { sitStandStatus = it }) {
+                                        val _ = session.touchObject(item.localId, 0, item.worldPos, Vec3.ZERO, Vec3.ZERO)
+                                    }
+                                ) {
+                                    sitStandStatus = null
+                                }
+                            },
+                            isSeatedOnItem = isSeated && seatedObjectLocalId != null && seatedObjectLocalId == item.localId,
                             onSit = {
                                 item.fullId?.let { id ->
                                     val ok = session.sitOn(id)
@@ -567,14 +778,33 @@ private fun AreaSearchResultRow(
     onToggleBeacon: () -> Unit,
     onFocus: () -> Unit,
     onTouch: () -> Unit,
+    onTeleport: (() -> Unit)? = null,
     onOpenProfile: (() -> Unit)? = null,
     onPay: (() -> Unit)? = null,
-    isSeated: Boolean = false,
+    isSeatedOnItem: Boolean = false,
     onSit: (() -> Unit)? = null,
     onStand: (() -> Unit)? = null,
     onInspect: (() -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
+    var menuExpanded by remember { mutableStateOf(false) }
+    val inspectAction = if (!item.isAvatar) onInspect else null
+    val hasOverflowActions = inspectAction != null || onOpenProfile != null || onPay != null
+    val focusLabel = stringResource(R.string.world_area_search_action_focus)
+    val beaconLabel = stringResource(
+        if (isBeaconActive) R.string.world_area_search_action_clear_beacon else R.string.world_area_search_action_beacon,
+    )
+    val teleportLabel = stringResource(R.string.world_area_search_action_teleport)
+    val touchLabel = stringResource(R.string.world_area_search_action_touch)
+    val sitLabel = stringResource(R.string.world_area_search_action_sit)
+    val standLabel = stringResource(R.string.world_area_search_action_stand)
+    val moreLabel = stringResource(R.string.world_area_search_action_more)
+    val inspectLabel = stringResource(R.string.world_area_search_action_inspect)
+    val profileLabel = stringResource(
+        if (item.isAvatar) R.string.world_area_search_action_resident_profile else R.string.world_area_search_action_owner_profile,
+    )
+    val payLabel = stringResource(R.string.world_area_search_action_pay)
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -583,117 +813,215 @@ private fun AreaSearchResultRow(
         color = if (isBeaconActive) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainerLow,
         border = BorderStroke(1.dp, if (isBeaconActive) cs.primary else cs.outlineVariant.copy(alpha = 0.5f)),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val tags = buildList {
-                    add("%.1f m".format(item.distanceMeters))
-                    if (item.isAvatar) add("Avatar")
-                    if (item.isScripted) add("Scripted")
-                    if (item.isLight) add("Light")
-                    item.ownerName?.let { add(it) }
-                }.joinToString(" · ")
-                Text(
-                    text = tags,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (!item.hoverText.isNullOrBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = item.hoverText.orEmpty().replace('\n', ' '),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = cs.primary,
+                        text = item.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val tags = buildList {
+                        add("%.1f m".format(item.distanceMeters))
+                        add(formatAreaSearchCoordinates(item.worldPos))
+                        if (item.isAvatar) add("Avatar")
+                        if (item.isScripted) add("Scripted")
+                        if (item.isLight) add("Light")
+                        item.ownerName?.let { add(it) }
+                    }.joinToString(" · ")
+                    Text(
+                        text = tags,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!item.hoverText.isNullOrBlank()) {
+                        Text(
+                            text = item.hoverText.orEmpty().replace('\n', ' '),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (hasOverflowActions) {
+                    Box {
+                        ThemedEntityIconButton(
+                            icon = Icons.Filled.MoreVert,
+                            actionLabel = moreLabel,
+                            entityName = item.name,
+                            tint = cs.onSurfaceVariant,
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("area_search_more_${item.localId}"),
+                        )
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                        ) {
+                            if (inspectAction != null) {
+                                ThemedDropdownMenuItem(
+                                    text = { Text(inspectLabel) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Search,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        inspectAction()
+                                    },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("area_search_inspect_${item.localId}"),
+                                )
+                            }
+                            if (onOpenProfile != null) {
+                                ThemedDropdownMenuItem(
+                                    text = { Text(profileLabel) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Person,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onOpenProfile()
+                                    },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("area_search_profile_btn"),
+                                )
+                            }
+                            if (onPay != null) {
+                                ThemedDropdownMenuItem(
+                                    text = { Text(payLabel, color = cs.primary) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.AttachMoney,
+                                            contentDescription = null,
+                                            tint = cs.primary,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onPay()
+                                    },
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ThemedEntityIconButton(
-                    icon = Icons.Filled.Explore,
-                    actionLabel = if (isBeaconActive) "Clear beacon" else "Set 3D beacon",
-                    entityName = item.name,
-                    tint = if (isBeaconActive) cs.primary else cs.onSurfaceVariant,
-                    onClick = onToggleBeacon,
-                )
-                ThemedEntityIconButton(
+                ThemedHudChip(
+                    label = focusLabel,
                     icon = Icons.Filled.CenterFocusStrong,
-                    actionLabel = "Focus camera",
-                    entityName = item.name,
+                    accessibilityLabel = AccessibleControlsDefaults.formatEntityActionLabel(focusLabel, item.name),
                     onClick = onFocus,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 )
-                if (onOpenProfile != null) {
-                    ThemedEntityIconButton(
-                        icon = Icons.Filled.Person,
-                        actionLabel = if (item.isAvatar) "Open resident profile" else "Open owner profile",
-                        entityName = item.name,
-                        onClick = onOpenProfile,
-                        modifier = Modifier.testTag("area_search_profile_btn"),
-                    )
-                }
-                if (onPay != null) {
-                    ThemedEntityIconButton(
-                        icon = Icons.Filled.AttachMoney,
-                        actionLabel = "Pay L$",
-                        entityName = item.name,
-                        tint = cs.primary,
-                        onClick = onPay,
-                    )
-                }
-                if (!item.isAvatar && onInspect != null) {
-                    ThemedEntityIconButton(
-                        icon = Icons.Filled.Search,
-                        actionLabel = "Inspect object",
-                        entityName = item.name,
-                        onClick = onInspect,
-                        modifier = Modifier.testTag("area_search_inspect_${item.localId}"),
-                    )
-                }
-                if (!item.isAvatar && isSeated && onStand != null) {
-                    ThemedEntityIconButton(
-                        icon = Icons.Filled.Person,
-                        actionLabel = "Stand up",
-                        entityName = item.name,
-                        onClick = onStand,
-                        modifier = Modifier.testTag("area_search_stand_${item.localId}"),
-                    )
-                } else if (!item.isAvatar && onSit != null) {
-                    ThemedEntityIconButton(
-                        icon = Icons.Filled.Person,
-                        actionLabel = "Sit here",
-                        entityName = item.name,
-                        onClick = onSit,
-                        modifier = Modifier.testTag("area_search_sit_${item.localId}"),
+                ThemedHudChip(
+                    label = beaconLabel,
+                    icon = Icons.Filled.Explore,
+                    active = isBeaconActive,
+                    checked = isBeaconActive,
+                    accent = cs.primary,
+                    accessibilityLabel = AccessibleControlsDefaults.formatEntityActionLabel(beaconLabel, item.name),
+                    onClick = onToggleBeacon,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                )
+                if (onTeleport != null) {
+                    ThemedHudChip(
+                        label = teleportLabel,
+                        icon = Icons.Filled.Place,
+                        accessibilityLabel = AccessibleControlsDefaults.formatEntityActionLabel(teleportLabel, item.name),
+                        onClick = onTeleport,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("area_search_teleport_${item.localId}"),
                     )
                 }
                 if (!item.isAvatar) {
-                    ThemedEntityIconButton(
+                    ThemedHudChip(
+                        label = touchLabel,
                         icon = Icons.Filled.TouchApp,
-                        actionLabel = "Touch object",
-                        entityName = item.name,
+                        accessibilityLabel = AccessibleControlsDefaults.formatEntityActionLabel(touchLabel, item.name),
                         onClick = onTouch,
-                        modifier = Modifier.testTag("area_search_touch_${item.localId}"),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("area_search_touch_${item.localId}"),
+                    )
+                }
+                if (!item.isAvatar && isSeatedOnItem && onStand != null) {
+                    ThemedHudChip(
+                        label = standLabel,
+                        icon = Icons.Filled.EventSeat,
+                        active = true,
+                        accent = cs.tertiary,
+                        accessibilityLabel = AccessibleControlsDefaults.formatEntityActionLabel(standLabel, item.name),
+                        onClick = onStand,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("area_search_stand_${item.localId}"),
+                    )
+                } else if (!item.isAvatar && onSit != null) {
+                    ThemedHudChip(
+                        label = sitLabel,
+                        icon = Icons.Filled.EventSeat,
+                        accessibilityLabel = AccessibleControlsDefaults.formatEntityActionLabel(sitLabel, item.name),
+                        onClick = onSit,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("area_search_sit_${item.localId}"),
                     )
                 }
             }
         }
     }
+}
+
+/**
+ * Resolves the root object `localId` that the local avatar is currently seated on, or `null` when
+ * standing, ground-sitting (`parentId == 0`), or not present in [scene].
+ */
+internal fun resolveSeatedObjectLocalId(
+    scene: SceneStore,
+    selfId: UUID?,
+    isSeated: Boolean,
+): Long? {
+    if (!isSeated || selfId == null) return null
+    val selfObj = scene.findByFullId(selfId) ?: return null
+    val seatParentId = selfObj.parentId
+    if (seatParentId == 0L) return null
+    var currentId = seatParentId
+    var hops = 0
+    while (hops < 32) {
+        val parent = scene.get(currentId)?.parentId ?: 0L
+        if (parent == 0L || parent == currentId) break
+        currentId = parent
+        hops++
+    }
+    return currentId
 }

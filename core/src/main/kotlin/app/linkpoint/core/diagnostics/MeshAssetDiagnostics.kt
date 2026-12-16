@@ -136,9 +136,15 @@ object MeshAssetDiagnostics {
      */
     fun determinant3x3FromMat4(m: FloatArray): Float {
         if (m.size < 11) return 1f
-        val m00 = m[0]; val m01 = m[4]; val m02 = m[8]
-        val m10 = m[1]; val m11 = m[5]; val m12 = m[9]
-        val m20 = m[2]; val m21 = m[6]; val m22 = m[10]
+        val m00 = m[0]
+        val m01 = m[4]
+        val m02 = m[8]
+        val m10 = m[1]
+        val m11 = m[5]
+        val m12 = m[9]
+        val m20 = m[2]
+        val m21 = m[6]
+        val m22 = m[10]
         return m00 * (m11 * m22 - m12 * m21) -
             m01 * (m10 * m22 - m12 * m20) +
             m02 * (m10 * m21 - m11 * m20)
@@ -162,10 +168,14 @@ object MeshAssetDiagnostics {
 
         var zeroOrNaNNormals = 0
         var nonFiniteOrExtremeUvs = 0
-        var cx = 0f; var cy = 0f; var cz = 0f
+        var cx = 0f
+        var cy = 0f
+        var cz = 0f
 
         for (v in 0 until vCount) {
-            val px = pos[v * 3]; val py = pos[v * 3 + 1]; val pz = pos[v * 3 + 2]
+            val px = pos[v * 3]
+            val py = pos[v * 3 + 1]
+            val pz = pos[v * 3 + 2]
             if (px.isFinite() && py.isFinite() && pz.isFinite()) {
                 if (px < bMin[0]) bMin[0] = px
                 if (py < bMin[1]) bMin[1] = py
@@ -173,11 +183,15 @@ object MeshAssetDiagnostics {
                 if (px > bMax[0]) bMax[0] = px
                 if (py > bMax[1]) bMax[1] = py
                 if (pz > bMax[2]) bMax[2] = pz
-                cx += px; cy += py; cz += pz
+                cx += px
+                cy += py
+                cz += pz
             }
 
             if (v * 3 + 2 < nrm.size) {
-                val nx = nrm[v * 3]; val ny = nrm[v * 3 + 1]; val nz = nrm[v * 3 + 2]
+                val nx = nrm[v * 3]
+                val ny = nrm[v * 3 + 1]
+                val nz = nrm[v * 3 + 2]
                 if (!nx.isFinite() || !ny.isFinite() || !nz.isFinite()) {
                     zeroOrNaNNormals++
                 } else {
@@ -189,7 +203,8 @@ object MeshAssetDiagnostics {
             }
 
             if (v * 2 + 1 < uvs.size) {
-                val u = uvs[v * 2]; val w = uvs[v * 2 + 1]
+                val u = uvs[v * 2]
+                val w = uvs[v * 2 + 1]
                 if (!u.isFinite() || !w.isFinite() || abs(u) > 100f || abs(w) > 100f) {
                     nonFiniteOrExtremeUvs++
                 } else {
@@ -202,8 +217,14 @@ object MeshAssetDiagnostics {
         }
 
         if (vCount == 0) {
-            for (k in 0..2) { bMin[k] = 0f; bMax[k] = 0f }
-            for (k in 0..1) { uMin[k] = 0f; uMax[k] = 0f }
+            for (k in 0..2) {
+                bMin[k] = 0f
+                bMax[k] = 0f
+            }
+            for (k in 0..1) {
+                uMin[k] = 0f
+                uMax[k] = 0f
+            }
         } else {
             cx /= vCount.toFloat()
             cy /= vCount.toFloat()
@@ -223,18 +244,30 @@ object MeshAssetDiagnostics {
 
         var t = 0
         while (t + 2 < idx.size) {
-            val i0 = idx[t]; val i1 = idx[t + 1]; val i2 = idx[t + 2]
+            val i0 = idx[t]
+            val i1 = idx[t + 1]
+            val i2 = idx[t + 2]
             t += 3
             if (i0 !in 0 until vCount || i1 !in 0 until vCount || i2 !in 0 until vCount) {
                 degenerateTris++
                 continue
             }
-            val ax = pos[i0 * 3]; val ay = pos[i0 * 3 + 1]; val az = pos[i0 * 3 + 2]
-            val bx = pos[i1 * 3]; val by = pos[i1 * 3 + 1]; val bz = pos[i1 * 3 + 2]
-            val dx = pos[i2 * 3]; val dy = pos[i2 * 3 + 1]; val dz = pos[i2 * 3 + 2]
+            val ax = pos[i0 * 3]
+            val ay = pos[i0 * 3 + 1]
+            val az = pos[i0 * 3 + 2]
+            val bx = pos[i1 * 3]
+            val by = pos[i1 * 3 + 1]
+            val bz = pos[i1 * 3 + 2]
+            val dx = pos[i2 * 3]
+            val dy = pos[i2 * 3 + 1]
+            val dz = pos[i2 * 3 + 2]
 
-            val abx = bx - ax; val aby = by - ay; val abz = bz - az
-            val acx = dx - ax; val acy = dy - ay; val acz = dz - az
+            val abx = bx - ax
+            val aby = by - ay
+            val abz = bz - az
+            val acx = dx - ax
+            val acy = dy - ay
+            val acz = dz - az
             val gnx = aby * acz - abz * acy
             val gny = abz * acx - abx * acz
             val gnz = abx * acy - aby * acx
@@ -242,14 +275,18 @@ object MeshAssetDiagnostics {
             if (gLen <= 1e-10f || !gLen.isFinite()) {
                 degenerateTris++
             } else {
-                val ngX = gnx / gLen; val ngY = gny / gLen; val ngZ = gnz / gLen
+                val ngX = gnx / gLen
+                val ngY = gny / gLen
+                val ngZ = gnz / gLen
                 if (i0 * 3 + 2 < nrm.size && i1 * 3 + 2 < nrm.size && i2 * 3 + 2 < nrm.size) {
                     val snx = nrm[i0 * 3] + nrm[i1 * 3] + nrm[i2 * 3]
                     val sny = nrm[i0 * 3 + 1] + nrm[i1 * 3 + 1] + nrm[i2 * 3 + 1]
                     val snz = nrm[i0 * 3 + 2] + nrm[i1 * 3 + 2] + nrm[i2 * 3 + 2]
                     val sLen = sqrt(snx * snx + sny * sny + snz * snz)
                     if (sLen > 1e-6f) {
-                        val nsX = snx / sLen; val nsY = sny / sLen; val nsZ = snz / sLen
+                        val nsX = snx / sLen
+                        val nsY = sny / sLen
+                        val nsZ = snz / sLen
                         val windingDot = nsX * ngX + nsY * ngY + nsZ * ngZ
                         if (windingDot < -0.15f) {
                             windingMismatchTris++
@@ -270,9 +307,12 @@ object MeshAssetDiagnostics {
             }
 
             if (i0 * 2 + 1 < uvs.size && i1 * 2 + 1 < uvs.size && i2 * 2 + 1 < uvs.size) {
-                val u0 = uvs[i0 * 2]; val v0 = uvs[i0 * 2 + 1]
-                val u1 = uvs[i1 * 2]; val v1 = uvs[i1 * 2 + 1]
-                val u2 = uvs[i2 * 2]; val v2 = uvs[i2 * 2 + 1]
+                val u0 = uvs[i0 * 2]
+                val v0 = uvs[i0 * 2 + 1]
+                val u1 = uvs[i1 * 2]
+                val v1 = uvs[i1 * 2 + 1]
+                val u2 = uvs[i2 * 2]
+                val v2 = uvs[i2 * 2 + 1]
                 val uvCross = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
                 if (abs(uvCross) <= 1e-8f || !uvCross.isFinite()) {
                     zeroAreaUvTris++
@@ -300,7 +340,12 @@ object MeshAssetDiagnostics {
             0f
         }
 
-        if (!uMin[0].isFinite()) { uMin[0] = 0f; uMin[1] = 0f; uMax[0] = 0f; uMax[1] = 0f }
+        if (!uMin[0].isFinite()) {
+            uMin[0] = 0f
+            uMin[1] = 0f
+            uMax[0] = 0f
+            uMax[1] = 0f
+        }
 
         return MeshFaceMetadataReport(
             faceIndex = face.faceIndex,
@@ -356,13 +401,20 @@ object MeshAssetDiagnostics {
         sculptType: Int = 0,
     ): MeshAssetDiagnosticReport {
         // Compute global mesh centroid across all faces for outward-normal validation.
-        var sumX = 0f; var sumY = 0f; var sumZ = 0f; var totalVerts = 0
+        var sumX = 0f
+        var sumY = 0f
+        var sumZ = 0f
+        var totalVerts = 0
         for (f in faces) {
             val n = f.vertexCount
             for (v in 0 until n) {
-                val px = f.positions[v * 3]; val py = f.positions[v * 3 + 1]; val pz = f.positions[v * 3 + 2]
+                val px = f.positions[v * 3]
+                val py = f.positions[v * 3 + 1]
+                val pz = f.positions[v * 3 + 2]
                 if (px.isFinite() && py.isFinite() && pz.isFinite()) {
-                    sumX += px; sumY += py; sumZ += pz
+                    sumX += px
+                    sumY += py
+                    sumZ += pz
                     totalVerts++
                 }
             }
@@ -509,6 +561,7 @@ object MeshAssetDiagnostics {
                         )
                     }
                 }
+
                 sculpt != null && sculpt.kind == SculptKind.SCULPT -> {
                     seenSculptIds += sculpt.assetId
                     val img = loadedSculpts[sculpt.assetId] ?: sculptFetcher.peek(sculpt.assetId)
@@ -527,6 +580,7 @@ object MeshAssetDiagnostics {
                         )
                     }
                 }
+
                 includePrimsAndAvatar -> {
                     val primMesh = PrimVolume.build(obj.params, detail = 1)
                     reports += analyzeAsset(
@@ -612,7 +666,7 @@ object MeshAssetDiagnostics {
         appendLine()
         for (r in summary.reports.take(40)) {
             val statusTag = if (r.isHealthy) "OK" else "FLAGGED (${r.anomalies.joinToString { it.label }})"
-            appendLine("## [${statusTag}] ${r.name}")
+            appendLine("## [$statusTag] ${r.name}")
             appendLine("- **Asset ID:** `${r.assetId}` · **Type:** ${r.sourceKind.label} · **LOD:** `${r.lod}`")
             appendLine(
                 "- **Geometry:** ${r.faceReports.size} face(s), ${r.totalVertices} vertices, ${r.totalTriangles} triangles · " +

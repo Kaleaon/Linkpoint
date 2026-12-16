@@ -11,9 +11,9 @@ import app.linkpoint.core.scene.ObjectDecoder
 import app.linkpoint.core.scene.PARAMS_RENDER_MATERIAL
 import app.linkpoint.core.scene.ResolvedPbr
 import app.linkpoint.core.scene.parseRenderMaterialParams
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Per-face base material ids (design §6, step 3b): the LLRenderMaterialParams
@@ -63,7 +63,9 @@ class RenderMaterialParamsTest {
     @Test fun fullAndCompressedUpdatesCarryMaterialIds() {
         val ids = listOf(idA, nullId, idB)
         val spec = ObjectSpec(
-            77, fullId = UUID(5, 77), position = app.linkpoint.core.scene.Vec3(10f, 20f, 30f),
+            77,
+            fullId = UUID(5, 77),
+            position = app.linkpoint.core.scene.Vec3(10f, 20f, 30f),
             materialIds = ids,
         )
         for ((id, body) in listOf(Msg.ObjectUpdate to ObjectPackets.full(spec), Msg.ObjectUpdateCompressed to ObjectPackets.compressed(spec))) {
@@ -74,8 +76,11 @@ class RenderMaterialParamsTest {
 
     @Test fun sculptAndMaterialIdsRideTogether() {
         val spec = ObjectSpec(
-            78, fullId = UUID(5, 78), position = app.linkpoint.core.scene.Vec3(1f, 2f, 3f),
-            sculpt = UUID(8, 8) to 5, materialIds = listOf(idB),
+            78,
+            fullId = UUID(5, 78),
+            position = app.linkpoint.core.scene.Vec3(1f, 2f, 3f),
+            sculpt = UUID(8, 8) to 5,
+            materialIds = listOf(idB),
         )
         val o = (ObjectDecoder.decode(Msg.ObjectUpdate, ObjectPackets.full(spec)).single() as ObjectChange.Full).obj
         assertEquals(UUID(8, 8), o.sculpt!!.assetId)

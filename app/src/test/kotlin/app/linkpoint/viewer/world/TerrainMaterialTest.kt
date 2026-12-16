@@ -40,37 +40,71 @@ class TerrainMaterialTest {
     }
 
     @Test
-    fun terrainMaterialUsesLitShadingAndMattePbrParameters() {
+    fun terrainMaterialUsesLitShadingAndBlendedPbrParameters() {
         val src = terrainMat()
         assertTrue("terrain.mat must use shadingModel : lit", src.contains("shadingModel : lit"))
         assertFalse("terrain.mat must not use shadingModel : unlit", src.contains("shadingModel : unlit"))
         assertTrue("terrain.mat must require uv0 and tangents", src.contains("requires : [ uv0, tangents ]"))
-        assertTrue("terrain.mat must set matte roughness 0.9", src.contains("material.roughness = 0.9;"))
-        assertTrue("terrain.mat must set dielectric metallic 0.0", src.contains("material.metallic = 0.0;"))
+        val pbrRequired = listOf(
+            "{ type : sampler2dArray, name : uNormalArray }",
+            "{ type : sampler2dArray, name : uMrArray }",
+            "material.normal = normalize(mix(lowerNormal, upperNormal, f));",
+            "material.roughness = clamp(mrAo.x, 0.04, 1.0);",
+            "material.metallic = clamp(mrAo.y, 0.0, 1.0);",
+            "material.ambientOcclusion = clamp(mrAo.z, 0.0, 1.0);",
+        )
+        for (snippet in pbrRequired) {
+            assertTrue("terrain.mat missing PBR snippet: $snippet", snippet in src)
+        }
+
+        // Stay within Filament Feature Level 1 / OpenGL ES 3.0 budget (<= 10 user samplers).
+        val samplerCount = Regex("""\{\s*type\s*:\s*sampler2d(?:Array)?\b""").findAll(src).count()
+        assertTrue("terrain.mat must stay within <= 10 user samplers for ES 3.0, found $samplerCount", samplerCount <= 10)
     }
 
     @Test
-    fun terrainMaterialDecodesBlendedAlbedoFromSrgbToLinear() {
+    fun terrainMaterialUsesHardwareSrgbAndTwoLayerTextureGradSampling() {
         val src = terrainMat()
-        assertTrue("terrain.mat must define srgbToLinear helper", src.contains("vec3 srgbToLinear(vec3 c)"))
-        assertTrue("srgbToLinear must use 0.04045 threshold", src.contains("0.04045"))
-        assertTrue("srgbToLinear must use 12.92 low-range divisor", src.contains("12.92"))
-        assertTrue("srgbToLinear must use 0.055 / 1.055 high-range curve", src.contains("0.055") && src.contains("1.055"))
-        assertTrue("srgbToLinear must use 2.4 exponent", src.contains("2.4"))
-        for (i in 0..3) {
-            assertTrue(
-                "terrain.mat must decode uFallback$i from sRGB to linear",
-                src.contains("srgbToLinear(materialParams.uFallback$i)"),
-            )
-            assertTrue(
-                "terrain.mat must decode uDetail$i from sRGB to linear",
-                src.contains("srgbToLinear(texture(materialParams_uDetail$i, tiled).rgb)"),
-            )
+        val requiredSnippets = buildList {
+            add("hardware sRGB decoding")
+            add("pbr_lit_base_sample.glsl")
+            add("vec2 khrUv(")
+            add("vec2 khrGrad(")
+            add("vec2 ddx = dFdx(tiled);")
+            add("vec2 ddy = dFdy(tiled);")
+            add("if (base < 0.5)")
+            add("else if (base < 1.5)")
+            add("vec3 srgbToLinear(vec3 c)")
+            add("srgbToLinear(materialParams.uWaterFogColor)")
+            add("material.baseColor = vec4(albedo, 1.0);")
+            val channels = listOf("x", "y", "z", "w")
+            for (i in 0..3) {
+                add("materialParams.uDetailUse.${channels[i]} > 0.5")
+                add("materialParams_uDetail$i,")
+                add("materialParams.uFallback$i")
+                add("materialParams.uBaseColorFactor$i")
+            }
         }
-        assertTrue(
-            "terrain.mat must assign linear blended albedo into material.baseColor",
-            src.contains("material.baseColor = vec4(albedo, 1.0);"),
-        )
+        for (snippet in requiredSnippets) {
+            assertTrue("terrain.mat missing required snippet: $snippet", snippet in src)
+        }
+
+        val forbiddenSnippets = buildList {
+            for (i in 0..3) {
+                add("srgbToLinear(materialParams.uFallback$i)")
+                add("srgbToLinear(texture(materialParams_uDetail$i")
+                add("texture(materialParams_uDetail$i")
+            }
+        }
+        for (snippet in forbiddenSnippets) {
+            assertFalse("terrain.mat must not contain: $snippet", snippet in src)
+        }
+
+        val branch0Idx = src.indexOf("if (base < 0.5)")
+        val ddxIdx = src.indexOf("vec2 ddx = dFdx(tiled);")
+        val ddyIdx = src.indexOf("vec2 ddy = dFdy(tiled);")
+        assertTrue("terrain.mat must compute dFdx(tiled) before branching on base", ddxIdx in 0 until branch0Idx)
+        assertTrue("terrain.mat must compute dFdy(tiled) before branching on base", ddyIdx in 0 until branch0Idx)
     }
 
     @Test
@@ -138,12 +172,12 @@ class TerrainMaterialTest {
             src.contains("void postLighting("),
         )
         assertTrue(
-            "terrain.mat must write postAdd with alpha 0.0 above water",
-            src.contains("material.postLightingColor = vec4(postAdd, 0.0);"),
+            "terrain.mat must write exposed postAdd with alpha 0.0 above water",
+            src.contains("material.postLightingColor = vec4(postAdd * exposure, 0.0);"),
         )
         assertTrue(
-            "terrain.mat must blend underwater fog inline via postLightingColor",
-            src.contains("postAdd * D + srgbToLinear(materialParams.uWaterFogColor) * L,") &&
+            "terrain.mat must blend exposed underwater fog inline via postLightingColor",
+            src.contains("(postAdd * D + srgbToLinear(materialParams.uWaterFogColor) * L) * exposure,") &&
                 src.contains("clamp(1.0 - D, 0.0, 1.0)"),
         )
     }
@@ -193,6 +227,12 @@ class TerrainMaterialTest {
             assertTrue(
                 "terrain.filamat is stale or missing underwater fog uniform '$fogUniform'",
                 terrainFilamat.contains(fogUniform),
+            )
+        }
+        for (pbrUniform in listOf("uNormalArray", "uMrArray", "uNormalUse", "uMrUse", "uRoughnessFactors", "uMetallicFactors", "uNormalScales", "uOcclusionStrengths", "uBaseXform0")) {
+            assertTrue(
+                "terrain.filamat is stale or missing PBR terrain uniform '$pbrUniform'",
+                terrainFilamat.contains(pbrUniform),
             )
         }
         assertFalse(

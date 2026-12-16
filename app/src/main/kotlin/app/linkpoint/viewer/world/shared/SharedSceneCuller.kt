@@ -4,6 +4,7 @@ import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.scene.*
 import app.linkpoint.viewer.world.WorldRenderOptimization
 import java.util.UUID
+import kotlin.math.tan
 
 /**
  * Prioritized visible draw candidate produced by [SharedSceneCuller] for both Filament and
@@ -43,7 +44,89 @@ object SharedSceneCuller {
     const val NEAR_GUARD_DIST_SQ = 64f // 8 m near-camera frustum guard
     const val AVATAR_FRUSTUM_RADIUS = 2.5f
 
+    /** Re-entry hysteresis multiplier (15%): cull below `minPx`, re-enter only above `minPx * 1.15f`. */
+    const val SIZE_CULL_HYSTERESIS_FACTOR = 1.15f
+
+    const val DEFAULT_FOV_Y_DEGREES = 60f
+
     private fun worldObjectRadius(o: SimObject): Float = (0.5f * o.scale.length()).coerceAtLeast(1f)
+
+    internal fun rawBoundingRadius(o: SimObject): Float = 0.5f * o.scale.length()
+
+    internal fun attachmentSizeCullRadius(o: SimObject, attachRoot: SimObject): Float = maxOf(rawBoundingRadius(o), rawBoundingRadius(attachRoot))
+
+    internal fun isSizeCullExemptAttachment(o: SimObject, attachRoot: SimObject, scene: SceneStore): Boolean = o.sculpt?.kind == SculptKind.MESH ||
+        attachRoot.sculpt?.kind == SculptKind.MESH ||
+        o.isAnimesh ||
+        attachRoot.isAnimesh ||
+        scene.animeshRoot(o) != null
+
+    internal fun isSizeCullExemptWorldAnimesh(o: SimObject, scene: SceneStore): Boolean = o.isAnimesh || scene.animeshRoot(o) != null
+
+    internal fun isSizeCullExemptFunctional(o: SimObject): Boolean = o.isLight ||
+        o.isReflectionProbe ||
+        o.particles != null ||
+        (o.sound != null && !o.sound!!.stopped) ||
+        o.hasVisibleHoverText ||
+        (o.clickAction != ClickAction.TOUCH && o.clickAction != ClickAction.DISABLED && o.clickAction != ClickAction.IGNORE)
+
+    private class SizeCullParams(
+        val enabled: Boolean,
+        val twoFocalPx: Float,
+        val minPxSq: Float,
+        val reenterPxSq: Float,
+    ) {
+        fun shouldCull(
+            obj: SimObject,
+            radius: Float,
+            d2: Float,
+            isIsolated: Boolean,
+            isSelfAttachment: Boolean,
+            exemptLocalIds: Set<Long>,
+            priorVisibleLocalIds: Set<Long>,
+        ): Boolean {
+            if (!enabled) return false
+            if (isIsolated || isSelfAttachment) return false
+            if (d2 <= NEAR_GUARD_DIST_SQ) return false
+            if (exemptLocalIds.isNotEmpty() && obj.localId in exemptLocalIds) return false
+            if (isSizeCullExemptFunctional(obj)) return false
+            val projDiam = radius * twoFocalPx
+            val projDiamSq = projDiam * projDiam
+            return if (priorVisibleLocalIds.isNotEmpty() && obj.localId in priorVisibleLocalIds) {
+                projDiamSq < minPxSq * d2
+            } else {
+                projDiamSq <= reenterPxSq * d2
+            }
+        }
+
+        companion object {
+            val DISABLED = SizeCullParams(enabled = false, twoFocalPx = 0f, minPxSq = 0f, reenterPxSq = 0f)
+
+            fun create(
+                minScreenSizePx: Float,
+                viewportHeightPx: Int,
+                fovYDegrees: Float,
+            ): SizeCullParams {
+                if (!minScreenSizePx.isFinite() || minScreenSizePx <= 0f) return DISABLED
+                if (viewportHeightPx <= 0) return DISABLED
+                if (!fovYDegrees.isFinite() || fovYDegrees <= 0f || fovYDegrees >= 180f) return DISABLED
+                val halfFovRad = Math.toRadians(fovYDegrees.toDouble()) * 0.5
+                val tanHalf = tan(halfFovRad).toFloat()
+                if (!tanHalf.isFinite() || tanHalf <= 1e-6f) return DISABLED
+                // focalPx = H / (2 * tan(fovY / 2)), so 2 * focalPx = H / tan(fovY / 2).
+                val twoFocalPx = viewportHeightPx.toFloat() / tanHalf
+                val minPxSq = minScreenSizePx * minScreenSizePx
+                val reenterPx = minScreenSizePx * SIZE_CULL_HYSTERESIS_FACTOR
+                val reenterPxSq = reenterPx * reenterPx
+                return SizeCullParams(
+                    enabled = true,
+                    twoFocalPx = twoFocalPx,
+                    minPxSq = minPxSq,
+                    reenterPxSq = reenterPxSq,
+                )
+            }
+        }
+    }
 
     fun collectCandidates(
         all: List<SimObject>,
@@ -60,8 +143,14 @@ object SharedSceneCuller {
         isJellyDolled: (Long) -> Boolean,
         derenderedIds: Set<UUID> = emptySet(),
         selfAvatarId: UUID? = null,
+        minScreenSizePx: Float = 0f,
+        viewportHeightPx: Int = 0,
+        fovYDegrees: Float = DEFAULT_FOV_Y_DEGREES,
+        exemptLocalIds: Set<Long> = emptySet(),
+        priorVisibleLocalIds: Set<Long> = emptySet(),
     ): SceneCullingResult {
         val maxDistSq = drawDistanceMeters * drawDistanceMeters
+        val sizeCull = SizeCullParams.create(minScreenSizePx, viewportHeightPx, fovYDegrees)
         val candidates = ArrayList<SceneDrawCandidate>(all.size.coerceAtMost(2048))
         val culledAvatarIds = HashSet<Long>()
         var avatars = 0
@@ -153,8 +242,24 @@ object SharedSceneCuller {
                         isSculpt = isSculptObj,
                         isPrim = isPrimObj,
                         isMouselook = isMouselook,
+                        isReflectionProbe = o.isReflectionProbe && o.reflectionProbe?.isMirror != true,
                     )
                 ) {
+                    continue
+                }
+                if (sizeCull.enabled &&
+                    !isSizeCullExemptAttachment(o, attachRoot, scene) &&
+                    sizeCull.shouldCull(
+                        obj = o,
+                        radius = attachmentSizeCullRadius(o, attachRoot),
+                        d2 = d2,
+                        isIsolated = isIsolated,
+                        isSelfAttachment = isSelfAtt,
+                        exemptLocalIds = exemptLocalIds,
+                        priorVisibleLocalIds = priorVisibleLocalIds,
+                    )
+                ) {
+                    culled++
                     continue
                 }
                 val tier = WorldRenderOptimization.avatarStreamingPriorityTier(
@@ -198,8 +303,24 @@ object SharedSceneCuller {
                     isSculpt = isSculptObj,
                     isPrim = isPrimObj,
                     isMouselook = isMouselook,
+                    isReflectionProbe = o.isReflectionProbe && o.reflectionProbe?.isMirror != true,
                 )
             ) {
+                continue
+            }
+            if (sizeCull.enabled &&
+                !isSizeCullExemptWorldAnimesh(o, scene) &&
+                sizeCull.shouldCull(
+                    obj = o,
+                    radius = rawBoundingRadius(o),
+                    d2 = d2,
+                    isIsolated = isIsolated,
+                    isSelfAttachment = false,
+                    exemptLocalIds = exemptLocalIds,
+                    priorVisibleLocalIds = priorVisibleLocalIds,
+                )
+            ) {
+                culled++
                 continue
             }
             candidates += SceneDrawCandidate(o, wt.first, wt.second, d2, priorityTier = 2)
@@ -233,6 +354,11 @@ object SharedSceneCuller {
         isJellyDolled: (Long) -> Boolean,
         derenderedIds: Set<UUID> = emptySet(),
         selfAvatarId: UUID? = null,
+        minScreenSizePx: Float = 0f,
+        viewportHeightPx: Int = 0,
+        fovYDegrees: Float = DEFAULT_FOV_Y_DEGREES,
+        exemptLocalIds: Set<Long> = emptySet(),
+        priorVisibleLocalIds: Set<Long> = emptySet(),
     ): SceneCullingResult {
         val maxDistSq = drawDistanceMeters * drawDistanceMeters
         val isolatedId = filter.isolatedLocalId
@@ -265,6 +391,7 @@ object SharedSceneCuller {
             )
         }
 
+        val sizeCull = SizeCullParams.create(minScreenSizePx, viewportHeightPx, fovYDegrees)
         val candidates = ArrayList<SceneDrawCandidate>(512)
         val culledAvatarIds = HashSet<Long>()
         var avatars = 0
@@ -338,8 +465,24 @@ object SharedSceneCuller {
                         isSculpt = isSculptObj,
                         isPrim = isPrimObj,
                         isMouselook = isMouselook,
+                        isReflectionProbe = attObj.isReflectionProbe && attObj.reflectionProbe?.isMirror != true,
                     )
                 ) {
+                    continue
+                }
+                if (sizeCull.enabled &&
+                    !isSizeCullExemptAttachment(attObj, attachRoot, scene) &&
+                    sizeCull.shouldCull(
+                        obj = attObj,
+                        radius = attachmentSizeCullRadius(attObj, attachRoot),
+                        d2 = d2,
+                        isIsolated = false,
+                        isSelfAttachment = isSelfAv,
+                        exemptLocalIds = exemptLocalIds,
+                        priorVisibleLocalIds = priorVisibleLocalIds,
+                    )
+                ) {
+                    culled++
                     continue
                 }
                 val tier = WorldRenderOptimization.avatarStreamingPriorityTier(
@@ -396,8 +539,24 @@ object SharedSceneCuller {
                     isSculpt = isSculptObj,
                     isPrim = isPrimObj,
                     isMouselook = isMouselook,
+                    isReflectionProbe = o.isReflectionProbe && o.reflectionProbe?.isMirror != true,
                 )
             ) {
+                continue
+            }
+            if (sizeCull.enabled &&
+                !isSizeCullExemptWorldAnimesh(o, scene) &&
+                sizeCull.shouldCull(
+                    obj = o,
+                    radius = rawBoundingRadius(o),
+                    d2 = d2,
+                    isIsolated = false,
+                    isSelfAttachment = false,
+                    exemptLocalIds = exemptLocalIds,
+                    priorVisibleLocalIds = priorVisibleLocalIds,
+                )
+            ) {
+                culled++
                 continue
             }
             candidates += SceneDrawCandidate(o, wt.first, wt.second, d2, priorityTier = 2)

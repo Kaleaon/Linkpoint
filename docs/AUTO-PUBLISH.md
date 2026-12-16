@@ -4,13 +4,14 @@ Linkpoint-Android verifies every pull request and publishes releases automatical
 
 ## Continuous integration (`.github/workflows/ci.yml`)
 
-Every `pull_request`, `merge_group` (GitHub Merge Queue), and manual `workflow_dispatch` delegates to `.github/workflows/reusable-verify.yml`, running three parallel isolated read-only jobs with per-PR concurrency cancellation. Each job first checks changed files against the PR base: if a pull request touches only `**.md` or `docs/**`, JDK, Android SDK, and Gradle steps are skipped so all required branch-protection checks still conclude with `success` immediately.
+Every `pull_request`, `merge_group` (GitHub Merge Queue), and manual `workflow_dispatch` delegates to `.github/workflows/reusable-verify.yml`, running four parallel isolated read-only jobs (gated by a `preflight` guardrail and change-detection job) with per-PR concurrency cancellation. Each job checks changed files against the PR base: if a pull request touches only `**.md` or `docs/**`, JDK, Android SDK, and Gradle steps are skipped so all required branch-protection checks still conclude with `success` immediately.
 
-1. **Core & MockGrid JVM Tests** (`verify / Core & MockGrid JVM Tests`) — runs purely on JDK 21 without setting up the Android SDK by skipping `:app` in `settings.gradle.kts` (`-Plinkpoint.jvmOnly=true`), batching ratcheted `spotlessCheck`, `:core:test`, `:mockgrid:test`, and (when `verify_mockgrid_oar` is enabled) `:mockgrid:runOar` into a single `./gradlew --dependency-verification=strict --continue --build-cache --no-daemon` invocation
-2. **Android App Unit Tests & Lint** (`verify / Android App Unit Tests & Lint`) — compiles and checks Filament `.filamat` freshness, then runs `./gradlew :app:verifyDesignTokensParity :app:testDebugUnitTest :app:checkDebugAarMetadata :app:lintDebug --dependency-verification=strict --continue --build-cache --no-daemon`
-3. **Android App Debug & Release APKs** (`verify / Android App Debug & Release APKs`) — runs `./gradlew :app:checkReleaseAarMetadata :app:assembleDebug :app:assembleRelease --dependency-verification=strict --continue --build-cache --no-daemon` in parallel with tests and lint
+1. **Core & MockGrid JVM Tests** (`verify / Core & MockGrid JVM Tests`) — runs purely on JDK 21 without setting up the Android SDK by skipping `:app` in `settings.gradle.kts` (`-Plinkpoint.jvmOnly=true`), running `spotlessCheck` (ratcheted against the PR/merge-queue/push base on `pull_request`, `merge_group`, and `push` events, or in unratcheted full-repository mode via `-PspotlessRatchetFrom=none` on `schedule` and manual `workflow_dispatch` runs), `:core:test`, `:mockgrid:test`, and (when `verify_mockgrid_oar` is enabled) `:mockgrid:runOar` with `--dependency-verification=strict --build-cache --no-daemon`
+2. **Android App Unit Tests & Lint** (`verify / Android App Unit Tests & Lint`) — compiles and checks Filament `.filamat` freshness, then runs `./gradlew :app:verifyDesignTokensParity :app:testNativeTexcomp :app:testNativeJ2k :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:checkDebugAarMetadata :app:lintDebug --dependency-verification=strict --continue --build-cache --no-daemon --stacktrace` followed sequentially by `./gradlew :app:lintRelease --dependency-verification=strict --continue --build-cache --no-daemon --stacktrace`
+3. **Android App Debug & Release APKs** (`verify / Android App Debug & Release APKs`) — runs `./gradlew :app:checkReleaseAarMetadata :app:assembleRelease --dependency-verification=strict --continue --build-cache --no-daemon` in parallel with tests and lint
+4. **Android App Instrumentation & JNI Tests** (`verify / Android App Instrumentation & JNI Tests`) — provisions the Android API 34 ATD system image and runs `./gradlew :app:pixel6Api34AtdDebugAndroidTest -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect --dependency-verification=strict --build-cache --no-daemon --stacktrace`
 
-Pull-request runs configure `gradle/actions/setup-gradle@v5` with `cache-read-only: true` so `.github/workflows/publish.yml` remains the sole `main` Gradle cache writer. Android jobs cache `platforms/android-37.0` + `build-tools/37.0.0` in a user-owned directory (`~/.cache/android-sdk-37`) via `actions/cache@v5` (key `android-sdk-linux-37.0-37.0.0-v2`) and symlink them into `$ANDROID_HOME`, avoiding root-owned path restore errors while re-accepting SDK licenses on every run and skipping `sdkmanager` package downloads on cache hits. On failure, JUnit XML and Android Lint reports are uploaded as workflow artifacts.
+Pull-request runs configure `gradle/actions/setup-gradle@v5` with `cache-read-only: true` so `.github/workflows/publish.yml` remains the sole `main` Gradle cache writer. Android jobs cache `platforms/android-37.0` + `build-tools/37.0.0` + `ndk/28.2.13676358` in a user-owned directory (`~/.cache/android-sdk-37`) via `actions/cache@v6` (key `android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-v1`) and symlink them into `$ANDROID_HOME`, avoiding root-owned path restore errors while re-accepting SDK licenses on every run and skipping `sdkmanager` package downloads on cache hits. On failure, JUnit XML and Android Lint reports are uploaded as workflow artifacts.
 
 The `:installGitHooks` task runs automatically on the first local Gradle build (`:app:preBuild`, `:core:compileKotlin`, `:mockgrid:compileKotlin`) whenever `.git` is present and `CI` is unset, configuring `core.hooksPath = .githooks` and ensuring `gradlew` and `.githooks/*` (local pre-commit and pre-push guardrails) are executable. You can also run it manually:
 
@@ -24,25 +25,47 @@ Server-side protection for `refs/heads/main` is defined declaratively in `.githu
 
 - **No direct pushes, force pushes, or deletion** on `refs/heads/main`, enforced for all contributors including repository administrators (`bypass_actors: []`).
 - **Pull requests required** before merging to `main`.
-- **Strict up-to-date branch checks** (`strict_required_status_checks_policy: true`) so PRs must include the latest `main` commit before merging.
-- **Required status checks** (all from GitHub Actions, each triggered on both `pull_request` and `merge_group` so GitHub Merge Queue can also be enabled on `refs/heads/main`):
-  - `verify / Core & MockGrid JVM Tests` (`.github/workflows/ci.yml` → `.github/workflows/reusable-verify.yml`)
-  - `verify / Android App Unit Tests & Lint` (`.github/workflows/ci.yml` → `.github/workflows/reusable-verify.yml`)
-  - `verify / Android App Debug & Release APKs` (`.github/workflows/ci.yml` → `.github/workflows/reusable-verify.yml`)
+- **GitHub Merge Queue (`merge_queue` rule)** enabled declaratively with `grouping_strategy: "ALLGREEN"`, `merge_method: "MERGE"`, `check_response_timeout_minutes: 60`, `max_entries_to_build: 5`, `max_entries_to_merge: 5`, `min_entries_to_merge: 1`, and `min_entries_to_merge_wait_minutes: 2` so ready pull requests merge cleanly without manual back-merge commits.
+- **Strict up-to-date branch checks** (`strict_required_status_checks_policy: true`) paired with path-aware `merge_group` change detection in `.github/workflows/reusable-verify.yml` and `.github/workflows/opensim-live.yml`.
+- **Required status checks** (all from GitHub Actions, each triggered on both `pull_request` and `merge_group`):
+  - `verify / Verify Gate` (`.github/workflows/ci.yml` → `.github/workflows/reusable-verify.yml` — always runs and passes when `preflight` succeeds and every enabled downstream job succeeds while every disabled downstream job is `skipped`)
+  - `verify / Sensitive Path Gate` (`.github/workflows/ci.yml` → `.github/workflows/reusable-verify.yml` — passes immediately for non-sensitive PRs and on `merge_group`, and requires an authorized `.github/CODEOWNERS` approval on the current head SHA when `.github/sensitive-paths.json` classifies a pull request as sensitive)
   - `OpenSim Live Gate` (`.github/workflows/opensim-live.yml` — always runs and passes when `opensim-live` skips UI-only or docs-only PRs)
+- **Automatic head-branch deletion** (`delete_branch_on_merge: true`) configured on the repository by `tools/ci/apply_main_ruleset.sh` so GitHub deletes merged pull request branches automatically without extra workflow tokens.
 
-Repository administrators can apply or verify the ruleset idempotently with GitHub CLI:
+Repository administrators can apply or verify both the ruleset (including `merge_queue`) and `delete_branch_on_merge: true` idempotently with GitHub CLI:
 
 ```sh
-./tools/ci/apply_main_ruleset.sh --dry-run   # validate payload locally
-./tools/ci/apply_main_ruleset.sh             # create or update ruleset on GitHub
-./tools/ci/apply_main_ruleset.sh --verify    # confirm active server-side enforcement
+./tools/ci/apply_main_ruleset.sh --dry-run          # validate payload locally (offline)
+./tools/ci/apply_main_ruleset.sh                    # create or update ruleset and enable delete_branch_on_merge (admin)
+./tools/ci/apply_main_ruleset.sh --verify           # confirm active ruleset, empty bypass_actors, merge_queue, and delete_branch_on_merge (admin)
+./tools/ci/apply_main_ruleset.sh --verify-effective # verify effective rules on main (read-only GITHUB_TOKEN)
 ```
 
-To also enforce **GitHub Merge Queue** in the `refs/heads/main` ruleset (preventing concurrent PR merges from clobbering each other), add a `merge_queue` rule (`grouping_strategy: "ALLGREEN"`, `merge_method: "SQUASH"`, `check_response_timeout_minutes: 60`) to the ruleset and verify active rules with:
+### Automated live ruleset drift check (`.github/workflows/ruleset-drift-check.yml`)
+
+`.github/workflows/ruleset-drift-check.yml` is the single consolidated ruleset drift workflow and runs on a 6-hour `schedule` (`0 */6 * * *`), on `push` to `main`, and on manual `workflow_dispatch` with `permissions: contents: read`. It validates declarative rulesets once via `./tools/ci/apply_main_ruleset.sh --dry-run` and runs `./tools/ci/apply_main_ruleset.sh --verify-effective` with `GITHUB_TOKEN` to query `GET /repos/Kaleaon/Linkpoint-Android/rules/branches/main`, emitting a workflow error annotation and step-summary remediation instructions if `refs/heads/main` has zero active rulesets or if `deletion`, `non_fast_forward`, `pull_request` (`required_approving_review_count`, `dismiss_stale_reviews_on_push`, `require_code_owner_review`, `require_last_push_approval`, and `required_review_thread_resolution`), `required_status_checks` (`strict_required_status_checks_policy: true` and all required GitHub Actions checks with `integration_id: 15368`), or `merge_queue` (all seven merge-queue parameters) diverge from `.github/rulesets/main-protection.json`.
+
+- **`--verify-effective` (read-only, always run in CI):** Queries `/repos/<owner>/<repo>/rules/branches/main` with `contents: read` (`GITHUB_TOKEN`). It validates `deletion`, `non_fast_forward`, all five `pull_request` review parameters, `required_status_checks`, and all seven `merge_queue` parameters automatically, but `/rules/branches/main` does not expose `bypass_actors`, shared branch rulesets, or `delete_branch_on_merge`.
+- **`--verify` (optional admin tier in CI or manual):** When `secrets.RULESET_AUDIT_TOKEN` is configured, `.github/workflows/ruleset-drift-check.yml` runs `./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --verify` using that token (never falling back to `github.token`) to additionally verify non-zero active branch rulesets, `enforcement: "active"`, `target: "branch"`, `bypass_actors: []`, shared branch rulesets, all `merge_queue` parameters, and `delete_branch_on_merge: true`. When `RULESET_AUDIT_TOKEN` is absent, the workflow skips `--verify` cleanly and writes a notice to `GITHUB_STEP_SUMMARY` explaining that `bypass_actors` and `delete_branch_on_merge` were not checked; administrators can also run `./tools/ci/apply_main_ruleset.sh --verify` manually with repository administrator `gh` credentials.
+
+`tools/ci/check_repo_guardrails.sh` remains completely offline so pull requests from forks and local developer runs never depend on GitHub API access, and `.github/workflows/publish.yml` does not call live ruleset APIs so transient GitHub API outages cannot block release builds.
+
+### Automated remote branch hygiene (`.github/workflows/branch-hygiene.yml`)
+
+`.github/workflows/branch-hygiene.yml` automates remote branch cleanup using `tools/ci/prune_merged_branches.py` with top-level `permissions: contents: read`, job-scoped `contents: write` and `pull-requests: read`, and `concurrency: cancel-in-progress: false` so active deletion loops are never interrupted mid-run:
+
+- **Daily schedule (`0 3 * * *`):** Runs live cleanup to delete already-merged `origin/stitch/*` branches (`--fetch`) and stale unmerged PR-less `origin/stitch/*` branches at least `500` commits behind `origin/main` (`--prune-stale-without-pr --min-commits-behind 500`).
+- **Manual `workflow_dispatch`:** Exposes `dry_run` (default `true`), `prune_stale` (default `true`), and `min_commits_behind` (default `500`) so maintainers can preview eligible branches before rerunning with `dry_run: false`.
+- **Protection & recovery log format:** `main`, `master`, `HEAD`, `stitch/pr-assets`, and all open pull request branches (verified fail-closed via the GitHub API) are always protected. Every run writes merged and stale candidate counts, full 40-character commit SHAs, and recovery commands to `GITHUB_STEP_SUMMARY` in the format:
+  `Deleted origin/<branch> (sha=<40-char-sha>; recover with: git push origin <40-char-sha>:refs/heads/<branch>)`.
+
+To run the same branch cleanup manually from the shell:
 
 ```sh
-gh api repos/Kaleaon/Linkpoint-Android/rulesets --jq '.[] | {id, name, enforcement, rules: [.rules[].type]}'
+./tools/ci/prune_merged_branches.sh --dry-run   # preview merged remote branches to delete
+./tools/ci/prune_merged_branches.sh             # delete already-merged stitch/* branches
+python3 tools/ci/prune_merged_branches.py --prune-stale-without-pr --min-commits-behind 500 --dry-run
 ```
 
 ## Risk-tiered Dependabot updates (`.github/dependabot.yml`)
@@ -75,11 +98,10 @@ Dependabot runs weekly without a wildcard Gradle catch-all group so breaking too
 
 `.github/workflows/publish.yml` is the unified `main` verification and release pipeline. It defaults to `permissions: contents: read` and splits building from publishing across isolated jobs:
 
-1. **Trigger** — every push to `main` that changes code or build files.
-   Pushes that only touch Markdown (`**.md`) or `docs/**` do not trigger either workflow.
-   The workflow can also be run by hand from the Actions tab
+1. **Trigger** — runs on a 6-hour `schedule` (`0 */6 * * *`) whenever `main` has new non-docs changes since the latest `v2.0.0.*` release (changes that only touch Markdown (`**.md`) or `docs/**` are skipped).
+   The workflow can also be run immediately at any time via manual `workflow_dispatch` from the Actions tab
    ("Publish Android release" → "Run workflow").
-2. **`verify` job (`contents: read`)** — calls `./.github/workflows/reusable-verify.yml` (`assemble_apks: false`, `verify_mockgrid_oar: true`) before `build`, running repository guardrails, Filament `.filamat` freshness, ratcheted `spotlessCheck`, `:core:test`, `:mockgrid:test`, `:mockgrid:runOar`, `:app:verifyDesignTokensParity`, `:app:testDebugUnitTest`, `:app:checkDebugAarMetadata`, and `:app:lintDebug`.
+2. **`verify` job (`contents: read`)** — calls `./.github/workflows/reusable-verify.yml` (`assemble_apks: false`, `verify_mockgrid_oar: true`) before `build`, running repository guardrails, Filament `.filamat` freshness, unratcheted full-repository `spotlessCheck` (`-PspotlessRatchetFrom=none` on `schedule` and `workflow_dispatch` runs), `:core:test`, `:mockgrid:test`, `:mockgrid:runOar`, `:app:verifyDesignTokensParity`, `:app:testNativeTexcomp`, `:app:testNativeJ2k`, `:app:testDebugUnitTest`, `:app:compileDebugAndroidTestKotlin`, `:app:checkDebugAarMetadata`, `:app:lintDebug`, and `:app:lintRelease`.
 3. **`build` job (`needs: [verify]`, `if: github.ref == 'refs/heads/main'`, `environment: production-release`, `contents: read`)** —
    - Runs only after `verify` succeeds on `refs/heads/main`, inside the `production-release` GitHub Environment (whose deployment branch policy allows only `main`) so unreviewed branches cannot access production signing secrets.
    - Verifies repository guardrails (`tools/ci/check_repo_guardrails.sh`).
@@ -98,30 +120,50 @@ Dependabot runs weekly without a wildcard Gradle catch-all group so breaking too
      using an ephemeral keystore decoded from GitHub Actions secrets into
      `$RUNNER_TEMP` (shredded immediately after the build).
    - Verifies the release APK signature with
-     `apksigner verify --min-sdk-version 26 --print-certs` (rejecting
-     `CN=Android Debug` and the retired `debug.keystore` certificate), then
+     `apksigner verify --min-sdk-version 29 --print-certs` (rejecting
+     `CN=Android Debug` and the retired `debug.keystore` certificate),
+     verifies native ABI parity and 16 KB alignment via
+     `tools/ci/verify_apk_native_alignment.py`, then
      packages and verifies `sha256sum -c` for:
      - `Linkpoint-<versionName>.apk` + `.sha256`
-     - `Linkpoint-<versionName>-mapping.zip` + `.sha256` (the R8 `mapping.txt`
-       compressed with `zip -9 -j`, with `SourceFile` and `LineNumberTable`
-       retained for `retrace`)
      - `Linkpoint-<versionName>-native-symbols.zip` + `.sha256` (extracted via
        `ndk.debugSymbolLevel = "FULL"` whenever unstripped native `.so`
        libraries are present; skipped cleanly when all bundled `.so` libraries
        are pre-stripped)
      and uploads them as a versioned workflow artifact
-     (`linkpoint-release-apk-<run number>`).
+     (`release-apk-<run number>-<run attempt>`).
 4. **`release` job (`needs: [verify, build]`; scoped to `contents: write`, `attestations: write`, `id-token: write`)** —
    - Runs in an isolated workspace **without** checking out repository code
      or build scripts.
    - Downloads the build artifact and re-verifies `sha256sum -c` for the APK
-     and every symbol archive.
-   - Generates SLSA build provenance attestations for the APK and symbol
-     archives with `actions/attest-build-provenance@v4`.
-   - Creates a GitHub Release tagged `v2.0.0.<run number>` (marked *latest*)
-     via `gh release create` with the APK, symbol archives, and
-     their `.sha256` files attached and their SHA-256 digests in the release
-     notes. Auto-generated notes list the commits and PRs in the release.
+     and optional native symbol archive (when present) before checking remote
+     release state, so `release-guard` knows every expected asset filename and
+     local byte size.
+   - Inspects any existing `v2.0.0.<run number>` release via
+     `gh release view --json isDraft,assets` and computes monotonic `is_latest`
+     across published (`draft == false`) releases:
+     - Skips publishing cleanly (exit 0) **only** when the release is already
+       published (`isDraft == false`) and every expected asset exists remotely
+       with a matching non-zero byte size.
+     - Resumes publishing when the release is still a draft (`isDraft == true`,
+       `release_state=draft`) or repairs missing/mismatched assets on a
+       partially uploaded published release (`release_state=partial_published`).
+   - Generates SLSA build provenance attestations for the APK and optional
+     native symbol archive with `actions/attest-build-provenance@v4`.
+   - Publishes atomically in three phases so `/releases/latest` never exposes
+     an incomplete release to end users or the in-app updater:
+     1. Creates a draft GitHub Release tagged `v2.0.0.<run number>` via
+        `gh release create --draft` (or updates the title and release notes
+        via `gh release edit` when resuming an existing draft).
+     2. Uploads the APK, optional native symbol archive (when present), and
+        their `.sha256` files via `gh release upload --clobber` inside a
+        bounded 3-attempt retry loop with backoff, then queries
+        `gh release view --json assets` to verify every expected filename is
+        present with a matching byte size.
+     3. Promotes the draft to published only after asset verification passes
+        via `gh release edit --draft=false --latest=<is_latest>` (or updates
+        `--latest` when repairing a `partial_published` release). Auto-generated
+        notes list the commits and PRs in the release.
 
 The newest build is always at:
 <https://github.com/Kaleaon/Linkpoint-Android/releases/latest>
@@ -129,7 +171,7 @@ The newest build is always at:
 Every build ever published is at:
 <https://github.com/Kaleaon/Linkpoint-Android/releases>
 
-## Verifying a downloaded APK and symbol archives
+## Verifying a downloaded APK and native symbols
 
 Download the release files and their matching `.sha256` checksum files from the
 release page, then verify the SHA-256 checksums and GitHub Actions SLSA build
@@ -137,9 +179,7 @@ provenance attestations:
 
 ```sh
 sha256sum -c Linkpoint-<versionName>.apk.sha256
-sha256sum -c Linkpoint-<versionName>-mapping.zip.sha256
 gh attestation verify Linkpoint-<versionName>.apk --repo Kaleaon/Linkpoint-Android
-gh attestation verify Linkpoint-<versionName>-mapping.zip --repo Kaleaon/Linkpoint-Android
 ```
 
 If `Linkpoint-<versionName>-native-symbols.zip` is attached to the release,
@@ -150,40 +190,30 @@ sha256sum -c Linkpoint-<versionName>-native-symbols.zip.sha256
 gh attestation verify Linkpoint-<versionName>-native-symbols.zip --repo Kaleaon/Linkpoint-Android
 ```
 
-## Decoding crash stack traces with release symbols
+## Reading crash stack traces and symbolizing native crashes
 
 Crash reports captured by `AutoBugReporter` (serialized via `BugReport` in
 `core/src/main/kotlin/app/linkpoint/core/diagnostics/BugReportModels.kt`)
-include `appVersion`, `abi`, `exceptionClass`, and `stackTrace`. Because release
-APKs are minified by R8, decode managed Kotlin/Java stack traces with the
-matching release's mapping archive:
+include `appVersion`, `abi`, `exceptionClass`, and `stackTrace`. Release APKs
+are built unminified (`isMinifyEnabled = false`, `isShrinkResources = false`),
+so managed Kotlin and Java stack traces in `BugReport.exceptionClass` and
+`BugReport.stackTrace` are already readable and do not require deobfuscation.
 
-1. Match `BugReport.appVersion` (for example `2.0.1`) to the corresponding
-   GitHub Release and download `Linkpoint-<versionName>-mapping.zip` and
-   `Linkpoint-<versionName>-mapping.zip.sha256`.
-2. Verify the archive digest and unpack `mapping.txt`:
-   ```sh
-   sha256sum -c Linkpoint-<versionName>-mapping.zip.sha256
-   unzip Linkpoint-<versionName>-mapping.zip -d symbols/
-   ```
-3. Save `BugReport.exceptionClass` and `BugReport.stackTrace` to a text file
-   (e.g. `stacktrace.txt`) and run Android SDK `retrace`:
-   ```sh
-   "$ANDROID_HOME/cmdline-tools/latest/bin/retrace" symbols/mapping.txt stacktrace.txt
-   ```
-4. For Android 11+ native exits (`BugReportSeverity.NATIVE_OR_ANR`), if the
-   release includes `Linkpoint-<versionName>-native-symbols.zip`, verify its
-   checksum, unpack it, and symbolize native frames for the report's
-   `BugReport.abi` (for example `arm64-v8a`) with `ndk-stack` or
-   `llvm-symbolizer`:
-   ```sh
-   sha256sum -c Linkpoint-<versionName>-native-symbols.zip.sha256
-   unzip Linkpoint-<versionName>-native-symbols.zip -d native-symbols/
-   ndk-stack -sym "native-symbols/<abi>" -dump native-crash.txt
-   ```
-   *(Note: third-party `.so` libraries shipped pre-stripped by upstream AARs do
-   not contain DWARF debug info, so `Linkpoint-<versionName>-native-symbols.zip`
-   is only emitted when unstripped native libraries are part of the build.)*
+For Android 11+ native exits (`BugReportSeverity.NATIVE_OR_ANR`), if the
+matching release (`BugReport.appVersion`, for example `2.0.1`) includes
+`Linkpoint-<versionName>-native-symbols.zip`, verify its checksum, unpack it,
+and symbolize native frames for the report's `BugReport.abi` (for example
+`arm64-v8a`) with `ndk-stack` or `llvm-symbolizer`:
+
+```sh
+sha256sum -c Linkpoint-<versionName>-native-symbols.zip.sha256
+unzip Linkpoint-<versionName>-native-symbols.zip -d native-symbols/
+ndk-stack -sym "native-symbols/<abi>" -dump native-crash.txt
+```
+
+*(Note: third-party `.so` libraries shipped pre-stripped by upstream AARs do
+not contain DWARF debug info, so `Linkpoint-<versionName>-native-symbols.zip`
+is only emitted when unstripped native libraries are part of the build.)*
 
 ## Installing and updating on Android
 
@@ -245,7 +275,7 @@ PRs on `dependabot/gradle/*`, maintainers can run
 `pr_number` from the Actions tab or `gh workflow run refresh-verification-metadata.yml -f pr_number=<PR>`;
 otherwise refresh `gradle/verification-metadata.xml` and
 `gradle/verification-keyring.keys` locally with
-`./gradlew :core:test :mockgrid:test :app:testDebugUnitTest :app:checkDebugAarMetadata :app:checkReleaseAarMetadata :app:lintDebug :app:assembleDebug :app:assembleRelease --write-verification-metadata pgp,sha256 --export-keys`,
+`./gradlew :core:test :mockgrid:test :app:verifyDesignTokensParity :app:testDebugUnitTest :app:checkDebugAarMetadata :app:checkReleaseAarMetadata :app:lintDebug :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest --write-verification-metadata pgp,sha256 --export-keys`,
 restore `<key-servers enabled="false"/>` with group-scoped `<trusted-keys>` and
 multi-OS `aapt2` SHA-256 digests, and re-verify with
 `--dependency-verification=strict`), or Maven Central rate-limiting on a cold

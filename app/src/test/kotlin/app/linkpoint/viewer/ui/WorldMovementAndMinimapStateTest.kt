@@ -249,9 +249,10 @@ class WorldMovementAndMinimapStateTest {
             worldScreen.contains("val isWorldResumed = isActive && isLifecycleResumed"),
         )
         assertTrue(
-            "syncActiveState must update isLifecycleResumed and keep shouldWarmInBackground unchanged",
+            "syncWorldRenderState must update isLifecycleResumed and stop renderer when hidden",
             worldScreen.contains("isLifecycleResumed = resumed") &&
-                worldScreen.contains("val shouldWarmInBackground = !isActive && resumed && keepWorldInBackground && !batterySaver"),
+                !worldScreen.contains("val shouldWarmInBackground =") &&
+                worldScreen.contains("renderer.stop()"),
         )
 
         val haltFnStart = worldScreen.indexOf("fun haltWorldInputs()")

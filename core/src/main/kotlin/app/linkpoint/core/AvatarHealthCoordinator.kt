@@ -54,6 +54,8 @@ class AvatarHealthCoordinator(
     private val rebakeAvatarTextures: () -> Unit,
     private val syncWornAttachments: () -> Unit,
     private val logSystem: (String) -> Unit,
+    private val followCamObjectIdsProvider: () -> Set<UUID> = { emptySet() },
+    private val clearFollowCam: () -> Unit = {},
 ) {
     private val grantedScriptObjectIds = ConcurrentHashMap.newKeySet<UUID>()
 
@@ -142,11 +144,17 @@ class AvatarHealthCoordinator(
         grantedScriptObjectIds.forEach { id ->
             if (id != Messages.NULL_UUID) targetObjects.add(id)
         }
+        followCamObjectIdsProvider().forEach { id ->
+            if (id != Messages.NULL_UUID) targetObjects.add(id)
+        }
         for (objectId in targetObjects) {
             sendPacket(Messages.revokePermissions(selfId, sessionId, objectId, permissionsMask))
         }
         grantedScriptObjectIds.clear()
         releaseScriptControls()
+        if ((permissionsMask and ScriptPermissionPrompt.PERM_CONTROL_CAMERA) != 0) {
+            clearFollowCam()
+        }
 
         val animLabel = if (activeAnims.size == 1) "1 animation" else "${activeAnims.size} animations"
         val objLabel = if (targetObjects.size == 1) "1 object" else "${targetObjects.size} objects"

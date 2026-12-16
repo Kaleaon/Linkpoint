@@ -52,12 +52,16 @@ const val LIGHT_MAX_CUTOFF = 180f
 
 /** Closest-lights cap, non-deferred mode only (`pipeline.cpp:10356`). */
 const val MAX_LOCAL_LIGHTS = 6
+
 /** Candidate gate (`pipeline.cpp:10345`, `RenderLocalLightCount` default). */
 const val LOCAL_LIGHT_COUNT_DEFAULT = 256
+
 /** Falloff multiplier passed to the shaders in deferred mode (pipeline.cpp const). */
 const val DEFERRED_LIGHT_FALLOFF = 0.5f
+
 /** Deferred light-size scale: size = radius × 1.5 (forward path: × 1.0). */
 const val DEFERRED_LIGHT_SIZE_SCALE = 1.5f
+
 /** Intensity below which `calc_light_dist` excludes the light (`pipeline.cpp:10286`). */
 const val LIGHT_MIN_INTENSITY = 0.001f
 
@@ -88,8 +92,14 @@ private fun readUuid(data: ByteArray, p: Int): UUID {
 private fun writeUuid(out: ByteArray, p: Int, id: UUID) {
     var msb = id.mostSignificantBits
     var lsb = id.leastSignificantBits
-    for (i in 7 downTo 0) { out[p + i] = (msb and 0xFF).toByte(); msb = msb ushr 8 }
-    for (i in 15 downTo 8) { out[p + i] = (lsb and 0xFF).toByte(); lsb = lsb ushr 8 }
+    for (i in 7 downTo 0) {
+        out[p + i] = (msb and 0xFF).toByte()
+        msb = msb ushr 8
+    }
+    for (i in 15 downTo 8) {
+        out[p + i] = (lsb and 0xFF).toByte()
+        lsb = lsb ushr 8
+    }
 }
 
 data class LightParams(
@@ -194,8 +204,7 @@ fun legacyDistanceAttenuation(distance: Float, falloff: Float): Float {
 }
 
 /** Deferred light size = radius × 1.5; forward path size = radius. */
-fun lightSize(radius: Float, deferred: Boolean): Float =
-    radius * if (deferred) DEFERRED_LIGHT_SIZE_SCALE else 1f
+fun lightSize(radius: Float, deferred: Boolean): Float = radius * if (deferred) DEFERRED_LIGHT_SIZE_SCALE else 1f
 
 /** One light the scene knows about, as [selectNearbyLights] sees it. */
 data class LightCandidate(

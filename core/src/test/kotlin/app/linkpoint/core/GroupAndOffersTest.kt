@@ -42,6 +42,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * End-to-end wire & session tests for inventory offers, group invitations (with L$ fees),
@@ -307,6 +308,48 @@ class GroupAndOffersTest {
             send(Outgoing(Msg.UpdateCreateInventoryItem, body, true))
         }
 
+        fun injectInventoryDescendents(
+            folderId: UUID,
+            folders: List<InventoryFolder> = emptyList(),
+            items: List<Triple<UUID, UUID, String>> = emptyList(),
+            assetType: Int = 6,
+            ownerId: UUID = agent,
+        ) {
+            val w = WireWriter()
+                .uuid(folderId)
+                .uuid(ownerId)
+                .s32(1)
+                .s32(folders.size + items.size)
+                .u8(folders.size)
+            for (folder in folders) {
+                w.uuid(folder.id)
+                    .uuid(folder.parentId ?: folderId)
+                    .u8(folder.typeDefault and 0xFF)
+                    .str1(folder.name)
+            }
+            w.u8(items.size)
+            for ((itemId, parentFolderId, name) in items) {
+                w.uuid(itemId)
+                    .uuid(parentFolderId)
+                    .uuid(UUID.randomUUID()) // CreatorID
+                    .uuid(ownerId) // OwnerID
+                    .uuid(Messages.NULL_UUID) // GroupID
+                    .u32(0x7FFFFFFFL).u32(0x7FFFFFFFL).u32(0L).u32(0L).u32(0x7FFFFFFFL)
+                    .bool(false)
+                    .uuid(UUID.randomUUID()) // AssetID
+                    .u8(assetType and 0xFF)
+                    .u8(assetType and 0xFF)
+                    .u32(0L)
+                    .u8(0)
+                    .s32(0)
+                    .str1(name)
+                    .str1("")
+                    .s32(1_765_000_000)
+                    .u32(0x12345678L)
+            }
+            send(Outgoing(Msg.InventoryDescendents, w.toByteArray(), true))
+        }
+
         override fun close() {
             running = false
             val _ = runCatching { socket.close() }
@@ -329,7 +372,13 @@ class GroupAndOffersTest {
         InventoryFolder(customUserFolder, invRoot, "Gift Box Folder", -1, 1),
     )
 
-    private fun login(sim: GroupTestSim, seedCap: String = "") = LoginResult(
+    private fun login(
+        sim: GroupTestSim,
+        seedCap: String = "",
+        libraryRootId: UUID? = null,
+        libraryOwnerId: UUID? = null,
+        librarySkeleton: List<InventoryFolder> = emptyList(),
+    ) = LoginResult(
         agentId = sim.agent.toString(),
         sessionId = UUID.randomUUID().toString(),
         secureSessionId = "",
@@ -345,6 +394,9 @@ class GroupAndOffersTest {
         buddies = emptyList(),
         inventoryRootId = invRoot.toString(),
         inventorySkeleton = defaultSkeleton(),
+        libraryRootId = libraryRootId?.toString(),
+        libraryOwnerId = libraryOwnerId?.toString(),
+        librarySkeleton = librarySkeleton,
         mfaHash = null,
         raw = emptyMap(),
     )
@@ -1006,6 +1058,7 @@ class GroupAndOffersTest {
             }
             assertEquals(MAX_ACTIVE_GROUP_SESSIONS, s.activeGroupSessions.value.size)
             assertFalse("Oldest session should be evicted past cap", groupA in s.activeGroupSessions.value)
+            assertFalse("Evicted group session history must be pruned from groupChat", groupA in s.groupChat.value)
             val leaveMsg =
                 sim.activitySignal.awaitValue(what = "SESSION_LEAVE IM") {
                     sim.imsReceived.firstOrNull { it.dialog == ImDialog.SESSION_LEAVE && it.sessionId == groupA }
@@ -1570,6 +1623,332 @@ class GroupAndOffersTest {
             assertEquals(MuteType.GROUP, byId[groupId]?.type)
             assertEquals(MuteType.AGENT, byId[agentId]?.type)
             assertEquals(MuteType.OBJECT, byId[objId]?.type)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun decliningOfflineAvatarOfferAlreadyInPersonalInventoryMovesItemAndFolderToTrash() = runBlocking {
+        GroupTestSim().use { sim ->
+            val offlineItemId = UUID.fromString("e0e0e0e0-0000-4000-8000-000000000456")
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://127.0.0.1/fetch")).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "folders" to listOf(
+                                    mapOf(
+                                        "folder_id" to objectsFolder,
+                                        "categories" to emptyList<Any>(),
+                                        "items" to listOf(
+                                            mapOf(
+                                                "item_id" to offlineItemId,
+                                                "parent_id" to objectsFolder,
+                                                "name" to "Offline Delivered Crate",
+                                                "desc" to "",
+                                                "type" to 6,
+                                                "inv_type" to 6,
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, seedCap = "http://127.0.0.1/seed"))
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventoryDescendents2 cap") { it["FetchInventoryDescendents2"] }
+            s.fetchInventoryFolder(objectsFolder)
+            assertNotNull(s.inventory.value.findItem(offlineItemId))
+            assertNotNull(s.inventory.value.folders[customUserFolder])
+
+            val giver = UUID.randomUUID()
+            val offlineItemOfferId = UUID.randomUUID()
+            val offlineFolderOfferId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Offline Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offlineItemOfferId,
+                message = "Offline Delivered Crate",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = offlineItemId),
+                offline = 1,
+            )
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Offline Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offlineFolderOfferId,
+                message = "Gift Box Folder",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 8, objectId = customUserFolder),
+                offline = 1,
+            )
+
+            val itemOffer = s.offers.awaitStateValue(what = "offline item offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offlineItemOfferId }
+            }
+            val folderOffer = s.offers.awaitStateValue(what = "offline folder offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offlineFolderOfferId }
+            }
+            assertTrue(itemOffer.isOffline)
+            assertTrue(folderOffer.isOffline)
+
+            s.declineOffer(itemOffer)
+            s.declineOffer(folderOffer)
+
+            val itemDeclineIm = sim.activitySignal.awaitValue(what = "offline item decline IM") {
+                sim.imsReceived.firstOrNull { it.sessionId == offlineItemOfferId && it.dialog == ImDialog.INVENTORY_DECLINED }
+            }
+            assertEquals(giver, itemDeclineIm.toAgentId)
+            val movedItem = sim.activitySignal.awaitValue(what = "offline item moved to trash") {
+                sim.movedItems.firstOrNull { it.first == offlineItemId }
+            }
+            assertEquals(trashFolder, movedItem.second)
+
+            val folderDeclineIm = sim.activitySignal.awaitValue(what = "offline folder decline IM") {
+                sim.imsReceived.firstOrNull { it.sessionId == offlineFolderOfferId && it.dialog == ImDialog.INVENTORY_DECLINED }
+            }
+            assertEquals(giver, folderDeclineIm.toAgentId)
+            val movedFolder = sim.activitySignal.awaitValue(what = "offline folder moved to trash") {
+                sim.movedFolders.firstOrNull { it.first == customUserFolder }
+            }
+            assertEquals(trashFolder, movedFolder.second)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun dndAutoDeclineBeforeDeliveryPacketArrivesTrashesOnDeliveryAndRespectsTtl() = runBlocking {
+        GroupTestSim().use { sim ->
+            val nowMs = AtomicLong(1_000_000L)
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(
+                http = noHttp,
+                scope = sc,
+                clock = { nowMs.get() },
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            s.connect(login(sim))
+            s.setDoNotDisturb(true)
+
+            val giver = UUID.randomUUID()
+
+            // 1. Auto-declined item whose UpdateCreateInventoryItem packet arrives AFTER the IM.
+            val itemOfferId = UUID.randomUUID()
+            val lateItemId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "DND Sender",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = itemOfferId,
+                message = "Late Delivered Gift",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = lateItemId),
+                offline = 0,
+            )
+            val _ = sim.activitySignal.awaitValue(what = "late item DND decline IM") {
+                sim.imsReceived.firstOrNull { it.sessionId == itemOfferId && it.dialog == ImDialog.INVENTORY_DECLINED }
+            }
+            assertTrue("Nothing moved before delivery packet arrives", sim.movedItems.none { it.first == lateItemId })
+
+            sim.injectUpdateCreateInventoryItem(
+                itemId = lateItemId,
+                parentFolderId = objectsFolder,
+                name = "Late Delivered Gift",
+                assetType = 6,
+            )
+            val movedLateItem = sim.activitySignal.awaitValue(what = "late item moved to trash") {
+                sim.movedItems.firstOrNull { it.first == lateItemId }
+            }
+            assertEquals(trashFolder, movedLateItem.second)
+
+            // 2. Auto-declined folder whose InventoryDescendents packet arrives AFTER the IM.
+            val folderOfferId = UUID.randomUUID()
+            val lateFolderId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "DND Sender",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = folderOfferId,
+                message = "Late Delivered Folder",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 8, objectId = lateFolderId),
+                offline = 0,
+            )
+            val _ = sim.activitySignal.awaitValue(what = "late folder DND decline IM") {
+                sim.imsReceived.firstOrNull { it.sessionId == folderOfferId && it.dialog == ImDialog.INVENTORY_DECLINED }
+            }
+
+            sim.injectInventoryDescendents(
+                folderId = invRoot,
+                folders = listOf(InventoryFolder(lateFolderId, invRoot, "Late Delivered Folder", typeDefault = -1, version = 1)),
+            )
+            val movedLateFolder = sim.activitySignal.awaitValue(what = "late folder moved to trash") {
+                sim.movedFolders.firstOrNull { it.first == lateFolderId }
+            }
+            assertEquals(trashFolder, movedLateFolder.second)
+
+            // 3. Pending declined ID expires after TTL and is no longer trashed if a packet arrives later.
+            val expiredOfferId = UUID.randomUUID()
+            val expiredItemId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "DND Sender",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = expiredOfferId,
+                message = "Expired Decline Item",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = expiredItemId),
+                offline = 0,
+            )
+            val _ = sim.activitySignal.awaitValue(what = "expired item DND decline IM") {
+                sim.imsReceived.firstOrNull { it.sessionId == expiredOfferId && it.dialog == ImDialog.INVENTORY_DECLINED }
+            }
+
+            nowMs.addAndGet(ViewerSession.PENDING_DECLINED_OFFER_TTL_MS + 1_000L)
+            sim.injectUpdateCreateInventoryItem(
+                itemId = expiredItemId,
+                parentFolderId = objectsFolder,
+                name = "Expired Decline Item",
+                assetType = 6,
+            )
+            val _ = s.inventory.awaitStateValue(what = "expired item delivered") { it.findItem(expiredItemId) }
+            delay(150)
+            assertTrue(
+                "Expired pending declined offer must not be trashed after TTL",
+                sim.movedItems.none { it.first == expiredItemId },
+            )
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun decliningOfflineOffersNeverTrashesSystemFoldersLibraryItemsOrZeroUuid() = runBlocking {
+        GroupTestSim().use { sim ->
+            val libRootId = UUID.fromString("f0f0f0f0-0000-4000-8000-000000000001")
+            val libOwnerId = UUID.fromString("f0f0f0f0-0000-4000-8000-000000000002")
+            val libObjectsFolderId = UUID.fromString("f0f0f0f0-0000-4000-8000-000000000003")
+            val libItemId = UUID.fromString("f0f0f0f0-0000-4000-8000-000000000004")
+            val libSkeleton = listOf(
+                InventoryFolder(libRootId, Messages.NULL_UUID, "Library", typeDefault = 8, version = 1),
+                InventoryFolder(libObjectsFolderId, libRootId, "Library Objects", typeDefault = -1, version = 1),
+            )
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://127.0.0.1/fetch")).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "folders" to listOf(
+                                    mapOf(
+                                        "folder_id" to libObjectsFolderId,
+                                        "categories" to emptyList<Any>(),
+                                        "items" to listOf(
+                                            mapOf(
+                                                "item_id" to libItemId,
+                                                "parent_id" to libObjectsFolderId,
+                                                "owner_id" to libOwnerId,
+                                                "name" to "Library Default Chair",
+                                                "desc" to "",
+                                                "type" to 6,
+                                                "inv_type" to 6,
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(
+                login(
+                    sim = sim,
+                    seedCap = "http://127.0.0.1/seed",
+                    libraryRootId = libRootId,
+                    libraryOwnerId = libOwnerId,
+                    librarySkeleton = libSkeleton,
+                ),
+            )
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventoryDescendents2 cap") { it["FetchInventoryDescendents2"] }
+            s.fetchInventoryFolder(libObjectsFolderId)
+            val loadedLibItem = s.inventory.value.findItem(libItemId)
+            assertNotNull(loadedLibItem)
+            assertTrue(s.inventory.value.isLibraryItem(loadedLibItem!!))
+
+            val giver = UUID.randomUUID()
+            val protectedTargets = listOf(
+                Triple(UUID.randomUUID(), 6, Messages.NULL_UUID),
+                Triple(UUID.randomUUID(), 8, objectsFolder),
+                Triple(UUID.randomUUID(), 8, trashFolder),
+                Triple(UUID.randomUUID(), 8, libObjectsFolderId),
+                Triple(UUID.randomUUID(), 6, libItemId),
+            )
+            for ((offerId, assetType, targetId) in protectedTargets) {
+                sim.injectIm(
+                    fromId = giver,
+                    fromName = "Protected Target Offer",
+                    dialog = ImDialog.INVENTORY_OFFERED,
+                    sessionId = offerId,
+                    message = "Protected",
+                    binaryBucket = Messages.encodeInventoryOfferBucket(assetType = assetType, objectId = targetId),
+                    offline = 1,
+                )
+                val offer = s.offers.awaitStateValue(what = "offer $offerId") { list ->
+                    list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+                }
+                s.declineOffer(offer)
+                val _ = sim.activitySignal.awaitValue(what = "decline IM for $offerId") {
+                    sim.imsReceived.firstOrNull { it.sessionId == offerId && it.dialog == ImDialog.INVENTORY_DECLINED }
+                }
+            }
+
+            delay(150)
+            assertTrue("Protected folders must never be moved to Trash", sim.movedFolders.isEmpty())
+            assertTrue("Protected items and UUID.ZERO must never be moved to Trash", sim.movedItems.isEmpty())
 
             s.logout()
             sc.cancel()

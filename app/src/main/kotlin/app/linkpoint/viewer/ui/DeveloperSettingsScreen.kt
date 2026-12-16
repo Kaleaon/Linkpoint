@@ -1,8 +1,5 @@
 package app.linkpoint.viewer.ui
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +45,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import app.linkpoint.core.diagnostics.RenderDebugFilter
+import app.linkpoint.core.scene.BeaconCategory
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.diagnostics.BugReportExporter
@@ -56,11 +55,14 @@ import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.theme.family
+import app.linkpoint.viewer.ui.components.SliderValueUnit
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import kotlin.math.roundToInt
 
 /**
  * Dedicated Developer Settings screen under the main Settings menu.
@@ -89,6 +91,7 @@ internal fun DeveloperSettingsScreen(
 
     val diagnosticHudEnabled by host.developerModeEnabled.collectAsState()
     val hideSelfMouselook by host.hideSelfInMouselook.collectAsState()
+    val renderDebugFilter by host.renderDebugFilter.collectAsState()
     val perfMonitorEnabled by host.performanceMonitorEnabled.collectAsState()
     val fileLogExportEnabled by host.bugReporter.autoSaveToDownloadsEnabled.collectAsState()
     val autoCaptureEnabled by host.bugReporter.autoCaptureEnabled.collectAsState()
@@ -104,36 +107,11 @@ internal fun DeveloperSettingsScreen(
     val dynamicResolution by host.dynamicResolutionEnabled.collectAsState()
 
     var exportFeedback by remember { mutableStateOf<String?>(null) }
-    var pendingSafExport by remember { mutableStateOf<BugReportSaveResult.NeedsDocumentPicker?>(null) }
-    val createDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument(BugReportExporter.MARKDOWN_MIME_TYPE),
-    ) { uri: Uri? ->
-        val pending = pendingSafExport
-        pendingSafExport = null
-        if (uri != null && pending != null) {
-            val writeRes = BugReportExporter.writeToDocumentUri(
-                ctx = ctx,
-                uri = uri,
-                content = pending.content,
-                suggestedName = pending.suggestedFileName,
-            )
-            exportFeedback = when (writeRes) {
-                is BugReportSaveResult.Saved -> "Saved to ${writeRes.locationLabel}"
-                is BugReportSaveResult.NeedsDocumentPicker -> "Pick a destination folder to save ${writeRes.suggestedFileName}."
-                is BugReportSaveResult.Failed -> "Export failed: ${writeRes.reason}"
-            }
-        }
-    }
 
     fun handleSaveResult(res: BugReportSaveResult) {
         when (res) {
             is BugReportSaveResult.Saved -> {
                 exportFeedback = "Saved to ${res.locationLabel}"
-            }
-
-            is BugReportSaveResult.NeedsDocumentPicker -> {
-                pendingSafExport = res
-                createDocLauncher.launch(res.suggestedFileName)
             }
 
             is BugReportSaveResult.Failed -> {
@@ -235,6 +213,73 @@ internal fun DeveloperSettingsScreen(
                         onCheckedChange = { host.setHideSelfInMouselook(it) },
                         modifier = Modifier.testTag("dev_settings_mouselook_hide_toggle"),
                     )
+                }
+            }
+
+            item(key = "dev_settings_beacons_panel") {
+                ThemedToolPanel(
+                    title = stringResource(R.string.world_beacons_highlights_section),
+                    subtitle = stringResource(R.string.world_beacons_highlights_subtitle),
+                    accentColor = diagAccent,
+                    modifier = Modifier.testTag("dev_settings_beacons_panel"),
+                ) {
+                    ThemedSwitchRow(
+                        title = stringResource(R.string.world_highlight_transparent_title),
+                        summary = stringResource(R.string.world_highlight_transparent_summary),
+                        checked = renderDebugFilter.highlightTransparent,
+                        onCheckedChange = host::setHighlightTransparent,
+                        modifier = Modifier.testTag("dev_settings_highlight_transparent_toggle"),
+                    )
+                    val categoryRows = listOf(
+                        BeaconCategory.SCRIPTED to R.string.world_beacon_scripted_title,
+                        BeaconCategory.TOUCH_SCRIPTED to R.string.world_beacon_touch_scripted_title,
+                        BeaconCategory.PHYSICAL to R.string.world_beacon_physical_title,
+                        BeaconCategory.SOUND to R.string.world_beacon_sound_title,
+                        BeaconCategory.PARTICLE to R.string.world_beacon_particle_title,
+                        BeaconCategory.MEDIA to R.string.world_beacon_media_title,
+                    )
+                    for ((category, titleRes) in categoryRows) {
+                        ThemedSwitchRow(
+                            title = stringResource(titleRes),
+                            checked = renderDebugFilter.isBeaconCategoryEnabled(category),
+                            onCheckedChange = { enabled -> host.setBeaconCategoryEnabled(category, enabled) },
+                            modifier = Modifier.testTag("dev_settings_beacon_${category.name.lowercase()}_toggle"),
+                        )
+                    }
+                    ThemedLabeledSlider(
+                        label = stringResource(R.string.world_beacon_range_label),
+                        value = renderDebugFilter.beaconRangeMeters,
+                        onValueChange = host::setBeaconRangeMeters,
+                        valueRange = RenderDebugFilter.MIN_BEACON_RANGE_METERS..RenderDebugFilter.MAX_BEACON_RANGE_METERS,
+                        unit = SliderValueUnit.METERS,
+                        valueFormatter = { "${it.roundToInt()} m" },
+                        sliderModifier = Modifier.testTag("dev_settings_beacon_range_slider"),
+                    )
+                    ThemedLabeledSlider(
+                        label = stringResource(R.string.world_beacon_width_label),
+                        value = renderDebugFilter.beaconWidthMeters,
+                        onValueChange = host::setBeaconWidthMeters,
+                        valueRange = RenderDebugFilter.MIN_BEACON_WIDTH_METERS..RenderDebugFilter.MAX_BEACON_WIDTH_METERS,
+                        unit = SliderValueUnit.METERS,
+                        valueFormatter = { "${(it * 100f).roundToInt()} cm" },
+                        sliderModifier = Modifier.testTag("dev_settings_beacon_width_slider"),
+                    )
+                    if (renderDebugFilter.hasActiveDiagnosticOverlays) {
+                        val clearOverlaysCd = stringResource(R.string.world_clear_overlays_cd)
+                        ThemedButton(
+                            onClick = { host.clearDiagnosticOverlays() },
+                            shape = buttonShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics { contentDescription = clearOverlaysCd }
+                                .testTag("dev_settings_clear_overlays_button"),
+                            variant = ThemedButtonVariant.OUTLINED,
+                        ) {
+                            Text(text = stringResource(R.string.world_clear_overlays_chip))
+                        }
+                    }
                 }
             }
 

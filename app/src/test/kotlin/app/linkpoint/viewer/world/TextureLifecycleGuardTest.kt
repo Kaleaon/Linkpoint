@@ -125,4 +125,33 @@ class TextureLifecycleGuardTest {
         val destroyCompAt = destroyBody.indexOf("composition?.let { engine.destroyTexture(it) }")
         assertTrue("Terrain destroys MaterialInstance before composition texture", destroyInstAt in 0 until destroyCompAt)
     }
+
+    @Test
+    fun worldRendererWiresLazyActiveTextureCollectorAndTouchesUnboundTextures() {
+        val src = worldFile("WorldRenderer.kt")
+        assertTrue(
+            "WorldRenderer wires gpuTextures.collectActiveTextureIds",
+            src.contains("gpuTextures.collectActiveTextureIds = ::collectActiveTextureIds"),
+        )
+        val collectorStart = src.indexOf("private fun collectActiveTextureIds(): Set<UUID>")
+        assertTrue("collectActiveTextureIds located", collectorStart >= 0)
+        val collectorEnd = src.indexOf("private fun reclaimRetiredGeometry()", collectorStart)
+        assertTrue("reclaimRetiredGeometry located after collectActiveTextureIds", collectorEnd > collectorStart)
+        val collectorBody = src.substring(collectorStart, collectorEnd)
+        assertTrue("collector gathers drawn.applied", collectorBody.contains("d.applied"))
+        assertTrue("collector gathers drawn.appliedNormal", collectorBody.contains("d.appliedNormal"))
+        assertTrue("collector gathers drawn.appliedMr", collectorBody.contains("d.appliedMr"))
+        assertTrue("collector gathers drawn.appliedEmissive", collectorBody.contains("d.appliedEmissive"))
+        assertTrue("collector gathers staticInstancePool", collectorBody.contains("staticInstancePool.collectActiveTextures(active)"))
+        assertTrue("collector gathers hudRenderer", collectorBody.contains("hudRenderer.collectActiveTextures(active)"))
+        assertTrue("collector gathers terrain", collectorBody.contains("terrain.collectActiveTextures(active)"))
+        assertTrue("collector gathers environmentRenderer", collectorBody.contains("environmentRenderer.collectActiveTextures(active)"))
+        assertTrue("collector gathers waterPrimRenderer", collectorBody.contains("waterPrimRenderer.collectActiveTextures(active)"))
+        assertTrue("collector gathers particleBatchTextures", collectorBody.contains("particleBatchTextures.keys"))
+
+        val destroyDrawnStart = src.indexOf("internal fun destroyDrawn(d: Drawn)")
+        assertTrue("destroyDrawn located", destroyDrawnStart >= 0)
+        val destroyDrawnBody = src.substring(destroyDrawnStart, destroyDrawnStart + 200)
+        assertTrue("destroyDrawn touches bound textures before removal", destroyDrawnBody.contains("touchDrawnTextures(d)"))
+    }
 }

@@ -27,6 +27,7 @@ data class ParsedMatFile(
     val flipUV: Boolean = true,
     val linearFog: Boolean = false,
     val maskThreshold: Float? = null,
+    val variantFilter: List<String> = emptyList(),
     val requires: List<String> = emptyList(),
     val variables: List<String> = emptyList(),
     val parameters: List<ParsedMatParameter> = emptyList(),
@@ -76,9 +77,18 @@ object MatFileParser {
             ?: throw IllegalArgumentException("Missing 'fragment { ... }' block in .mat source")
 
         val scalars = HashMap<String, String>()
+        val variantFilter = ArrayList<String>()
         val requires = ArrayList<String>()
         val variables = ArrayList<String>()
         val parameters = ArrayList<ParsedMatParameter>()
+
+        val variantFilterArray = extractArray(materialBody, "variantFilter")
+        if (variantFilterArray != null) {
+            variantFilterArray.split(',')
+                .map { it.trim().trim('"', '\'') }
+                .filter { it.isNotEmpty() }
+                .forEach { variantFilter += it }
+        }
 
         val reqArray = extractArray(materialBody, "requires")
         if (reqArray != null) {
@@ -143,6 +153,7 @@ object MatFileParser {
             flipUV = scalars["flipUV"]?.equals("true", ignoreCase = true) ?: true,
             linearFog = scalars["linearFog"]?.equals("true", ignoreCase = true) ?: false,
             maskThreshold = scalars["maskThreshold"]?.toFloatOrNull(),
+            variantFilter = variantFilter,
             requires = requires,
             variables = variables,
             parameters = parameters,

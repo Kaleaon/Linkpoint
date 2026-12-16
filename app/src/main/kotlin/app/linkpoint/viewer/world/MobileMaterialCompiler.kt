@@ -76,8 +76,9 @@ data class PreparedMaterialPayload(
  */
 object MobileMaterialCompiler {
     private const val TAG = "MobileFilamat"
-    const val FILAMENT_VERSION = "1.81.0"
+    const val FILAMENT_VERSION = "1.81.1"
     private const val CACHE_DIR_NAME = "filamat_cache"
+    internal const val DEFAULT_MAX_CACHE_BYTES = 16L * 1024L * 1024L
     internal const val SOURCE_ASSET = "Asset (.filamat)"
     internal const val SOURCE_MOBILE_CACHE = "Mobile Cache (.filamat)"
     internal const val SOURCE_MOBILE_COMPILED = "Mobile Compiled (filamat-android)"
@@ -154,6 +155,7 @@ object MobileMaterialCompiler {
         names: List<String> = Materials.CORE_MATERIAL_NAMES,
         targetApi: MaterialBuilder.TargetApi = MaterialBuilder.TargetApi.OPENGL,
     ): Map<String, PreparedMaterialPayload> = withContext(Dispatchers.IO) {
+        val _ = pruneStaleCache(context, targetApi)
         val result = LinkedHashMap<String, PreparedMaterialPayload>(names.size)
         for (name in names) {
             currentCoroutineContext().ensureActive()
@@ -240,6 +242,7 @@ object MobileMaterialCompiler {
             if (!skipDiskCache && cacheFile.isFile && cacheFile.length() > 32L) {
                 val cachedBytes = runCatching { cacheFile.readBytes() }.getOrNull()
                 if (cachedBytes != null && cachedBytes.isNotEmpty()) {
+                    val _ = runCatching { cacheFile.setLastModified(System.currentTimeMillis()) }
                     val ms = (System.nanoTime() - startNs) / 1_000_000L
                     return@withContext PreparedOrSource.Ready(
                         PreparedMaterialPayload(
@@ -321,6 +324,7 @@ object MobileMaterialCompiler {
         readAssetText: (String) -> String?,
         compileSource: (ParsedMatFile) -> ByteArray,
         clockNanos: () -> Long = System::nanoTime,
+        maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
     ): PreparedMaterialPayload {
         val startNs = clockNanos()
 
@@ -374,6 +378,7 @@ object MobileMaterialCompiler {
         if (!skipDiskCache && cacheFile.isFile && cacheFile.length() > 32L) {
             val cachedBytes = runCatching { cacheFile.readBytes() }.getOrNull()
             if (cachedBytes != null && cachedBytes.isNotEmpty()) {
+                val _ = runCatching { cacheFile.setLastModified(System.currentTimeMillis()) }
                 val ms = ((clockNanos() - startNs) / 1_000_000L).coerceAtLeast(0L)
                 return PreparedMaterialPayload(
                     name = name,
@@ -390,7 +395,7 @@ object MobileMaterialCompiler {
         return try {
             val parsed = MatFileParser.parse(matSource)
             val compiledBytes = compileSource(parsed)
-            writeCacheAtomically(cacheDir, cacheFile, name, targetApiName, compiledBytes)
+            writeCacheAtomically(cacheDir, cacheFile, name, targetApiName, compiledBytes, maxCacheBytes)
             val ms = ((clockNanos() - startNs) / 1_000_000L).coerceAtLeast(0L)
             PreparedMaterialPayload(
                 name = name,
@@ -515,6 +520,67 @@ object MobileMaterialCompiler {
         return deleted
     }
 
+    /**
+     * Prunes cached `.filamat` binaries that do not match [FILAMENT_VERSION] or [activeTargetApi],
+     * removes leftover `.tmp` files, and enforces the LRU byte budget.
+     */
+    fun pruneStaleCache(
+        context: Context,
+        activeTargetApi: MaterialBuilder.TargetApi,
+        maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    ): Int = pruneStaleCache(cacheDirectory(context), activeTargetApi.name, maxCacheBytes)
+
+    internal fun pruneStaleCache(
+        cacheDir: File,
+        activeTargetApiName: String,
+        maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    ): Int {
+        if (!cacheDir.isDirectory) return 0
+        val apiTag = activeTargetApiName.trim().lowercase()
+        val expectedMarker = "_${apiTag}_v${FILAMENT_VERSION}_"
+        var deleted = 0
+        for (file in cacheDir.listFiles().orEmpty()) {
+            if (!file.isFile) continue
+            val isStale = file.name.endsWith(".tmp") ||
+                (file.name.endsWith(".filamat") && !file.name.contains(expectedMarker))
+            if (isStale && runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        deleted += enforceCacheBudget(cacheDir, maxCacheBytes)
+        return deleted
+    }
+
+    internal fun enforceCacheBudget(
+        cacheDir: File,
+        maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+        protectedFile: File? = null,
+    ): Int {
+        if (maxCacheBytes <= 0L || !cacheDir.isDirectory) return 0
+        val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".filamat") }?.toList().orEmpty()
+        var totalBytes = files.sumOf { it.length() }
+        if (totalBytes <= maxCacheBytes) return 0
+        val protectedPath = protectedFile?.let { f ->
+            runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+        }
+        val candidates = files
+            .filter { f ->
+                val p = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                protectedPath == null || p != protectedPath
+            }
+            .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+        var deleted = 0
+        for (file in candidates) {
+            if (totalBytes <= maxCacheBytes) break
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                totalBytes = (totalBytes - size).coerceAtLeast(0L)
+                deleted++
+            }
+        }
+        return deleted
+    }
+
     fun cacheSizeBytes(context: Context): Long {
         val dir = cacheDirectory(context)
         return dir.listFiles()?.sumOf { it.length() } ?: 0L
@@ -538,6 +604,7 @@ object MobileMaterialCompiler {
         name: String,
         targetApiName: String,
         compiledBytes: ByteArray,
+        maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
     ) {
         val _ = runCatching {
             cacheDir.mkdirs()
@@ -556,6 +623,7 @@ object MobileMaterialCompiler {
                 cacheFile.writeBytes(compiledBytes)
                 tmp.delete()
             }
+            val _ = enforceCacheBudget(cacheDir, maxCacheBytes, protectedFile = cacheFile)
         }
     }
 
@@ -590,6 +658,10 @@ object MobileMaterialCompiler {
 
         parsed.depthWrite?.let { builder.depthWrite(it) }
         parsed.maskThreshold?.let { builder.maskThreshold(it) }
+        val variantFilterMask = mapVariantFilterMask(parsed.variantFilter)
+        if (variantFilterMask != 0) {
+            builder.variantFilter(variantFilterMask)
+        }
 
         for (attr in parsed.requires) {
             mapVertexAttribute(attr)?.let { builder.require(it) }
@@ -655,6 +727,26 @@ object MobileMaterialCompiler {
         "cloth" -> MaterialBuilder.Shading.CLOTH
         "specularglossiness", "specular_glossiness" -> MaterialBuilder.Shading.SPECULAR_GLOSSINESS
         else -> MaterialBuilder.Shading.LIT
+    }
+
+    internal fun mapVariantFilterMask(variantFilter: List<String>): Int {
+        var mask = 0
+        for (raw in variantFilter) {
+            mask = mask or when (raw.trim().lowercase()) {
+                "directionallighting", "directional_lighting" -> Material.UserVariantFilterBit.DIRECTIONAL_LIGHTING
+                "dynamiclighting", "dynamic_lighting" -> Material.UserVariantFilterBit.DYNAMIC_LIGHTING
+                "shadowreceiver", "shadow_receiver" -> Material.UserVariantFilterBit.SHADOW_RECEIVER
+                "skinning" -> Material.UserVariantFilterBit.SKINNING
+                "fog" -> Material.UserVariantFilterBit.FOG
+                "vsm" -> Material.UserVariantFilterBit.VSM
+                "ssr" -> Material.UserVariantFilterBit.SSR
+                "ste", "stereo" -> Material.UserVariantFilterBit.STE
+                "motionvectors", "motion_vectors" -> Material.UserVariantFilterBit.MOTION_VECTORS
+                "all" -> Material.UserVariantFilterBit.ALL
+                else -> 0
+            }
+        }
+        return mask
     }
 
     private fun mapBlending(raw: String): MaterialBuilder.BlendingMode = when (raw.lowercase()) {

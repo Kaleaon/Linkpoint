@@ -5,6 +5,7 @@ import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.ObjectPropertiesInfo
 import app.linkpoint.core.model.WearableCategory
+import app.linkpoint.core.model.WearableLayerOrderCodec
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
 import app.linkpoint.core.scene.AvatarAppearanceResolver
@@ -47,6 +48,7 @@ data class WornAttachmentSummary(
     val attachmentPointLabel: String,
     val isHud: Boolean,
     val bomChannelsBound: List<String>,
+    val localId: Long? = null,
 )
 
 data class InventoryWardrobeCandidate(
@@ -58,7 +60,7 @@ data class InventoryWardrobeCandidate(
     val effectiveAssetType: Int,
     val isAlreadyWorn: Boolean,
 ) {
-    val isAttachableObject: Boolean get() = wearableType == null && (effectiveAssetType == 6 || effectiveAssetType == 49)
+    val isAttachableObject: Boolean get() = wearableType == null && InventoryState.isAttachableAssetType(effectiveAssetType)
     val typeBadgeLabel: String
         get() = wearableType?.label ?: when (effectiveAssetType) {
             49 -> "Mesh"
@@ -125,12 +127,24 @@ object BomLayerManagerLogic {
             }
         }
 
-        // Supplement with any COF wearable entries not yet reported by AgentWearablesUpdate.
+        // Supplement with any COF wearable entries not yet reported by AgentWearablesUpdate,
+        // respecting persisted Second Life `@<type_code><layer_index>` COF link descriptions.
         val knownItemIds = merged.mapTo(HashSet()) { it.itemId }
+        val cofWearables = ArrayList<Pair<WearableType, InventoryItem>>()
         for (item in cofItems) {
             if (item.assetType == 25) continue
             if (!isWearable(item, inv)) continue
             val slot = resolveSlot(item, inv) ?: continue
+            val targetId = inv.linkTargetId(item)
+            if (targetId in knownItemIds || item.id in knownItemIds) continue
+            val _ = cofWearables.add(slot to item)
+        }
+        val orderedCofWearables = WearableLayerOrderCodec.sortBySlotOrder(
+            entries = cofWearables,
+            slotOf = { it.first },
+            descriptionOf = { it.second.description },
+        )
+        for ((slot, item) in orderedCofWearables) {
             val targetId = inv.linkTargetId(item)
             if (targetId in knownItemIds || item.id in knownItemIds) continue
             val resolved = inv.resolveItem(item)
@@ -221,7 +235,7 @@ object BomLayerManagerLogic {
         }
     }
 
-    /** Build summaries of worn object/mesh attachments, tagging which BoM channels each mesh references. */
+    /** Build summaries of worn object/mesh attachments and HUDs, tagging which BoM channels each linkset references. */
     fun buildAttachmentSummaries(
         cofItems: List<InventoryItem>,
         inv: InventoryState,
@@ -229,28 +243,66 @@ object BomLayerManagerLogic {
         objectProperties: Map<UUID, ObjectPropertiesInfo>,
         selfLocalId: Long?,
         wornWearableItemIds: Set<UUID>,
+        baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
+        hasPbrOverrides: ((SimObject) -> Boolean)? = null,
     ): List<WornAttachmentSummary> {
         val sceneSummaries = ArrayList<WornAttachmentSummary>()
+        val sceneByAttachItemId = HashMap<UUID, MutableList<WornAttachmentSummary>>()
         val sceneByLowerName = HashMap<String, MutableList<WornAttachmentSummary>>()
 
         if (selfLocalId != null) {
+            val byLocalId = HashMap<Long, SimObject>(sceneObjects.size)
+            val roots = ArrayList<SimObject>()
             for (obj in sceneObjects) {
-                if (obj.parentId != selfLocalId) continue
-                val boundChannelLabels = bomBoundLabelsForObject(obj)
+                val _ = byLocalId.put(obj.localId, obj)
+                if (obj.parentId == selfLocalId) {
+                    val _ = roots.add(obj)
+                }
+            }
+            val linksetByRootLocalId = HashMap<Long, MutableList<SimObject>>(roots.size)
+            for (root in roots) {
+                linksetByRootLocalId[root.localId] = mutableListOf(root)
+            }
+            for (obj in sceneObjects) {
+                if (obj.parentId == selfLocalId) continue
+                var curParent = obj.parentId
+                var hops = 0
+                while (curParent != 0L && hops < 16) {
+                    val bucket = linksetByRootLocalId[curParent]
+                    if (bucket != null) {
+                        val _ = bucket.add(obj)
+                        break
+                    }
+                    curParent = byLocalId[curParent]?.parentId ?: 0L
+                    hops++
+                }
+            }
+
+            for (obj in roots) {
+                val linkset = linksetByRootLocalId[obj.localId] ?: listOf(obj)
+                val boundChannelLabels = bomBoundLabelsForLinkset(
+                    linkset = linkset,
+                    baseColorResolver = baseColorResolver,
+                    hasPbrOverrides = hasPbrOverrides,
+                )
                 val pt = obj.attachmentPoint
                 val ptLabel = AttachmentPoints.nameOf(pt)
                 val propName = obj.fullId?.let { objectProperties[it]?.name }?.takeIf { it.isNotBlank() }
+                val attachId = obj.attachItemId
                 val summary = WornAttachmentSummary(
                     key = "scene_${obj.localId}",
-                    detachItemId = null,
+                    detachItemId = attachId,
                     name = propName ?: "$ptLabel Attachment",
                     attachmentPoint = pt,
                     attachmentPointLabel = ptLabel,
                     isHud = AttachmentPoints.isHud(pt),
                     bomChannelsBound = boundChannelLabels,
+                    localId = obj.localId,
                 )
                 val _ = sceneSummaries.add(summary)
-                if (propName != null) {
+                if (attachId != null) {
+                    val _ = sceneByAttachItemId.getOrPut(attachId) { ArrayList() }.add(summary)
+                } else if (propName != null) {
                     val _ = sceneByLowerName.getOrPut(propName.lowercase()) { ArrayList() }.add(summary)
                 }
             }
@@ -259,12 +311,19 @@ object BomLayerManagerLogic {
         val out = ArrayList<WornAttachmentSummary>()
         val matchedSceneKeys = HashSet<String>()
         for (item in cofItems) {
-            if (item.assetType == 25 || item.assetType == 5 || item.assetType == 13) continue
+            if (!inv.isAttachableItem(item)) continue
             val targetId = inv.linkTargetId(item)
             if (item.id in wornWearableItemIds || targetId in wornWearableItemIds) continue
             val resolved = inv.resolveItem(item)
             val resolvedName = resolved.name.ifBlank { item.name }.ifBlank { "Attachment" }
-            val matchedScene = sceneByLowerName[resolvedName.lowercase()]
+            val matchedByAttachId = sceneByAttachItemId[targetId]
+                ?.firstOrNull { it.key !in matchedSceneKeys }
+                ?: if (item.id != targetId) {
+                    sceneByAttachItemId[item.id]?.firstOrNull { it.key !in matchedSceneKeys }
+                } else {
+                    null
+                }
+            val matchedScene = matchedByAttachId ?: sceneByLowerName[resolvedName.lowercase()]
                 ?.firstOrNull { it.key !in matchedSceneKeys }
             if (matchedScene != null) {
                 val _ = matchedSceneKeys.add(matchedScene.key)
@@ -278,6 +337,7 @@ object BomLayerManagerLogic {
                     attachmentPointLabel = matchedScene?.attachmentPointLabel ?: "Attached",
                     isHud = matchedScene?.isHud ?: false,
                     bomChannelsBound = matchedScene?.bomChannelsBound ?: emptyList(),
+                    localId = matchedScene?.localId,
                 ),
             )
         }
@@ -290,15 +350,15 @@ object BomLayerManagerLogic {
         return out
     }
 
-    private fun bomBoundLabelsForObject(obj: SimObject): List<String> {
-        val te = obj.textures ?: return emptyList()
-        val slots = LinkedHashSet<Int>()
-        AvatarTextureSlots.BOM_UUID_TO_SLOT[te.default.textureId]?.let { val _ = slots.add(it) }
-        for (faceIdx in te.explicitFaces) {
-            AvatarTextureSlots.BOM_UUID_TO_SLOT[te.face(faceIdx).textureId]?.let { val _ = slots.add(it) }
-        }
-        return slots.sorted().mapNotNull { CHANNEL_SHORT_LABEL_BY_SLOT[it] }
-    }
+    private fun bomBoundLabelsForLinkset(
+        linkset: List<SimObject>,
+        baseColorResolver: ((SimObject, Int) -> UUID?)?,
+        hasPbrOverrides: ((SimObject) -> Boolean)?,
+    ): List<String> = AvatarAppearanceResolver.hiddenClassicSlots(
+        attachments = linkset,
+        baseColorResolver = baseColorResolver,
+        hasPbrOverrides = hasPbrOverrides,
+    ).sorted().mapNotNull { CHANNEL_SHORT_LABEL_BY_SLOT[it] }
 
     /**
      * Collect wearable & attachable items from all loaded inventory folders (excluding Trash & Current Outfit),
@@ -312,17 +372,19 @@ object BomLayerManagerLogic {
         category: LayerManagerCategory = LayerManagerCategory.ALL,
         query: String = "",
     ): List<InventoryWardrobeCandidate> {
-        val cofId = inv.folders.values.firstOrNull { it.typeDefault == 46 }?.id
+        val cofId = inv.folders.values.firstOrNull { it.typeDefault == 46 && !inv.isLibraryFolder(it.id) }?.id
         val normalizedQuery = query.trim()
         val seenTargets = HashSet<UUID>()
         val out = ArrayList<InventoryWardrobeCandidate>()
 
         for ((folderId, folderItems) in inv.items) {
             if (cofId != null && folderId == cofId) continue
+            if (inv.isLibraryFolder(folderId)) continue
             val breadcrumb = inv.folderBreadcrumb(folderId)
             for (item in folderItems) {
                 if (item.assetType == 25 || item.assetType == 8) continue
                 if (inv.isItemInTrash(item)) continue
+                if (inv.isLibraryItem(item)) continue
                 val eff = inv.effectiveAssetType(item)
                 val slot = resolveCandidateWearableSlot(item, inv, eff)
                 if (slot == null && eff != 6 && eff != 49) continue
@@ -330,6 +392,7 @@ object BomLayerManagerLogic {
                 if (filterSlot == null && !matchesCandidateCategory(slot, eff, category)) continue
 
                 val resolved = inv.resolveItem(item)
+                if (inv.isLibraryItem(resolved)) continue
                 val resolvedName = resolved.name.ifBlank { item.name }.ifBlank { "Unnamed item" }
                 if (normalizedQuery.isNotEmpty() &&
                     !resolvedName.contains(normalizedQuery, ignoreCase = true) &&
@@ -369,13 +432,15 @@ object BomLayerManagerLogic {
         val targets = listOf(5, 13, 48, 6, 46, 50)
         val ids = LinkedHashSet<UUID>()
         for (td in targets) {
-            inv.folders.values.filter { it.typeDefault == td }.forEach { folder ->
+            inv.folders.values.filter { it.typeDefault == td && !inv.isLibraryFolder(it.id) }.forEach { folder ->
                 if (folder.id !in inv.loaded) {
                     val _ = ids.add(folder.id)
                 }
             }
         }
-        inv.folders.values.firstOrNull { it.name.equals("Received Items", ignoreCase = true) }?.let { rec ->
+        inv.folders.values.firstOrNull {
+            it.name.equals("Received Items", ignoreCase = true) && !inv.isLibraryFolder(it.id)
+        }?.let { rec ->
             if (rec.id !in inv.loaded) {
                 val _ = ids.add(rec.id)
             }
@@ -397,6 +462,7 @@ object BomLayerManagerLogic {
     ): WearableType? {
         inv.resolveWearableType(item)?.let { return it }
         val resolved = inv.resolveItem(item)
+        if (resolved.assetType == 24) return null
         return when (effectiveAssetType) {
             13 -> WearableType.fromCode(resolved.flags and 0xFF)?.takeIf { it.isBodyPart } ?: WearableType.SHAPE
             5 -> WearableType.fromCode(resolved.flags and 0xFF)?.takeIf { !it.isBodyPart } ?: WearableType.SHIRT

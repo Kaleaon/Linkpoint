@@ -91,8 +91,7 @@ class WorldSurfaceView @JvmOverloads constructor(
     }
 
     /** True when TalkBack / Touch Exploration is active on the device. */
-    fun isTouchExplorationEnabled(): Boolean =
-        accessibilityManager?.let { it.isEnabled && it.isTouchExplorationEnabled } == true
+    fun isTouchExplorationEnabled(): Boolean = accessibilityManager?.let { it.isEnabled && it.isTouchExplorationEnabled } == true
 
     /** Record pointer tap coordinates immediately prior to calling [performClick]. */
     fun recordTapPosition(x: Float, y: Float) {
@@ -122,8 +121,7 @@ class WorldSurfaceView @JvmOverloads constructor(
         return superHandled || tapHandled || true
     }
 
-    override fun dispatchHoverEvent(event: MotionEvent): Boolean =
-        exploreByTouchHelper.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean = exploreByTouchHelper.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
@@ -196,6 +194,7 @@ class WorldSurfaceView @JvmOverloads constructor(
                     updateHoveredVirtualView(hitId)
                     hitId != INVALID_ID
                 }
+
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     if (hoveredVirtualId != INVALID_ID) {
                         updateHoveredVirtualView(INVALID_ID)
@@ -204,6 +203,7 @@ class WorldSurfaceView @JvmOverloads constructor(
                         false
                     }
                 }
+
                 else -> false
             }
         }
@@ -298,8 +298,11 @@ class WorldSurfaceView @JvmOverloads constructor(
             val a11yFocused = accessibilityFocusedId == virtualViewId
             node.isAccessibilityFocused = a11yFocused
             node.addAction(
-                if (a11yFocused) AccessibilityNodeInfoCompat.ACTION_CLEAR_ACCESSIBILITY_FOCUS
-                else AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS,
+                if (a11yFocused) {
+                    AccessibilityNodeInfoCompat.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                } else {
+                    AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS
+                },
             )
             node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
             return node
@@ -311,7 +314,9 @@ class WorldSurfaceView @JvmOverloads constructor(
             }
             return when (action) {
                 AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS -> requestAccessibilityFocus(virtualViewId)
+
                 AccessibilityNodeInfoCompat.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> clearAccessibilityFocus(virtualViewId)
+
                 AccessibilityNodeInfoCompat.ACTION_CLICK -> {
                     val target = currentNodes().firstOrNull { it.virtualId == virtualViewId } ?: return false
                     val handled = host.virtualNodeClickHandler?.invoke(target, host.width, host.height) ?: false
@@ -320,6 +325,7 @@ class WorldSurfaceView @JvmOverloads constructor(
                     }
                     handled
                 }
+
                 else -> false
             }
         }
@@ -348,6 +354,7 @@ class WorldSurfaceView @JvmOverloads constructor(
         private fun sendEventForVirtualView(virtualViewId: Int, eventType: Int) {
             if (manager?.isEnabled != true) return
             val parent = host.parent ?: return
+
             @Suppress("DEPRECATION")
             val event = AccessibilityEvent.obtain(eventType)
             event.isEnabled = true
@@ -366,11 +373,9 @@ class WorldSurfaceView @JvmOverloads constructor(
         }
 
         private inner class NodeProvider : AccessibilityNodeProviderCompat() {
-            override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfoCompat? =
-                createNode(virtualViewId)
+            override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfoCompat? = createNode(virtualViewId)
 
-            override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean =
-                performNodeAction(virtualViewId, action, arguments)
+            override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean = performNodeAction(virtualViewId, action, arguments)
 
             override fun findFocus(focus: Int): AccessibilityNodeInfoCompat? {
                 val id = if (focus == AccessibilityNodeInfoCompat.FOCUS_ACCESSIBILITY) accessibilityFocusedId else INVALID_ID
@@ -381,13 +386,12 @@ class WorldSurfaceView @JvmOverloads constructor(
 
     companion object {
         private const val INVALID_ID = Int.MIN_VALUE
+
         /** Refresh virtual nodes at ~1.3 Hz max so 15,000-object scenes never stall TalkBack queries. */
         private const val NODE_CACHE_TTL_MS = 750L
 
-        fun hudVirtualId(localId: Long): Int =
-            0x1000_0000 or (localId.toInt() and 0x0FFF_FFFF)
+        fun hudVirtualId(localId: Long): Int = 0x1000_0000 or (localId.toInt() and 0x0FFF_FFFF)
 
-        fun sceneVirtualId(localId: Long): Int =
-            0x2000_0000 or (localId.toInt() and 0x0FFF_FFFF)
+        fun sceneVirtualId(localId: Long): Int = 0x2000_0000 or (localId.toInt() and 0x0FFF_FFFF)
     }
 }

@@ -12,7 +12,7 @@ data class AreaSearchQuery(
     val onlyWithHoverText: Boolean = false,
     val onlyLights: Boolean = false,
     val onlyAttachments: Boolean = false,
-    val maxDistanceMeters: Float = 256f,
+    val maxDistanceMeters: Float = Float.POSITIVE_INFINITY,
     val sortByDistance: Boolean = true,
 )
 
@@ -54,30 +54,30 @@ object AreaSearchEngine {
         val needle = query.text.trim().lowercase()
         val out = ArrayList<AreaSearchItem>()
 
-        for (obj in scene.snapshot()) {
+        scene.forEachObject { obj ->
             val isAv = obj.isAvatar
-            if (isAv && !query.includeAvatars) continue
-            if (!isAv && !query.includeObjects) continue
+            if (isAv && !query.includeAvatars) return@forEachObject
+            if (!isAv && !query.includeObjects) return@forEachObject
 
             val attachRoot = scene.attachmentRoot(obj)
             val isAttachment = attachRoot != null
-            if (isAttachment && AttachmentPoint.isHud(attachRoot.attachmentPoint)) continue
-            if (query.onlyAttachments && !isAttachment) continue
-            if (!query.onlyAttachments && isAttachment && !isAv) continue // Keep top-level world objects clean unless requested
-            if (!isAv && obj.parentId != 0L && !isAttachment) continue // Group linksets under their root prim
+            if (isAttachment && AttachmentPoint.isHud(attachRoot.attachmentPoint)) return@forEachObject
+            if (query.onlyAttachments && !isAttachment) return@forEachObject
+            if (!query.onlyAttachments && isAttachment && !isAv) return@forEachObject // Keep top-level world objects clean unless requested
+            if (!isAv && obj.parentId != 0L && !isAttachment) return@forEachObject // Group linksets under their root prim
 
-            val wt = scene.worldTransform(obj) ?: continue
+            val wt = scene.worldTransform(obj) ?: return@forEachObject
             val wp = wt.first
             val dx = wp.x - referencePos.x
             val dy = wp.y - referencePos.y
             val dz = wp.z - referencePos.z
             val dist = sqrt(dx * dx + dy * dy + dz * dz)
-            if (dist > query.maxDistanceMeters) continue
+            if (dist > query.maxDistanceMeters) return@forEachObject
 
             val scripted = (obj.updateFlags and FLAG_SCRIPTED) != 0L
-            if (query.onlyScripted && !scripted) continue
-            if (query.onlyWithHoverText && obj.text.isNullOrBlank()) continue
-            if (query.onlyLights && !obj.isLight) continue
+            if (query.onlyScripted && !scripted) return@forEachObject
+            if (query.onlyWithHoverText && obj.text.isNullOrBlank()) return@forEachObject
+            if (query.onlyLights && !obj.isLight) return@forEachObject
 
             val resolvedName = obj.fullId?.let(nameLookup)?.takeIf { it.isNotBlank() }
                 ?: obj.text?.lineSequence()?.firstOrNull()?.take(48)?.takeIf { it.isNotBlank() }
@@ -87,11 +87,20 @@ object AreaSearchEngine {
             if (needle.isNotEmpty()) {
                 val hay = buildString {
                     append(resolvedName.lowercase())
-                    if (!obj.text.isNullOrBlank()) { append(' '); append(obj.text.lowercase()) }
-                    if (!ownerName.isNullOrBlank()) { append(' '); append(ownerName.lowercase()) }
-                    obj.fullId?.let { append(' '); append(it.toString().lowercase()) }
+                    if (!obj.text.isNullOrBlank()) {
+                        append(' ')
+                        append(obj.text.lowercase())
+                    }
+                    if (!ownerName.isNullOrBlank()) {
+                        append(' ')
+                        append(ownerName.lowercase())
+                    }
+                    obj.fullId?.let {
+                        append(' ')
+                        append(it.toString().lowercase())
+                    }
                 }
-                if (needle !in hay) continue
+                if (needle !in hay) return@forEachObject
             }
 
             out += AreaSearchItem(

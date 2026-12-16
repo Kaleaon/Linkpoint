@@ -17,9 +17,6 @@ import app.linkpoint.core.tools.SlurlParser
 import app.linkpoint.viewer.world.GraphicsPreset
 import app.linkpoint.viewer.world.MobileMaterialCompiler
 import app.linkpoint.viewer.world.RenderEngineBackend
-import java.util.Base64
-import java.util.UUID
-import kotlin.math.sqrt
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -31,6 +28,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.util.Base64
+import java.util.UUID
+import kotlin.math.sqrt
 
 /**
  * Live bridge connecting [app.linkpoint.core.mcp.McpLocalServer] tools & resources to [ViewerHost],
@@ -45,30 +45,41 @@ class McpSessionBridgeImpl(
         val session = host.session
         return when (toolName) {
             "get_avatar_status" -> McpExecutionResult(text = buildSessionStatusJson())
+
             "get_nearby_avatars" -> McpExecutionResult(text = buildNearbyAvatarsJson())
+
             "search_scene_objects" -> searchSceneObjects(arguments)
+
             "get_recent_chat" -> {
                 val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 20).coerceIn(1, 50)
                 McpExecutionResult(text = buildRecentChatJson(limit))
             }
+
             "get_inventory_summary" -> inventorySummary(arguments)
+
             "get_camera_and_weather" -> McpExecutionResult(text = buildWeatherAndLookJson())
+
             "get_app_state" -> McpExecutionResult(text = buildAppStateJson())
+
             "get_app_diagnostics" -> McpExecutionResult(
                 text = buildAppDiagnosticsJson(
                     includeBreadcrumbs = arguments["includeBreadcrumbs"]?.jsonPrimitive?.booleanOrNull ?: true,
                     includeMeshScan = arguments["includeMeshScan"]?.jsonPrimitive?.booleanOrNull ?: false,
                 ),
             )
+
             "list_saved_accounts" -> McpExecutionResult(text = buildSavedAccountsJson())
 
             // ---- Full App Control & Lifecycle ----
             "navigate_app" -> navigateApp(arguments)
+
             "manage_session" -> manageSession(arguments)
+
             "configure_viewer_settings" -> configureViewerSettings(arguments)
 
             // ---- App Testing & Verification ----
             "capture_viewport_and_scene" -> captureViewportAndScene(arguments)
+
             "run_app_test_suite" -> {
                 val suite = arguments["suite"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "all" }
                 val includeNet = arguments["includeNetworkProbe"]?.jsonPrimitive?.booleanOrNull ?: false
@@ -81,6 +92,7 @@ class McpSessionBridgeImpl(
                 )
                 McpExecutionResult(isError = false, text = report.toJsonObject().toString())
             }
+
             "assert_app_state" -> assertAppState(arguments)
 
             // ---- Navigation & Locomotion ----
@@ -146,17 +158,25 @@ class McpSessionBridgeImpl(
                 when (action) {
                     "stand" -> {
                         val ok = session.standUp()
-                        if (ok) McpExecutionResult(text = "Stand-up requested.")
-                        else McpExecutionResult(isError = true, text = "Stand-up blocked (check RLVa @unsit lock).")
+                        if (ok) {
+                            McpExecutionResult(text = "Stand-up requested.")
+                        } else {
+                            McpExecutionResult(isError = true, text = "Stand-up blocked (check RLVa @unsit lock).")
+                        }
                     }
+
                     "sit" -> {
                         val rawUuid = arguments["targetUuid"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                         val targetId = runCatching { UUID.fromString(rawUuid) }.getOrNull()
                             ?: return McpExecutionResult(isError = true, text = "Valid 'targetUuid' is required for action='sit'.")
                         val ok = session.sitOn(targetId)
-                        if (ok) McpExecutionResult(text = "Sit requested on object $targetId.")
-                        else McpExecutionResult(isError = true, text = "Sit blocked (check RLVa @sit lock).")
+                        if (ok) {
+                            McpExecutionResult(text = "Sit requested on object $targetId.")
+                        } else {
+                            McpExecutionResult(isError = true, text = "Sit blocked (check RLVa @sit lock).")
+                        }
                     }
+
                     else -> McpExecutionResult(isError = true, text = "Argument 'action' must be 'sit' or 'stand'.")
                 }
             }
@@ -196,6 +216,7 @@ class McpSessionBridgeImpl(
             }
 
             "send_social_message" -> sendSocialMessage(arguments)
+
             "wear_or_detach_inventory" -> wearOrDetachInventory(arguments)
 
             "apply_avatar_pose" -> {
@@ -215,6 +236,8 @@ class McpSessionBridgeImpl(
                 }
             }
 
+            "select_ao_set" -> selectAoSetTool(arguments)
+
             // ---- Weather & Cinematic Photography ----
             "set_weather" -> {
                 val presetKey = arguments["preset"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -233,6 +256,8 @@ class McpSessionBridgeImpl(
                 host.updateWeatherSettings(next)
                 McpExecutionResult(text = "Dynamic weather set to '${preset.label}' (intensity ${(next.intensity * 100).toInt()}%).")
             }
+
+            "set_eep_environment" -> setEepEnvironmentTool(arguments)
 
             "set_cinematic_look" -> {
                 var current = host.cinematicLook.value
@@ -386,14 +411,18 @@ class McpSessionBridgeImpl(
                             put("shareable", st.shareable)
                         }.toString(),
                     )
+
                     is LocalGridStatus.Failed -> McpExecutionResult(isError = true, text = "Local grid failed: ${st.message}")
+
                     else -> McpExecutionResult(text = "{\"status\":\"Starting\",\"shareable\":$shareableArg}")
                 }
             }
+
             "stop_local_grid" -> {
                 host.stopLocalGrid()
                 McpExecutionResult(text = "Local region server stopped.")
             }
+
             "logout" -> {
                 if (host.session.state.value == ConnectionState.DISCONNECTED) {
                     McpExecutionResult(text = "Already disconnected.")
@@ -402,6 +431,7 @@ class McpSessionBridgeImpl(
                     McpExecutionResult(text = "Logout initiated.")
                 }
             }
+
             "switch_alt" -> {
                 val accounts = host.savedAccounts.value
                 val match = accounts.firstOrNull { acc ->
@@ -414,6 +444,7 @@ class McpSessionBridgeImpl(
                 host.switchToSavedAccount(match)
                 McpExecutionResult(text = "Switching session to saved account '${match.residentName}' on '${match.gridLabel}'.")
             }
+
             "login_saved" -> {
                 if (host.session.state.value != ConnectionState.DISCONNECTED) {
                     return McpExecutionResult(isError = true, text = "Already connected or connecting; logout first or use switch_alt.")
@@ -443,6 +474,7 @@ class McpSessionBridgeImpl(
                 )
                 McpExecutionResult(text = "Login initiated with saved credentials for '${match.residentName}' on '${targetGrid.label}'.")
             }
+
             "login_credentials" -> {
                 if (host.session.state.value != ConnectionState.DISCONNECTED) {
                     return McpExecutionResult(isError = true, text = "Already connected or connecting; logout first or use switch_alt.")
@@ -468,6 +500,7 @@ class McpSessionBridgeImpl(
                 )
                 McpExecutionResult(text = "Login initiated for '$resolvedName' on '${targetGrid.label}'.")
             }
+
             else -> McpExecutionResult(
                 isError = true,
                 text = "Unsupported manage_session action '$action'. Use login_saved, login_credentials, switch_alt, logout, start_local_grid, or stop_local_grid.",
@@ -481,7 +514,9 @@ class McpSessionBridgeImpl(
         arguments["renderBackend"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
             val backend = when (raw.lowercase()) {
                 "filament", "pbr" -> RenderEngineBackend.FILAMENT
+
                 "gles", "opengl_es", "opengles", "lumiya" -> RenderEngineBackend.OPENGL_ES
+
                 else -> RenderEngineBackend.entries.firstOrNull {
                     it.key.equals(raw, true) || it.name.equals(raw, true)
                 } ?: return McpExecutionResult(isError = true, text = "Unknown renderBackend '$raw'. Use 'filament' or 'opengl_es'.")
@@ -633,25 +668,27 @@ class McpSessionBridgeImpl(
         val passed = failures.isEmpty()
         val body = buildJsonObject {
             put("passed", passed)
-            put("actual", buildJsonObject {
-                put("connectionState", actualConn)
-                put("activeTab", actualTab)
-                put("activeMoreScreen", actualMore)
-                put("regionName", actualRegion)
-                put("renderBackend", actualBackend)
-            })
+            put(
+                "actual",
+                buildJsonObject {
+                    put("connectionState", actualConn)
+                    put("activeTab", actualTab)
+                    put("activeMoreScreen", actualMore)
+                    put("regionName", actualRegion)
+                    put("renderBackend", actualBackend)
+                },
+            )
             put("failures", buildJsonArray { failures.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
         }.toString()
         return McpExecutionResult(isError = !passed, text = body)
     }
 
-    private suspend fun controlMovement(arguments: JsonObject): McpExecutionResult =
-        applyMcpMovement(
-            session = host.session,
-            arguments = arguments,
-            onSetHoverHeight = { h -> host.setLocalHoverHeight(h, syncImmediately = true) },
-            onStopWalkToWaypoint = { reason -> host.stopWalkToWaypoint(reason) },
-        )
+    private suspend fun controlMovement(arguments: JsonObject): McpExecutionResult = applyMcpMovement(
+        session = host.session,
+        arguments = arguments,
+        onSetHoverHeight = { h -> host.setLocalHoverHeight(h, syncImmediately = true) },
+        onStopWalkToWaypoint = { reason -> host.stopWalkToWaypoint(reason) },
+    )
 
     companion object {
         internal suspend fun applyMcpMovement(
@@ -676,16 +713,24 @@ class McpSessionBridgeImpl(
 
             when (action) {
                 "forward" -> forward = 1
+
                 "back", "backward" -> forward = -1
+
                 "left", "strafe_left" -> strafe = 1
+
                 "right", "strafe_right" -> strafe = -1
+
                 "up", "ascend" -> {
                     up = 1
                     fly = true
                 }
+
                 "down", "descend" -> up = -1
+
                 "turn_left" -> turn = 1
+
                 "turn_right" -> turn = -1
+
                 "fly_on" -> {
                     if (!session.rlva.canFly()) {
                         return McpExecutionResult(isError = true, text = "Flying is restricted by active RLVa @fly lock.")
@@ -693,15 +738,18 @@ class McpSessionBridgeImpl(
                     session.setFlying(true)
                     return McpExecutionResult(text = "Applied locomotion 'fly_on' (fly=true).")
                 }
+
                 "fly_off" -> {
                     session.setFlying(false)
                     return McpExecutionResult(text = "Applied locomotion 'fly_off' (fly=false).")
                 }
+
                 "stop" -> {
                     onStopWalkToWaypoint("Stopped by MCP agent")
                     session.setMovement(0, 0, 0, fly = false, fromAutoPilot = false)
                     return McpExecutionResult(text = "Movement stopped.")
                 }
+
                 else -> return McpExecutionResult(
                     isError = true,
                     text = "Unsupported action '$action'. Use forward, back, left, right, up, down, turn_left, turn_right, fly_on, fly_off, or stop.",
@@ -734,21 +782,27 @@ class McpSessionBridgeImpl(
                 McpExecutionResult(
                     text = buildJsonObject {
                         put("count", filtered.size)
-                        put("entries", buildJsonArray {
-                            filtered.forEachIndexed { idx, entry ->
-                                add(buildJsonObject {
-                                    put("index", idx)
-                                    put("regionName", entry.regionName)
-                                    put("x", entry.x.toInt())
-                                    put("y", entry.y.toInt())
-                                    put("z", entry.z.toInt())
-                                    put("timestampMs", entry.timestampMs)
-                                })
-                            }
-                        })
+                        put(
+                            "entries",
+                            buildJsonArray {
+                                filtered.forEachIndexed { idx, entry ->
+                                    add(
+                                        buildJsonObject {
+                                            put("index", idx)
+                                            put("regionName", entry.regionName)
+                                            put("x", entry.x.toInt())
+                                            put("y", entry.y.toInt())
+                                            put("z", entry.z.toInt())
+                                            put("timestampMs", entry.timestampMs)
+                                        },
+                                    )
+                                }
+                            },
+                        )
                     }.toString(),
                 )
             }
+
             "back" -> {
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
@@ -756,9 +810,13 @@ class McpSessionBridgeImpl(
                 if (!session.rlva.canTeleportLocation()) {
                     return McpExecutionResult(isError = true, text = "Teleport blocked by active RLVa restriction.")
                 }
-                if (session.teleportBack()) McpExecutionResult(text = "Teleport Back initiated.")
-                else McpExecutionResult(isError = true, text = "No earlier teleport history location available.")
+                if (session.teleportBack()) {
+                    McpExecutionResult(text = "Teleport Back initiated.")
+                } else {
+                    McpExecutionResult(isError = true, text = "No earlier teleport history location available.")
+                }
             }
+
             "forward" -> {
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
@@ -766,9 +824,13 @@ class McpSessionBridgeImpl(
                 if (!session.rlva.canTeleportLocation()) {
                     return McpExecutionResult(isError = true, text = "Teleport blocked by active RLVa restriction.")
                 }
-                if (session.teleportForward()) McpExecutionResult(text = "Teleport Forward initiated.")
-                else McpExecutionResult(isError = true, text = "No forward teleport history location available.")
+                if (session.teleportForward()) {
+                    McpExecutionResult(text = "Teleport Forward initiated.")
+                } else {
+                    McpExecutionResult(isError = true, text = "No forward teleport history location available.")
+                }
             }
+
             "home" -> {
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
@@ -779,6 +841,7 @@ class McpSessionBridgeImpl(
                 session.teleportHome()
                 McpExecutionResult(text = "Teleport Home initiated.")
             }
+
             "teleport_recent" -> {
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
@@ -797,6 +860,7 @@ class McpSessionBridgeImpl(
                 host.teleportToHistoryLocation(target)
                 McpExecutionResult(text = "Teleporting to recent location ${target.displayLabel}.")
             }
+
             else -> McpExecutionResult(
                 isError = true,
                 text = "Unsupported teleport_history_action '$action'. Use list, back, forward, home, or teleport_recent.",
@@ -816,6 +880,7 @@ class McpSessionBridgeImpl(
                 host.setPresenceStatus(status)
                 McpExecutionResult(text = "Presence status updated to '${status.label}'.")
             }
+
             "im" -> {
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
@@ -838,6 +903,7 @@ class McpSessionBridgeImpl(
                 session.sendInstantMessage(targetId, msg)
                 McpExecutionResult(text = "Sent IM to $targetId (${msg.length} chars).")
             }
+
             "group_chat" -> {
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
@@ -859,6 +925,7 @@ class McpSessionBridgeImpl(
                 session.sendGroupChat(groupId, msg)
                 McpExecutionResult(text = "Sent group chat to $groupId (${msg.length} chars).")
             }
+
             else -> McpExecutionResult(isError = true, text = "Unsupported social mode '$mode'. Use im, group_chat, or presence.")
         }
     }
@@ -883,9 +950,13 @@ class McpSessionBridgeImpl(
                     }
                     ?: return McpExecutionResult(isError = true, text = "Matching inventory item not found.")
                 val ok = session.attachInventoryItem(item)
-                if (ok) McpExecutionResult(text = "Applied '${item.name}' to avatar.")
-                else McpExecutionResult(isError = true, text = "Could not wear/attach '${item.name}' (check RLVa locks).")
+                if (ok) {
+                    McpExecutionResult(text = "Applied '${item.name}' to avatar.")
+                } else {
+                    McpExecutionResult(isError = true, text = "Could not wear/attach '${item.name}' (check RLVa locks).")
+                }
             }
+
             "detach_item" -> {
                 val item = itemUuid?.let { inv.findItem(it) }
                     ?: query.takeIf { it.isNotEmpty() }?.let { q ->
@@ -899,9 +970,13 @@ class McpSessionBridgeImpl(
                 } else {
                     return McpExecutionResult(isError = true, text = "Matching inventory item not found.")
                 }
-                if (ok) McpExecutionResult(text = "Removed/detached '${item?.name ?: itemUuid}'.")
-                else McpExecutionResult(isError = true, text = "Could not detach item (check RLVa locks).")
+                if (ok) {
+                    McpExecutionResult(text = "Removed/detached '${item?.name ?: itemUuid}'.")
+                } else {
+                    McpExecutionResult(isError = true, text = "Could not detach item (check RLVa locks).")
+                }
             }
+
             "wear_outfit" -> {
                 val folder = folderUuid?.let { inv.folders[it] }
                     ?: query.takeIf { it.isNotEmpty() }?.let { q ->
@@ -918,10 +993,125 @@ class McpSessionBridgeImpl(
                         text = e.message?.takeIf { it.isNotBlank() } ?: "Could not wear outfit '${folder.name}'.",
                     )
                 }
-                if (ok) McpExecutionResult(text = "Wearing outfit folder '${folder.name}' (replace=$replaceOutfit).")
-                else McpExecutionResult(isError = true, text = "Could not wear outfit '${folder.name}' (empty or RLVa restricted).")
+                if (ok) {
+                    McpExecutionResult(text = "Wearing outfit folder '${folder.name}' (replace=$replaceOutfit).")
+                } else {
+                    McpExecutionResult(isError = true, text = "Could not wear outfit '${folder.name}' (empty or RLVa restricted).")
+                }
             }
+
             else -> McpExecutionResult(isError = true, text = "Unsupported action '$action'. Use wear_item, detach_item, or wear_outfit.")
+        }
+    }
+
+    private fun selectAoSetTool(arguments: JsonObject): McpExecutionResult {
+        val setIdArg = arguments["setId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val setNameArg = arguments["setName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val enabledArg = arguments["enabled"]?.jsonPrimitive?.booleanOrNull
+
+        val profile = host.aoProfile.value
+        val matchedSet = when {
+            setIdArg.isNotEmpty() -> profile.sets.firstOrNull { it.id == setIdArg }
+
+            setNameArg.isNotEmpty() -> profile.sets.firstOrNull {
+                it.name.equals(setNameArg, ignoreCase = true)
+            } ?: profile.sets.firstOrNull {
+                it.name.contains(setNameArg, ignoreCase = true)
+            }
+
+            else -> null
+        }
+
+        if ((setIdArg.isNotEmpty() || setNameArg.isNotEmpty()) && matchedSet == null) {
+            return McpExecutionResult(
+                isError = true,
+                text = "AO set '${setNameArg.ifEmpty { setIdArg }}' not found.",
+            )
+        }
+
+        if (matchedSet != null) {
+            host.selectAoSet(matchedSet.id)
+        }
+        if (enabledArg != null) {
+            host.setAoEnabled(enabledArg)
+        }
+        val activeName = host.aoProfile.value.activeSet().name
+        val activeEnabled = host.aoProfile.value.enabled
+        return McpExecutionResult(
+            text = "AO set '$activeName' selected (enabled=$activeEnabled).",
+        )
+    }
+
+    private suspend fun setEepEnvironmentTool(arguments: JsonObject): McpExecutionResult {
+        val session = host.session
+        if (!session.rlva.canSetEnvironment()) {
+            return McpExecutionResult(
+                isError = true,
+                text = "EEP environment change blocked by active RLVa @setenv restriction.",
+            )
+        }
+
+        val mode = arguments["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            .ifEmpty { "preset" }
+        val presetArg = arguments["preset"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val itemUuidArg = arguments["itemUuid"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+        return when (mode) {
+            "shared", "region" -> {
+                host.useSharedEnvironment()
+                McpExecutionResult(text = "Reverted to shared parcel/region EEP environment.")
+            }
+
+            "inventory" -> {
+                val tree = session.inventory.value
+                val targetItem = if (itemUuidArg.isNotEmpty()) {
+                    runCatching { UUID.fromString(itemUuidArg) }.getOrNull()?.let { tree.findItem(it) }
+                } else if (presetArg.isNotEmpty()) {
+                    tree.items.values.asSequence().flatten().firstOrNull { item ->
+                        item.assetType == 56 &&
+                            item.name.contains(presetArg, ignoreCase = true)
+                    }
+                } else {
+                    null
+                }
+                if (targetItem == null) {
+                    return McpExecutionResult(
+                        isError = true,
+                        text = "EEP settings item '${presetArg.ifEmpty { itemUuidArg }}' not found in loaded inventory.",
+                    )
+                }
+                val parsed = runCatching { host.applyInventorySettingsLocally(targetItem) }.getOrNull()
+                if (parsed != null) {
+                    McpExecutionResult(text = "Applied inventory EEP environment '${targetItem.name}'.")
+                } else {
+                    McpExecutionResult(
+                        isError = true,
+                        text = "Could not apply inventory EEP settings '${targetItem.name}'.",
+                    )
+                }
+            }
+
+            else -> {
+                val skyName = presetArg.ifEmpty { "Midday" }
+                if (skyName.equals("region", ignoreCase = true) || skyName.equals("shared", ignoreCase = true)) {
+                    host.useSharedEnvironment()
+                    return McpExecutionResult(text = "Reverted to shared parcel/region EEP environment.")
+                }
+                val (azDeg, elDeg) = when (skyName.lowercase()) {
+                    "sunrise" -> 90f to 8f
+                    "midday", "noon" -> 180f to 62f
+                    "sunset" -> 270f to 8f
+                    "midnight", "night" -> 0f to -30f
+                    else -> null to null
+                }
+                host.setPhototoolsSkyPreset(
+                    preset = skyName,
+                    azimuthDeg = azDeg,
+                    elevationDeg = elDeg,
+                    activeAssetId = null,
+                )
+                McpExecutionResult(text = "Applied local EEP sky preset '$skyName'.")
+            }
         }
     }
 
@@ -953,7 +1143,7 @@ class McpSessionBridgeImpl(
             put("mcpAccessScope", host.mcpAccessScope.value.name)
             put("mcpRelayConnected", relay.connected)
             put("mcpRelayStatus", relay.statusText)
-            put("localGridStatus", localGrid::class.simpleName ?: "Stopped")
+            put("localGridStatus", localGrid.wireName)
         }.toString()
     }
 
@@ -1000,58 +1190,79 @@ class McpSessionBridgeImpl(
             put("renderBackend", host.renderBackendStatus.value.activeBackend.shortLabel)
             put("shaderCount", records.size)
             put("shaderFailedCount", failedShaders.size)
-            put("shaders", buildJsonArray {
-                for (rec in records) {
-                    add(buildJsonObject {
-                        put("name", rec.name)
-                        put("source", rec.source)
-                        put("sizeBytes", rec.sizeBytes)
-                        put("compileMs", rec.compileMs)
-                        rec.error?.let { put("error", it) }
-                    })
-                }
-            })
+            put(
+                "shaders",
+                buildJsonArray {
+                    for (rec in records) {
+                        add(
+                            buildJsonObject {
+                                put("name", rec.name)
+                                put("source", rec.source)
+                                put("sizeBytes", rec.sizeBytes)
+                                put("compileMs", rec.compileMs)
+                                rec.error?.let { put("error", it) }
+                            },
+                        )
+                    }
+                },
+            )
             if (recoveryErr != null) {
-                put("activeRecoveryError", buildJsonObject {
-                    put("code", recoveryErr.code)
-                    put("category", recoveryErr.category)
-                    put("message", recoveryErr.message)
-                    put("attempts", recoveryErr.attempts)
-                })
+                put(
+                    "activeRecoveryError",
+                    buildJsonObject {
+                        put("code", recoveryErr.code)
+                        put("category", recoveryErr.category)
+                        put("message", recoveryErr.message)
+                        put("attempts", recoveryErr.attempts)
+                    },
+                )
             }
             put("telemetryCount", telemetry.size)
-            put("telemetryRecent", buildJsonArray {
-                for (t in telemetry.take(15)) {
-                    add(buildJsonObject {
-                        put("code", t.code)
-                        put("category", t.category)
-                        put("message", t.message)
-                    })
-                }
-            })
+            put(
+                "telemetryRecent",
+                buildJsonArray {
+                    for (t in telemetry.take(15)) {
+                        add(
+                            buildJsonObject {
+                                put("code", t.code)
+                                put("category", t.category)
+                                put("message", t.message)
+                            },
+                        )
+                    }
+                },
+            )
             put("bugReportCount", host.bugReporter.reports.value.size)
             put("cacheBytes", cacheOverview.totalBytesUsed)
             put("cacheLimitMb", host.cacheTotalLimitMb.value)
             if (includeBreadcrumbs) {
-                put("breadcrumbs", buildJsonArray {
-                    for (b in host.bugReporter.recentBreadcrumbs(25)) {
-                        add(buildJsonObject {
-                            put("timestampMs", b.timestampMs)
-                            put("category", b.category)
-                            put("message", b.message)
-                        })
-                    }
-                })
+                put(
+                    "breadcrumbs",
+                    buildJsonArray {
+                        for (b in host.bugReporter.recentBreadcrumbs(25)) {
+                            add(
+                                buildJsonObject {
+                                    put("timestampMs", b.timestampMs)
+                                    put("category", b.category)
+                                    put("message", b.message)
+                                },
+                            )
+                        }
+                    },
+                )
             }
             if (includeMeshScan && host.session.state.value == ConnectionState.CONNECTED) {
                 val scan = host.scanLoaded3DMeshes(includePrimsAndAvatar = true)
-                put("meshScan", buildJsonObject {
-                    put("totalAssetsScanned", scan.totalAssetsScanned)
-                    put("flaggedCount", scan.flaggedCount)
-                    put("reversedNormalsCount", scan.reversedNormalsCount)
-                    put("invertedUvsCount", scan.invertedUvsCount)
-                    put("negativeScalingCount", scan.negativeScalingCount)
-                })
+                put(
+                    "meshScan",
+                    buildJsonObject {
+                        put("totalAssetsScanned", scan.totalAssetsScanned)
+                        put("flaggedCount", scan.flaggedCount)
+                        put("reversedNormalsCount", scan.reversedNormalsCount)
+                        put("invertedUvsCount", scan.invertedUvsCount)
+                        put("negativeScalingCount", scan.negativeScalingCount)
+                    },
+                )
             }
         }.toString()
     }
@@ -1060,36 +1271,49 @@ class McpSessionBridgeImpl(
         val custom = host.customGrids.value
         val localStatus = LocalGridRuntime.status.value
         return buildJsonObject {
-            put("savedAccounts", buildJsonArray {
-                for (acc in host.savedAccounts.value) {
-                    val hasPwd = host.prefs.savedPassword(acc.gridKey, acc.residentName).isNotEmpty()
-                    add(buildJsonObject {
-                        put("gridKey", acc.gridKey)
-                        put("gridLabel", acc.gridLabel)
-                        put("residentName", acc.residentName)
-                        put("startLocation", acc.startLocation)
-                        put("lastLoginMs", acc.lastLoginMs)
-                        put("hasSavedPassword", hasPwd)
-                    })
-                }
-            })
-            put("grids", buildJsonArray {
-                for (g in Grid.ALL + custom) {
-                    add(buildJsonObject {
-                        put("key", g.key)
-                        put("label", g.label)
-                        put("loginUrl", g.loginUrl)
-                        put("tosAccepted", host.prefs.tosAccepted(g.key))
-                    })
-                }
-            })
-            put("localGrid", buildJsonObject {
-                put("status", localStatus::class.simpleName ?: "Stopped")
-                if (localStatus is LocalGridStatus.Hosting) {
-                    put("loginUrl", localStatus.loginUrl)
-                    put("shareable", localStatus.shareable)
-                }
-            })
+            put(
+                "savedAccounts",
+                buildJsonArray {
+                    for (acc in host.savedAccounts.value) {
+                        val hasPwd = host.prefs.savedPassword(acc.gridKey, acc.residentName).isNotEmpty()
+                        add(
+                            buildJsonObject {
+                                put("gridKey", acc.gridKey)
+                                put("gridLabel", acc.gridLabel)
+                                put("residentName", acc.residentName)
+                                put("startLocation", acc.startLocation)
+                                put("lastLoginMs", acc.lastLoginMs)
+                                put("hasSavedPassword", hasPwd)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "grids",
+                buildJsonArray {
+                    for (g in Grid.ALL + custom) {
+                        add(
+                            buildJsonObject {
+                                put("key", g.key)
+                                put("label", g.label)
+                                put("loginUrl", g.loginUrl)
+                                put("tosAccepted", host.prefs.tosAccepted(g.key))
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "localGrid",
+                buildJsonObject {
+                    put("status", localStatus.wireName)
+                    if (localStatus is LocalGridStatus.Hosting) {
+                        put("loginUrl", localStatus.loginUrl)
+                        put("shareable", localStatus.shareable)
+                    }
+                },
+            )
         }.toString()
     }
 
@@ -1102,11 +1326,14 @@ class McpSessionBridgeImpl(
             put("connectionState", s.state.value.name)
             put("regionName", r?.name ?: "—")
             if (p != null) {
-                put("position", buildJsonObject {
-                    put("x", p.x.toDouble())
-                    put("y", p.y.toDouble())
-                    put("z", p.z.toDouble())
-                })
+                put(
+                    "position",
+                    buildJsonObject {
+                        put("x", p.x.toDouble())
+                        put("y", p.y.toDouble())
+                        put("z", p.z.toDouble())
+                    },
+                )
             }
             put("rlvaEnabled", s.rlva.enabled)
             put("rlvaRestrictionCount", rlvaCount)
@@ -1134,19 +1361,24 @@ class McpSessionBridgeImpl(
         val myZ = s.agentPosition.value?.z ?: 0f
         return buildJsonObject {
             put("count", list.size)
-            put("avatars", buildJsonArray {
-                for (av in list.take(40)) {
-                    add(buildJsonObject {
-                        put("id", av.id.toString())
-                        put("name", av.name ?: "Resident")
-                        put("distanceMeters", av.distance ?: 0.0)
-                        put("x", av.x.toDouble())
-                        put("y", av.y.toDouble())
-                        put("z", av.z.toDouble())
-                        put("altitudeDelta", (av.z.toFloat() - myZ).toDouble())
-                    })
-                }
-            })
+            put(
+                "avatars",
+                buildJsonArray {
+                    for (av in list.take(40)) {
+                        add(
+                            buildJsonObject {
+                                put("id", av.id.toString())
+                                put("name", av.name ?: "Resident")
+                                put("distanceMeters", av.distance ?: 0.0)
+                                put("x", av.x.toDouble())
+                                put("y", av.y.toDouble())
+                                put("z", av.z.toDouble())
+                                put("altitudeDelta", (av.z.toFloat() - myZ).toDouble())
+                            },
+                        )
+                    }
+                },
+            )
         }.toString()
     }
 
@@ -1184,20 +1416,25 @@ class McpSessionBridgeImpl(
 
         val payload = buildJsonObject {
             put("count", matches.size)
-            put("objects", buildJsonArray {
-                for ((obj, name, info) in matches) {
-                    val (wt, dist, uuidStr) = info
-                    add(buildJsonObject {
-                        put("localId", obj.localId)
-                        put("uuid", uuidStr)
-                        put("name", name)
-                        put("distanceMeters", dist)
-                        put("x", wt.x.toDouble())
-                        put("y", wt.y.toDouble())
-                        put("z", wt.z.toDouble())
-                    })
-                }
-            })
+            put(
+                "objects",
+                buildJsonArray {
+                    for ((obj, name, info) in matches) {
+                        val (wt, dist, uuidStr) = info
+                        add(
+                            buildJsonObject {
+                                put("localId", obj.localId)
+                                put("uuid", uuidStr)
+                                put("name", name)
+                                put("distanceMeters", dist)
+                                put("x", wt.x.toDouble())
+                                put("y", wt.y.toDouble())
+                                put("z", wt.z.toDouble())
+                            },
+                        )
+                    }
+                },
+            )
         }.toString()
         return McpExecutionResult(text = payload)
     }
@@ -1206,16 +1443,21 @@ class McpSessionBridgeImpl(
         val entries = host.session.chat.value.takeLast(limit)
         return buildJsonObject {
             put("count", entries.size)
-            put("messages", buildJsonArray {
-                for (c in entries) {
-                    add(buildJsonObject {
-                        put("from", c.fromName)
-                        put("text", c.text)
-                        put("kind", c.kind.name)
-                        put("timeMs", c.timestampMs)
-                    })
-                }
-            })
+            put(
+                "messages",
+                buildJsonArray {
+                    for (c in entries) {
+                        add(
+                            buildJsonObject {
+                                put("from", c.fromName)
+                                put("text", c.text)
+                                put("kind", c.kind.name)
+                                put("timeMs", c.timestampMs)
+                            },
+                        )
+                    }
+                },
+            )
         }.toString()
     }
 
@@ -1234,24 +1476,34 @@ class McpSessionBridgeImpl(
         val payload = buildJsonObject {
             put("folderCount", inv.folders.size)
             put("itemCount", totalItemCount)
-            put("topFolders", buildJsonArray {
-                for (f in topFolders) {
-                    add(buildJsonObject {
-                        put("id", f.id.toString())
-                        put("name", f.name)
-                    })
-                }
-            })
-            if (query.isNotEmpty()) {
-                put("matches", buildJsonArray {
-                    for (item in matchingItems) {
-                        add(buildJsonObject {
-                            put("id", item.id.toString())
-                            put("name", item.name)
-                            put("assetType", item.assetType)
-                        })
+            put(
+                "topFolders",
+                buildJsonArray {
+                    for (f in topFolders) {
+                        add(
+                            buildJsonObject {
+                                put("id", f.id.toString())
+                                put("name", f.name)
+                            },
+                        )
                     }
-                })
+                },
+            )
+            if (query.isNotEmpty()) {
+                put(
+                    "matches",
+                    buildJsonArray {
+                        for (item in matchingItems) {
+                            add(
+                                buildJsonObject {
+                                    put("id", item.id.toString())
+                                    put("name", item.name)
+                                    put("assetType", item.assetType)
+                                },
+                            )
+                        }
+                    },
+                )
             }
         }.toString()
         return McpExecutionResult(text = payload)
@@ -1268,15 +1520,20 @@ class McpSessionBridgeImpl(
             put("canShowNames", s.rlva.canShowNames())
             put("canShowLocation", s.rlva.canShowLocation())
             s.rlva.maxCameraDistanceMeters()?.let { put("maxCameraDistanceMeters", it.toDouble()) }
-            put("restrictions", buildJsonArray {
-                for (r in list) {
-                    add(buildJsonObject {
-                        put("behaviour", r.behaviour)
-                        put("option", r.option)
-                        put("objectName", r.objectName)
-                    })
-                }
-            })
+            put(
+                "restrictions",
+                buildJsonArray {
+                    for (r in list) {
+                        add(
+                            buildJsonObject {
+                                put("behaviour", r.behaviour)
+                                put("option", r.option)
+                                put("objectName", r.objectName)
+                            },
+                        )
+                    }
+                },
+            )
         }.toString()
     }
 

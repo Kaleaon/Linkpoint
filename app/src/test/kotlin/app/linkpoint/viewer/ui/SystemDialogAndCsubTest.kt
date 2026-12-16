@@ -1,5 +1,17 @@
 package app.linkpoint.viewer.ui
 
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.ProviderInfo
+import android.content.res.Configuration
+import android.database.Cursor
+import android.net.Uri
+import android.os.Environment
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.NotificationCategory
 import app.linkpoint.core.model.NotificationKind
 import app.linkpoint.core.model.NotificationRecord
@@ -11,16 +23,98 @@ import app.linkpoint.core.model.PendingOffer
 import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.core.net.TelemetryEntry
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
+import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.diagnostics.BugReportExporter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.File
+import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class)
 class SystemDialogAndCsubTest {
+
+    private class FakeDownloadsMediaStoreProvider : ContentProvider() {
+        val insertedUris = mutableListOf<Uri>()
+        val insertedValues = mutableListOf<ContentValues>()
+        val updatedValues = mutableListOf<Pair<Uri, ContentValues>>()
+        val deletedUris = mutableListOf<Uri>()
+        var nextId: Long = 1L
+        var insertReturnsNull: Boolean = false
+        var openFileBehavior: (Uri) -> ParcelFileDescriptor? = { null }
+        var updateBehavior: ((Uri, ContentValues?) -> Int)? = null
+
+        override fun onCreate(): Boolean = true
+
+        override fun insert(
+            uri: Uri,
+            values: ContentValues?,
+        ): Uri? {
+            insertedUris.add(uri)
+            values?.let { insertedValues.add(ContentValues(it)) }
+            if (insertReturnsNull) return null
+            return Uri.withAppendedPath(uri, (nextId++).toString())
+        }
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int {
+            updateBehavior?.let { return it(uri, values) }
+            values?.let { updatedValues.add(uri to ContentValues(it)) }
+            return 1
+        }
+
+        override fun delete(
+            uri: Uri,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int {
+            deletedUris.add(uri)
+            return 1
+        }
+
+        override fun openFile(
+            uri: Uri,
+            mode: String,
+        ): ParcelFileDescriptor? = openFileBehavior(uri)
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor? = null
+
+        override fun getType(uri: Uri): String? = null
+    }
+
+    private fun setupFakeDownloadsMediaStore(): Pair<Context, FakeDownloadsMediaStoreProvider> {
+        val info = ProviderInfo().apply { authority = MediaStore.AUTHORITY }
+        val provider = Robolectric.buildContentProvider(FakeDownloadsMediaStoreProvider::class.java)
+            .create(info)
+            .get()
+        val appContext = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        return appContext to provider
+    }
 
     private fun readAppSource(relativePath: String): String {
         val candidates = listOf(
@@ -202,6 +296,135 @@ class SystemDialogAndCsubTest {
     }
 
     @Test
+    fun `worn HUD dialogs bypass do not disturb and zen mode while world dialogs remain suppressed`() {
+        val hudDialog = ScriptDialog(
+            objectId = UUID.randomUUID(),
+            objectName = "AO HUD",
+            ownerName = "Self Resident",
+            message = "Select walk",
+            channel = -100,
+            imageId = UUID(0, 0),
+            buttons = listOf("Walk 1", "Walk 2"),
+            isFromWornHud = true,
+        )
+        val worldDialog = ScriptDialog(
+            objectId = UUID.randomUUID(),
+            objectName = "Shop Kiosk",
+            ownerName = "Merchant",
+            message = "Pick item",
+            channel = -200,
+            imageId = UUID(0, 0),
+            buttons = listOf("Buy"),
+            isFromWornHud = false,
+        )
+
+        val dndQueue = SystemDialogQueueBuilder.buildQueue(
+            scriptPermissions = emptyList(),
+            notifications = emptyList(),
+            offers = emptyList(),
+            paymentTarget = null,
+            dialogs = listOf(worldDialog, hudDialog),
+            doNotDisturb = true,
+            isZen = false,
+        )
+        assertEquals(1, dndQueue.size)
+        val dndPrompt = dndQueue.single() as SystemDialogMoment.ScriptDialogPrompt
+        assertEquals(hudDialog, dndPrompt.dialog)
+
+        val zenQueue = SystemDialogQueueBuilder.buildQueue(
+            scriptPermissions = emptyList(),
+            notifications = emptyList(),
+            offers = emptyList(),
+            paymentTarget = null,
+            dialogs = listOf(worldDialog, hudDialog),
+            doNotDisturb = false,
+            isZen = true,
+        )
+        assertEquals(1, zenQueue.size)
+        val zenPrompt = zenQueue.single() as SystemDialogMoment.ScriptDialogPrompt
+        assertEquals(hudDialog, zenPrompt.dialog)
+    }
+
+    @Test
+    fun `experience permissions order ahead of simulator alerts and defer under do not disturb and zen mode`() {
+        val cautionPerm = ScriptPermissionPrompt(
+            taskId = UUID.randomUUID(),
+            itemId = UUID.randomUUID(),
+            objectName = "Vendor",
+            objectOwner = "Owner",
+            questions = ScriptPermissionPrompt.PERM_DEBIT,
+        )
+        val normalPerm = ScriptPermissionPrompt(
+            taskId = UUID.randomUUID(),
+            itemId = UUID.randomUUID(),
+            objectName = "Dance Ball",
+            objectOwner = "Owner",
+            questions = ScriptPermissionPrompt.PERM_TRIGGER_ANIMATION,
+        )
+        val expPrompt = ExperiencePermissionPrompt(
+            experienceId = UUID.randomUUID(),
+            objectName = "Welcome Teleporter",
+            experienceName = "Welcome Hub",
+            ownerName = "Governor Linden",
+        )
+        val generalAlert = alertRecord(
+            id = "alert:info",
+            body = "Parcel music stream updated.",
+        )
+        val dialog = ScriptDialog(
+            objectId = UUID.randomUUID(),
+            objectName = "HUD",
+            ownerName = "Owner",
+            message = "Choose option",
+            channel = -42,
+            imageId = UUID(0, 0),
+            buttons = listOf("Yes", "No"),
+        )
+
+        val queue = SystemDialogQueueBuilder.buildQueue(
+            scriptPermissions = listOf(normalPerm, cautionPerm),
+            notifications = listOf(generalAlert),
+            offers = emptyList(),
+            paymentTarget = null,
+            dialogs = listOf(dialog),
+            doNotDisturb = false,
+            experiencePermissions = listOf(expPrompt),
+        )
+
+        assertEquals(5, queue.size)
+        assertTrue(queue[0] is SystemDialogMoment.CautionScriptPermission)
+        assertTrue(queue[1] is SystemDialogMoment.ScriptPermission)
+        assertTrue(queue[2] is SystemDialogMoment.ExperiencePermission)
+        assertEquals(expPrompt, (queue[2] as SystemDialogMoment.ExperiencePermission).prompt)
+        assertTrue(queue[3] is SystemDialogMoment.SimulatorAlert)
+        assertTrue(queue[4] is SystemDialogMoment.ScriptDialogPrompt)
+
+        val dndQueue = SystemDialogQueueBuilder.buildQueue(
+            scriptPermissions = listOf(cautionPerm),
+            notifications = emptyList(),
+            offers = emptyList(),
+            paymentTarget = null,
+            dialogs = emptyList(),
+            doNotDisturb = true,
+            experiencePermissions = listOf(expPrompt),
+        )
+        assertEquals(1, dndQueue.size)
+        assertTrue(dndQueue.single() is SystemDialogMoment.CautionScriptPermission)
+
+        val zenQueue = SystemDialogQueueBuilder.buildQueue(
+            scriptPermissions = emptyList(),
+            notifications = emptyList(),
+            offers = emptyList(),
+            paymentTarget = null,
+            dialogs = emptyList(),
+            doNotDisturb = false,
+            isZen = true,
+            experiencePermissions = listOf(expPrompt),
+        )
+        assertTrue(zenQueue.isEmpty())
+    }
+
+    @Test
     fun `csub registry covers all 21 canonical screens plus build, tracks active sub-views, rejects unknown ids, and resets cleanly`() {
         assertEquals(21, ScreenSubViewRegistry.CANONICAL_SCREENS.size)
         for (screen in ScreenSubViewRegistry.CANONICAL_SCREENS) {
@@ -269,17 +492,19 @@ class SystemDialogAndCsubTest {
         assertEquals(ScreenSubViewRegistry.SCREEN_TRANSACTIONS, resolveSubViewKey(NavDestination.TRANSACTIONS, null, null))
         assertEquals(ScreenSubViewRegistry.SCREEN_MUTE_LIST, resolveSubViewKey(NavDestination.MUTE_LIST, null, null))
 
-        // World tool routing
-        assertEquals(ScreenSubViewRegistry.SCREEN_WORLD, resolveSubViewKey(NavDestination.WORLD, null, null))
-        assertEquals(ScreenSubViewRegistry.SCREEN_BUILD, resolveSubViewKey(NavDestination.WORLD, null, "BUILD_STUDIO"))
+        // Self-managed 3D overlays (WORLD, BUILD) are explicitly excluded from shell sub-view resolution
+        assertNull(resolveSubViewKey(NavDestination.WORLD, null, null))
+        assertNull(resolveSubViewKey(NavDestination.WORLD, null, "BUILD_STUDIO"))
 
         // People hub active tab routing
         assertEquals(ScreenSubViewRegistry.SCREEN_PEOPLE, resolveSubViewKey(NavDestination.FRIENDS, null, null, null))
         assertEquals(ScreenSubViewRegistry.SCREEN_PEOPLE, resolveSubViewKey(NavDestination.FRIENDS, null, null, PeopleHubTab.FRIENDS.name))
         assertEquals(ScreenSubViewRegistry.SCREEN_RADAR, resolveSubViewKey(NavDestination.FRIENDS, null, null, PeopleHubTab.NEARBY.name))
         assertEquals(ScreenSubViewRegistry.SCREEN_GROUPS, resolveSubViewKey(NavDestination.FRIENDS, null, null, PeopleHubTab.GROUPS.name))
+        assertNull(resolveSubViewKey(NavDestination.FRIENDS, null, null, PeopleHubTab.CONTACTS.name))
 
         // More subscreen routing
+        assertEquals(ScreenSubViewRegistry.SCREEN_GROUPS, resolveSubViewKey(NavDestination.MORE, "GROUPS", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_OFFLINE_GRID, resolveSubViewKey(NavDestination.MORE, "OFFLINE_GRID", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_GRID_CONSOLE, resolveSubViewKey(NavDestination.MORE, "GRID_CONSOLE", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_OUTFITS, resolveSubViewKey(NavDestination.MORE, "OUTFITS", null))
@@ -356,6 +581,174 @@ class SystemDialogAndCsubTest {
     }
 
     @Test
+    fun `grid console exportLogsToDownloads writes logs to MediaStore Downloads and publishes row`() {
+        val (context, provider) = setupFakeDownloadsMediaStore()
+        val tempFile = File.createTempFile("grid_console_export_ok_", ".log")
+        try {
+            provider.openFileBehavior = {
+                ParcelFileDescriptor.open(
+                    tempFile,
+                    ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE,
+                )
+            }
+            val payload = "[12:00:01] [INFO] [CONNECTED] Circuit established"
+
+            val relativePath = GridConsoleLogic.exportLogsToDownloads(
+                context = context,
+                content = payload,
+                fileName = "grid-console-1000.log",
+            )
+
+            val expectedDir = "${Environment.DIRECTORY_DOWNLOADS}/${BugReportExporter.DOWNLOADS_SUBFOLDER}"
+            assertEquals("$expectedDir/grid-console-1000.log", relativePath)
+            assertEquals(payload, tempFile.readBytes().toString(Charsets.UTF_8))
+            assertEquals(listOf(MediaStore.Downloads.EXTERNAL_CONTENT_URI), provider.insertedUris)
+            val inserted = provider.insertedValues.single()
+            assertEquals("grid-console-1000.log", inserted.getAsString(MediaStore.Downloads.DISPLAY_NAME))
+            assertEquals("text/plain", inserted.getAsString(MediaStore.Downloads.MIME_TYPE))
+            assertEquals(expectedDir, inserted.getAsString(MediaStore.Downloads.RELATIVE_PATH))
+            assertEquals(1, inserted.getAsInteger(MediaStore.Downloads.IS_PENDING))
+            assertEquals(1, provider.updatedValues.size)
+            assertEquals(0, provider.updatedValues.single().second.getAsInteger(MediaStore.Downloads.IS_PENDING))
+            assertTrue(provider.deletedUris.isEmpty())
+        } finally {
+            val _ = tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `grid console exportLogsToDownloads deletes pending row when openOutputStream returns null`() {
+        val (context, provider) = setupFakeDownloadsMediaStore()
+        provider.openFileBehavior = { null }
+
+        try {
+            val _ = GridConsoleLogic.exportLogsToDownloads(
+                context = context,
+                content = "log line",
+                fileName = "grid-console-null-stream.log",
+            )
+            fail("Expected IOException when openOutputStream returns null")
+        } catch (e: IOException) {
+            assertEquals("Could not open Downloads output stream for grid-console-null-stream.log.", e.message)
+        }
+
+        assertEquals(1, provider.insertedValues.size)
+        assertEquals(1, provider.deletedUris.size)
+        assertTrue(provider.updatedValues.isEmpty())
+    }
+
+    @Test
+    fun `grid console exportLogsToDownloads deletes pending row when write throws IOException`() {
+        val (context, provider) = setupFakeDownloadsMediaStore()
+        val tempFile = File.createTempFile("grid_console_readonly_", ".log")
+        try {
+            provider.openFileBehavior = {
+                ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+
+            try {
+                val _ = GridConsoleLogic.exportLogsToDownloads(
+                    context = context,
+                    content = "log line",
+                    fileName = "grid-console-write-fail.log",
+                )
+                fail("Expected IOException when writing to read-only stream")
+            } catch (_: IOException) {
+                // expected
+            }
+
+            assertEquals(1, provider.insertedValues.size)
+            assertEquals(1, provider.deletedUris.size)
+            assertTrue(provider.updatedValues.isEmpty())
+        } finally {
+            val _ = tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `grid console exportLogsToDownloads deletes pending row when publish update throws`() {
+        val (context, provider) = setupFakeDownloadsMediaStore()
+        val tempFile = File.createTempFile("grid_console_update_fail_", ".log")
+        try {
+            provider.openFileBehavior = {
+                ParcelFileDescriptor.open(
+                    tempFile,
+                    ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE,
+                )
+            }
+            provider.updateBehavior = { _, _ -> throw IllegalStateException("MediaStore publish failed") }
+
+            try {
+                val _ = GridConsoleLogic.exportLogsToDownloads(
+                    context = context,
+                    content = "log line",
+                    fileName = "grid-console-update-fail.log",
+                )
+                fail("Expected IllegalStateException when publish update fails")
+            } catch (_: IllegalStateException) {
+                // expected
+            }
+
+            assertEquals(1, provider.insertedValues.size)
+            assertEquals(1, provider.deletedUris.size)
+            assertTrue(provider.updatedValues.isEmpty())
+        } finally {
+            val _ = tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `grid console exportLogsToDownloads throws IOException when insert returns null`() {
+        val (context, provider) = setupFakeDownloadsMediaStore()
+        provider.insertReturnsNull = true
+
+        try {
+            val _ = GridConsoleLogic.exportLogsToDownloads(
+                context = context,
+                content = "log line",
+                fileName = "grid-console-insert-null.log",
+            )
+            fail("Expected IOException when MediaStore insert returns null")
+        } catch (e: IOException) {
+            assertEquals("MediaStore declined creating grid-console-insert-null.log in Downloads.", e.message)
+        }
+
+        assertTrue(provider.deletedUris.isEmpty())
+        assertTrue(provider.updatedValues.isEmpty())
+    }
+
+    @Test
+    fun `grid console runDownloadExport formats notices and rethrows CancellationException`() = runBlocking {
+        val successNotice = GridConsoleLogic.runDownloadExport(
+            ioDispatcher = Dispatchers.Unconfined,
+            export = { "Download/Linkpoint/grid-console-1.log" },
+            formatSuccess = { path -> "Exported logs to $path" },
+            formatFailure = { reason -> "Failed to export logs: $reason" },
+        )
+        assertEquals("Exported logs to Download/Linkpoint/grid-console-1.log", successNotice)
+
+        val failureNotice = GridConsoleLogic.runDownloadExport(
+            ioDispatcher = Dispatchers.Unconfined,
+            export = { throw IOException("No space left on device") },
+            formatSuccess = { path -> "Exported logs to $path" },
+            formatFailure = { reason -> "Failed to export logs: $reason" },
+        )
+        assertEquals("Failed to export logs: No space left on device", failureNotice)
+
+        try {
+            val _ = GridConsoleLogic.runDownloadExport(
+                ioDispatcher = Dispatchers.Unconfined,
+                export = { throw CancellationException("screen left composition") },
+                formatSuccess = { path -> "Exported logs to $path" },
+                formatFailure = { reason -> "Failed to export logs: $reason" },
+            )
+            fail("Expected CancellationException to be rethrown")
+        } catch (_: CancellationException) {
+            // expected
+        }
+    }
+
+    @Test
     fun `root, notification center, and migrated screens wire unified shell csub bar and parity views`() {
         val root = readAppSource("app/linkpoint/viewer/ui/Root.kt")
         assertTrue("Root must mount SystemDialogSheetHost", root.contains("SystemDialogSheetHost("))
@@ -412,7 +805,7 @@ class SystemDialogAndCsubTest {
     @Test
     fun `aligned csub entries match real screen categories for inventory, mute list, parcel, and search`() {
         assertEquals(
-            listOf("all", "recent", "worn", "inbox"),
+            listOf("all", "recent", "worn", "inbox", "library"),
             ScreenSubViewRegistry.CSUB[ScreenSubViewRegistry.SCREEN_INVENTORY]?.map { it.id },
         )
         assertEquals(
@@ -420,7 +813,7 @@ class SystemDialogAndCsubTest {
             ScreenSubViewRegistry.CSUB[ScreenSubViewRegistry.SCREEN_MUTE_LIST]?.map { it.id },
         )
         assertEquals(
-            listOf("general", "permissions", "objects", "access", "terraform", "estate"),
+            listOf("general", "media", "permissions", "objects", "access", "terraform", "estate"),
             ScreenSubViewRegistry.CSUB[ScreenSubViewRegistry.SCREEN_PARCEL]?.map { it.id },
         )
         assertEquals(
@@ -437,11 +830,15 @@ class SystemDialogAndCsubTest {
             "OUTFITS",
             "GRID_SEARCH",
             "AREA_SEARCH",
+            "GROUPS",
             "PARCEL",
             "TRANSACTIONS",
             "TELEPORT",
             "BLOCKED",
             "SETTINGS",
+            "CACHE",
+            "NOTICES",
+            "PROFILE",
             "DIAGNOSTICS",
             "OFFLINE_GRID",
             "GRID_CONSOLE",
@@ -458,25 +855,27 @@ class SystemDialogAndCsubTest {
                 resolveSubViewKey(NavDestination.MORE, sub, null, null)?.let(::add)
             }
         }
-        assertEquals(19, mappedKeys.size)
+        assertEquals(20, mappedKeys.size)
+        assertEquals(ScreenSubViewRegistry.LIVE_SHELL_SCREENS, mappedKeys)
 
         val consumerFilesByKey = mapOf(
-            ScreenSubViewRegistry.SCREEN_WORLD to "app/linkpoint/viewer/ui/WorldScreen.kt",
-            ScreenSubViewRegistry.SCREEN_BUILD to "app/linkpoint/viewer/ui/BuildStudioSheet.kt",
             ScreenSubViewRegistry.SCREEN_CHAT to "app/linkpoint/viewer/ui/ChatScreen.kt",
             ScreenSubViewRegistry.SCREEN_PEOPLE to "app/linkpoint/viewer/ui/PeopleScreens.kt",
             ScreenSubViewRegistry.SCREEN_RADAR to "app/linkpoint/viewer/ui/PeopleScreens.kt",
+            ScreenSubViewRegistry.SCREEN_PROFILE to "app/linkpoint/viewer/ui/ProfileScreen.kt",
             ScreenSubViewRegistry.SCREEN_GROUPS to "app/linkpoint/viewer/ui/InfoScreens.kt",
+            ScreenSubViewRegistry.SCREEN_NOTICES to "app/linkpoint/viewer/ui/NotificationCenterUi.kt",
             ScreenSubViewRegistry.SCREEN_MAP to "app/linkpoint/viewer/ui/MapScreen.kt",
             ScreenSubViewRegistry.SCREEN_INVENTORY to "app/linkpoint/viewer/ui/InfoScreens.kt",
             ScreenSubViewRegistry.SCREEN_OUTFITS to "app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt",
             ScreenSubViewRegistry.SCREEN_OBJECTS to "app/linkpoint/viewer/ui/AreaSearchPanel.kt",
             ScreenSubViewRegistry.SCREEN_PARCEL to "app/linkpoint/viewer/ui/ParcelAdminScreen.kt",
             ScreenSubViewRegistry.SCREEN_TRANSACTIONS to "app/linkpoint/viewer/ui/DestinationScreens.kt",
-            ScreenSubViewRegistry.SCREEN_MUTE_LIST to "app/linkpoint/viewer/ui/MoreScreens.kt",
+            ScreenSubViewRegistry.SCREEN_MUTE_LIST to "app/linkpoint/viewer/ui/BlockedListScreen.kt",
             ScreenSubViewRegistry.SCREEN_SEARCH to "app/linkpoint/viewer/ui/GridSearchScreen.kt",
             ScreenSubViewRegistry.SCREEN_TELEPORT to "app/linkpoint/viewer/ui/DestinationScreens.kt",
-            ScreenSubViewRegistry.SCREEN_SETTINGS to "app/linkpoint/viewer/ui/MoreScreens.kt",
+            ScreenSubViewRegistry.SCREEN_SETTINGS to "app/linkpoint/viewer/ui/SettingsScreen.kt",
+            ScreenSubViewRegistry.SCREEN_CACHE to "app/linkpoint/viewer/ui/MoreScreens.kt",
             ScreenSubViewRegistry.SCREEN_DIAGNOSTICS to "app/linkpoint/viewer/ui/MoreScreens.kt",
             ScreenSubViewRegistry.SCREEN_OFFLINE_GRID to "app/linkpoint/viewer/ui/DestinationScreens.kt",
             ScreenSubViewRegistry.SCREEN_GRID_CONSOLE to "app/linkpoint/viewer/ui/DestinationScreens.kt",
@@ -501,8 +900,8 @@ class SystemDialogAndCsubTest {
         val infoScreens = sourceCache.getValue("app/linkpoint/viewer/ui/InfoScreens.kt")
         assertFalse("InventoryScreen must not render duplicate local PrimaryTabRow", infoScreens.contains("inventory_tab_row"))
 
-        val moreScreens = sourceCache.getValue("app/linkpoint/viewer/ui/MoreScreens.kt")
-        assertFalse("BlockedListScreen must not render duplicate local BlockFilter chips", moreScreens.contains("blocked_filter_"))
+        val blockedListScreen = sourceCache.getValue("app/linkpoint/viewer/ui/BlockedListScreen.kt")
+        assertFalse("BlockedListScreen must not render duplicate local BlockFilter chips", blockedListScreen.contains("blocked_filter_"))
 
         val parcelScreen = sourceCache.getValue("app/linkpoint/viewer/ui/ParcelAdminScreen.kt")
         assertFalse("ParcelAdminScreen must not render duplicate local ParcelAdminTab chips", parcelScreen.contains("parcel_tab_general"))
@@ -568,7 +967,9 @@ class SystemDialogAndCsubTest {
             ScreenSubViewRegistry.SCREEN_CHAT,
             ScreenSubViewRegistry.SCREEN_PEOPLE,
             ScreenSubViewRegistry.SCREEN_RADAR,
+            ScreenSubViewRegistry.SCREEN_PROFILE,
             ScreenSubViewRegistry.SCREEN_GROUPS,
+            ScreenSubViewRegistry.SCREEN_NOTICES,
             ScreenSubViewRegistry.SCREEN_MAP,
             ScreenSubViewRegistry.SCREEN_INVENTORY,
             ScreenSubViewRegistry.SCREEN_OUTFITS,
@@ -579,6 +980,7 @@ class SystemDialogAndCsubTest {
             ScreenSubViewRegistry.SCREEN_SEARCH,
             ScreenSubViewRegistry.SCREEN_TELEPORT,
             ScreenSubViewRegistry.SCREEN_SETTINGS,
+            ScreenSubViewRegistry.SCREEN_CACHE,
             ScreenSubViewRegistry.SCREEN_DIAGNOSTICS,
             ScreenSubViewRegistry.SCREEN_OFFLINE_GRID,
             ScreenSubViewRegistry.SCREEN_GRID_CONSOLE,
@@ -597,9 +999,6 @@ class SystemDialogAndCsubTest {
         val excludedKeys = listOf(
             ScreenSubViewRegistry.SCREEN_WORLD,
             ScreenSubViewRegistry.SCREEN_BUILD,
-            ScreenSubViewRegistry.SCREEN_PROFILE,
-            ScreenSubViewRegistry.SCREEN_NOTICES,
-            ScreenSubViewRegistry.SCREEN_CACHE,
         )
         for (excludedKey in excludedKeys) {
             assertFalse(
@@ -691,5 +1090,80 @@ class SystemDialogAndCsubTest {
         assertEquals("appearance", registry.activeSubView(ScreenSubViewRegistry.SCREEN_OUTFITS))
         registry.select(ScreenSubViewRegistry.SCREEN_OUTFITS, "outfits")
         assertEquals("outfits", registry.activeSubView(ScreenSubViewRegistry.SCREEN_OUTFITS))
+    }
+
+    @Test
+    fun `experience permission TalkBack accessibility strings resolve and localize across locales`() {
+        val baseContext = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val title = "Welcome Hub"
+        val owner = "Governor Linden"
+
+        fun localizedContext(locale: Locale): Context {
+            val config = Configuration(baseContext.resources.configuration)
+            config.setLocale(locale)
+            return baseContext.createConfigurationContext(config)
+        }
+
+        val enContext = localizedContext(Locale.US)
+        val enExplanation = enContext.getString(R.string.system_dialog_experience_permission_explanation)
+        val enAnnouncement = enContext.getString(
+            R.string.system_dialog_experience_permission_announcement,
+            title,
+            owner,
+            enExplanation,
+        )
+        val enAllow = enContext.getString(R.string.system_dialog_experience_allow_cd, title, owner)
+        val enIgnore = enContext.getString(R.string.system_dialog_experience_ignore_cd, title, owner)
+        val enBlock = enContext.getString(R.string.system_dialog_experience_block_cd, title, owner)
+
+        assertTrue(title in enAnnouncement)
+        assertTrue(owner in enAnnouncement)
+        assertTrue(enExplanation in enAnnouncement)
+        assertEquals("Allow Experience $title (Owner: $owner)", enAllow)
+        assertEquals("Ignore Experience $title (Owner: $owner)", enIgnore)
+        assertEquals("Block Experience $title (Owner: $owner)", enBlock)
+
+        val localizedLocales = listOf(
+            Locale.forLanguageTag("ar"),
+            Locale.GERMAN,
+            Locale.forLanguageTag("es"),
+            Locale.FRENCH,
+            Locale.ITALIAN,
+            Locale.JAPANESE,
+            Locale.KOREAN,
+            Locale.forLanguageTag("pt-BR"),
+            Locale.forLanguageTag("ru"),
+            Locale.SIMPLIFIED_CHINESE,
+        )
+        for (locale in localizedLocales) {
+            val ctx = localizedContext(locale)
+            val explanation = ctx.getString(R.string.system_dialog_experience_permission_explanation)
+            val announcement = ctx.getString(
+                R.string.system_dialog_experience_permission_announcement,
+                title,
+                owner,
+                explanation,
+            )
+            val allow = ctx.getString(R.string.system_dialog_experience_allow_cd, title, owner)
+            val ignore = ctx.getString(R.string.system_dialog_experience_ignore_cd, title, owner)
+            val block = ctx.getString(R.string.system_dialog_experience_block_cd, title, owner)
+
+            assertTrue("Announcement in $locale must contain title", title in announcement)
+            assertTrue("Announcement in $locale must contain owner", owner in announcement)
+            assertTrue("Announcement in $locale must contain explanation", explanation in announcement)
+            assertFalse("Announcement in $locale must be localized", announcement == enAnnouncement)
+
+            assertTrue("Allow CD in $locale must contain title", title in allow)
+            assertTrue("Allow CD in $locale must contain owner", owner in allow)
+            assertFalse("Allow CD in $locale must be localized", allow == enAllow)
+
+            assertTrue("Ignore CD in $locale must contain title", title in ignore)
+            assertTrue("Ignore CD in $locale must contain owner", owner in ignore)
+            assertFalse("Ignore CD in $locale must be localized", ignore == enIgnore)
+
+            assertTrue("Block CD in $locale must contain title", title in block)
+            assertTrue("Block CD in $locale must contain owner", owner in block)
+            assertFalse("Block CD in $locale must be localized", block == enBlock)
+        }
     }
 }

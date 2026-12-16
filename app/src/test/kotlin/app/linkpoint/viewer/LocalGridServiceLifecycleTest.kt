@@ -3,9 +3,23 @@ package app.linkpoint.viewer
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import app.linkpoint.core.login.Grid
+import app.linkpoint.core.login.LoginClient
+import app.linkpoint.core.login.LoginRequest
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.net.Messages
+import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.PacketCodec
+import app.linkpoint.core.net.PacketFlags
+import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.sim.LocalGridServer
+import app.linkpoint.viewer.ui.bindLifecycleStartStop
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,7 +30,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -28,6 +46,7 @@ class LocalGridServiceLifecycleTest {
     private class FakeLocalGridService(
         private val workerDispatcher: CoroutineDispatcher,
         private val storageRoot: File,
+        private var currentTimeMs: Long = 10_000L,
         var nextRequest: StartRequest = StartRequest(enabled = true, shareable = false, accessCode = "12345678"),
         private val startForegroundError: Exception? = null,
         private val lanAddressProvider: () -> String = { "192.168.1.42" },
@@ -44,6 +63,12 @@ class LocalGridServiceLifecycleTest {
         val lanAddressThread = AtomicReference<String?>(null)
         val serverStartThread = AtomicReference<String?>(null)
         val hostingLatch = CountDownLatch(1)
+
+        fun advanceTimeMs(deltaMs: Long) {
+            currentTimeMs += deltaMs
+        }
+
+        override fun nowMs(): Long = currentTimeMs
 
         override fun readStartRequest(intent: Intent): StartRequest = nextRequest
 
@@ -102,6 +127,7 @@ class LocalGridServiceLifecycleTest {
                 httpPort = 0,
                 udpPort = 0,
                 inviteCode = inviteCode,
+                clock = ::nowMs,
             ).start()
         }
     }
@@ -425,6 +451,181 @@ class LocalGridServiceLifecycleTest {
             }
         }
         assertTrue("AndroidManifest.xml must declare .LocalGridService", found)
+    }
+
+    @Test
+    fun `idle watchdog stops local grid after 15 minutes with zero peers and resets on HTTP activity`() = runBlocking {
+        val service = FakeLocalGridService(
+            workerDispatcher = workerDispatcher,
+            storageRoot = tempDir,
+            currentTimeMs = 10_000L,
+        )
+        val server = LocalGridServer(
+            storageFile = File(tempDir, "residents.properties"),
+            advertisedHost = "127.0.0.1",
+            bindAddress = "127.0.0.1",
+            httpPort = 0,
+            udpPort = 0,
+            clock = { service.nowMs() },
+        ).start()
+        service.server = server
+        LocalGridRuntime.update(
+            LocalGridStatus.Hosting(server.endpoint.loginUrl, shareable = false, inviteCode = null),
+            server = server,
+        )
+
+        try {
+            // 10 minutes idle with zero peers -> still within 15-minute grace period
+            service.advanceTimeMs(10L * 60L * 1_000L)
+            assertFalse(service.evaluateIdleWatchdogNow())
+            assertNotNull(service.server)
+            assertEquals(0, service.stopSelfCount)
+
+            // Incoming HTTP request refreshes lastActivityAtMs
+            val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val resolved = LoginClient.resolveCustomGrid(http, "http://127.0.0.1:${server.endpoint.httpPort}")
+            assertEquals("Linkpoint Local", resolved.label)
+
+            service.advanceTimeMs(10L * 60L * 1_000L)
+            assertFalse("HTTP activity should reset idle deadline", service.evaluateIdleWatchdogNow())
+            assertNotNull(service.server)
+
+            // 5 more minutes (total 15 minutes since last request) -> stops proactively
+            service.advanceTimeMs(5L * 60L * 1_000L)
+            assertTrue(service.evaluateIdleWatchdogNow())
+            assertNull(service.server)
+            assertEquals(LocalGridStatus.Stopped, LocalGridRuntime.status.value)
+            assertEquals(false, service.lastEnabledPref)
+            assertEquals(1, service.stopForegroundCount)
+            assertEquals(1, service.stopSelfCount)
+        } finally {
+            service.onDestroy()
+        }
+    }
+
+    @Test
+    fun `idle watchdog allows 60 minutes while connected and stops at 60 minutes`() = runBlocking {
+        val service = FakeLocalGridService(
+            workerDispatcher = workerDispatcher,
+            storageRoot = tempDir,
+            currentTimeMs = 10_000L,
+        )
+        val server = LocalGridServer(
+            storageFile = File(tempDir, "residents.properties"),
+            advertisedHost = "127.0.0.1",
+            bindAddress = "127.0.0.1",
+            httpPort = 0,
+            udpPort = 0,
+            clock = { service.nowMs() },
+        ).start()
+        service.server = server
+        LocalGridRuntime.update(
+            LocalGridStatus.Hosting(server.endpoint.loginUrl, shareable = false, inviteCode = null),
+            server = server,
+        )
+
+        try {
+            val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val login = LoginClient.login(
+                http,
+                LoginRequest(Grid("local", "Local Region", server.endpoint.loginUrl), "Ada Resident", "local", deviceId = "test-device"),
+            )
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 3_000
+                val target = InetAddress.getByName(login.simIp)
+                val msg = Messages.useCircuitCode(
+                    login.circuitCode,
+                    UUID.fromString(login.sessionId),
+                    UUID.fromString(login.agentId),
+                )
+                val bytes = PacketCodec.encode(1, PacketFlags.RELIABLE, msg.id, msg.body)
+                socket.send(DatagramPacket(bytes, bytes.size, target, login.simPort))
+
+                val buf = ByteArray(65_507)
+                val deadline = System.currentTimeMillis() + 3_000L
+                var acked = false
+                while (System.currentTimeMillis() < deadline && !acked) {
+                    val dp = DatagramPacket(buf, buf.size)
+                    socket.receive(dp)
+                    val packet = PacketCodec.decode(buf, dp.length)
+                    if (packet.messageId == Msg.PacketAck) {
+                        acked = true
+                    }
+                }
+                assertTrue("Expected PacketAck for UseCircuitCode", acked)
+            }
+            assertEquals(1, server.connectedPeerCount)
+
+            service.advanceTimeMs(30L * 60L * 1_000L)
+            assertFalse("Connected local grid should not stop after 30 minutes", service.evaluateIdleWatchdogNow())
+            assertNotNull(service.server)
+
+            service.advanceTimeMs(30L * 60L * 1_000L)
+            assertTrue("Connected local grid should stop after 60 minutes idle", service.evaluateIdleWatchdogNow())
+            assertNull(service.server)
+            assertEquals(LocalGridStatus.Stopped, LocalGridRuntime.status.value)
+            assertEquals(false, service.lastEnabledPref)
+            assertEquals(1, service.stopForegroundCount)
+            assertEquals(1, service.stopSelfCount)
+        } finally {
+            service.onDestroy()
+        }
+    }
+
+    @Test
+    fun `bindLifecycleStartStop toggles monitor on ON_START ON_STOP and dispose`() {
+        val owner = object : LifecycleOwner {
+            val registry = LifecycleRegistry.createUnsafe(this)
+            override val lifecycle: Lifecycle = registry
+        }
+        var startCount = 0
+        var stopCount = 0
+
+        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        val unbind = bindLifecycleStartStop(
+            lifecycle = owner.lifecycle,
+            onStart = { startCount++ },
+            onStop = { stopCount++ },
+        )
+        assertEquals(0, startCount)
+        assertEquals(0, stopCount)
+
+        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        assertEquals(1, startCount)
+        assertEquals(0, stopCount)
+
+        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        assertEquals(1, startCount)
+        assertEquals(1, stopCount)
+
+        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        assertEquals(2, startCount)
+        assertEquals(1, stopCount)
+
+        unbind()
+        assertEquals(2, startCount)
+        assertEquals(2, stopCount)
+
+        // Further lifecycle events after dispose must not invoke callbacks.
+        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        assertEquals(2, startCount)
+        assertEquals(2, stopCount)
+
+        // Binding when already STARTED invokes onStart exactly once.
+        var alreadyStartedCount = 0
+        var alreadyStartedStops = 0
+        val unbindStarted = bindLifecycleStartStop(
+            lifecycle = owner.lifecycle,
+            onStart = { alreadyStartedCount++ },
+            onStop = { alreadyStartedStops++ },
+        )
+        assertEquals(1, alreadyStartedCount)
+        assertEquals(0, alreadyStartedStops)
+
+        unbindStarted()
+        assertEquals(1, alreadyStartedCount)
+        assertEquals(1, alreadyStartedStops)
     }
 
     private fun resolveAppFile(relativePath: String): File {

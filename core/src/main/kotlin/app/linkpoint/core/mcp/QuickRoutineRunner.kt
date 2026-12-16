@@ -14,13 +14,19 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Semantic icon identifier for curated Quick Routines (mapped to Material icons in `:app`). */
+/** Semantic icon identifier for curated and custom Quick Routines (mapped to Material icons in `:app`). */
 enum class QuickRoutineIcon {
     PHOTO_CAMERA,
     MUSIC_NOTE,
     BATTERY_SAVER,
     DARK_MODE,
     SHIELD,
+    CHECKROOM,
+    ACCESSIBILITY,
+    WB_SUNNY,
+    PLACE,
+    TUNE,
+    AUTO_AWESOME,
 }
 
 /** Single ordered MCP tool invocation within a [QuickRoutine]. */
@@ -30,13 +36,14 @@ data class QuickRoutineStep(
     val arguments: JsonObject = buildJsonObject {},
 )
 
-/** Curated multi-step on-device automation routine built from safe [McpCatalog.TOOLS]. */
+/** Curated or user-authored multi-step on-device automation routine built from safe [McpCatalog.TOOLS]. */
 data class QuickRoutine(
     val id: String,
     val name: String,
     val summary: String,
     val icon: QuickRoutineIcon,
     val steps: List<QuickRoutineStep>,
+    val isBuiltIn: Boolean = true,
 )
 
 /** Observable lifecycle state of [QuickRoutineRunner]. */
@@ -50,6 +57,7 @@ sealed class QuickRoutineStatus {
         val totalSteps: Int,
         val stepLabel: String,
         val stepToolName: String,
+        val triggerSource: String? = null,
     ) : QuickRoutineStatus()
 
     data class Completed(
@@ -57,6 +65,7 @@ sealed class QuickRoutineStatus {
         val routineName: String,
         val stepsExecuted: Int,
         val summary: String,
+        val triggerSource: String? = null,
     ) : QuickRoutineStatus()
 
     data class Cancelled(
@@ -266,7 +275,11 @@ class QuickRoutineRunner(
      * Launch [routine] asynchronously in [scope]. Returns `false` if another routine is already
      * running (single-flight guarantee).
      */
-    fun start(routine: QuickRoutine, scope: CoroutineScope): Boolean {
+    fun start(
+        routine: QuickRoutine,
+        scope: CoroutineScope,
+        triggerSource: String? = null,
+    ): Boolean {
         synchronized(stateLock) {
             if (!runningFlag.compareAndSet(false, true)) {
                 return false
@@ -274,7 +287,7 @@ class QuickRoutineRunner(
             stopRequested.set(false)
             stopReason = DEFAULT_STOP_REASON
             activeJob = scope.launch {
-                executeOwned(routine)
+                executeOwned(routine, triggerSource)
             }
             return true
         }
@@ -285,13 +298,16 @@ class QuickRoutineRunner(
      * [QuickRoutineStatus], or the current active [QuickRoutineStatus] if another routine is
      * already running.
      */
-    suspend fun run(routine: QuickRoutine): QuickRoutineStatus {
+    suspend fun run(
+        routine: QuickRoutine,
+        triggerSource: String? = null,
+    ): QuickRoutineStatus {
         if (!runningFlag.compareAndSet(false, true)) {
             return _status.value
         }
         stopRequested.set(false)
         stopReason = DEFAULT_STOP_REASON
-        return executeOwned(routine)
+        return executeOwned(routine, triggerSource)
     }
 
     /**
@@ -361,13 +377,15 @@ class QuickRoutineRunner(
         }
     }
 
-    private suspend fun executeOwned(routine: QuickRoutine): QuickRoutineStatus {
+    private suspend fun executeOwned(
+        routine: QuickRoutine,
+        triggerSource: String? = null,
+    ): QuickRoutineStatus {
         var completedSteps = 0
         try {
             // Defense-in-depth guardrail: never allow WORLD_BUILD or confirmation-floor tools in routines.
             val forbiddenStep = routine.steps.firstOrNull { step ->
-                val def = McpCatalog.TOOLS_BY_NAME[step.toolName]
-                def != null && (def.category == McpToolCategory.WORLD_BUILD || def.requireConfirmationFloor)
+                !isToolAllowedInRoutine(step.toolName)
             }
             if (forbiddenStep != null) {
                 val failed = QuickRoutineStatus.Failed(
@@ -377,7 +395,7 @@ class QuickRoutineRunner(
                     totalSteps = routine.steps.size,
                     failedStepLabel = forbiddenStep.label,
                     failedToolName = forbiddenStep.toolName,
-                    errorMessage = "Blocked: Quick Routines cannot execute world-building tool '${forbiddenStep.toolName}'.",
+                    errorMessage = "Blocked: Quick Routines cannot execute world-building or restricted tool '${forbiddenStep.toolName}'.",
                 )
                 _status.value = failed
                 return failed
@@ -436,6 +454,7 @@ class QuickRoutineRunner(
                     totalSteps = routine.steps.size,
                     stepLabel = step.label,
                     stepToolName = step.toolName,
+                    triggerSource = triggerSource,
                 )
 
                 val result = policy.authorizeAndExecuteTool(
@@ -491,7 +510,8 @@ class QuickRoutineRunner(
                 routineId = routine.id,
                 routineName = routine.name,
                 stepsExecuted = completedSteps,
-                summary = "${routine.name} complete ($completedSteps steps)",
+                summary = triggerSource ?: "${routine.name} complete ($completedSteps steps)",
+                triggerSource = triggerSource,
             )
             _status.value = completed
             return completed
@@ -518,5 +538,15 @@ class QuickRoutineRunner(
         const val DEFAULT_CLIENT_NAME = "Quick Routine"
         const val DEFAULT_STOP_REASON = "Stopped by user"
         const val KILL_SWITCH_REASON = "Halted by Emergency Kill Switch"
+
+        /**
+         * Returns `true` iff [toolName] is a known non-destructive MCP tool that is allowed inside
+         * manual and automated routines (never [McpToolCategory.WORLD_BUILD] or
+         * [McpToolDefinition.requireConfirmationFloor]).
+         */
+        fun isToolAllowedInRoutine(toolName: String): Boolean {
+            val def = McpCatalog.TOOLS_BY_NAME[toolName] ?: return false
+            return def.category != McpToolCategory.WORLD_BUILD && !def.requireConfirmationFloor
+        }
     }
 }

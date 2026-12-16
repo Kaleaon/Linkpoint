@@ -51,7 +51,7 @@ class DeclutterUiContractTest {
         assertTrue("World HUD must preserve movement style toggle", world.contains("world_movement_style_toggle"))
         assertTrue("World HUD must gate compact Filament/GLES stats behind showRenderStats", world.contains("else if (showRenderStats)") && world.contains("world_render_stats_overlay"))
         assertTrue("World Tools drawer must expose Stats show/hide toggle chip", world.contains("world_stats_toggle_chip") && world.contains("setShowRenderStats"))
-        assertTrue("World Tools drawer must expose searchable recent teleport history dropdown", world.contains("world_tools_teleport_history_trigger") && world.contains("world_tools_teleport_history_search"))
+        assertTrue("World Tools teleports chip must open PlacesDrawer on History tab", world.contains("world_teleports_chip") && world.contains("host.openPlacesDrawer(PlacesTab.HISTORY)"))
     }
 
     @Test
@@ -82,9 +82,9 @@ class DeclutterUiContractTest {
             world.contains("world_zen_toggle"),
         )
         assertTrue(
-            "Root must register BackHandler to exit Zen mode on World tab",
-            root.contains("BackHandler(enabled = zenMode && tab == Tab.WORLD)") &&
-                root.substringAfter("BackHandler(enabled = zenMode && tab == Tab.WORLD)").substringBefore("if (zenMode").contains("zenMode = false"),
+            "Root must register BackHandler to exit Zen mode on World destination",
+            root.contains("BackHandler(enabled = zenMode && destination == NavDestination.WORLD)") &&
+                root.substringAfter("BackHandler(enabled = zenMode && destination == NavDestination.WORLD)").substringBefore("if (zenMode").contains("zenMode = false"),
         )
     }
 

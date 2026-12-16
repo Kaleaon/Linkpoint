@@ -17,7 +17,9 @@ import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.scene.AvatarAnimations
 import app.linkpoint.core.scene.ObjectChange
 import app.linkpoint.core.scene.ObjectDecoder
+import app.linkpoint.core.sim.LocalGridOarCodec
 import app.linkpoint.core.sim.LocalGridServer
+import app.linkpoint.core.sim.LocalScenePrim
 import app.linkpoint.core.sim.LocalSimPhysics
 import app.linkpoint.core.terrain.TerrainDecoder
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +37,8 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -43,6 +47,8 @@ import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ThreadPoolExecutor
+import kotlin.math.abs
+import kotlin.math.atan2
 
 class LocalGridServerTest {
     @Test
@@ -780,6 +786,121 @@ class LocalGridServerTest {
         val stoodFromGround = LocalSimPhysics.step(afterGroundWalk, LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.STAND_UP), colliders, LocalGridServer.TERRAIN_HEIGHT)
         org.junit.Assert.assertFalse(stoodFromGround.isSeated)
         assertEquals(LocalGridServer.SPAWN_Z, stoodFromGround.z, 1e-4f)
+        assertTrue(stoodFromGround.grounded)
+
+        // Elevated prim ground sit and stand up use prim top support height (West Platform, localId = 3, top = 26m).
+        val platform = colliders.first { it.localId == 3L }
+        val onPlatform = LocalSimPhysics.AvatarPhysicsState(
+            x = platform.x,
+            y = platform.y,
+            z = platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT,
+            grounded = true,
+        )
+        val platformGroundSat = LocalSimPhysics.step(
+            onPlatform,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.SIT_ON_GROUND),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        assertTrue(platformGroundSat.sittingOnGround)
+        assertTrue(platformGroundSat.grounded)
+        assertEquals(platform.maxZ + LocalSimPhysics.SIT_GROUND_HALF_HEIGHT, platformGroundSat.z, 1e-4f)
+        assertEquals(platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT, platformGroundSat.standZ, 1e-4f)
+
+        val platformStood = LocalSimPhysics.step(
+            platformGroundSat,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.STAND_UP),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        org.junit.Assert.assertFalse(platformStood.isSeated)
+        assertTrue(platformStood.grounded)
+        assertEquals(platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT, platformStood.z, 1e-4f)
+
+        // Switching directly from ground sit on an elevated prim to sitting on another prim preserves standZ.
+        val primFromGroundSit = LocalSimPhysics.sitOnPrim(platformGroundSat, prim2)
+        assertEquals(prim2.localId, primFromGroundSit.seatedOnLocalId)
+        assertEquals(platform.x, primFromGroundSit.standX, 1e-4f)
+        assertEquals(platform.y, primFromGroundSit.standY, 1e-4f)
+        assertEquals(platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT, primFromGroundSit.standZ, 1e-4f)
+        val stoodBackToPlatform = LocalSimPhysics.step(
+            primFromGroundSit,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.STAND_UP),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        org.junit.Assert.assertFalse(stoodBackToPlatform.isSeated)
+        assertTrue(stoodBackToPlatform.grounded)
+        assertEquals(platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT, stoodBackToPlatform.z, 1e-4f)
+
+        // Crouching avatar sitting on an elevated prim aligns to prim top and saves full standing height.
+        val crouchingOnPlatform = LocalSimPhysics.step(
+            onPlatform,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.UP_NEG),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        assertTrue(crouchingOnPlatform.crouching)
+        assertEquals(platform.maxZ + LocalSimPhysics.CROUCH_HALF_HEIGHT, crouchingOnPlatform.z, 1e-4f)
+
+        val crouchGroundSat = LocalSimPhysics.step(
+            crouchingOnPlatform,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.SIT_ON_GROUND),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        assertTrue(crouchGroundSat.sittingOnGround)
+        org.junit.Assert.assertFalse(crouchGroundSat.crouching)
+        assertEquals(platform.maxZ + LocalSimPhysics.SIT_GROUND_HALF_HEIGHT, crouchGroundSat.z, 1e-4f)
+        assertEquals(platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT, crouchGroundSat.standZ, 1e-4f)
+
+        val stoodFromCrouchSit = LocalSimPhysics.step(
+            crouchGroundSat,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.STAND_UP),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        org.junit.Assert.assertFalse(stoodFromCrouchSit.isSeated)
+        assertTrue(stoodFromCrouchSit.grounded)
+        assertEquals(platform.maxZ + LocalSimPhysics.STANDING_HALF_HEIGHT, stoodFromCrouchSit.z, 1e-4f)
+
+        // Airborne and flying avatars must ignore SIT_ON_GROUND instead of freezing in mid-air.
+        val airborne = LocalSimPhysics.AvatarPhysicsState(
+            x = LocalGridServer.SPAWN_X,
+            y = LocalGridServer.SPAWN_Y,
+            z = LocalGridServer.SPAWN_Z + 4f,
+            vz = 0f,
+            grounded = false,
+            flying = false,
+        )
+        val airborneAttempt = LocalSimPhysics.step(
+            airborne,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.SIT_ON_GROUND),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        org.junit.Assert.assertFalse(airborneAttempt.sittingOnGround)
+        org.junit.Assert.assertFalse(airborneAttempt.grounded)
+        assertTrue("Airborne avatar should continue falling under gravity", airborneAttempt.vz < 0f)
+        assertTrue("Airborne avatar should descend instead of freezing", airborneAttempt.z < airborne.z)
+
+        val flying = LocalSimPhysics.AvatarPhysicsState(
+            x = LocalGridServer.SPAWN_X,
+            y = LocalGridServer.SPAWN_Y,
+            z = LocalGridServer.SPAWN_Z + 8f,
+            grounded = false,
+            flying = true,
+        )
+        val flyingAttempt = LocalSimPhysics.step(
+            flying,
+            LocalSimPhysics.AvatarControlInput(app.linkpoint.core.net.AgentControl.FLY or app.linkpoint.core.net.AgentControl.SIT_ON_GROUND),
+            colliders,
+            LocalGridServer.TERRAIN_HEIGHT,
+        )
+        org.junit.Assert.assertFalse(flyingAttempt.sittingOnGround)
+        assertTrue(flyingAttempt.flying)
+        org.junit.Assert.assertFalse(flyingAttempt.grounded)
+        assertEquals(flying.z, flyingAttempt.z, 1e-4f)
     }
 
     @Test
@@ -1566,6 +1687,535 @@ class LocalGridServerTest {
             val _ = runCatching { idleClient.close() }
             server.close()
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun activityTimestampUpdatesOnHttpAndUdpTraffic() = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-local-grid-activity").toFile()
+        var nowMs = 1_000L
+        val server = LocalGridServer(
+            dir.resolve("residents.properties"),
+            advertisedHost = "127.0.0.1",
+            httpPort = 0,
+            udpPort = 0,
+            bindAddress = "127.0.0.1",
+            clock = { nowMs },
+        ).start()
+        try {
+            assertEquals(1_000L, server.lastActivityAtMs)
+            assertEquals(0, server.connectedPeerCount)
+
+            nowMs = 5_000L
+            val info = rawHttpRequest(server.endpoint.httpPort, "GET", "/get_grid_info")
+            assertEquals(200, info.status)
+            assertEquals(5_000L, server.lastActivityAtMs)
+
+            nowMs = 9_000L
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val login = LoginClient.login(
+                http,
+                LoginRequest(Grid("local", "Local Region", server.endpoint.loginUrl), "Ada Resident", "local", deviceId = "test-device"),
+            )
+            assertEquals(9_000L, server.lastActivityAtMs)
+
+            nowMs = 15_000L
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 3_000
+                val target = InetAddress.getByName(login.simIp)
+                val msg = Messages.useCircuitCode(
+                    login.circuitCode,
+                    UUID.fromString(login.sessionId),
+                    UUID.fromString(login.agentId),
+                )
+                val bytes = PacketCodec.encode(1, PacketFlags.RELIABLE, msg.id, msg.body)
+                socket.send(DatagramPacket(bytes, bytes.size, target, login.simPort))
+
+                val buf = ByteArray(65_507)
+                val deadline = System.currentTimeMillis() + 3_000L
+                var acked = false
+                while (System.currentTimeMillis() < deadline && !acked) {
+                    val dp = DatagramPacket(buf, buf.size)
+                    socket.receive(dp)
+                    val packet = PacketCodec.decode(buf, dp.length)
+                    if (packet.messageId == Msg.PacketAck) {
+                        acked = true
+                    }
+                }
+                assertTrue("Expected PacketAck for UseCircuitCode", acked)
+            }
+            assertEquals(1, server.connectedPeerCount)
+            assertEquals(15_000L, server.lastActivityAtMs)
+        } finally {
+            server.close()
+            val _ = dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun physicsLoopRunsOnlyWhilePeersAreConnected() = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-local-grid-physics-gate").toFile()
+        val server = LocalGridServer(
+            dir.resolve("residents.properties"),
+            advertisedHost = "127.0.0.1",
+            httpPort = 0,
+            udpPort = 0,
+            bindAddress = "127.0.0.1",
+        ).start()
+        val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val grid = Grid("local", "Local Region", server.endpoint.loginUrl)
+        try {
+            assertEquals(0, server.connectedPeerCount)
+            assertFalse("Physics loop must stay paused with zero peers", server.isPhysicsLoopActive)
+
+            suspend fun connectAndThenLogout(name: String) {
+                val login = LoginClient.login(http, LoginRequest(grid, name, "local", deviceId = "test-device"))
+                val agentId = UUID.fromString(login.agentId)
+                val sessionId = UUID.fromString(login.sessionId)
+                DatagramSocket().use { socket ->
+                    socket.soTimeout = 3_000
+                    val target = InetAddress.getByName(login.simIp)
+                    val buf = ByteArray(65_507)
+                    val connectMsg = Messages.useCircuitCode(login.circuitCode, sessionId, agentId)
+                    val connectBytes = PacketCodec.encode(1, PacketFlags.RELIABLE, connectMsg.id, connectMsg.body)
+                    socket.send(DatagramPacket(connectBytes, connectBytes.size, target, login.simPort))
+
+                    val connectDeadline = System.currentTimeMillis() + 3_000L
+                    var connected = false
+                    while (System.currentTimeMillis() < connectDeadline && !connected) {
+                        val dp = DatagramPacket(buf, buf.size)
+                        socket.receive(dp)
+                        val packet = PacketCodec.decode(buf, dp.length)
+                        if (packet.messageId == Msg.PacketAck) {
+                            connected = true
+                        }
+                    }
+                    assertTrue("Expected PacketAck for UseCircuitCode", connected)
+                    assertEquals(1, server.connectedPeerCount)
+                    assertTrue("Physics loop must start when a peer connects", server.isPhysicsLoopActive)
+
+                    val logoutMsg = Messages.logoutRequest(agentId, sessionId)
+                    val logoutBytes = PacketCodec.encode(2, PacketFlags.RELIABLE, logoutMsg.id, logoutMsg.body)
+                    socket.send(DatagramPacket(logoutBytes, logoutBytes.size, target, login.simPort))
+
+                    val logoutDeadline = System.currentTimeMillis() + 3_000L
+                    var loggedOut = false
+                    while (System.currentTimeMillis() < logoutDeadline && !loggedOut) {
+                        val dp = DatagramPacket(buf, buf.size)
+                        socket.receive(dp)
+                        val packet = PacketCodec.decode(buf, dp.length)
+                        if (packet.messageId == Msg.LogoutReply) {
+                            loggedOut = true
+                        }
+                    }
+                    assertTrue("Expected LogoutReply for LogoutRequest", loggedOut)
+                    assertEquals(0, server.connectedPeerCount)
+                    assertFalse("Physics loop must pause when the last peer leaves", server.isPhysicsLoopActive)
+                }
+            }
+
+            connectAndThenLogout("First Visitor")
+            connectAndThenLogout("Reconnecting Visitor")
+
+            server.close()
+            assertFalse("Physics loop must remain inactive after close", server.isPhysicsLoopActive)
+            assertEquals(0, server.connectedPeerCount)
+        } finally {
+            server.close()
+            val _ = dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stationaryYawUpdateBroadcastsToSelfAndPeerAndHandlesWrapAround() = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-local-grid-yaw").toFile()
+        val server = LocalGridServer(
+            dir.resolve("residents.properties"),
+            advertisedHost = "127.0.0.1",
+            httpPort = 0,
+            udpPort = 0,
+            bindAddress = "127.0.0.1",
+        ).start()
+        val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val grid = Grid("local", "Local Region", server.endpoint.loginUrl)
+        try {
+            val login1 = LoginClient.login(http, LoginRequest(grid, "Ada Resident", "local", deviceId = "yaw-1"))
+            val login2 = LoginClient.login(http, LoginRequest(grid, "Grace Resident", "local", deviceId = "yaw-2"))
+            val aid1 = UUID.fromString(login1.agentId)
+            val sid1 = UUID.fromString(login1.sessionId)
+            val aid2 = UUID.fromString(login2.agentId)
+            val sid2 = UUID.fromString(login2.sessionId)
+            val target = InetAddress.getByName(login1.simIp)
+
+            DatagramSocket().use { socket1 ->
+                DatagramSocket().use { socket2 ->
+                    socket1.soTimeout = 100
+                    socket2.soTimeout = 100
+                    val _ = runCatching { socket1.receiveBufferSize = 512 * 1024 }
+                    val _ = runCatching { socket2.receiveBufferSize = 512 * 1024 }
+                    var seq1 = 1
+                    var seq2 = 1
+                    fun sendMsg(socket: DatagramSocket, seq: Int, port: Int, message: Outgoing) {
+                        val flags = if (message.reliable) PacketFlags.RELIABLE else 0
+                        val bytes = PacketCodec.encode(seq, flags, message.id, message.body)
+                        socket.send(DatagramPacket(bytes, bytes.size, target, port))
+                    }
+
+                    fun decodeAvatarYaw(packetBody: ByteArray, targetAgentId: UUID): Float? {
+                        val obj = ObjectDecoder.decode(Msg.ObjectUpdate, packetBody)
+                            .filterIsInstance<ObjectChange.Full>()
+                            .map { it.obj }
+                            .firstOrNull { it.fullId == targetAgentId }
+                            ?: return null
+                        return Messages.wrapAngle(2f * atan2(obj.rotation.z, obj.rotation.w))
+                    }
+
+                    fun drainUntilQuiet(socket: DatagramSocket, requiredAgentId: UUID): Boolean {
+                        val buf = ByteArray(65_507)
+                        val deadline = System.currentTimeMillis() + 3_000L
+                        var sawRequired = false
+                        while (System.currentTimeMillis() < deadline) {
+                            val dp = DatagramPacket(buf, buf.size)
+                            try {
+                                socket.receive(dp)
+                                val p = PacketCodec.decode(buf, dp.length)
+                                if (p.messageId == Msg.ObjectUpdate && decodeAvatarYaw(p.body, requiredAgentId) != null) {
+                                    sawRequired = true
+                                }
+                            } catch (_: java.net.SocketTimeoutException) {
+                                if (sawRequired) break
+                            }
+                        }
+                        return sawRequired
+                    }
+
+                    fun awaitAvatarYaw(socket: DatagramSocket, targetAgentId: UUID, expectedYaw: Float, timeoutMs: Long = 2_000L): Float? {
+                        val buf = ByteArray(65_507)
+                        val deadline = System.currentTimeMillis() + timeoutMs
+                        var lastYaw: Float? = null
+                        while (System.currentTimeMillis() < deadline) {
+                            val dp = DatagramPacket(buf, buf.size)
+                            try {
+                                socket.receive(dp)
+                                val p = PacketCodec.decode(buf, dp.length)
+                                if (p.messageId == Msg.ObjectUpdate) {
+                                    val yaw = decodeAvatarYaw(p.body, targetAgentId)
+                                    if (yaw != null) {
+                                        lastYaw = yaw
+                                        if (abs(Messages.wrapAngle(yaw - expectedYaw)) < 0.02f) {
+                                            return yaw
+                                        }
+                                    }
+                                }
+                            } catch (_: java.net.SocketTimeoutException) {
+                            }
+                        }
+                        return lastYaw
+                    }
+
+                    sendMsg(socket1, seq1++, login1.simPort, Messages.useCircuitCode(login1.circuitCode, sid1, aid1))
+                    sendMsg(socket1, seq1++, login1.simPort, Messages.completeAgentMovement(aid1, sid1, login1.circuitCode))
+                    sendMsg(socket2, seq2++, login2.simPort, Messages.useCircuitCode(login2.circuitCode, sid2, aid2))
+                    sendMsg(socket2, seq2++, login2.simPort, Messages.completeAgentMovement(aid2, sid2, login2.circuitCode))
+
+                    assertTrue("Peer 1 should see own spawn", drainUntilQuiet(socket1, aid1))
+                    assertTrue("Peer 2 should see peer 1 spawn", drainUntilQuiet(socket2, aid1))
+
+                    // First AgentUpdate with default yaw 0f must not trigger a spurious ObjectUpdate broadcast.
+                    sendMsg(
+                        socket1,
+                        seq1++,
+                        login1.simPort,
+                        Messages.agentUpdate(
+                            agentId = aid1,
+                            sessionId = sid1,
+                            cameraX = LocalGridServer.SPAWN_X,
+                            cameraY = LocalGridServer.SPAWN_Y,
+                            cameraZ = LocalGridServer.SPAWN_Z,
+                            controlFlags = 0L,
+                            bodyYaw = 0f,
+                        ),
+                    )
+                    val spuriousSelf = awaitAvatarYaw(socket1, aid1, 0f, timeoutMs = 200L)
+                    val spuriousPeer = awaitAvatarYaw(socket2, aid1, 0f, timeoutMs = 200L)
+                    assertEquals("Default 0f first AgentUpdate should not trigger self broadcast", null, spuriousSelf)
+                    assertEquals("Default 0f first AgentUpdate should not trigger peer broadcast", null, spuriousPeer)
+
+                    // Stationary non-zero yaw update must broadcast to both self and peer on next physics tick.
+                    val targetYaw = 1.25f
+                    sendMsg(
+                        socket1,
+                        seq1++,
+                        login1.simPort,
+                        Messages.agentUpdate(
+                            agentId = aid1,
+                            sessionId = sid1,
+                            cameraX = LocalGridServer.SPAWN_X,
+                            cameraY = LocalGridServer.SPAWN_Y,
+                            cameraZ = LocalGridServer.SPAWN_Z,
+                            controlFlags = 0L,
+                            bodyYaw = targetYaw,
+                        ),
+                    )
+                    val selfYaw = awaitAvatarYaw(socket1, aid1, targetYaw)
+                    val peerYaw = awaitAvatarYaw(socket2, aid1, targetYaw)
+                    assertTrue("Expected self ObjectUpdate with yaw $targetYaw, got $selfYaw", selfYaw != null && abs(Messages.wrapAngle(selfYaw - targetYaw)) < 0.02f)
+                    assertTrue("Expected peer ObjectUpdate with yaw $targetYaw, got $peerYaw", peerYaw != null && abs(Messages.wrapAngle(peerYaw - targetYaw)) < 0.02f)
+
+                    // Stationary yaw update crossing +PI / -PI boundary must also broadcast cleanly.
+                    val nearPosPi = 3.1f
+                    sendMsg(
+                        socket1,
+                        seq1++,
+                        login1.simPort,
+                        Messages.agentUpdate(
+                            agentId = aid1,
+                            sessionId = sid1,
+                            cameraX = LocalGridServer.SPAWN_X,
+                            cameraY = LocalGridServer.SPAWN_Y,
+                            cameraZ = LocalGridServer.SPAWN_Z,
+                            controlFlags = 0L,
+                            bodyYaw = nearPosPi,
+                        ),
+                    )
+                    val selfPosPi = awaitAvatarYaw(socket1, aid1, nearPosPi)
+                    val peerPosPi = awaitAvatarYaw(socket2, aid1, nearPosPi)
+                    assertTrue("Expected self yaw near +PI, got $selfPosPi", selfPosPi != null && abs(Messages.wrapAngle(selfPosPi - nearPosPi)) < 0.02f)
+                    assertTrue("Expected peer yaw near +PI, got $peerPosPi", peerPosPi != null && abs(Messages.wrapAngle(peerPosPi - nearPosPi)) < 0.02f)
+
+                    val nearNegPi = -3.1f
+                    sendMsg(
+                        socket1,
+                        seq1++,
+                        login1.simPort,
+                        Messages.agentUpdate(
+                            agentId = aid1,
+                            sessionId = sid1,
+                            cameraX = LocalGridServer.SPAWN_X,
+                            cameraY = LocalGridServer.SPAWN_Y,
+                            cameraZ = LocalGridServer.SPAWN_Z,
+                            controlFlags = 0L,
+                            bodyYaw = nearNegPi,
+                        ),
+                    )
+                    val selfNegPi = awaitAvatarYaw(socket1, aid1, nearNegPi)
+                    val peerNegPi = awaitAvatarYaw(socket2, aid1, nearNegPi)
+                    assertTrue("Expected self wrapped yaw near -PI, got $selfNegPi", selfNegPi != null && abs(Messages.wrapAngle(selfNegPi - nearNegPi)) < 0.02f)
+                    assertTrue("Expected peer wrapped yaw near -PI, got $peerNegPi", peerNegPi != null && abs(Messages.wrapAngle(peerNegPi - nearNegPi)) < 0.02f)
+                }
+            }
+        } finally {
+            server.close()
+            val _ = dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importedOarPrimsUpdatePhysicsColliders() = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-local-grid-oar-collision").toFile()
+        val server = LocalGridServer(
+            dir.resolve("residents.properties"),
+            advertisedHost = "127.0.0.1",
+            httpPort = 0,
+            udpPort = 0,
+            bindAddress = "127.0.0.1",
+        ).start()
+        val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val grid = Grid("local", "Local Region", server.endpoint.loginUrl)
+        try {
+            // Import an OAR with a wall at x=131 (minX=130), closer than starter East Pillar (x=134, minX=133).
+            val oarBytes = ByteArrayOutputStream()
+            val _ = LocalGridOarCodec.exportOar(
+                regionName = "OAR Collision Region",
+                prims = listOf(
+                    LocalScenePrim(
+                        localId = 1L,
+                        name = "Imported Wall",
+                        x = 131f,
+                        y = 128f,
+                        z = LocalGridServer.TERRAIN_HEIGHT + 1.5f,
+                        sx = 2f,
+                        sy = 2f,
+                        sz = 3f,
+                    ),
+                ),
+                output = oarBytes,
+            )
+            val importResult = server.importOar(ByteArrayInputStream(oarBytes.toByteArray()))
+            assertEquals(1, importResult.prims.size)
+
+            val login = LoginClient.login(http, LoginRequest(grid, "Walker Resident", "local", deviceId = "oar-coll"))
+            val aid = UUID.fromString(login.agentId)
+            val sid = UUID.fromString(login.sessionId)
+            val target = InetAddress.getByName(login.simIp)
+
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 100
+                val _ = runCatching { socket.receiveBufferSize = 512 * 1024 }
+                var seq = 1
+                fun sendMsg(message: Outgoing) {
+                    val flags = if (message.reliable) PacketFlags.RELIABLE else 0
+                    val bytes = PacketCodec.encode(seq++, flags, message.id, message.body)
+                    socket.send(DatagramPacket(bytes, bytes.size, target, login.simPort))
+                }
+
+                sendMsg(Messages.useCircuitCode(login.circuitCode, sid, aid))
+                sendMsg(Messages.completeAgentMovement(aid, sid, login.circuitCode))
+
+                val buf = ByteArray(65_507)
+                var spawned = false
+                val initDeadline = System.currentTimeMillis() + 3_000L
+                while (System.currentTimeMillis() < initDeadline) {
+                    val dp = DatagramPacket(buf, buf.size)
+                    try {
+                        socket.receive(dp)
+                        val p = PacketCodec.decode(buf, dp.length)
+                        if (p.messageId == Msg.ObjectUpdate &&
+                            ObjectDecoder.decode(p.messageId, p.body)
+                                .filterIsInstance<ObjectChange.Full>()
+                                .any { it.obj.fullId == aid }
+                        ) {
+                            spawned = true
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        if (spawned) break
+                    }
+                }
+                assertTrue("Initial spawn missing", spawned)
+
+                // Walk East (+X) into the imported OAR wall at minX = 130f.
+                sendMsg(
+                    Messages.agentUpdate(
+                        agentId = aid,
+                        sessionId = sid,
+                        cameraX = LocalGridServer.SPAWN_X,
+                        cameraY = LocalGridServer.SPAWN_Y,
+                        cameraZ = LocalGridServer.SPAWN_Z,
+                        controlFlags = app.linkpoint.core.net.AgentControl.AT_POS,
+                        bodyYaw = 0f,
+                    ),
+                )
+                delay(1_200L)
+                sendMsg(
+                    Messages.agentUpdate(
+                        agentId = aid,
+                        sessionId = sid,
+                        cameraX = LocalGridServer.SPAWN_X,
+                        cameraY = LocalGridServer.SPAWN_Y,
+                        cameraZ = LocalGridServer.SPAWN_Z,
+                        controlFlags = 0L,
+                        bodyYaw = 0f,
+                    ),
+                )
+                delay(150L)
+
+                var latestX = LocalGridServer.SPAWN_X
+                val drainDeadline = System.currentTimeMillis() + 500L
+                while (System.currentTimeMillis() < drainDeadline) {
+                    val dp = DatagramPacket(buf, buf.size)
+                    try {
+                        socket.receive(dp)
+                        val p = PacketCodec.decode(buf, dp.length)
+                        if (p.messageId == Msg.ObjectUpdate) {
+                            ObjectDecoder.decode(p.messageId, p.body)
+                                .filterIsInstance<ObjectChange.Full>()
+                                .firstOrNull { it.obj.fullId == aid }
+                                ?.let { latestX = it.obj.position.x }
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        break
+                    }
+                }
+
+                val expectedStopX = 130f - LocalSimPhysics.AVATAR_RADIUS
+                assertEquals(
+                    "Avatar should stop at imported OAR prim face ($expectedStopX), not walk through to starter prim",
+                    expectedStopX,
+                    latestX,
+                    0.05f,
+                )
+            }
+        } finally {
+            server.close()
+            val _ = dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun viewerSessionSitsOnImportedOarPrimAndRejectsReplacedStarterPrim(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("linkpoint-local-oar-sit").toFile()
+        val server = LocalGridServer(dir.resolve("residents.properties"), "127.0.0.1", httpPort = 0, udpPort = 0).start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val notices = session.notices.recordIn(scope)
+        try {
+            val grid = Grid("local", "Local Region", server.endpoint.loginUrl)
+            val login = LoginClient.login(http, LoginRequest(grid, "Ada Resident", "local", deviceId = "oar-sit"))
+            val agentId = UUID.fromString(login.agentId)
+            session.connect(login)
+            assertEquals(ConnectionState.CONNECTED, session.state.value)
+
+            val starterPrim2Id = UUID(0x1234, 2L)
+            val _ =
+                session.scene.awaitSceneValue(what = "own avatar and starter prim 2 in scene") { scene ->
+                    if (scene.findByFullId(agentId) != null && scene.findByFullId(starterPrim2Id) != null) true else null
+                }
+
+            // Import an OAR that replaces the starter prims with a custom seat prim.
+            val oarBytes = ByteArrayOutputStream()
+            val _ = LocalGridOarCodec.exportOar(
+                regionName = "OAR Sit Region",
+                prims = listOf(
+                    LocalScenePrim(
+                        localId = 1L,
+                        name = "Imported Bench",
+                        x = 132f,
+                        y = 128f,
+                        z = LocalGridServer.TERRAIN_HEIGHT + 1f,
+                        sx = 2f,
+                        sy = 2f,
+                        sz = 2f,
+                    ),
+                ),
+                output = oarBytes,
+            )
+            val importResult = server.importOar(ByteArrayInputStream(oarBytes.toByteArray()))
+            val importedPrim = importResult.prims.single()
+            val importedPrimId = UUID(0x1234, importedPrim.localId)
+
+            val _ =
+                session.scene.awaitSceneValue(what = "imported OAR prim in scene") { scene ->
+                    scene.findByFullId(importedPrimId)
+                }
+
+            // Sitting on the replaced starter prim must now be rejected.
+            assertTrue(session.sitOn(starterPrim2Id))
+            val _ =
+                notices.awaitStateValue(timeoutMs = 3_000L, what = "sit rejection notice for replaced starter prim") { list ->
+                    list.filterIsInstance<ViewerNotice.Error>()
+                        .firstOrNull { it.text.contains("Unable to sit on target object") }
+                }
+            assertFalse(session.isSeated.value)
+            assertEquals(0L, session.scene.findByFullId(agentId)?.parentId)
+
+            // Sitting on the imported OAR prim must succeed and standing up restores parentId == 0.
+            assertTrue(session.sitOn(importedPrimId))
+            session.awaitSitAndScene(timeoutMs = 3_000L, what = "seated on imported OAR prim") {
+                val me = session.scene.findByFullId(agentId)
+                session.isSeated.value && !session.isGroundSitting.value && me?.parentId == importedPrim.localId
+            }
+
+            assertTrue(session.standUp())
+            session.awaitSitAndScene(timeoutMs = 3_000L, what = "stood up from imported OAR prim") {
+                val me = session.scene.findByFullId(agentId)
+                !session.isSeated.value && !session.isGroundSitting.value && me?.parentId == 0L
+            }
+        } finally {
+            val _ = runCatching { session.logout() }
+            scope.cancel()
+            server.close()
+            val _ = dir.deleteRecursively()
         }
     }
 }

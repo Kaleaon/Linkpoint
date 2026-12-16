@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.inventory.NotecardEmbeddedItem
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
@@ -10,10 +11,13 @@ import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.ImDialog
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.WireReader
+import app.linkpoint.core.net.WireWriter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -28,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class NotecardSafetyAndInventoryActionsTest {
 
     private val rootId = UUID.fromString("00000000-0000-4000-8000-000000000001")
+    private val landmarksId = UUID.fromString("00000000-0000-4000-8000-000000000003")
     private val objectsId = UUID.fromString("00000000-0000-4000-8000-000000000006")
     private val notecardsId = UUID.fromString("00000000-0000-4000-8000-000000000007")
     private val outfitFolderId = UUID.fromString("00000000-0000-4000-8000-000000000050")
@@ -49,6 +54,7 @@ class NotecardSafetyAndInventoryActionsTest {
         inventoryRootId = rootId.toString(),
         inventorySkeleton = listOf(
             InventoryFolder(rootId, UUID(0, 0), "My Inventory", 8, 1),
+            InventoryFolder(landmarksId, rootId, "Landmarks", 3, 1),
             InventoryFolder(objectsId, rootId, "Objects", 6, 1),
             InventoryFolder(notecardsId, rootId, "Notecards", 7, 1),
             InventoryFolder(outfitFolderId, rootId, "Cyber Outfit", -1, 1),
@@ -578,6 +584,237 @@ class NotecardSafetyAndInventoryActionsTest {
             assertEquals(3, parsedBucket.assetType)
             assertEquals(giftId, parsedBucket.objectId)
             assertTrue("No-copy item must be removed locally after sharing", session.inventory.value.findItem(giftId) == null)
+        } finally {
+            session.logout()
+            sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun copyInventoryFromNotecardEncodesAllFieldsWithMessageIdLow265() {
+        val agentId = UUID.randomUUID()
+        val sessionId = UUID.randomUUID()
+        val notecardItemId = UUID.randomUUID()
+        val objectId = UUID.randomUUID()
+        val itemId = UUID.randomUUID()
+        val folderId = UUID.randomUUID()
+
+        val pkt = Messages.copyInventoryFromNotecard(
+            agentId = agentId,
+            sessionId = sessionId,
+            notecardItemId = notecardItemId,
+            itemId = itemId,
+            folderId = folderId,
+        )
+        assertEquals(Msg.CopyInventoryFromNotecard, pkt.id)
+        assertEquals(0xFFFF0109.toInt(), pkt.id)
+        assertTrue(pkt.reliable)
+        val r = WireReader(pkt.body)
+        assertEquals(agentId, r.uuid())
+        assertEquals(sessionId, r.uuid())
+        assertEquals(notecardItemId, r.uuid())
+        assertEquals(Messages.NULL_UUID, r.uuid())
+        assertEquals(1, r.u8())
+        assertEquals(itemId, r.uuid())
+        assertEquals(folderId, r.uuid())
+        assertEquals(0, r.remaining)
+
+        val taskPkt = Messages.copyInventoryFromNotecard(
+            agentId = agentId,
+            sessionId = sessionId,
+            notecardItemId = notecardItemId,
+            itemId = itemId,
+            folderId = folderId,
+            objectId = objectId,
+        )
+        val tr = WireReader(taskPkt.body)
+        assertEquals(agentId, tr.uuid())
+        assertEquals(sessionId, tr.uuid())
+        assertEquals(notecardItemId, tr.uuid())
+        assertEquals(objectId, tr.uuid())
+        assertEquals(1, tr.u8())
+        assertEquals(itemId, tr.uuid())
+        assertEquals(folderId, tr.uuid())
+        assertEquals(0, tr.remaining)
+    }
+
+    @Test
+    fun copyInventoryFromNotecardAsyncResolvesDefaultFolderAndReconcilesLiveBulkUpdate() = runBlocking {
+        val sim = FakeSim()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+        }
+        val session = ViewerSession(scope = scope, http = http, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        try {
+            session.connect(buildLogin(sim, "http://sim.test/seed"))
+            val notecardItemId = UUID.randomUUID()
+            val embeddedItemId = UUID.randomUUID()
+            val copiedItemId = UUID.randomUUID()
+            val copiedAssetId = UUID.randomUUID()
+            val embedded = NotecardEmbeddedItem(
+                extCharIndex = 0,
+                itemId = embeddedItemId,
+                name = "Autumn Plaza Landmark",
+                description = "Main store entrance",
+                assetType = 3,
+                invType = 3,
+            )
+
+            val copyJob = async {
+                session.copyInventoryFromNotecardAsync(
+                    notecardItemId = notecardItemId,
+                    embeddedItem = embedded,
+                    deliveryTimeoutMs = 3_000L,
+                )
+            }
+
+            val reqBody = sim.awaitPacket(Msg.CopyInventoryFromNotecard)
+            val r = WireReader(reqBody)
+            assertEquals(sim.agent, r.uuid())
+            r.uuid() // sessionId
+            assertEquals(notecardItemId, r.uuid())
+            assertEquals(Messages.NULL_UUID, r.uuid())
+            assertEquals(1, r.u8())
+            assertEquals(embeddedItemId, r.uuid())
+            assertEquals(landmarksId, r.uuid())
+            assertEquals(0, r.remaining)
+
+            // Deliver the copied item via BulkUpdateInventory (Low 281).
+            val bulkBody = WireWriter()
+                .uuid(sim.agent)
+                .uuid(UUID.randomUUID()) // transactionId
+                .u8(0) // FolderData count
+                .u8(1) // ItemData count
+                .uuid(copiedItemId)
+                .u32(0L) // callbackId
+                .uuid(landmarksId) // folderId
+                .uuid(sim.agent) // creatorId
+                .uuid(sim.agent) // ownerId
+                .uuid(Messages.NULL_UUID) // groupId
+                .u32(0x7fffffffL) // baseMask
+                .u32(0x7fffffffL) // ownerMask
+                .u32(0L) // groupMask
+                .u32(0L) // everyoneMask
+                .u32(0x00082000L) // nextOwnerMask
+                .bool(false) // groupOwned
+                .uuid(copiedAssetId) // assetId
+                .u8(3) // assetType = landmark
+                .u8(3) // invType = landmark
+                .u32(0L) // flags
+                .u8(0) // saleType
+                .s32(0) // salePrice
+                .str1("Autumn Plaza Landmark")
+                .str1("Main store entrance")
+                .s32(1700000000) // creationDate
+                .u32(0L) // crc
+                .toByteArray()
+            sim.inject(Outgoing(Msg.BulkUpdateInventory, bulkBody, reliable = true))
+
+            val returnedId = copyJob.await()
+            assertEquals(copiedItemId, returnedId)
+            val visible = session.inventory.value.items[landmarksId].orEmpty().firstOrNull { it.id == copiedItemId }
+            assertTrue("Copied landmark should be visible in Landmarks folder", visible != null)
+            assertEquals("Autumn Plaza Landmark", visible!!.name)
+        } finally {
+            session.logout()
+            sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun copyInventoryFromNotecardAsyncFallsBackToFolderRefreshWhenNoBulkUpdateArrives() = runBlocking {
+        val sim = FakeSim()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val copiedItemId = UUID.randomUUID()
+        val copiedAssetId = UUID.randomUUID()
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when (url) {
+                "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://sim.test/inv")).toByteArray(),
+                )
+
+                "http://sim.test/inv" -> {
+                    val resp = mapOf(
+                        "folders" to listOf(
+                            mapOf(
+                                "folder_id" to objectsId,
+                                "owner_id" to sim.agent,
+                                "version" to 2,
+                                "descendents" to 1,
+                                "categories" to emptyList<Any>(),
+                                "items" to listOf(
+                                    mapOf(
+                                        "item_id" to copiedItemId,
+                                        "parent_id" to objectsId,
+                                        "asset_id" to copiedAssetId,
+                                        "name" to "Velvet Jacket Demo",
+                                        "desc" to "",
+                                        "type" to 6,
+                                        "inv_type" to 6,
+                                        "flags" to 0,
+                                        "created_at" to 1700000001,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    HttpResponse(200, Llsd.toXml(resp).toByteArray())
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+        val session = ViewerSession(scope = scope, http = http, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        try {
+            session.connect(buildLogin(sim, "http://sim.test/seed"))
+            val notecardItemId = UUID.randomUUID()
+            val embeddedItemId = UUID.randomUUID()
+            val embedded = NotecardEmbeddedItem(
+                extCharIndex = 1,
+                itemId = embeddedItemId,
+                name = "Velvet Jacket Demo",
+                assetType = 6,
+                invType = 6,
+            )
+
+            val returnedId = session.copyInventoryFromNotecardAsync(
+                notecardItemId = notecardItemId,
+                embeddedItem = embedded,
+                deliveryTimeoutMs = 120L,
+            )
+            assertEquals(copiedItemId, returnedId)
+            assertTrue(
+                "Copied object should be visible in Objects folder after fallback refresh",
+                session.inventory.value.items[objectsId].orEmpty().any { it.id == copiedItemId },
+            )
         } finally {
             session.logout()
             sim.close()

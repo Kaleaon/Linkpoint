@@ -4,7 +4,6 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.PendingOffer
-import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.ImDialog
@@ -19,7 +18,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -34,7 +32,6 @@ import java.net.InetAddress
 import java.net.SocketAddress
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.LinkedBlockingQueue
 
 /**
  * Protocol and session tests for ad-hoc multi-resident conference chat sessions:
@@ -109,6 +106,16 @@ class ConferenceSessionTest {
                             imsSignal.signal()
                         }
                     }
+
+                    Msg.LogoutRequest -> {
+                        send(
+                            Outgoing(
+                                Msg.LogoutReply,
+                                WireWriter().uuid(agent).uuid(agent).u8(1).uuid(UUID(0, 0)).toByteArray(),
+                                true,
+                            ),
+                        )
+                    }
                 }
             }
         }.apply {
@@ -160,10 +167,9 @@ class ConferenceSessionTest {
     }
 
     private class FakeCapHttp : Http {
-        val eqEvents = LinkedBlockingQueue<Map<String, Any?>>()
+        val eqEvents = ScriptedEventQueue()
         val chatSessionPosts = CopyOnWriteArrayList<Map<String, Any?>>()
         val postsSignal = TestSignal()
-        private var eqId = 0
 
         override suspend fun get(
             url: String,
@@ -190,21 +196,7 @@ class ConferenceSessionTest {
                 ).toByteArray(),
             )
 
-            url.endsWith("/eq") -> {
-                val batch = mutableListOf<Map<String, Any?>>()
-                val first = eqEvents.poll()
-                if (first != null) {
-                    batch += first
-                    eqEvents.drainTo(batch)
-                    HttpResponse(
-                        200,
-                        Llsd.toXml(mapOf("id" to ++eqId, "events" to batch)).toByteArray(),
-                    )
-                } else {
-                    delay(40)
-                    HttpResponse(502, ByteArray(0))
-                }
-            }
+            url.endsWith("/eq") -> eqEvents.pollResponse()
 
             url.endsWith("/chat-session") -> {
                 val parsed = Llsd.parseXml(body).asLlsdMap()
@@ -265,7 +257,7 @@ class ConferenceSessionTest {
     fun startConferenceSessionSendsDialog14WithPackedInviteesAndSupportsSendAndLeave() = runBlocking {
         ConferenceTestSim().use { sim ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val session = ViewerSession(FakeCapHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            val session = createTestViewerSession(FakeCapHttp(), scope)
             try {
                 session.connect(login(sim))
                 val _ = session.region.awaitStateValue(what = "region") { it }
@@ -325,7 +317,7 @@ class ConferenceSessionTest {
         ConferenceTestSim().use { sim ->
             val http = FakeCapHttp()
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            val session = createTestViewerSession(http, scope)
             try {
                 session.connect(login(sim, seedCap = "http://caps.test/seed"))
                 val _ = session.capabilities.awaitStateValue(what = "ChatSessionRequest cap") { it["ChatSessionRequest"] }
@@ -452,7 +444,7 @@ class ConferenceSessionTest {
     fun udpSessionInviteDeclineAndMuteTextChatEnforcement() = runBlocking {
         ConferenceTestSim().use { sim ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val session = ViewerSession(FakeCapHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            val session = createTestViewerSession(FakeCapHttp(), scope)
             try {
                 session.connect(login(sim))
                 val _ = session.region.awaitStateValue(what = "region") { it }

@@ -79,8 +79,10 @@ class SunMoonMaterialTest {
 
     @Test fun sunIsTextureAsIsCrossFaded() {
         // sunDiscF.glsl:40-42 — c = mix(texA, texB, blend_factor), no multiplier.
-        assertTrue("sun cross-fade mix",
-            src.contains("vec4 sunTex = mix(texture(materialParams_uSunTexture, sunUV), texture(materialParams_uSunTextureNext, sunUV), materialParams.uSunBlend);"))
+        assertTrue(
+            "sun cross-fade mix",
+            src.contains("vec4 sunTex = mix(texture(materialParams_uSunTexture, sunUV), texture(materialParams_uSunTextureNext, sunUV), materialParams.uSunBlend);"),
+        )
         assertTrue("sun added by alpha", src.contains("color += sunTex.rgb * sunTex.a * sunMask;"))
         assertTrue("sun gated on fetch flag", src.contains("if (materialParams.uUseSunTexture > 0.5 && materialParams.uSunUp > 0.5) {"))
         assertFalse("no sun horizon fade", src.contains("c.a *= sun_fade"))
@@ -90,10 +92,14 @@ class SunMoonMaterialTest {
         // moonF.glsl:40-54 — fade = clamp(moon_dir.z² × 4, 0, 1) while above the
         // horizon; c.rgb *= moon_brightness; c.a *= fade. No alternate texture,
         // no blend uniform on the moon path.
-        assertTrue("moon fade formula",
-            src.contains("if (moonDir.z > 0.0) fade = clamp(moonDir.z * moonDir.z * 4.0, 0.0, 1.0);"))
-        assertTrue("moon brightness and fade",
-            src.contains("color += moonTex.rgb * materialParams.uMoonBrightness * moonTex.a * fade * moonMask;"))
+        assertTrue(
+            "moon fade formula",
+            src.contains("if (moonDir.z > 0.0) fade = clamp(moonDir.z * moonDir.z * 4.0, 0.0, 1.0);"),
+        )
+        assertTrue(
+            "moon brightness and fade",
+            src.contains("color += moonTex.rgb * materialParams.uMoonBrightness * moonTex.a * fade * moonMask;"),
+        )
         assertTrue("moon gated on fetch flag", src.contains("if (materialParams.uUseMoonTexture > 0.5 && materialParams.uMoonUp > 0.5) {"))
         assertFalse("no moon next sampler", src.contains("name : uMoonTextureNext"))
         // No discard: the .mat's comment names it (s194 trap) — assert on the statement.
@@ -102,8 +108,10 @@ class SunMoonMaterialTest {
 
     @Test fun discUvIsTheViewersQuadMath() {
         // llvosky.cpp:1100-1142 — tangent-plane projection of the quad.
-        assertTrue("discUV helper",
-            src.contains("vec2 discUV(vec3 dir, vec3 bodyDir, float halfTanX, float halfTanY) {"))
+        assertTrue(
+            "discUV helper",
+            src.contains("vec2 discUV(vec3 dir, vec3 bodyDir, float halfTanX, float halfTanY) {"),
+        )
         assertTrue("sun half-tangent 0.05", src.contains("float sunHalf = 0.05 * materialParams.uSunScale;"))
         assertTrue("moon half-tangent 0.045", src.contains("float moonHalf = 0.045 * materialParams.uMoonScale;"))
         assertTrue("horizon widen", src.contains("float sunHoriz = 1.0 + (1.0 - sunDir.z) * 0.3;"))

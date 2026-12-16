@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,16 +48,25 @@ import app.linkpoint.viewer.ui.rememberShouldScrollCompactNavBar
 import app.linkpoint.viewer.ui.shouldScrollCompactNavBar
 import kotlinx.coroutines.launch
 
+internal val SEGMENTED_SUBVIEW_PANEL_SCROLL_THRESHOLD_DP: Dp = 360.dp
+
 internal fun shouldScrollSegmentedSubViewBar(
     entryCount: Int,
     explicitScrollable: Boolean,
     segStyle: SegStyle,
     windowWidthDp: Dp,
     fontScale: Float,
+    largeTypeEnabled: Boolean = false,
+    panelWidthDp: Dp = windowWidthDp,
 ): Boolean = explicitScrollable ||
     entryCount > 3 ||
     segStyle == SegStyle.PIVOT ||
-    shouldScrollCompactNavBar(windowWidthDp = windowWidthDp, fontScale = fontScale)
+    panelWidthDp < SEGMENTED_SUBVIEW_PANEL_SCROLL_THRESHOLD_DP ||
+    shouldScrollCompactNavBar(
+        windowWidthDp = windowWidthDp,
+        fontScale = fontScale,
+        largeTypeEnabled = largeTypeEnabled,
+    )
 
 /**
  * Unified segmented sub-view bar driven by [LocalLinkpointLook] and [SegStyle].
@@ -146,145 +156,153 @@ fun ThemedSegmentedSubViewBar(
             SegStyle.TEXT -> 8.dp
         }
         val adaptiveScroll = rememberShouldScrollCompactNavBar()
-        val useScroll = scrollable || segStyle == SegStyle.PIVOT || adaptiveScroll
-        val scrollState = rememberScrollState()
-        val scope = rememberCoroutineScope()
-        val rowModifier = if (useScroll) {
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(scrollState)
-                .selectableGroup()
-                .padding(innerPadding)
-        } else {
-            Modifier
-                .fillMaxWidth()
-                .selectableGroup()
-                .padding(innerPadding)
-        }
+        // Panel width, not window width: beside the nav rail a phone-width window leaves a
+        // ~300dp panel, where equal-weight segments ellipsize labels ("ALL FRI...").
+        // Scrolling keeps every label whole (Vince, 2.0.490 Friends panel).
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val useScroll = scrollable ||
+                segStyle == SegStyle.PIVOT ||
+                adaptiveScroll ||
+                maxWidth < SEGMENTED_SUBVIEW_PANEL_SCROLL_THRESHOLD_DP
+            val scrollState = rememberScrollState()
+            val scope = rememberCoroutineScope()
+            val rowModifier = if (useScroll) {
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState)
+                    .selectableGroup()
+                    .padding(innerPadding)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .selectableGroup()
+                    .padding(innerPadding)
+            }
 
-        Row(
-            modifier = rowModifier,
-            horizontalArrangement = Arrangement.spacedBy(itemSpacing),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            entries.forEach { entry ->
-                val selected = entry.id == selectedId
-                val bringIntoViewRequester = remember { BringIntoViewRequester() }
-                LaunchedEffect(selected, useScroll) {
-                    if (useScroll && selected) {
-                        bringIntoViewRequester.bringIntoView()
+            Row(
+                modifier = rowModifier,
+                horizontalArrangement = Arrangement.spacedBy(itemSpacing),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                entries.forEach { entry ->
+                    val selected = entry.id == selectedId
+                    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+                    LaunchedEffect(selected, useScroll) {
+                        if (useScroll && selected) {
+                            bringIntoViewRequester.bringIntoView()
+                        }
                     }
-                }
-                val rawLabel = labelProvider(entry)
-                val displayLabel = when (segStyle) {
-                    SegStyle.PIVOT -> rawLabel.lowercase()
+                    val rawLabel = labelProvider(entry)
+                    val displayLabel = when (segStyle) {
+                        SegStyle.PIVOT -> rawLabel.lowercase()
 
-                    SegStyle.FILL, SegStyle.TEXT ->
-                        if (look.uppercaseLabels) rawLabel.uppercase() else rawLabel
-                }
-                val segBg = if (selected) activeContainer else inactiveContainer
-                val segFg = if (selected) activeContent else inactiveContent
+                        SegStyle.FILL, SegStyle.TEXT ->
+                            if (look.uppercaseLabels) rawLabel.uppercase() else rawLabel
+                    }
+                    val segBg = if (selected) activeContainer else inactiveContainer
+                    val segFg = if (selected) activeContent else inactiveContent
 
-                val itemBaseModifier = if (useScroll) {
-                    Modifier
-                        .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
-                        .bringIntoViewRequester(bringIntoViewRequester)
-                        .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
-                                scope.launch { bringIntoViewRequester.bringIntoView() }
+                    val itemBaseModifier = if (useScroll) {
+                        Modifier
+                            .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
+                            .bringIntoViewRequester(bringIntoViewRequester)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    scope.launch { bringIntoViewRequester.bringIntoView() }
+                                }
                             }
-                        }
-                } else {
-                    Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                }
-
-                val underlineModifier = when (segStyle) {
-                    SegStyle.FILL -> Modifier
-
-                    SegStyle.PIVOT -> if (selected) {
-                        Modifier.drawBehind {
-                            val barPx = 3.dp.toPx()
-                            drawRect(
-                                color = activeContent,
-                                topLeft = Offset(0f, size.height - barPx),
-                                size = Size(size.width, barPx),
-                            )
-                        }
                     } else {
                         Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
                     }
 
-                    SegStyle.TEXT -> if (selected) {
-                        Modifier.drawBehind {
-                            val barPx = 2.dp.toPx()
-                            drawRect(
-                                color = activeContent,
-                                topLeft = Offset(0f, size.height - barPx),
-                                size = Size(size.width, barPx),
-                            )
+                    val underlineModifier = when (segStyle) {
+                        SegStyle.FILL -> Modifier
+
+                        SegStyle.PIVOT -> if (selected) {
+                            Modifier.drawBehind {
+                                val barPx = 3.dp.toPx()
+                                drawRect(
+                                    color = activeContent,
+                                    topLeft = Offset(0f, size.height - barPx),
+                                    size = Size(size.width, barPx),
+                                )
+                            }
+                        } else {
+                            Modifier
                         }
-                    } else {
-                        Modifier
+
+                        SegStyle.TEXT -> if (selected) {
+                            Modifier.drawBehind {
+                                val barPx = 2.dp.toPx()
+                                drawRect(
+                                    color = activeContent,
+                                    topLeft = Offset(0f, size.height - barPx),
+                                    size = Size(size.width, barPx),
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
                     }
-                }
 
-                val textStyle = when (segStyle) {
-                    SegStyle.PIVOT -> MaterialTheme.typography.headlineSmall
-                    SegStyle.FILL, SegStyle.TEXT -> MaterialTheme.typography.labelMedium
-                }
-                val textWeight = when (segStyle) {
-                    SegStyle.PIVOT -> if (selected) FontWeight.Normal else FontWeight.Light
-                    SegStyle.FILL, SegStyle.TEXT -> if (selected) FontWeight.Bold else FontWeight.Medium
-                }
-                val textLetterSpacing = when (segStyle) {
-                    SegStyle.PIVOT -> (-0.25).sp
-                    SegStyle.FILL, SegStyle.TEXT -> if (look.uppercaseLabels) 0.8.sp else 0.sp
-                }
-                val horizontalItemPad = when (segStyle) {
-                    SegStyle.PIVOT -> 4.dp
-                    SegStyle.FILL, SegStyle.TEXT -> 10.dp
-                }
+                    val textStyle = when (segStyle) {
+                        SegStyle.PIVOT -> MaterialTheme.typography.headlineSmall
+                        SegStyle.FILL, SegStyle.TEXT -> MaterialTheme.typography.labelMedium
+                    }
+                    val textWeight = when (segStyle) {
+                        SegStyle.PIVOT -> if (selected) FontWeight.Normal else FontWeight.Light
+                        SegStyle.FILL, SegStyle.TEXT -> if (selected) FontWeight.Bold else FontWeight.Medium
+                    }
+                    val textLetterSpacing = when (segStyle) {
+                        SegStyle.PIVOT -> (-0.25).sp
+                        SegStyle.FILL, SegStyle.TEXT -> if (look.uppercaseLabels) 0.8.sp else 0.sp
+                    }
+                    val horizontalItemPad = when (segStyle) {
+                        SegStyle.PIVOT -> 4.dp
+                        SegStyle.FILL, SegStyle.TEXT -> 10.dp
+                    }
 
-                val badgeCount = badgeCountProvider(entry)
-                val badgeTag = badgeTagProvider(entry)
-                CompositionLocalProvider(LocalFocusRingShape provides segShape) {
-                    Box(
-                        modifier = itemBaseModifier
-                            .clip(segShape)
-                            .background(segBg)
-                            .then(underlineModifier)
-                            .selectable(
-                                selected = selected,
-                                onClick = {
-                                    if (!selected) {
-                                        performUiAudio(UiInteractionSound.TAB_SWITCH)
-                                    }
-                                    onSelect(entry.id)
-                                },
-                                role = Role.Tab,
-                            )
-                            .padding(horizontal = horizontalItemPad, vertical = 6.dp)
-                            .testTag(testTagProvider(entry)),
-                        contentAlignment = if (segStyle == SegStyle.PIVOT) Alignment.BottomStart else Alignment.Center,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    val badgeCount = badgeCountProvider(entry)
+                    val badgeTag = badgeTagProvider(entry)
+                    CompositionLocalProvider(LocalFocusRingShape provides segShape) {
+                        Box(
+                            modifier = itemBaseModifier
+                                .clip(segShape)
+                                .background(segBg)
+                                .then(underlineModifier)
+                                .selectable(
+                                    selected = selected,
+                                    onClick = {
+                                        if (!selected) {
+                                            performUiAudio(UiInteractionSound.TAB_SWITCH)
+                                        }
+                                        onSelect(entry.id)
+                                    },
+                                    role = Role.Tab,
+                                )
+                                .padding(horizontal = horizontalItemPad, vertical = 6.dp)
+                                .testTag(testTagProvider(entry)),
+                            contentAlignment = if (segStyle == SegStyle.PIVOT) Alignment.BottomStart else Alignment.Center,
                         ) {
-                            Text(
-                                text = displayLabel,
-                                style = textStyle,
-                                fontWeight = textWeight,
-                                letterSpacing = textLetterSpacing,
-                                color = segFg,
-                                maxLines = 1,
-                                softWrap = !useScroll,
-                                overflow = if (useScroll) TextOverflow.Clip else TextOverflow.Ellipsis,
-                            )
-                            if (badgeCount > 0) {
-                                LinkpointBadge(count = badgeCount, tag = badgeTag)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = displayLabel,
+                                    style = textStyle,
+                                    fontWeight = textWeight,
+                                    letterSpacing = textLetterSpacing,
+                                    color = segFg,
+                                    maxLines = 1,
+                                    softWrap = !useScroll,
+                                    overflow = if (useScroll) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                )
+                                if (badgeCount > 0) {
+                                    LinkpointBadge(count = badgeCount, tag = badgeTag)
+                                }
                             }
                         }
                     }

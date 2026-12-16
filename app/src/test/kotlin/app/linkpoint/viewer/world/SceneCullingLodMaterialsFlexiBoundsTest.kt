@@ -225,7 +225,7 @@ class SceneCullingLodMaterialsFlexiBoundsTest {
         assertNotEquals(unlitStaticA, unlitDoubleSidedStatic)
         assertNotEquals(unlitDoubleSidedStatic, unlitDoubleSidedAnim)
 
-        // WorldRenderer.materialIsolationKey: isolates only affected faces on non-HUD prims.
+        // WorldRenderer.materialIsolationKey: isolates affected faces on both world and HUD prims.
         val face0Anim = TextureAnimParams(
             mode = TextureAnimParams.ANIM_ON or TextureAnimParams.SMOOTH or TextureAnimParams.LOOP,
             face = 0,
@@ -238,10 +238,12 @@ class SceneCullingLodMaterialsFlexiBoundsTest {
         val animatedPrim = worldPrim(localId = 42L, pos = Vec3.ZERO, textureAnim = face0Anim)
         assertEquals(42L, materialIsolationKeyForFace(animatedPrim, faceIndex = 0, hud = false))
         assertEquals(0L, materialIsolationKeyForFace(animatedPrim, faceIndex = 1, hud = false))
-        assertEquals(0L, materialIsolationKeyForFace(animatedPrim, faceIndex = 0, hud = true))
+        assertEquals(42L, materialIsolationKeyForFace(animatedPrim, faceIndex = 0, hud = true))
+        assertEquals(0L, materialIsolationKeyForFace(animatedPrim, faceIndex = 1, hud = true))
 
         val staticPrim = worldPrim(localId = 43L, pos = Vec3.ZERO, textureAnim = null)
         assertEquals(0L, materialIsolationKeyForFace(staticPrim, faceIndex = 0, hud = false))
+        assertEquals(0L, materialIsolationKeyForFace(staticPrim, faceIndex = 0, hud = true))
     }
 
     // ---- 4. Signature transition & isolated material retirement --------------------------------

@@ -6,6 +6,7 @@ material {
     blending : transparent,
     culling : none,
     depthWrite : false,
+    variantFilter : [ shadowReceiver, skinning, vsm, ssr, stereo ],
     parameters : [
         { type : float,  name : uUseTexture },
         { type : sampler2d, name : uTexture }
@@ -26,6 +27,6 @@ fragment {
         vec4 base = materialParams.uUseTexture > 0.5 ? vec4(srgbToLinear(tex.rgb), tex.a) : vec4(1.0);
         vec4 vcol = getColor();
         vec4 c = base * vec4(srgbToLinear(vcol.rgb), vcol.a);
-        material.baseColor = vec4(c.rgb * c.a, c.a);
+        material.baseColor = vec4(c.rgb * getExposure() * c.a, c.a);
     }
 }

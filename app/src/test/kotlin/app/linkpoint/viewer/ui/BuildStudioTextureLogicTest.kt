@@ -16,6 +16,7 @@ import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.scene.TextureTransformOverride
 import app.linkpoint.core.scene.resolveEditorState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +25,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 class BuildStudioTextureLogicTest {
@@ -370,5 +372,60 @@ class BuildStudioTextureLogicTest {
         assertTrue(pickerSrc.contains("defaultMinSize(minHeight = 48.dp)"))
         assertFalse(pickerSrc.contains("CircularProgressIndicator"))
         assertFalse(Regex("""Color\s*\(\s*0x[0-9A-Fa-f]+""").containsMatchIn(pickerSrc))
+    }
+
+    @Test
+    fun transformAndUvRepeatDecimalRoundTripAcrossLocalizedFormats() {
+        val locales = listOf(
+            Locale.forLanguageTag("en"),
+            Locale.forLanguageTag("de"),
+            Locale.forLanguageTag("fr"),
+            Locale.forLanguageTag("ru"),
+            Locale.forLanguageTag("ar"),
+            Locale.forLanguageTag("ar-EG"),
+        )
+        val previous = Locale.getDefault()
+        try {
+            for (locale in locales) {
+                Locale.setDefault(locale)
+
+                // Position (3 decimals)
+                val posXText = LocaleFormatters.formatDecimal(128.375f, decimals = 3)
+                assertEquals(128.375f, LocaleFormatters.parseDecimalFloat(posXText) ?: -1f, 0.001f)
+
+                // Scale (3 decimals, clamped 0.01f..64f)
+                val scaleText = LocaleFormatters.formatDecimal(2.5f, decimals = 3)
+                val parsedScale = (LocaleFormatters.parseDecimalFloat(scaleText) ?: 1f).coerceIn(0.01f, 64f)
+                assertEquals(2.5f, parsedScale, 0.001f)
+
+                // Rotation (1 decimal, negative preserved)
+                val rotText = LocaleFormatters.formatDecimal(-45.5f, decimals = 1)
+                assertEquals(-45.5f, LocaleFormatters.parseDecimalFloat(rotText) ?: 0f, 0.01f)
+
+                // Legacy UV repeats (2 decimals)
+                val face = FaceAppearance(
+                    textureId = FaceAppearance.BLANK_ID,
+                    color = floatArrayOf(1f, 1f, 1f, 1f),
+                    repeatU = 2.75f,
+                    repeatV = 0.50f,
+                    glow = 0f,
+                )
+                val repUText = LocaleFormatters.formatDecimal(face.repeatU, decimals = 2)
+                val repVText = LocaleFormatters.formatDecimal(face.repeatV, decimals = 2)
+                val updatedFace = face.copy(
+                    repeatU = LocaleFormatters.parseDecimalFloat(repUText) ?: face.repeatU,
+                    repeatV = LocaleFormatters.parseDecimalFloat(repVText) ?: face.repeatV,
+                )
+                assertEquals(2.75f, updatedFace.repeatU, 0.001f)
+                assertEquals(0.50f, updatedFace.repeatV, 0.001f)
+            }
+        } finally {
+            Locale.setDefault(previous)
+        }
+
+        // Arabic-Indic digits with Arabic decimal separator and invalid fallback preservation
+        assertEquals(3.25f, LocaleFormatters.parseDecimalFloat("٣٫٢٥") ?: 1f, 0.001f)
+        assertEquals(-90.5f, LocaleFormatters.parseDecimalFloat("−٩٠٫٥") ?: 0f, 0.01f)
+        assertEquals(1.5f, LocaleFormatters.parseDecimalFloat("1,2,3") ?: 1.5f, 0.001f)
     }
 }

@@ -1,0 +1,585 @@
+package app.linkpoint.viewer.world
+
+import app.linkpoint.core.scene.AvatarComplexity
+import app.linkpoint.core.scene.AvatarRenderOverride
+import app.linkpoint.core.scene.CameraPose
+import app.linkpoint.core.scene.FrustumCuller
+import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.SceneStore
+import app.linkpoint.core.scene.SculptInfo
+import app.linkpoint.core.scene.SculptKind
+import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
+import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.util.UUID
+
+class SharedAvatarPoseCoordinatorThrottlingTest {
+
+    private fun lookingNorthCuller(eye: Vec3 = Vec3(128f, 128f, 25f)): FrustumCuller = FrustumCuller.fromCamera(
+        pose = CameraPose(
+            eye = eye,
+            center = Vec3(eye.x, eye.y + 10f, eye.z),
+            up = Vec3(0f, 0f, 1f),
+            fovYDegrees = 60f,
+        ),
+        aspect = 16f / 9f,
+        near = 0.25f,
+        far = 128f,
+    )
+
+    @Test
+    fun meshDecodeVersionReEvaluatesArcAndTriggersJellyDollOnLowPreset() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val heavyAvId = UUID.randomUUID()
+        val primOnlyAvId = UUID.randomUUID()
+        val meshAssetId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = heavyAvId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        scene.putForTest(SimObject(localId = 30L, fullId = primOnlyAvId, pcode = PCode.AVATAR, position = Vec3(128f, 138f, 25f)))
+        scene.putForTest(
+            SimObject(
+                localId = 201L,
+                fullId = UUID.randomUUID(),
+                parentId = 20L,
+                attachmentPoint = 1,
+                pcode = PCode.PRIM,
+                sculpt = SculptInfo(meshAssetId, type = 5), // MESH
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 301L,
+                fullId = UUID.randomUUID(),
+                parentId = 30L,
+                attachmentPoint = 1,
+                pcode = PCode.PRIM,
+            ),
+        )
+
+        val decodedTriangles = HashMap<UUID, Int>()
+        val triangleLookup: (SimObject) -> Int = { obj ->
+            val sculpt = obj.sculpt
+            if (sculpt != null && sculpt.kind == SculptKind.MESH) {
+                decodedTriangles[sculpt.assetId] ?: AvatarComplexity.defaultTriangleEstimate(obj)
+            } else {
+                AvatarComplexity.defaultTriangleEstimate(obj)
+            }
+        }
+
+        val coordinator = SharedAvatarPoseCoordinator()
+        coordinator.maxAvatarComplexity = GraphicsPreset.LOW.toSnapshot().maxAvatarComplexity
+        assertEquals(35_000, coordinator.maxAvatarComplexity)
+
+        // Before mesh finishes decoding: fallback 1,800 triangles stays under 35,000.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            triangleLookup = triangleLookup,
+            meshDecodeVersion = 0L,
+        )
+        val initialHeavyReport = coordinator.complexityReportFor(heavyAvId)
+        val initialPrimReport = coordinator.complexityReportFor(primOnlyAvId)
+        assertNotNull(initialHeavyReport)
+        assertNotNull(initialPrimReport)
+        assertFalse("Fallback triangle estimate should not JellyDoll yet", coordinator.isJellyDolled(20L))
+
+        // Background mesh decode finishes with 24,000 triangles and increments meshDecodeVersion.
+        decodedTriangles[meshAssetId] = 24_000
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_016_000_000L,
+            ownAvatarId = selfId,
+            triangleLookup = triangleLookup,
+            meshDecodeVersion = 1L,
+        )
+        val updatedHeavyReport = coordinator.complexityReportFor(heavyAvId)!!
+        assertTrue("ARC score must reflect decoded 24,000 triangles", updatedHeavyReport.score > 35_000)
+        assertTrue("Avatar exceeding Low preset cap after decode must switch to JellyDoll", coordinator.isJellyDolled(20L))
+        assertSame(
+            "Avatars without mesh attachments must not re-evaluate ARC on meshDecodeVersion bump",
+            initialPrimReport,
+            coordinator.complexityReportFor(primOnlyAvId),
+        )
+    }
+
+    @Test
+    fun offscreenNonSelfAvatarSkipsPoseAndRefreshesImmediatelyOnFrustumReentry() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val otherId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = otherId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        scene.applyAvatarAnimation(otherId, listOf(animId))
+
+        val culler = lookingNorthCuller(eye = Vec3(128f, 128f, 25f))
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        // Frame 1: visible in front of camera (+Y).
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+        )
+        val initialRev = coordinator.stateFor(20L)!!.poseRevision
+        assertEquals(1L, initialRev)
+
+        // Move avatar behind camera (-Y) so FrustumCuller.intersectsSphere returns false.
+        scene.putForTest(SimObject(localId = 20L, fullId = otherId, pcode = PCode.AVATAR, position = Vec3(128f, 100f, 25f)))
+        var now = 1_000_000_000L
+        repeat(10) {
+            now += 50_000_000L // 50ms steps (> 33ms ACTIVE_SKIN_INTERVAL_NS)
+            coordinator.updatePoses(
+                scene = scene,
+                dt = 0.050f,
+                nowNanos = now,
+                ownAvatarId = selfId,
+                cameraPos = Vec3(128f, 128f, 25f),
+                frustumCuller = culler,
+            )
+        }
+        assertEquals("Offscreen non-self avatar must skip pose computation", initialRev, coordinator.stateFor(20L)!!.poseRevision)
+
+        // Return avatar inside frustum: must refresh immediately on the very first visible frame (even 8ms later).
+        scene.putForTest(SimObject(localId = 20L, fullId = otherId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        now += 8_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+        )
+        assertEquals(
+            "Avatar re-entering camera frustum must immediately refresh pose on the first frame",
+            initialRev + 1L,
+            coordinator.stateFor(20L)!!.poseRevision,
+        )
+    }
+
+    @Test
+    fun jellyDolledAvatarThrottlesPoseAndRefreshesImmediatelyWhenRestored() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val otherId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = otherId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        scene.applyAvatarAnimation(otherId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+        coordinator.avatarOverrides = mapOf(otherId to AvatarRenderOverride.ALWAYS_JELLYDOLL)
+
+        // Frame 1: created as JellyDoll.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertTrue(coordinator.isJellyDolled(20L))
+        val rev1 = coordinator.stateFor(20L)!!.poseRevision
+
+        // After 100ms (3x ACTIVE_SKIN_INTERVAL_NS), JellyDoll must still be throttled (< 250ms).
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.100f,
+            nowNanos = 1_100_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertEquals("JellyDolled avatar must not update at active 33ms cadence", rev1, coordinator.stateFor(20L)!!.poseRevision)
+
+        // Switching from JellyDoll back to full rendering must refresh pose immediately even 10ms later.
+        coordinator.avatarOverrides = mapOf(otherId to AvatarRenderOverride.ALWAYS_RENDER)
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.010f,
+            nowNanos = 1_110_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertFalse(coordinator.isJellyDolled(20L))
+        assertEquals(
+            "Avatar switching from JellyDoll back to full rendering must refresh pose immediately",
+            rev1 + 1L,
+            coordinator.stateFor(20L)!!.poseRevision,
+        )
+    }
+
+    @Test
+    fun batterySaverAndGovernorTiersThrottleNonSelfAndAnimeshWhileKeepingSelfResponsive() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val otherId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = otherId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        scene.applyAvatarAnimation(selfId, listOf(animId))
+        scene.applyAvatarAnimation(otherId, listOf(animId))
+        scene.putForTest(
+            SimObject(
+                localId = 30L,
+                fullId = UUID.randomUUID(),
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 136f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+
+        val culler = lookingNorthCuller(eye = Vec3(128f, 128f, 25f))
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        // Initial frame.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+            batterySaverEnabled = false,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        )
+        assertEquals(1L, coordinator.stateFor(10L)!!.poseRevision)
+        assertEquals(1L, coordinator.stateFor(20L)!!.poseRevision)
+        assertEquals(1L, coordinator.animeshPoseRevision(30L))
+
+        // Under CONSERVE (without Battery Saver): self still updates at 16ms, non-self & animesh are throttled (3x).
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.020f,
+            nowNanos = 1_020_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+            batterySaverEnabled = false,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+        )
+        assertEquals("Self must stay at 16ms cadence under CONSERVE without Battery Saver", 2L, coordinator.stateFor(10L)!!.poseRevision)
+        assertEquals("Non-self must be throttled under CONSERVE at 20ms", 1L, coordinator.stateFor(20L)!!.poseRevision)
+
+        // At +40ms total: under BALANCED (2x = 66ms), non-self is still throttled; under FULL (33ms), it would update.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.020f,
+            nowNanos = 1_040_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+            batterySaverEnabled = false,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.BALANCED,
+        )
+        assertEquals("Non-self must be throttled at 40ms under BALANCED (66ms)", 1L, coordinator.stateFor(20L)!!.poseRevision)
+
+        // Switching to FULL at 40ms allows non-self to update immediately at its normal 33ms cadence.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.001f,
+            nowNanos = 1_041_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+            batterySaverEnabled = false,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        )
+        assertEquals("BudgetTier.FULL must preserve 33ms cadence for visible non-self avatars", 2L, coordinator.stateFor(20L)!!.poseRevision)
+
+        // Under Battery Saver at +120ms total (120ms since animesh init): animesh is throttled (300ms vs 100ms).
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.079f,
+            nowNanos = 1_120_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+            batterySaverEnabled = true,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+        )
+        assertEquals("Animesh must be throttled under Battery Saver at 120ms", 1L, coordinator.animeshPoseRevision(30L))
+
+        // Under Battery Saver, self avatar is throttled from 16ms to 33ms (at +20ms since last self skin it skips).
+        val selfRevBefore = coordinator.stateFor(10L)!!.poseRevision
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.020f,
+            nowNanos = 1_140_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+            frustumCuller = culler,
+            batterySaverEnabled = true,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+        )
+        assertEquals("Battery Saver may throttle self active cadence to 33ms", selfRevBefore, coordinator.stateFor(10L)!!.poseRevision)
+    }
+
+    @Test
+    fun offscreenAnimeshSkipsPoseAndRefreshesOnFrustumReentry() {
+        val scene = SceneStore()
+        scene.putForTest(
+            SimObject(
+                localId = 40L,
+                fullId = UUID.randomUUID(),
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 136f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        val culler = lookingNorthCuller(eye = Vec3(128f, 128f, 25f))
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            frustumCuller = culler,
+        )
+        assertEquals(1L, coordinator.animeshPoseRevision(40L))
+
+        // Move animesh behind camera.
+        scene.putForTest(
+            SimObject(
+                localId = 40L,
+                fullId = UUID.randomUUID(),
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 100f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.250f,
+            nowNanos = 1_250_000_000L,
+            frustumCuller = culler,
+        )
+        assertEquals("Offscreen animesh must skip pose computation", 1L, coordinator.animeshPoseRevision(40L))
+
+        // Re-enter frustum: must immediately update pose on first frame.
+        scene.putForTest(
+            SimObject(
+                localId = 40L,
+                fullId = UUID.randomUUID(),
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 136f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = 1_258_000_000L,
+            frustumCuller = culler,
+        )
+        assertEquals("Animesh re-entering frustum must immediately refresh pose", 2L, coordinator.animeshPoseRevision(40L))
+    }
+
+    @Test
+    fun animeshAttachedToJellyDolledOwnerThrottlesTo250msOnFirstFrameAndRefreshesWhenRestored() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val ownerId = UUID.randomUUID()
+        val animeshId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 130f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = ownerId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(
+            SimObject(
+                localId = 200L,
+                fullId = animeshId,
+                parentId = 20L,
+                attachmentPoint = 1,
+                pcode = PCode.PRIM,
+                position = Vec3(0f, 0f, 0f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.applyObjectAnimation(animeshId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+        coordinator.avatarOverrides = mapOf(ownerId to AvatarRenderOverride.ALWAYS_JELLYDOLL)
+
+        // Frame 1: processAvatar runs before processAnimesh so owner JellyDoll state is visible on frame 1.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertTrue(coordinator.isJellyDolled(20L))
+        assertEquals(1L, coordinator.animeshPoseRevision(200L))
+
+        // At +100ms (well past 33ms active cadence, below 250ms JellyDoll cadence): must stay throttled even if anim revision bumps.
+        scene.applyObjectAnimation(animeshId, listOf(animId, UUID.randomUUID()))
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.100f,
+            nowNanos = 1_100_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertEquals(
+            "Animesh on JellyDolled owner must throttle to 250ms cadence",
+            1L,
+            coordinator.animeshPoseRevision(200L),
+        )
+
+        // At +260ms (>= 250ms JellyDoll cadence): updates once.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.160f,
+            nowNanos = 1_260_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertEquals(2L, coordinator.animeshPoseRevision(200L))
+
+        // Restoring owner from JellyDoll immediately refreshes attached Animesh on the same frame.
+        coordinator.avatarOverrides = mapOf(ownerId to AvatarRenderOverride.ALWAYS_RENDER)
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.010f,
+            nowNanos = 1_270_000_000L,
+            ownAvatarId = selfId,
+            cameraPos = Vec3(128f, 128f, 25f),
+        )
+        assertFalse(coordinator.isJellyDolled(20L))
+        assertEquals(
+            "Animesh must refresh immediately when owner leaves JellyDoll mode",
+            3L,
+            coordinator.animeshPoseRevision(200L),
+        )
+    }
+
+    @Test
+    fun distantAnimeshScalesCadence2xBeyond16mAnd3xBeyond32m() {
+        val scene = SceneStore()
+        val nearId = UUID.randomUUID()
+        val midId = UUID.randomUUID()
+        val farId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+        val camPos = Vec3(128f, 128f, 25f)
+
+        // Near (8m), mid (20m > 16m => 2x = 66ms), far (40m > 32m => 3x = 99ms).
+        scene.putForTest(
+            SimObject(
+                localId = 301L,
+                fullId = nearId,
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 136f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 302L,
+                fullId = midId,
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 148f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 303L,
+                fullId = farId,
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 168f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.applyObjectAnimation(nearId, listOf(animId))
+        scene.applyObjectAnimation(midId, listOf(animId))
+        scene.applyObjectAnimation(farId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        // Frame 1: initial pose for all three.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            cameraPos = camPos,
+        )
+        assertEquals(1L, coordinator.animeshPoseRevision(301L))
+        assertEquals(1L, coordinator.animeshPoseRevision(302L))
+        assertEquals(1L, coordinator.animeshPoseRevision(303L))
+
+        // At +40ms: near (>= 33ms) updates; mid (< 66ms) and far (< 99ms) stay throttled.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.040f,
+            nowNanos = 1_040_000_000L,
+            cameraPos = camPos,
+        )
+        assertEquals(2L, coordinator.animeshPoseRevision(301L))
+        assertEquals("Mid-distance Animesh (>16m) must use 2x cadence (66ms)", 1L, coordinator.animeshPoseRevision(302L))
+        assertEquals("Far-distance Animesh (>32m) must use 3x cadence (99ms)", 1L, coordinator.animeshPoseRevision(303L))
+
+        // At +70ms: mid (>= 66ms) updates; far (< 99ms) stays throttled.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.030f,
+            nowNanos = 1_070_000_000L,
+            cameraPos = camPos,
+        )
+        assertEquals(2L, coordinator.animeshPoseRevision(302L))
+        assertEquals("Far-distance Animesh (>32m) must remain throttled at 70ms", 1L, coordinator.animeshPoseRevision(303L))
+
+        // At +105ms: far (>= 99ms) updates.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.035f,
+            nowNanos = 1_105_000_000L,
+            cameraPos = camPos,
+        )
+        assertEquals(2L, coordinator.animeshPoseRevision(303L))
+    }
+
+    @Test
+    fun bothWorldRendererAndGlesWorldRendererWireDecodedTrianglesAndThrottlingInputs() {
+        val root = File(System.getProperty("user.dir") ?: ".")
+        val worldRenderer = File(root, "src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt").readText()
+        val glesRenderer = File(root, "src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt").readText()
+
+        for ((name, src) in listOf("WorldRenderer" to worldRenderer, "GlesWorldRenderer" to glesRenderer)) {
+            assertTrue("$name must pass triangleLookup = attachmentTriangleLookup", src.contains("triangleLookup = attachmentTriangleLookup"))
+            assertTrue("$name must pass meshDecodeVersion = meshes.decodeCompletionVersion", src.contains("meshDecodeVersion = meshes.decodeCompletionVersion"))
+            assertTrue("$name must pass frustumCuller = frustumCuller", src.contains("frustumCuller = frustumCuller"))
+            assertTrue("$name must pass batterySaverEnabled = batterySaverEnabled", src.contains("batterySaverEnabled = batterySaverEnabled"))
+            assertTrue("$name must peek decoded triangle counts from meshes", src.contains("meshes.peekTriangleCount("))
+        }
+        assertTrue("WorldRenderer must pass governorTier", worldRenderer.contains("governorTier = budget.tier") && worldRenderer.contains("governorTier = currentBudget.tier"))
+        assertTrue("GlesWorldRenderer must pass governorTier = currentBudget.tier", glesRenderer.contains("governorTier = currentBudget.tier"))
+    }
+}

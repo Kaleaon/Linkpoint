@@ -10,7 +10,7 @@ from where).
 
 [Download the latest release](https://github.com/Kaleaon/Linkpoint-Android/releases/latest) · [All releases](https://github.com/Kaleaon/Linkpoint-Android/releases)
 
-**Requires Android 8.0 (Oreo) or newer** (minSdk 26).
+**Requires Android 10 (API 29) or newer** (minSdk 29).
 
 ## Stack
 
@@ -37,8 +37,10 @@ upgraded) before the two trees share material sources again.
 
 ## Get the app
 
-This repo publishes itself: every code push to `main` is tested, built,
-and released automatically. The newest installable APK is always on the
+This repo publishes itself: `.github/workflows/publish.yml` runs on a 6-hour
+schedule (`0 */6 * * *`, plus manual `workflow_dispatch`) to test, build, and
+release `main` automatically whenever non-docs changes land since the latest
+release. The newest installable APK is always on the
 [latest release](https://github.com/Kaleaon/Linkpoint-Android/releases/latest) —
 download `Linkpoint-<version>.apk` and open it on your device (Android
 8.0 / Oreo or newer); builds install over each other. See `docs/AUTO-PUBLISH.md` for how it works.

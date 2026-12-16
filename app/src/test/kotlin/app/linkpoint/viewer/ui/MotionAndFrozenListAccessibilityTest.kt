@@ -127,7 +127,7 @@ class MotionAndFrozenListAccessibilityTest {
         val teleportHeroSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/crystal/TeleportCrystalHero.kt").readText()
         assertTrue(teleportHeroSrc.contains("rememberReducedMotionEnabled()"))
 
-        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt").readText()
+        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt").readText()
         assertTrue(moreSrc.contains("settings_reduce_motion_toggle"))
         assertTrue(moreSrc.contains("R.string.settings_reduce_motion"))
         val settingsStrings = resolveAppFile("src/main/res/values/strings_settings.xml").readText()

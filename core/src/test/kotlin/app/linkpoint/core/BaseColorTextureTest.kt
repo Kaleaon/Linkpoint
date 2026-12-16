@@ -6,9 +6,9 @@ import app.linkpoint.core.scene.ResolvedPbr
 import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.scene.effectiveBaseColorTexture
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Phase 4 PBR end-to-end, step 4 (design §6): the base-colour texture from a
@@ -22,8 +22,7 @@ class BaseColorTextureTest {
     private val matTex = UUID.fromString("22222222-3333-4444-5555-666666666666")
     private val overrideTex = UUID.fromString("33333333-4444-5555-6666-777777777777")
 
-    private fun assetWithBaseTex() =
-        GltfMaterial(textures = mapOf(TextureSlot.BASE_COLOR to matTex))
+    private fun assetWithBaseTex() = GltfMaterial(textures = mapOf(TextureSlot.BASE_COLOR to matTex))
 
     @Test fun materialTextureWinsOverFaceTexture() {
         val pbr = ResolvedPbr.resolve(assetWithBaseTex(), null)

@@ -230,7 +230,7 @@ class BlockedListLogicTest {
 
     @Test
     fun blockedListScreenAndAddDialogFollowPickerAndMuteFlagContracts() {
-        val src = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val src = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/BlockedListScreen.kt")
         val blockedSection = src.substringAfter("internal fun BlockedListScreen(")
         assertTrue("BlockedListScreen must render MuteFlagChipsRow", blockedSection.contains("MuteFlagChipsRow("))
         assertTrue("BlockedListScreen must hide flag chips on BY_NAME entries", blockedSection.contains("entry.type != MuteType.BY_NAME"))

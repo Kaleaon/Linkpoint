@@ -102,12 +102,15 @@ class PeopleHubAndBadgesTest {
 
     @Test
     fun navigationEnumsRemoveRadarAndDuplicateMoreDestinations() {
-        assertEquals(listOf("CHAT", "PEOPLE", "MAP", "WORLD", "MORE"), Tab.entries.map { it.name })
+        assertEquals(
+            listOf("CHAT", "PEOPLE", "MAP", "WORLD", "MORE"),
+            NavDestination.entries.map { it.toTelemetryTabName() }.distinct(),
+        )
         assertEquals(listOf("FRIENDS", "NEARBY", "GROUPS", "CONTACTS"), PeopleHubTab.entries.map { it.name })
         assertTrue(SplitCockpitPane.entries.any { it.name == "PEOPLE" })
         assertFalse(SplitCockpitPane.entries.any { it.name == "RADAR" })
         val moreSrc = File(uiDir(), "ui/MoreScreens.kt").readText()
-        assertFalse(moreSrc.contains("MoreScreen.GROUPS"))
+        assertTrue(moreSrc.contains("MoreScreen.GROUPS"))
         assertFalse(moreSrc.contains("MoreScreen.CONTACTS"))
     }
 
@@ -122,19 +125,25 @@ class PeopleHubAndBadgesTest {
     }
 
     @Test
-    fun allShellFilesWireLocalTabBadgesAndBadgeComponents() {
+    fun allShellFilesWireDestinationBadgesAndBadgeComponents() {
         val rootSrc = File(uiDir(), "ui/Root.kt").readText()
         val designPacksSrc = File(uiDir(), "ui/DesignPackShells.kt").readText()
         val classicSrc = File(uiDir(), "ui/ClassicAppShells.kt").readText()
+        val canonicalSrc = File(uiDir(), "ui/CanonicalPackShells.kt").readText()
 
-        assertTrue(rootSrc.contains("LocalTabBadges"))
+        assertTrue(rootSrc.contains("destinationBadges = destinationBadges"))
         assertTrue(rootSrc.contains("PeopleHubScreen(host)"))
-        assertTrue(rootSrc.contains("BadgedTabIcon"))
+        assertTrue(rootSrc.contains("ShellBadgedTabIcon"))
         assertTrue(rootSrc.contains("LinkpointBadge"))
-        assertTrue(designPacksSrc.contains("LocalTabBadges"))
-        assertTrue(designPacksSrc.contains("BadgedTabIcon"))
-        assertTrue(classicSrc.contains("LocalTabBadges"))
-        assertTrue(classicSrc.contains("BadgedTabIcon"))
+        assertTrue(designPacksSrc.contains("state.badgeCount(dest)"))
+        assertTrue(designPacksSrc.contains("ShellBadgedTabIcon"))
+        assertTrue(classicSrc.contains("state.badgeCount(dest)"))
+        assertTrue(classicSrc.contains("ShellBadgedTabIcon"))
+        assertTrue(canonicalSrc.contains("state.badgeCount(dest)"))
+        assertFalse(rootSrc.contains("LocalTabBadges"))
+        assertFalse(designPacksSrc.contains("LocalTabBadges"))
+        assertFalse(classicSrc.contains("LocalTabBadges"))
+        assertFalse(canonicalSrc.contains("LocalTabBadges"))
     }
 
     @Test
@@ -148,7 +157,7 @@ class PeopleHubAndBadgesTest {
     @Test
     fun compactFriendsRowUsesOverflowSheetAndContactsHasImButton() {
         val peopleSrc = File(uiDir(), "ui/PeopleScreens.kt").readText()
-        val moreSrc = File(uiDir(), "ui/MoreScreens.kt").readText()
+        val moreSrc = File(uiDir(), "ui/ContactsScreen.kt").readText()
         assertTrue(peopleSrc.contains("ThemedBottomSheet"))
         assertTrue(peopleSrc.contains("friend_more_"))
         assertTrue(peopleSrc.contains("people_hub_tab_"))

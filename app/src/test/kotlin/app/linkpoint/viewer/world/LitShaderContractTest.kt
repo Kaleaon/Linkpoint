@@ -1,14 +1,19 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.MatFileParser
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Contract guards for all unified lit PBR Filament shaders (serving both static
- * and GPU-skinned faces: opaque, masked, and blended):
+ * and GPU-skinned faces: opaque, masked, and blended) and double-sided support
+ * across all five prim/mesh Filament materials:
  *
  * - Filament's `prepareMaterial(material)` transforms `material.normal` from
  *   tangent space to world space (`shading_normal`). Any `material.normal`
@@ -16,9 +21,17 @@ import java.io.File
  *   directional and IBL lighting calculations, so normal map sampling must
  *   happen strictly before `prepareMaterial(material)`.
  * - Normal map samples are linear data and must never be sRGB-decoded.
- * - `material.emissive` uses exposure weight `0.0` so normalized glTF emissive
- *   textures and TextureEntry glow evaluate independently of Sunny-16 camera
- *   exposure and can reach Filament's bloom threshold.
+ * - `material.emissive` uses exposure weight `1.0` and `material.postLightingColor.rgb`
+ *   is scaled by `getExposure()` so glTF emissive textures, TextureEntry glow,
+ *   emissive alpha masks, spot-light projectors, analytic amblit, and underwater
+ *   fog scale in lockstep with adaptive camera exposure while preserving `1.0x`
+ *   output at `0.0 EV`.
+ * - All five prim/mesh materials (`prim_lit`, `prim_lit_mask`, `prim_lit_blend`,
+ *   `prim`, `prim_blend`) explicitly declare `doubleSided : false` so `matc`
+ *   emits `MAT_DOSS=0x01` (`MaterialDoubleSidedSet`, enabling runtime
+ *   `MaterialInstance.setDoubleSided` and the `_doubleSided` uniform) while
+ *   keeping `MAT_DOSI=0x00` (`MaterialDoubleSided`, single-sided default) and
+ *   `MAT_CUMO=0x02` (back-face culling default).
  */
 class LitShaderContractTest {
 
@@ -34,6 +47,14 @@ class LitShaderContractTest {
         LitShaderSpec("prim_lit_blend.mat", "materialParams.uUseNormalMap > 0.5", "materialParams_uNormalMap"),
     )
 
+    private val primMaterials = listOf(
+        "prim_lit",
+        "prim_lit_mask",
+        "prim_lit_blend",
+        "prim",
+        "prim_blend",
+    )
+
     private fun materialsDir(): File {
         val prop = System.getProperty("linkpoint.materials.dir")
         val candidates = listOfNotNull(
@@ -45,6 +66,15 @@ class LitShaderContractTest {
             ?: throw AssertionError("materials dir not found; tried: ${candidates.joinToString()}")
     }
 
+    private fun assetsMaterialsDir(): File {
+        val candidates = listOf(
+            File("src/main/assets/materials"),
+            File("app/src/main/assets/materials"),
+        )
+        return candidates.firstOrNull { it.isDirectory }
+            ?: throw AssertionError("assets/materials dir not found; tried: ${candidates.joinToString()}")
+    }
+
     private fun mat(name: String): String {
         val dir = materialsDir()
         val f = File(dir, name)
@@ -53,6 +83,46 @@ class LitShaderContractTest {
             File(File(dir, "include"), includePath).takeIf { it.isFile }?.readText()
                 ?: File(dir, includePath).takeIf { it.isFile }?.readText()
         }
+    }
+
+    private fun extractMaterialHeaderBlock(rawMat: String): String {
+        val withoutLineComments = rawMat.lines().joinToString("\n") { line ->
+            val commentIdx = line.indexOf("//")
+            if (commentIdx >= 0) line.substring(0, commentIdx) else line
+        }
+        val match = Regex("""\bmaterial\s*\{""").find(withoutLineComments)
+            ?: throw AssertionError("material { ... } header block not found")
+        val openBrace = match.range.last
+        var depth = 0
+        for (i in openBrace until withoutLineComments.length) {
+            when (withoutLineComments[i]) {
+                '{' -> depth++
+
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        return withoutLineComments.substring(openBrace + 1, i)
+                    }
+                }
+            }
+        }
+        throw AssertionError("Unterminated material { ... } header block")
+    }
+
+    private fun parseFilamatChunks(bytes: ByteArray): Map<String, ByteArray> {
+        val chunks = LinkedHashMap<String, ByteArray>()
+        var offset = 0
+        while (offset < bytes.size) {
+            assertTrue("Truncated chunk header at offset $offset", offset + 12 <= bytes.size)
+            val tagChars = CharArray(8) { idx -> bytes[offset + 7 - idx].toInt().toChar() }
+            val tag = String(tagChars)
+            val size = ByteBuffer.wrap(bytes, offset + 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            assertTrue("Invalid chunk size $size for $tag at offset $offset", size >= 0 && offset + 12 + size <= bytes.size)
+            chunks[tag] = bytes.copyOfRange(offset + 12, offset + 12 + size)
+            offset += 12 + size
+        }
+        assertEquals("Chunk table did not terminate cleanly at EOF", bytes.size, offset)
+        return chunks
     }
 
     @Test
@@ -106,16 +176,91 @@ class LitShaderContractTest {
     }
 
     @Test
-    fun allSixLitShadersUseExposureIndependentEmissiveWeight() {
+    fun allLitShadersApplyCameraExposureToEmissiveAndPostLighting() {
         for (spec in litShaders) {
             val src = mat(spec.fileName)
             assertTrue(
-                "${spec.fileName}: must assign material.emissive with exposure weight 0.0",
-                src.contains("material.emissive = vec4(emissive, 0.0);"),
+                "${spec.fileName}: must assign material.emissive with exposure weight 1.0",
+                src.contains("material.emissive = vec4(emissive, 1.0);"),
             )
             assertFalse(
-                "${spec.fileName}: must not assign material.emissive with exposure weight 1.0",
-                src.contains("material.emissive = vec4(emissive, 1.0);"),
+                "${spec.fileName}: must not assign material.emissive with exposure weight 0.0",
+                src.contains("material.emissive = vec4(emissive, 0.0);"),
+            )
+            val postAssignIdx = src.lastIndexOf("material.postLightingColor = vec4(")
+            assertTrue(
+                "${spec.fileName}: must assign material.postLightingColor",
+                postAssignIdx >= 0,
+            )
+            assertTrue(
+                "${spec.fileName}: must scale material.postLightingColor RGB by getExposure()",
+                src.contains("getExposure()"),
+            )
+        }
+
+        val terrainSrc = mat("terrain.mat")
+        val terrainPostAssignIdx = terrainSrc.lastIndexOf("material.postLightingColor = vec4(")
+        assertTrue("terrain.mat: must assign material.postLightingColor", terrainPostAssignIdx >= 0)
+        assertTrue(
+            "terrain.mat: must scale material.postLightingColor RGB by getExposure()",
+            terrainSrc.contains("float exposure = getExposure();") &&
+                terrainSrc.contains("material.postLightingColor = vec4(postAdd * exposure, 0.0);"),
+        )
+    }
+
+    @Test
+    fun allFivePrimMaterialsExplicitlyDeclareDoubleSidedFalseInHeader() {
+        val dir = materialsDir()
+        val doubleSidedFalsePattern = Regex("""\bdoubleSided\s*:\s*false\b""")
+        val doubleSidedTruePattern = Regex("""\bdoubleSided\s*:\s*true\b""")
+        for (name in primMaterials) {
+            val matFile = File(dir, "$name.mat")
+            assertTrue("$name.mat missing under $dir", matFile.isFile)
+            val header = extractMaterialHeaderBlock(matFile.readText())
+            assertTrue(
+                "$name.mat: material { ... } header must explicitly declare 'doubleSided : false' so matc enables per-instance setDoubleSided()",
+                doubleSidedFalsePattern.containsMatchIn(header),
+            )
+            assertFalse(
+                "$name.mat: material { ... } header must not default doubleSided to true",
+                doubleSidedTruePattern.containsMatchIn(header),
+            )
+        }
+    }
+
+    @Test
+    fun allFivePrimFilamatBinariesEnableDoubleSidedCapabilityWithSingleSidedDefault() {
+        val assetDir = assetsMaterialsDir()
+        for (name in primMaterials) {
+            val filamat = File(assetDir, "$name.filamat")
+            assertTrue("$name.filamat missing under $assetDir", filamat.isFile)
+            val chunks = parseFilamatChunks(filamat.readBytes())
+
+            val doss = chunks["MAT_DOSS"]
+            assertNotNull("$name.filamat missing MAT_DOSS chunk", doss)
+            assertEquals("$name.filamat MAT_DOSS chunk must be 1 byte", 1, doss!!.size)
+            assertEquals(
+                "$name.filamat must have MAT_DOSS=0x01 (doubleSided capability enabled for runtime setDoubleSided)",
+                0x01.toByte(),
+                doss[0],
+            )
+
+            val dosi = chunks["MAT_DOSI"]
+            assertNotNull("$name.filamat missing MAT_DOSI chunk", dosi)
+            assertEquals("$name.filamat MAT_DOSI chunk must be 1 byte", 1, dosi!!.size)
+            assertEquals(
+                "$name.filamat must have MAT_DOSI=0x00 (single-sided default)",
+                0x00.toByte(),
+                dosi[0],
+            )
+
+            val cumo = chunks["MAT_CUMO"]
+            assertNotNull("$name.filamat missing MAT_CUMO chunk", cumo)
+            assertEquals("$name.filamat MAT_CUMO chunk must be 1 byte", 1, cumo!!.size)
+            assertEquals(
+                "$name.filamat must preserve MAT_CUMO=0x02 (back-face culling default)",
+                0x02.toByte(),
+                cumo[0],
             )
         }
     }

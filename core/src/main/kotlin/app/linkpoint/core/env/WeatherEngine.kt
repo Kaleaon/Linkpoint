@@ -32,7 +32,8 @@ enum class WeatherPreset(
     GENTLE_SNOW("Gentle Snow", PrecipitationKind.SNOW, 0.55f, 0.22f, 25f, 0f, 1.20f),
     BLIZZARD("Blizzard", PrecipitationKind.SNOW, 0.96f, 0.88f, 210f, 0f, 1.60f),
     MISTY_FOG("Misty Fog", PrecipitationKind.SLEET, 0.28f, 0.16f, 10f, 0f, 1.75f),
-    NORTHERN_LIGHTS("Northern Lights", PrecipitationKind.SNOW, 0.20f, 0.15f, 320f, 0f, 1.10f);
+    NORTHERN_LIGHTS("Northern Lights", PrecipitationKind.SNOW, 0.20f, 0.15f, 320f, 0f, 1.10f),
+    ;
 
     fun toSettings(shelterCullingEnabled: Boolean = true): WeatherSettings = WeatherSettings(
         preset = this,
@@ -45,8 +46,7 @@ enum class WeatherPreset(
     )
 
     companion object {
-        fun fromKey(key: String?): WeatherPreset =
-            entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: CLEAR
+        fun fromKey(key: String?): WeatherPreset = entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: CLEAR
     }
 }
 
@@ -155,28 +155,39 @@ object WeatherEngine {
                 dropWidth = 0.022f
                 streakHeight = 0.65f + clampedIntensity * 0.45f
                 swayAmp = 0.03f
-                tintR = 0.78f; tintG = 0.86f; tintB = 0.95f
+                tintR = 0.78f
+                tintG = 0.86f
+                tintB = 0.95f
             }
+
             PrecipitationKind.SNOW -> {
                 fallSpeed = 1.65f + clampedIntensity * 1.4f
                 dropWidth = 0.095f
                 streakHeight = 0.095f
                 swayAmp = 0.42f + windClamped * 0.35f
-                tintR = 0.95f; tintG = 0.97f; tintB = 1.00f
+                tintR = 0.95f
+                tintG = 0.97f
+                tintB = 1.00f
             }
+
             PrecipitationKind.SLEET -> {
                 fallSpeed = 6.2f + clampedIntensity * 3.0f
                 dropWidth = 0.045f
                 streakHeight = 0.24f
                 swayAmp = 0.14f
-                tintR = 0.84f; tintG = 0.89f; tintB = 0.95f
+                tintR = 0.84f
+                tintG = 0.89f
+                tintB = 0.95f
             }
+
             PrecipitationKind.NONE -> {
                 fallSpeed = 0f
                 dropWidth = 0.02f
                 streakHeight = 0.4f
                 swayAmp = 0f
-                tintR = 0.85f; tintG = 0.90f; tintB = 0.96f
+                tintR = 0.85f
+                tintG = 0.90f
+                tintB = 0.96f
             }
         }
 

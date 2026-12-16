@@ -581,4 +581,44 @@ class AssetUploadLogicTest {
         assertTrue("SnapshotPreviewSheet must request dynamic snapshot upload quote", snapshotSheetSrc.contains("requestSnapshotUploadQuote("))
         assertTrue("SnapshotPreviewSheet must confirm upload only after explicit confirmation", snapshotSheetSrc.contains("confirmAssetUpload("))
     }
+
+    @Test
+    fun uploadErrorLiveRegionDeduplicatesAgainstQuoteTrayFailures() {
+        val errMsg = "Upload quote expired (HTTP 410)."
+        assertFalse(
+            "Suppress duplicate live region when quote_error_text already announces the same Expired message",
+            AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
+                uploadError = errMsg,
+                quoteState = UploadQuoteState.Expired(errMsg),
+            ),
+        )
+        assertFalse(
+            "Suppress duplicate live region when quote_error_text already announces the same Failed message",
+            AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
+                uploadError = "Network timeout",
+                quoteState = UploadQuoteState.Failed("Network timeout"),
+            ),
+        )
+        assertTrue(
+            "Announce standalone uploadError when quote tray is Idle",
+            AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
+                uploadError = "Encoded payload is empty; re-select the asset file.",
+                quoteState = UploadQuoteState.Idle,
+            ),
+        )
+        assertTrue(
+            "Announce uploadError when it differs from quote tray failure message",
+            AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
+                uploadError = "Could not save .glb: disk full",
+                quoteState = UploadQuoteState.Failed("Network timeout"),
+            ),
+        )
+        assertFalse(
+            "Do not announce null or blank uploadError",
+            AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
+                uploadError = "   ",
+                quoteState = UploadQuoteState.Idle,
+            ),
+        )
+    }
 }

@@ -42,8 +42,12 @@ data class CloudBind(
 
 /** Decide the cloud noise-texture bind from the two textures' readiness and the scroll rate. */
 fun resolveCloudBind(
-    currentId: UUID, nextId: UUID, currentReady: Boolean, nextReady: Boolean,
-    scrollRate: DoubleArray, blend: Double,
+    currentId: UUID,
+    nextId: UUID,
+    currentReady: Boolean,
+    nextReady: Boolean,
+    scrollRate: DoubleArray,
+    blend: Double,
 ): CloudBind {
     if (!currentReady) return CloudBind(false, null, null, 0.0)
     val factor = if (scrollRate.size >= 2 && scrollRate[0] == 0.0 && scrollRate[1] == 0.0) 0.0 else blend

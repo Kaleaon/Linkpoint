@@ -42,6 +42,20 @@ object PCode {
     const val TREE = 255
 }
 
+/** Values of the `ClickAction` byte sent in `ObjectUpdate` and `ObjectUpdateCompressed`. */
+object ClickAction {
+    const val TOUCH = 0
+    const val SIT = 1
+    const val BUY = 2
+    const val PAY = 3
+    const val OPEN = 4
+    const val PLAY = 5
+    const val OPEN_MEDIA = 6
+    const val ZOOM = 7
+    const val DISABLED = 8
+    const val IGNORE = 9
+}
+
 /** Bits of the sound flags the simulator sends with an object's sound. */
 object SoundFlags {
     const val LOOP = 0x01
@@ -77,6 +91,7 @@ data class SimObject(
      */
     val attachItemId: UUID? = null,
     val pcode: Int = PCode.PRIM,
+    val clickAction: Int = ClickAction.TOUCH,
     val scale: Vec3 = Vec3(0.5f, 0.5f, 0.5f),
     /** Relative to the parent when [parentId] is non-zero, otherwise region-relative. */
     val position: Vec3 = Vec3.ZERO,
@@ -139,6 +154,11 @@ data class SimObject(
      * present with a non-null texture.
      */
     val lightImage: LightImageParams? = null,
+    /**
+     * Reflection probe parameters from ExtraParams `PARAMS_REFLECTION_PROBE` (0x90).
+     * Null when the simulator sent no such block — the object is not a reflection probe.
+     */
+    val reflectionProbe: ReflectionProbeParams? = null,
     val sculpt: SculptInfo? = null,
     val hasFlexible: Boolean = false,
     val flexible: FlexibleParams? = null,
@@ -151,8 +171,12 @@ data class SimObject(
     val particles: ParticleParams? = null,
     val updateFlags: Long = 0,
     val sound: ObjectSound? = null,
+    val physicsData: ObjectPhysicsData? = null,
 ) {
     val isAvatar get() = pcode == PCode.AVATAR
+
+    /** True when the simulator flagged this object as temporary-on-rez (`FLAGS_TEMPORARY_ON_REZ`, e.g. `llAttachToAvatarTemp`). */
+    val isTemporaryOnRez: Boolean get() = (updateFlags and FLAGS_TEMPORARY_ON_REZ) != 0L
 
     /** True when the object carries non-blank, non-water-marker hover text with non-zero alpha. */
     val hasVisibleHoverText: Boolean
@@ -165,6 +189,9 @@ data class SimObject(
 
     /** True when the light has a projection texture (design §6, E-3). */
     val isSpotlight get() = light != null && lightImage?.isSpotlight == true
+
+    /** True when the object carries `PARAMS_REFLECTION_PROBE` (0x90). */
+    val isReflectionProbe get() = reflectionProbe != null
 
     /**
      * Resolves the number of texture/material faces on this object:
@@ -195,6 +222,7 @@ data class SimObject(
         angularVelocity.dot(angularVelocity) > KINEMATICS_EPS_SQ
 
     companion object {
+        const val FLAGS_TEMPORARY_ON_REZ: Long = 0x20000000L
         const val DEFAULT_MAX_FACES: Int = 8
         const val DEFAULT_TEXT_COLOR: Int = 0xFFFFFFFF.toInt()
         private const val KINEMATICS_EPS_SQ = 1e-6f

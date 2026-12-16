@@ -25,16 +25,13 @@ import kotlin.math.sqrt
  * (`waterFogF.glsl:91`: `int_v = waterPlane.w > 0.0 ? view *
  * waterPlane.w/es : vec3(0.0)`).
  *
- * Where the term lands in the trunk: the viewer's `applySkyAndWaterFog` is
- * called ONLY in the alpha/blend passes (`fullbrightF.glsl:92` IS_ALPHA,
- * `materialF.glsl:419` BLEND, `alphaF.glsl:305`, `pbralphaF.glsl:214`,
- * `pbrmetallicroughnessF.glsl:318` ALPHA_BLEND) — never on the opaque lit
- * path, whose objects are fogged through the water surface's framebuffer
- * sample (`waterF.glsl:282-283`). So the trunk fogs `prim_blend.mat` +
- * `prim_lit_mask.mat` only; `prim_lit.mat` (opaque), `terrain.mat` and
- * `prim.mat` get no term. Above-water fragments are unchanged in the trunk
- * (the viewer would run `atmosFragLighting` there; the trunk has no such
- * term — E-2 CLOSED).
+ * Where the term lands in the trunk: because Filament disables view fog
+ * underwater (`FilamentRenderPolicy.resolveViewFog`) and has no fullscreen
+ * underwater fog pass, the trunk applies per-material world-space water fog in
+ * `prim_blend.mat`, `prim_lit.mat`, `prim_lit_mask.mat`, `prim_lit_blend.mat`,
+ * and `terrain.mat`; opaque unlit / HUD `prim.mat` carries no water fog term.
+ * Above-water fragments are unchanged in the trunk (the viewer would run
+ * `atmosFragLighting` there; the trunk has no such term — E-2 CLOSED).
  */
 object WaterFog {
     /** The viewer's F constant (`waterFogF.glsl:111`, `F = 0.98`). */
@@ -101,14 +98,21 @@ object WaterFog {
      * `l = max(depth, 0.1)`.
      */
     fun waterFogViewNoClip(
-        fragPos: DoubleArray, eyePos: DoubleArray, waterHeight: Double,
-        density: Double, ks: Double, fogColor: DoubleArray,
+        fragPos: DoubleArray,
+        eyePos: DoubleArray,
+        waterHeight: Double,
+        density: Double,
+        ks: Double,
+        fogColor: DoubleArray,
     ): Fog {
         val view = scale(sub(fragPos, eyePos), 1.0 / len(sub(fragPos, eyePos)))
         val es = -view[2]
         val e0 = max(waterHeight - eyePos[2], 0.0)
-        val intV = if (eyePos[2] < waterHeight) eyePos.copyOf()
-        else add(eyePos, scale(view, (waterHeight - eyePos[2]) / view[2]))
+        val intV = if (eyePos[2] < waterHeight) {
+            eyePos.copyOf()
+        } else {
+            add(eyePos, scale(view, (waterHeight - eyePos[2]) / view[2]))
+        }
         val depth = len(sub(fragPos, intV))
         val l = max(depth, 0.1)
         val kd = density
@@ -134,8 +138,13 @@ object WaterFog {
      * as the viewer computes it.
      */
     fun applyWaterFog(
-        color: DoubleArray, fragPos: DoubleArray, eyePos: DoubleArray, waterHeight: Double,
-        density: Double, ks: Double, fogColor: DoubleArray,
+        color: DoubleArray,
+        fragPos: DoubleArray,
+        eyePos: DoubleArray,
+        waterHeight: Double,
+        density: Double,
+        ks: Double,
+        fogColor: DoubleArray,
     ): DoubleArray {
         if (fragPos[2] > waterHeight) return color.copyOf()
         val fog = waterFogViewNoClip(fragPos, eyePos, waterHeight, density, ks, fogColor)

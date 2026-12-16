@@ -20,7 +20,6 @@ import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,6 +42,7 @@ import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 
 /** Aggregated display snapshot for a simulator selected on the World Map. */
 internal data class WorldMapSimInfoSnapshot(
@@ -210,7 +210,7 @@ internal fun WorldMapSimInfoCard(
                         color = cs.onSurfaceVariant,
                     )
                 }
-                IconButton(
+                ThemedIconButton(
                     onClick = onRefreshInfo,
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)

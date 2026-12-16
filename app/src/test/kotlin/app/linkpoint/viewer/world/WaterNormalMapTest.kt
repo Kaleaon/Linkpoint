@@ -57,8 +57,10 @@ class WaterNormalMapTest {
         assertTrue("big wave scale 0.04, waveDir1, 0.055", src.contains("vWorld.xy * vec2(0.04, 0.04) + materialParams.uWaveDir1 * t * 0.055"))
         assertTrue("little A scale (0.45, 0.9), waveDir2, 0.13", src.contains("vWorld.xy * vec2(0.45, 0.9) + materialParams.uWaveDir2 * t * 0.13"))
         assertTrue("little B scale (0.1, 0.2), waveDir1, 0.1", src.contains("vWorld.xy * vec2(0.1, 0.2) + materialParams.uWaveDir1 * t * 0.1"))
-        assertTrue("phase time is elapsed * 0.5, gated by uDynamicWaves (Y = 1 is the viewer's phase time)",
-            src.contains("float t = materialParams.uTime * 0.5 * materialParams.uDynamicWaves;"))
+        assertTrue(
+            "phase time is elapsed * 0.5, gated by uDynamicWaves (Y = 1 is the viewer's phase time)",
+            src.contains("float t = materialParams.uTime * 0.5 * materialParams.uDynamicWaves;"),
+        )
     }
 
     @Test fun sixFetchesMixedPerLayerByWaterBlend() {
@@ -66,10 +68,14 @@ class WaterNormalMapTest {
         val fetches = Regex("texture\\(materialParams_uNormalMap2?, ").findAll(src).count()
         assertTrue("expected 6 normal-map fetches, found $fetches", fetches == 6)
         assertTrue("samples decode * 2.0 - 1.0", src.contains(").rgb * 2.0 - 1.0"))
-        assertTrue("each layer mixes current/next by uWaterBlend",
-            src.contains("materialParams.uWaterBlend"))
-        assertTrue("wavef combination (wave1 + wave2*0.4*(1+T) + wave3*0.6*(1+T))*0.5",
-            src.contains("vec3 wavef = (wave1 + wave2 * 0.4 * (1.0 + materialParams.uTurbulence) + wave3 * 0.6 * (1.0 + materialParams.uTurbulence)) * 0.5;"))
+        assertTrue(
+            "each layer mixes current/next by uWaterBlend",
+            src.contains("materialParams.uWaterBlend"),
+        )
+        assertTrue(
+            "wavef combination (wave1 + wave2*0.4*(1+T) + wave3*0.6*(1+T))*0.5",
+            src.contains("vec3 wavef = (wave1 + wave2 * 0.4 * (1.0 + materialParams.uTurbulence) + wave3 * 0.6 * (1.0 + materialParams.uTurbulence)) * 0.5;"),
+        )
     }
 
     @Test fun normalScaleTouchesOnlyTheReflectionNormal() {
@@ -83,15 +89,23 @@ class WaterNormalMapTest {
 
     @Test fun fresnelIsPerLayerWithSquaredDf3() {
         // waterF calculateFresnelFactors:162-179 — layer 2 averages wave2+wave3.
-        assertTrue("layer 2 averages wave2 and wave3",
-            src.contains("dot(viewDir, (wave2 + wave3) * 0.5)"))
+        assertTrue(
+            "layer 2 averages wave2 and wave3",
+            src.contains("dot(viewDir, (wave2 + wave3) * 0.5)"),
+        )
         assertTrue("df3 is squared", src.contains("df3 *= df3;"))
-        assertTrue("df2.x is the reflection mix weight",
-            src.contains("reflectance = min(1.0, df3.x + df3.y + df3.z);"))
-        assertTrue("df2.y is the unsquared radiance scale",
-            src.contains("radianceScale = max(0.0, fo - fs * dot(viewDir, normalize(wavef)));"))
-        assertTrue("sky reflection is scaled by the radiance scale",
-            src.contains("mix(refracted, skyReflection * radianceScale, reflectance)"))
+        assertTrue(
+            "df2.x is the reflection mix weight",
+            src.contains("reflectance = min(1.0, df3.x + df3.y + df3.z);"),
+        )
+        assertTrue(
+            "df2.y is the unsquared radiance scale",
+            src.contains("radianceScale = max(0.0, fo - fs * dot(viewDir, normalize(wavef)));"),
+        )
+        assertTrue(
+            "sky reflection is scaled by the radiance scale",
+            src.contains("mix(refracted, skyReflection * radianceScale, reflectance)"),
+        )
     }
 
     @Test fun analyticPathRemainsTheFallbackBehindTheFlag() {

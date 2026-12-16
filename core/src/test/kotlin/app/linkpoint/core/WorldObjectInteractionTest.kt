@@ -69,13 +69,15 @@ class WorldObjectInteractionTest {
                 val hit = WorldPicker.pick(ray, session.scene, ignoreLocalId = 40L, geometryProvider = cpuProvider)
                 assertNotNull("Ray aimed at Checker Pillar must hit", hit)
                 assertEquals(2L, hit!!.obj.localId)
-                assertTrue(hit.uv.x in 0f..1f && hit.uv.y in 0f..1f)
-                assertTrue(hit.st.x.isFinite() && hit.st.y.isFinite())
-                val expectedSt = HudLayout.stCoords(hit.uv.x, hit.uv.y, pillar.textures?.face(hit.faceIndex))
-                assertEquals(expectedSt.x, hit.st.x, 1e-5f)
-                assertEquals(expectedSt.y, hit.st.y, 1e-5f)
+                assertTrue(hit.st.x in 0f..1f && hit.st.y in 0f..1f)
+                assertTrue(hit.uv.x.isFinite() && hit.uv.y.isFinite())
+                val expectedUv = HudLayout.stCoords(hit.st.x, hit.st.y, pillar.textures?.face(hit.faceIndex))
+                assertEquals(expectedUv.x, hit.uv.x, 1e-5f)
+                assertEquals(expectedUv.y, hit.uv.y, 1e-5f)
+                assertEquals(1f, hit.normal.length(), 1e-4f)
+                assertEquals(1f, hit.binormal.length(), 1e-4f)
 
-                session.touchObject(hit.obj.localId, hit.faceIndex, hit.worldPoint, hit.uv, hit.st)
+                session.touchObject(hit.obj.localId, hit.faceIndex, hit.worldPoint, hit.uv, hit.st, hit.normal, hit.binormal)
                 val touches = grid.awaitState(what = "ObjectGrab and ObjectDeGrab") {
                     it.touchesReceived.takeIf { t -> t.size >= 2 }
                 }
@@ -93,6 +95,12 @@ class WorldObjectInteractionTest {
                 assertEquals(hit.st.y, grab.st.y, 1e-5f)
                 assertEquals(hit.st.x, deGrab.st.x, 1e-5f)
                 assertEquals(hit.st.y, deGrab.st.y, 1e-5f)
+                assertEquals(hit.normal.x, grab.normal.x, 1e-5f)
+                assertEquals(hit.normal.y, grab.normal.y, 1e-5f)
+                assertEquals(hit.normal.z, grab.normal.z, 1e-5f)
+                assertEquals(hit.binormal.x, grab.binormal.x, 1e-5f)
+                assertEquals(hit.binormal.y, grab.binormal.y, 1e-5f)
+                assertEquals(hit.binormal.z, grab.binormal.z, 1e-5f)
 
                 // 2. Mesh triangle hit accuracy on Object #6 (Pyramid Shrine).
                 val pyramid = session.scene.awaitObject(6L)

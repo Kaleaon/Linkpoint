@@ -25,8 +25,10 @@ import org.junit.Test
 class SunShadowTest {
     private val up = Vec3(0f, 0f, 1f)
     private val left = Vec3(0f, 1f, 0f)
+
     /** Sun straight overhead: the light travels down −Z. */
     private val down = Vec3(0f, 0f, -1f)
+
     /** Sun on the horizon to the east: the light travels +X. */
     private val east = Vec3(1f, 0f, 0f)
 
@@ -34,16 +36,14 @@ class SunShadowTest {
     // hand-computed (double) value differs from the Float result by up
     // to ~5e-4 at plane 2 (108.05828 vs 108.05781); 1e-3 still pins the
     // formula to ~1e-5 relative.
-    private fun assertPlaneEquals(expected: Float, actual: Float) =
-        assertEquals(expected.toDouble(), actual.toDouble(), 1e-3)
+    private fun assertPlaneEquals(expected: Float, actual: Float) = assertEquals(expected.toDouble(), actual.toDouble(), 1e-3)
 
     // ---- split formula ----
 
     @Test fun noonSplitsUseDefaultExponent() {
         // near 0.1, far 256, range 255.9; da = 1 − max(1, 0) = 0 → sxp = 3.
         // x = (i+1)/4 cubed: 0.015625, 0.125, 0.421875, 1.0.
-        val s = resolveSunShadowSplits(
-            0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val s = resolveSunShadowSplits(0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
         assertEquals(0.1f, s.near)
         assertEquals(256f, s.far)
         assertPlaneEquals(5.123046875f, s.clipPlanes[0])
@@ -58,15 +58,13 @@ class SunShadowTest {
 
     @Test fun exponentFollowsLightDirection() {
         // Non-default exponent (1, 2, 1): overhead sun → da = 0 → sxp = 2.
-        val overhead = resolveSunShadowSplits(
-            0.1f, 256f, 1100f, Vec3(1f, 2f, 1f), down, up, left)
+        val overhead = resolveSunShadowSplits(0.1f, 256f, 1100f, Vec3(1f, 2f, 1f), down, up, left)
         assertPlaneEquals(20.1171875f, overhead.clipPlanes[0])
         assertPlaneEquals(64.075f, overhead.clipPlanes[1])
         assertPlaneEquals(144.04375f, overhead.clipPlanes[2])
         assertPlaneEquals(256f, overhead.clipPlanes[3])
         // Horizon sun → da = 1 → sxp = 1: the splits spread uniformly.
-        val horizon = resolveSunShadowSplits(
-            0.1f, 256f, 1100f, Vec3(1f, 2f, 1f), east, up, left)
+        val horizon = resolveSunShadowSplits(0.1f, 256f, 1100f, Vec3(1f, 2f, 1f), east, up, left)
         assertPlaneEquals(80.09375f, horizon.clipPlanes[0])
         assertPlaneEquals(128.05f, horizon.clipPlanes[1])
         assertPlaneEquals(192.025f, horizon.clipPlanes[2])
@@ -78,28 +76,23 @@ class SunShadowTest {
         // direction term exists in the formula but cannot move the splits
         // at the shipped default. Pin it so a future default change is
         // a deliberate edit, not a silent behaviour change.
-        val overhead = resolveSunShadowSplits(
-            0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
-        val horizon = resolveSunShadowSplits(
-            0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, east, up, left)
+        val overhead = resolveSunShadowSplits(0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val horizon = resolveSunShadowSplits(0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, east, up, left)
         assertArrayEquals(overhead.clipPlanes, horizon.clipPlanes, 0f)
     }
 
     @Test fun nearFarClampsApply() {
-        val s = resolveSunShadowSplits(
-            0.001f, 5f, 100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val s = resolveSunShadowSplits(0.001f, 5f, 100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
         assertEquals(0.01f, s.near)
         assertEquals(16f, s.far)
         assertPlaneEquals(16f, s.clipPlanes[3])
-        val far = resolveSunShadowSplits(
-            10f, 1000f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val far = resolveSunShadowSplits(10f, 1000f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
         assertEquals(4f, far.near)
         assertEquals(512f, far.far)
     }
 
     @Test fun planesAreStrictlyIncreasing() {
-        val s = resolveSunShadowSplits(
-            0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val s = resolveSunShadowSplits(0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
         assertEquals(SUN_CASCADES, s.clipPlanes.size)
         assertEquals(SUN_CASCADES - 1, s.fractions.size)
         for (i in 0 until s.clipPlanes.size - 1) {
@@ -125,13 +118,11 @@ class SunShadowTest {
     // ---- composed options ----
 
     @Test fun resolveOptionsTakesMaxDimensionForSquareMap() {
-        val o = resolveSunShadowOptions(
-            1920, 1080, 0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val o = resolveSunShadowOptions(1920, 1080, 0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
         assertEquals(1936, o.mapSize)
         assertEquals(3, o.splitFractions.size)
         assertEquals(0.125, o.splitFractions[1].toDouble(), 1e-6)
-        val small = resolveSunShadowOptions(
-            800, 600, 0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val small = resolveSunShadowOptions(800, 600, 0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
         assertEquals(816, small.mapSize)
     }
 

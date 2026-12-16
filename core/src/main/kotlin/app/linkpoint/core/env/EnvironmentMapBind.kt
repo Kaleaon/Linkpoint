@@ -54,6 +54,9 @@ data class EnvironmentMapBind<T>(
  */
 fun <T> resolveEnvironmentMapBind(texture: T?, applied: T?): EnvironmentMapBind<T> {
     if (texture === applied) return EnvironmentMapBind(false, null, false)
-    return if (texture != null) EnvironmentMapBind(true, texture, true)
-    else EnvironmentMapBind(true, null, false)
+    return if (texture != null) {
+        EnvironmentMapBind(true, texture, true)
+    } else {
+        EnvironmentMapBind(true, null, false)
+    }
 }

@@ -45,82 +45,6 @@ import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 
 /**
- * Non-blocking banner shown when an in-world LSL script requests runtime permissions
- * (`llRequestPermissions` / `ScriptQuestion`). Adapts to all 6 Linkpoint Layout Packs.
- */
-@Composable
-fun ScriptPermissionBanner(
-    host: ViewerHost,
-    modifier: Modifier = Modifier,
-) {
-    val prompts by host.session.scriptPermissions.collectAsState()
-    val doNotDisturb by host.session.doNotDisturb.collectAsState()
-    val cautionPrompt = prompts.firstOrNull { it.requiresCaution }
-    if (cautionPrompt != null) {
-        ScriptCautionModal(
-            prompt = cautionPrompt,
-            onDeny = { host.session.answerScriptPermission(cautionPrompt, grant = false) },
-            onGrant = { host.session.answerScriptPermission(cautionPrompt, grant = true) },
-        )
-        return
-    }
-    if (doNotDisturb) return
-    val prompt = prompts.firstOrNull() ?: return
-    val cs = MaterialTheme.colorScheme
-
-    val objectLabel = prompt.objectName.ifBlank { "Scripted Object" }
-    val ownerLabel = prompt.objectOwner.ifBlank { "Unknown" }
-    val permsLabel = prompt.permissionLabels.joinToString(", ")
-
-    ThemedToolPanel(
-        title = "Script Permission Request",
-        subtitle = "$objectLabel · Owner: $ownerLabel",
-        accentColor = cs.tertiary,
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-            .testTag("script_permission_banner"),
-    ) {
-        Text(
-            text = stringResource(R.string.social_social_and_rlva_requests, permsLabel),
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.linkpointAssertiveAlert(
-                announcement = "Script permission request from $objectLabel, owner $ownerLabel. Requests: $permsLabel",
-            ),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-        ) {
-            ThemedButton(
-                onClick = { host.session.answerScriptPermission(prompt, grant = false) },
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .semantics {
-                        contentDescription = "Deny $permsLabel for $objectLabel (Owner: $ownerLabel)"
-                    }
-                    .testTag("script_permission_deny"),
-                variant = ThemedButtonVariant.OUTLINED,
-            ) {
-                Text(stringResource(R.string.social_social_and_rlva_deny))
-            }
-            ThemedButton(
-                onClick = { host.session.answerScriptPermission(prompt, grant = true) },
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .semantics {
-                        contentDescription = "Grant $permsLabel to $objectLabel (Owner: $ownerLabel)"
-                    }
-                    .testTag("script_permission_grant"),
-            ) {
-                Text(stringResource(R.string.social_social_and_rlva_grant))
-            }
-        }
-    }
-}
-
-/**
  * Audit panel showing active Firestorm-compatible RLVa restrictions grouped by issuing object,
  * with a one-tap emergency clear button. RLVa is strictly OFF by default in Settings.
  */
@@ -162,6 +86,13 @@ fun RlvaAuditSheet(
             val rlva = host.session.rlva
             val activeFlags = buildList {
                 if (!rlva.canFly()) add("Fly locked")
+                if (!rlva.canAlwaysRun()) add("Always Run locked")
+                if (!rlva.canTempRun()) add("Sprint locked")
+                if (!rlva.canSit()) add("Sit locked")
+                if (!rlva.canSitGround()) add("Ground sit locked")
+                rlva.maxSitDistanceMeters()?.let { dist ->
+                    add("Sit ≤ ${"%.1f".format(dist)}m")
+                }
                 if (!rlva.canOpenInventory()) add("Inventory locked")
                 if (!rlva.canOpenWorldMap()) add("World Map locked")
                 if (!rlva.canShowMinimap()) add("Mini-Map hidden")
@@ -302,7 +233,7 @@ fun RlvaLockedScreenPlaceholder(
 
 /**
  * Non-blocking consent banner shown when an unapproved in-world scripted object sends a
- * Lovense Standard API `OwnerSay` command. Mirrors [ScriptPermissionBanner].
+ * Lovense Standard API `OwnerSay` command. Mirrors [ScriptPermissionSheetContent].
  */
 @Composable
 fun LovenseConsentBanner(

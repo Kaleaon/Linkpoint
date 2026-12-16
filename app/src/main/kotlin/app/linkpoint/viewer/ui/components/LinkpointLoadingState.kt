@@ -60,17 +60,17 @@ object LinkpointLoadingStateDefaults {
         LinkpointLoadingLayout.Block -> CrystalLoaderVariant.Block
     }
 
-    fun resolveIndicatorSize(layout: LinkpointLoadingLayout, customSize: Dp? = null): Dp =
-        customSize ?: when (layout) {
-            LinkpointLoadingLayout.Inline -> DEFAULT_INLINE_SIZE
-            LinkpointLoadingLayout.Block -> DEFAULT_BLOCK_SIZE
-        }
+    fun resolveIndicatorSize(layout: LinkpointLoadingLayout, customSize: Dp? = null): Dp = customSize ?: when (layout) {
+        LinkpointLoadingLayout.Inline -> DEFAULT_INLINE_SIZE
+        LinkpointLoadingLayout.Block -> DEFAULT_BLOCK_SIZE
+    }
 
     fun defaultContentPadding(layout: LinkpointLoadingLayout): PaddingValues = when (layout) {
         LinkpointLoadingLayout.Inline -> PaddingValues(
             horizontal = INLINE_PADDING_HORIZONTAL,
             vertical = INLINE_PADDING_VERTICAL,
         )
+
         LinkpointLoadingLayout.Block -> PaddingValues(BLOCK_PADDING)
     }
 
@@ -103,7 +103,7 @@ fun Modifier.linkpointLoadingStatusSemantics(
     resolvedDescription: String,
     liveRegionMode: LiveRegionMode = LinkpointLoadingStateDefaults.DEFAULT_LIVE_REGION,
 ): Modifier = clearAndSetSemantics(
-    LinkpointLoadingStateDefaults.buildStatusSemantics(resolvedDescription, liveRegionMode)
+    LinkpointLoadingStateDefaults.buildStatusSemantics(resolvedDescription, liveRegionMode),
 )
 
 /**
@@ -269,7 +269,7 @@ fun LinkpointLoadingState(
 @Composable
 private fun ActionSlot(action: @Composable () -> Unit) {
     CompositionLocalProvider(
-        LocalMinimumInteractiveComponentSize provides LinkpointLoadingStateDefaults.MIN_ACTION_TOUCH_TARGET
+        LocalMinimumInteractiveComponentSize provides LinkpointLoadingStateDefaults.MIN_ACTION_TOUCH_TARGET,
     ) {
         Box(
             modifier = Modifier.defaultMinSize(

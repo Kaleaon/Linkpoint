@@ -13,6 +13,7 @@ import app.linkpoint.core.tools.ActiveGesture
 import app.linkpoint.core.tools.GestureEngine
 import app.linkpoint.core.tools.GestureStep
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -133,9 +134,65 @@ class SplashGestureSearchParcelTest {
         assertTrue(parsed.steps[1] is GestureStep.Sound)
         assertEquals(soundId, (parsed.steps[1] as GestureStep.Sound).assetId)
         assertTrue(parsed.steps[2] is GestureStep.Wait)
-        assertEquals(0.5f, (parsed.steps[2] as GestureStep.Wait).waitSeconds, 0.001f)
+        val parsedWait = parsed.steps[2] as GestureStep.Wait
+        assertEquals(0.5f, parsedWait.waitSeconds, 0.001f)
+        assertFalse(parsedWait.waitForAnimations)
+        assertTrue(parsedWait.waitForTime)
         assertTrue(parsed.steps[3] is GestureStep.Chat)
         assertEquals("Hello everyone!", (parsed.steps[3] as GestureStep.Chat).text)
+
+        // Verify all LLMultiGesture wait flag combinations (0, 1, 2, 3).
+        val waitFlagsRaw = """
+            2
+            0
+            0
+            /waitcheck
+
+            5
+            3
+            0.0
+            0
+            3
+            1.25
+            0
+            3
+            0.75
+            ${GestureEngine.WAIT_FLAG_TIME}
+            3
+            2.0
+            ${GestureEngine.WAIT_FLAG_ALL_ANIM}
+            3
+            1.5
+            ${GestureEngine.WAIT_FLAG_TIME or GestureEngine.WAIT_FLAG_ALL_ANIM}
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val parsedWaits = GestureEngine.parseAsset(waitFlagsRaw)
+        assertNotNull(parsedWaits)
+        assertEquals(5, parsedWaits!!.steps.size)
+
+        val waitFlag0Zero = parsedWaits.steps[0] as GestureStep.Wait
+        assertEquals(0f, waitFlag0Zero.waitSeconds, 0.001f)
+        assertFalse(waitFlag0Zero.waitForTime)
+        assertFalse(waitFlag0Zero.waitForAnimations)
+
+        val waitFlag0Positive = parsedWaits.steps[1] as GestureStep.Wait
+        assertEquals(1.25f, waitFlag0Positive.waitSeconds, 0.001f)
+        assertTrue(waitFlag0Positive.waitForTime)
+        assertFalse(waitFlag0Positive.waitForAnimations)
+
+        val waitFlag1 = parsedWaits.steps[2] as GestureStep.Wait
+        assertEquals(0.75f, waitFlag1.waitSeconds, 0.001f)
+        assertTrue(waitFlag1.waitForTime)
+        assertFalse(waitFlag1.waitForAnimations)
+
+        val waitFlag2 = parsedWaits.steps[3] as GestureStep.Wait
+        assertEquals(2.0f, waitFlag2.waitSeconds, 0.001f)
+        assertFalse(waitFlag2.waitForTime)
+        assertTrue(waitFlag2.waitForAnimations)
+
+        val waitFlag3 = parsedWaits.steps[4] as GestureStep.Wait
+        assertEquals(1.5f, waitFlag3.waitSeconds, 0.001f)
+        assertTrue(waitFlag3.waitForTime)
+        assertTrue(waitFlag3.waitForAnimations)
 
         val active = listOf(
             ActiveGesture(
@@ -147,6 +204,15 @@ class SplashGestureSearchParcelTest {
                 steps = parsed.steps,
                 loaded = true,
             ),
+            ActiveGesture(
+                itemId = UUID.randomUUID(),
+                assetId = UUID.randomUUID(),
+                name = "SilentEmote",
+                trigger = "/bow",
+                replaceWith = "",
+                steps = emptyList(),
+                loaded = true,
+            ),
         )
         val exact = GestureEngine.matchChatTrigger("/WAVE", active)
         assertNotNull(exact)
@@ -155,6 +221,14 @@ class SplashGestureSearchParcelTest {
         val prefixed = GestureEngine.matchChatTrigger("/wave to the crowd", active)
         assertNotNull(prefixed)
         assertEquals("waves warmly to the crowd", prefixed!!.second)
+
+        val blankExact = GestureEngine.matchChatTrigger("/bow", active)
+        assertNotNull(blankExact)
+        assertEquals("", blankExact!!.second)
+
+        val blankPrefixed = GestureEngine.matchChatTrigger("/bow good evening everyone", active)
+        assertNotNull(blankPrefixed)
+        assertEquals("good evening everyone", blankPrefixed!!.second)
 
         assertNull(GestureEngine.matchChatTrigger("/waving", active))
         assertNull(GestureEngine.matchChatTrigger("just chatting", active))

@@ -18,7 +18,7 @@ loads it, runs the stable OpenSim live suites through Gradle, then stops OpenSim
 Needs: python3, java 17+, curl, unzip, .NET 8 runtime (`dotnet`) and libgdiplus
 (Debian/Ubuntu: apt-get install -y dotnet-sdk-8.0 libgdiplus).
 """
-import argparse, hashlib, os, re, shutil, stat, subprocess, sys, tarfile, time, urllib.request, zipfile
+import argparse, hashlib, os, re, shutil, ssl, stat, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CACHE = os.path.expanduser("~/.cache/linkpoint-opensim")
@@ -31,22 +31,88 @@ DIST_SHA256 = os.environ.get(
     "OPENSIM_DIST_SHA256",
     "" if "OPENSIM_DIST_URL" in os.environ and os.environ["OPENSIM_DIST_URL"] != DEFAULT_DIST else DEFAULT_DIST_SHA256,
 )
-DEFAULT_BIG_OAR = "https://www.outworldz.com/cgi/sculpt-save.plx?File=/Sculpts/cgi/files/OAR-Furniture_Vault(1X1).tgz"
+def parse_url_list(raw):
+    """Parse a comma-, whitespace-, or newline-separated URL list, ignoring empty tokens and duplicates."""
+    if not raw:
+        return []
+    urls = []
+    seen = set()
+    for token in re.split(r"[\s,]+", raw.strip()):
+        if token and token not in seen:
+            seen.add(token)
+            urls.append(token)
+    return urls
+
+DEFAULT_BIG_OAR_TAG = "opensim-oar-furniture-vault-497ff7cb"
+DEFAULT_BIG_OAR = (
+    f"https://github.com/Kaleaon/Linkpoint-Android/releases/download/"
+    f"{DEFAULT_BIG_OAR_TAG}/OAR-Furniture_Vault(1X1).tgz"
+)
 DEFAULT_BIG_OAR_SHA256 = "497ff7cba7e5e2db0e40195ab0a80e5488839948848e6a6f32c8f4e618643b88"
 BIG_OAR_FILENAME = "OAR-Furniture_Vault(1X1).tgz"
 BIG_OAR = os.environ.get("OPENSIM_BIG_OAR_URL", DEFAULT_BIG_OAR)
+BIG_OAR_MIRROR_URLS = tuple(parse_url_list(os.environ.get("OPENSIM_BIG_OAR_MIRROR_URLS", "")))
 BIG_OAR_SHA256 = os.environ.get(
     "OPENSIM_BIG_OAR_SHA256",
     "" if "OPENSIM_BIG_OAR_URL" in os.environ and os.environ["OPENSIM_BIG_OAR_URL"] != DEFAULT_BIG_OAR else DEFAULT_BIG_OAR_SHA256,
 )
-CURL_DOWNLOAD_FLAGS = (
-    "-fsSL",
-    "--connect-timeout", "30",
-    "--speed-limit", "102400",
-    "--speed-time", "60",
-    "-m", "600",
-    "--retry", "2",
-)
+
+def resolve_big_oar_urls(big_oar=None, mirror_urls=None):
+    """Return ordered download URLs for the big OAR, placing configured mirrors before DEFAULT_BIG_OAR."""
+    target = BIG_OAR if big_oar is None else big_oar
+    mirrors = BIG_OAR_MIRROR_URLS if mirror_urls is None else tuple(mirror_urls)
+    if target != DEFAULT_BIG_OAR:
+        return (target,)
+    urls = list(mirrors)
+    if target not in urls:
+        urls.append(target)
+    return tuple(urls)
+
+BIG_OAR_URLS = resolve_big_oar_urls()
+DEFAULT_CURL_CONNECT_TIMEOUT = 30
+DEFAULT_CURL_SPEED_LIMIT = 32768
+DEFAULT_CURL_SPEED_TIME = 60
+DEFAULT_DOWNLOAD_MAX_TIME = 1800
+DEFAULT_CURL_MAX_TIME = DEFAULT_DOWNLOAD_MAX_TIME
+DOWNLOAD_ATTEMPTS_PER_URL = 2
+DOWNLOAD_RETRY_BACKOFF_SECONDS = 2.0
+NON_RETRYABLE_TLS_CURL_EXIT_CODES = frozenset({35, 51, 58, 59, 60, 77, 83, 90, 91})
+
+def _env_positive_int(env, key, default):
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        sys.exit(f"invalid {key}={raw!r}: must be a positive integer")
+    if value <= 0:
+        sys.exit(f"invalid {key}={raw!r}: must be a positive integer")
+    return value
+
+def _resolve_download_max_time(env=None):
+    source = os.environ if env is None else env
+    if (source.get("OPENSIM_CURL_MAX_TIME") or "").strip():
+        return _env_positive_int(source, "OPENSIM_CURL_MAX_TIME", DEFAULT_CURL_MAX_TIME)
+    return _env_positive_int(source, "OPENSIM_DOWNLOAD_MAX_TIME", DEFAULT_DOWNLOAD_MAX_TIME)
+
+def build_curl_download_flags(env=None):
+    source = os.environ if env is None else env
+    connect_timeout = _env_positive_int(source, "OPENSIM_CURL_CONNECT_TIMEOUT", DEFAULT_CURL_CONNECT_TIMEOUT)
+    speed_limit = _env_positive_int(source, "OPENSIM_CURL_SPEED_LIMIT", DEFAULT_CURL_SPEED_LIMIT)
+    speed_time = _env_positive_int(source, "OPENSIM_CURL_SPEED_TIME", DEFAULT_CURL_SPEED_TIME)
+    max_time = _resolve_download_max_time(source)
+    return (
+        "-fsSL",
+        "--connect-timeout", str(connect_timeout),
+        "--speed-limit", str(speed_limit),
+        "--speed-time", str(speed_time),
+        "-m", str(max_time),
+        "--retry", "0",
+    )
+
+DOWNLOAD_MAX_TIME = _resolve_download_max_time()
+CURL_DOWNLOAD_FLAGS = build_curl_download_flags()
 LOGIN_PORT = int(os.environ.get("OPENSIM_LOGIN_PORT", "9002"))
 UDP_PORT = int(os.environ.get("OPENSIM_UDP_PORT", "9100"))
 NEIGHBOUR_UDP = int(os.environ.get("OPENSIM_NEIGHBOUR_UDP_PORT", "9101"))
@@ -78,10 +144,24 @@ def sha256_file(path):
             h.update(chunk)
     return h.hexdigest()
 
+def _remove_if_exists(path):
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
 def download(url, dest, expected_sha256):
+    if isinstance(url, str):
+        url_list = [url.strip()] if url.strip() else []
+    else:
+        url_list = [u.strip() for u in url if isinstance(u, str) and u.strip()]
+    if not url_list:
+        sys.exit(f"no download URLs provided for {dest}")
+    url_desc = url_list[0] if len(url_list) == 1 else ", ".join(url_list)
     expected = (expected_sha256 or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
-        sys.exit(f"missing or invalid expected SHA-256 for {url}: {expected_sha256!r} (set OPENSIM_DIST_SHA256 / OPENSIM_BIG_OAR_SHA256)")
+        sys.exit(f"missing or invalid expected SHA-256 for {url_desc}: {expected_sha256!r} (set OPENSIM_DIST_SHA256 / OPENSIM_BIG_OAR_SHA256)")
     if os.path.exists(dest):
         actual = sha256_file(dest) if os.path.getsize(dest) > 0 else ""
         if actual == expected:
@@ -89,35 +169,88 @@ def download(url, dest, expected_sha256):
             return dest
         log(f"SHA-256 mismatch for cached {dest}: expected {expected}, got {actual or 'empty'}; removing and re-downloading")
         os.remove(dest)
-        ids_path = dest + ".ids"
-        if os.path.exists(ids_path):
-            os.remove(ids_path)
+        _remove_if_exists(dest + ".ids")
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-    log("downloading", url); tmp = dest + ".part"
+    tmp = dest + ".part"
+    attempts_per_url = max(2, DOWNLOAD_ATTEMPTS_PER_URL)
+    errors = []
     # curl honours the proxy settings of sandboxes and CI (urllib can ignore them and hang).
+    use_curl = bool(shutil.which("curl"))
     try:
-        if shutil.which("curl"):
-            if subprocess.call(["curl", *CURL_DOWNLOAD_FLAGS, "-o", tmp, url]) != 0:
-                sys.exit(f"download failed: {url}")
-        else:
-            with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
-                shutil.copyfileobj(r, f, 1 << 20)
-        actual = sha256_file(tmp)
-        if actual != expected:
-            sys.exit(f"SHA-256 mismatch for {dest} ({url}): expected {expected}, got {actual}")
-        log(f"verified SHA-256 ({actual[:12]}...) for {os.path.basename(dest)}")
-        os.replace(tmp, dest)
-        ids_path = dest + ".ids"
-        if os.path.exists(ids_path):
-            os.remove(ids_path)
+        for candidate_url in url_list:
+            _remove_if_exists(tmp)
+            allow_resume = True
+            for attempt in range(1, attempts_per_url + 1):
+                resuming = use_curl and allow_resume and os.path.exists(tmp) and os.path.getsize(tmp) > 0
+                if not resuming:
+                    _remove_if_exists(tmp)
+                log("resuming" if resuming else "downloading", candidate_url)
+                if use_curl:
+                    cmd = ["curl", *CURL_DOWNLOAD_FLAGS]
+                    if resuming:
+                        cmd.extend(["-C", "-"])
+                    cmd.extend(["-o", tmp, candidate_url])
+                    rc = subprocess.call(cmd)
+                    if rc == 33 and resuming:
+                        log(f"server rejected byte-range resume (curl exit 33), retrying from byte 0: {candidate_url}")
+                        _remove_if_exists(tmp)
+                        allow_resume = False
+                        cmd = ["curl", *CURL_DOWNLOAD_FLAGS, "-o", tmp, candidate_url]
+                        rc = subprocess.call(cmd)
+                    if rc != 0:
+                        if rc == 33:
+                            _remove_if_exists(tmp)
+                            allow_resume = False
+                        if rc in NON_RETRYABLE_TLS_CURL_EXIT_CODES:
+                            _remove_if_exists(tmp)
+                            err = f"download failed (non-retryable TLS curl exit {rc}): {candidate_url}"
+                            log(err)
+                            errors.append(err)
+                            break
+                        err = f"download failed (curl exit {rc}): {candidate_url}"
+                        log(err)
+                        errors.append(err)
+                        if attempt < attempts_per_url and DOWNLOAD_RETRY_BACKOFF_SECONDS > 0:
+                            time.sleep(DOWNLOAD_RETRY_BACKOFF_SECONDS)
+                        continue
+                else:
+                    try:
+                        with urllib.request.urlopen(candidate_url, timeout=120) as r, open(tmp, "wb") as f:
+                            shutil.copyfileobj(r, f, 1 << 20)
+                    except OSError as exc:
+                        _remove_if_exists(tmp)
+                        is_tls_error = isinstance(exc, ssl.SSLError) or (
+                            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError)
+                        )
+                        if is_tls_error:
+                            err = f"download failed (non-retryable TLS error: {exc}): {candidate_url}"
+                            log(err)
+                            errors.append(err)
+                            break
+                        err = f"download failed ({exc}): {candidate_url}"
+                        log(err)
+                        errors.append(err)
+                        if attempt < attempts_per_url and DOWNLOAD_RETRY_BACKOFF_SECONDS > 0:
+                            time.sleep(DOWNLOAD_RETRY_BACKOFF_SECONDS)
+                        continue
+                actual = sha256_file(tmp)
+                if actual != expected:
+                    _remove_if_exists(tmp)
+                    err = f"SHA-256 mismatch for {dest} ({candidate_url}): expected {expected}, got {actual}"
+                    log(err)
+                    errors.append(err)
+                    break
+                log(f"verified SHA-256 ({actual[:12]}...) for {os.path.basename(dest)}")
+                os.replace(tmp, dest)
+                _remove_if_exists(dest + ".ids")
+                return dest
+        _remove_if_exists(tmp)
     except BaseException:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        _remove_if_exists(tmp)
         raise
-    return dest
+    if len(errors) == 1:
+        sys.exit(errors[0])
+    sys.exit(f"all download attempts failed for {dest}: " + "; ".join(errors))
 
 def safe_extract_zip(zip_path, dest_dir):
     """Extract a ZIP archive into dest_dir after validating every entry against path traversal and symlinks."""
@@ -379,7 +512,7 @@ def oar_asset_ids(path, verified=False):
 def prepare_big_oar(cache=None):
     """Download, SHA-256 verify, and build the .ids asset index for the big real-world OAR."""
     cache_dir = CACHE if cache is None else cache
-    oar_path = download(BIG_OAR, os.path.join(cache_dir, BIG_OAR_FILENAME), expected_sha256=BIG_OAR_SHA256)
+    oar_path = download(resolve_big_oar_urls(), os.path.join(cache_dir, BIG_OAR_FILENAME), expected_sha256=BIG_OAR_SHA256)
     ids_path = oar_asset_ids(oar_path, verified=True)
     log(f"big OAR ready: {oar_path} (index {ids_path})")
     return oar_path, ids_path
@@ -444,7 +577,7 @@ def main(argv=None):
         big = a.oar
         big_verified = False
         if a.big and not big:
-            big = download(BIG_OAR, os.path.join(CACHE, BIG_OAR_FILENAME), expected_sha256=BIG_OAR_SHA256)
+            big = download(resolve_big_oar_urls(), os.path.join(CACHE, BIG_OAR_FILENAME), expected_sha256=BIG_OAR_SHA256)
             big_verified = True
         if big and rc == 0:
             sim.load_oar(big, merge=False)

@@ -1,10 +1,16 @@
 package app.linkpoint.viewer.net
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.PowerManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import app.linkpoint.core.net.BasicNetworkMonitor
 import kotlinx.coroutines.flow.StateFlow
 
@@ -19,6 +25,9 @@ class AndroidConnectivityObserver internal constructor(
     private val networkMonitor: BasicNetworkMonitor,
     private val registrar: NetworkCallbackRegistrar?,
     private val capabilityReader: (NetworkCapabilities, Int) -> Boolean = { caps, cap -> caps.hasCapability(cap) },
+    private val dozeStateAccess: DozeStateAccess? = null,
+    private val dozeReceiverRegistrar: DozeReceiverRegistrar? = null,
+    private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
 ) {
     internal constructor(
         cm: ConnectivityManager?,
@@ -34,12 +43,55 @@ class AndroidConnectivityObserver internal constructor(
         context: Context?,
         networkMonitor: BasicNetworkMonitor,
     ) : this(
-        cm = runCatching {
-            context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        connectivityAccess = runCatching {
+            (context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.let(::SystemConnectivityAccess)
         }.getOrNull(),
         networkMonitor = networkMonitor,
         registrar = null,
+        dozeStateAccess = runCatching {
+            (context?.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.let(::SystemDozeStateAccess)
+        }.getOrNull(),
+        dozeReceiverRegistrar = context?.applicationContext?.let(::SystemDozeReceiverRegistrar),
     )
+
+    internal interface DozeStateAccess {
+        fun isDeviceIdleMode(): Boolean
+        fun isDeviceLightIdleMode(): Boolean
+    }
+
+    private class SystemDozeStateAccess(
+        private val pm: PowerManager,
+    ) : DozeStateAccess {
+        override fun isDeviceIdleMode(): Boolean = pm.isDeviceIdleMode
+
+        override fun isDeviceLightIdleMode(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.isDeviceLightIdleMode
+        } else {
+            false
+        }
+    }
+
+    internal interface DozeReceiverRegistrar {
+        fun register(receiver: BroadcastReceiver, actions: List<String>)
+        fun unregister(receiver: BroadcastReceiver)
+    }
+
+    private class SystemDozeReceiverRegistrar(
+        private val appContext: Context,
+    ) : DozeReceiverRegistrar {
+        override fun register(receiver: BroadcastReceiver, actions: List<String>) {
+            val filter = IntentFilter().apply {
+                for (action in actions) {
+                    addAction(action)
+                }
+            }
+            val _ = ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
+
+        override fun unregister(receiver: BroadcastReceiver) {
+            appContext.unregisterReceiver(receiver)
+        }
+    }
 
     internal interface ConnectivityAccess {
         fun registerDefaultNetworkCallback(callback: ConnectivityManager.NetworkCallback)
@@ -76,11 +128,58 @@ class AndroidConnectivityObserver internal constructor(
 
     @Volatile private var _isRegistered: Boolean = false
 
+    @Volatile private var _isDozeReceiverRegistered: Boolean = false
+
+    /** Optional callback invoked whenever the device exits deep or light Android Doze. */
+    @Volatile var onDozeExit: (() -> Unit)? = null
+
     /** True while the [ConnectivityManager.NetworkCallback] is actively registered. */
     val isRegistered: Boolean get() = _isRegistered
 
+    /** True while the runtime Doze-exit [BroadcastReceiver] is actively registered. */
+    internal val isDozeReceiverRegistered: Boolean get() = _isDozeReceiverRegistered
+
+    internal val dozeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            onDozeBroadcast(intent?.action)
+        }
+    }
+
+    internal fun dozeIntentActions(): List<String> = buildList {
+        add(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        if (sdkIntProvider() >= Build.VERSION_CODES.TIRAMISU) {
+            add(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED
+                } else {
+                    ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED
+                },
+            )
+        }
+    }
+
+    internal fun onDozeBroadcast(action: String?) {
+        val exitedDoze = when (action) {
+            PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED ->
+                dozeStateAccess?.let { !it.isDeviceIdleMode() } ?: true
+
+            ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED ->
+                sdkIntProvider() >= Build.VERSION_CODES.TIRAMISU &&
+                    (dozeStateAccess?.let { !it.isDeviceLightIdleMode() } ?: true)
+
+            else -> false
+        }
+        if (!exitedDoze) return
+        val _ = runCatching { Log.i(TAG, "Doze exit detected (action=$action); refreshing network and triggering recovery") }
+        refreshNow()
+        onDozeExit?.invoke()
+    }
+
     /** Monotonic handover / connectivity-restoration counter backed by [BasicNetworkMonitor.networkGeneration]. */
     val handoverCount: StateFlow<Long> get() = networkMonitor.networkGeneration
+
+    /** Reactive metered-network indicator backed by [BasicNetworkMonitor.isMetered]. */
+    val isMetered: StateFlow<Boolean> get() = networkMonitor.isMetered
 
     /**
      * Evaluates whether [capabilities] represent a validated, non-captive internet connection.
@@ -94,6 +193,15 @@ class AndroidConnectivityObserver internal constructor(
             !capabilityReader(capabilities, NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
     }
 
+    /**
+     * Evaluates whether [capabilities] represent a metered network connection (i.e. lacking
+     * [NetworkCapabilities.NET_CAPABILITY_NOT_METERED]). Returns `false` when [capabilities] is `null`.
+     */
+    internal fun isNetworkCapabilitiesMetered(capabilities: NetworkCapabilities?): Boolean {
+        if (capabilities == null) return false
+        return !capabilityReader(capabilities, NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
     internal val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             // Rely on the immediately following onCapabilitiesChanged callback for authoritative
@@ -102,17 +210,19 @@ class AndroidConnectivityObserver internal constructor(
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val ready = isNetworkCapabilitiesReady(networkCapabilities)
-            onNetworkSnapshot(network.networkHandle, online = ready, forceOffline = true)
+            val metered = ready && isNetworkCapabilitiesMetered(networkCapabilities)
+            onNetworkSnapshot(network.networkHandle, online = ready, forceOffline = true, metered = metered)
         }
 
         override fun onLost(network: Network) {
-            onNetworkSnapshot(network.networkHandle, online = false)
+            onNetworkSnapshot(network.networkHandle, online = false, metered = false)
         }
 
         override fun onUnavailable() {
             synchronized(handleLock) {
                 activeNetworkHandle = null
                 networkMonitor.setOnlineStatus(false)
+                networkMonitor.setMeteredStatus(false)
             }
         }
     }
@@ -126,6 +236,7 @@ class AndroidConnectivityObserver internal constructor(
         networkHandle: Long?,
         online: Boolean,
         forceOffline: Boolean = false,
+        metered: Boolean? = null,
     ) {
         if (!online) {
             synchronized(handleLock) {
@@ -137,6 +248,7 @@ class AndroidConnectivityObserver internal constructor(
                 if (matchesActive) {
                     activeNetworkHandle = null
                     networkMonitor.setOnlineStatus(false)
+                    networkMonitor.setMeteredStatus(false)
                 }
             }
             return
@@ -146,6 +258,9 @@ class AndroidConnectivityObserver internal constructor(
             val prev = activeNetworkHandle
             if (networkHandle != null) activeNetworkHandle = networkHandle
             val switched = prev != null && networkHandle != null && prev != networkHandle
+            if (metered != null) {
+                networkMonitor.setMeteredStatus(metered)
+            }
             if (switched) {
                 networkMonitor.notifyNetworkHandover()
             } else {
@@ -155,14 +270,15 @@ class AndroidConnectivityObserver internal constructor(
         }
         if (switchedInterface || !wasOnline) {
             val _ = runCatching {
-                Log.i(TAG, "Network ready (handover=$switchedInterface, gen=$generation)")
+                Log.i(TAG, "Network ready (handover=$switchedInterface, metered=${networkMonitor.isMetered.value}, gen=$generation)")
             }
         }
     }
 
-    /** Registers the default [ConnectivityManager.NetworkCallback] if not already registered. */
+    /** Registers the default [ConnectivityManager.NetworkCallback] and Doze-exit receiver if not already registered. */
     fun start() {
         synchronized(registrationLock) {
+            registerDozeReceiverLocked()
             if (_isRegistered) return
             val reg = registrar
             if (reg != null) {
@@ -185,9 +301,10 @@ class AndroidConnectivityObserver internal constructor(
         }
     }
 
-    /** Unregisters the [ConnectivityManager.NetworkCallback] if currently registered. */
+    /** Unregisters the [ConnectivityManager.NetworkCallback] and Doze-exit receiver if currently registered. */
     fun stop() {
         synchronized(registrationLock) {
+            unregisterDozeReceiverLocked()
             if (!_isRegistered) return
             _isRegistered = false
             val reg = registrar
@@ -204,25 +321,53 @@ class AndroidConnectivityObserver internal constructor(
         }
     }
 
+    private fun registerDozeReceiverLocked() {
+        if (_isDozeReceiverRegistered) return
+        val reg = dozeReceiverRegistrar ?: return
+        runCatching {
+            reg.register(dozeReceiver, dozeIntentActions())
+            _isDozeReceiverRegistered = true
+        }.onFailure { t ->
+            val _ = runCatching { Log.w(TAG, "Unable to register Doze-exit receiver", t) }
+        }
+    }
+
+    private fun unregisterDozeReceiverLocked() {
+        if (!_isDozeReceiverRegistered) return
+        _isDozeReceiverRegistered = false
+        val reg = dozeReceiverRegistrar ?: return
+        runCatching {
+            reg.unregister(dozeReceiver)
+        }.onFailure { t ->
+            val _ = runCatching { Log.w(TAG, "Unable to unregister Doze-exit receiver", t) }
+        }
+    }
+
     fun refreshNow() {
         val access = connectivityAccess ?: return
         val snapshotResult = runCatching {
-            val active = access.activeNetwork() ?: return@runCatching (null to false)
-            val caps = access.getNetworkCapabilities(active) ?: return@runCatching (active.networkHandle to false)
-            active.networkHandle to isNetworkCapabilitiesReady(caps)
+            val active = access.activeNetwork() ?: return@runCatching Triple(null, false, false)
+            val caps = access.getNetworkCapabilities(active) ?: return@runCatching Triple(active.networkHandle, false, false)
+            val ready = isNetworkCapabilitiesReady(caps)
+            val metered = ready && isNetworkCapabilitiesMetered(caps)
+            Triple(active.networkHandle, ready, metered)
         }
         snapshotResult.fold(
-            onSuccess = { (handle, ready) ->
-                onNetworkSnapshot(handle, online = ready, forceOffline = true)
+            onSuccess = { (handle, ready, metered) ->
+                onNetworkSnapshot(handle, online = ready, forceOffline = true, metered = metered)
             },
             onFailure = { t ->
                 val _ = runCatching { Log.w(TAG, "Failed to refresh network connectivity state", t) }
-                onNetworkSnapshot(networkHandle = null, online = false, forceOffline = true)
+                onNetworkSnapshot(networkHandle = null, online = false, forceOffline = true, metered = false)
             },
         )
     }
 
     companion object {
         private const val TAG = "ConnectivityObserver"
+
+        /** String value of `PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED` (API 33+) for API-safe matching. */
+        internal const val ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED =
+            "android.os.action.DEVICE_LIGHT_IDLE_MODE_CHANGED"
     }
 }

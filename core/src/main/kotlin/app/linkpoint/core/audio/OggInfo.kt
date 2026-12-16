@@ -44,6 +44,10 @@ class OggInfo(val channels: Int, val sampleRate: Int, val totalSamples: Long, va
 
         private fun matches(b: ByteArray, at: Int) = at + 4 <= b.size && (0..3).all { b[at + it] == OGGS[it] }
         private fun le32(b: ByteArray, at: Int) = (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8) or ((b[at + 2].toInt() and 0xFF) shl 16) or ((b[at + 3].toInt() and 0xFF) shl 24)
-        private fun le64(b: ByteArray, at: Int): Long { var v = 0L; for (i in 7 downTo 0) v = (v shl 8) or (b[at + i].toLong() and 0xFF); return v }
+        private fun le64(b: ByteArray, at: Int): Long {
+            var v = 0L
+            for (i in 7 downTo 0) v = (v shl 8) or (b[at + i].toLong() and 0xFF)
+            return v
+        }
     }
 }

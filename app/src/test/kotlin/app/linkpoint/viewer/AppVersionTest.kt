@@ -3,7 +3,12 @@ package app.linkpoint.viewer
 import android.content.pm.PackageInfo
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class)
 class AppVersionTest {
     @Test
     fun `null context falls back to static BuildConfig defaults`() {
@@ -17,8 +22,7 @@ class AppVersionTest {
         val info =
             PackageInfo().apply {
                 versionName = "2.0.0.105"
-                @Suppress("DEPRECATION")
-                versionCode = 1105
+                longVersionCode = 1105L
             }
         val version = AppVersion.fromPackageInfo(info, fallbackName = "2.0.0", fallbackCode = 1)
         assertEquals("2.0.0.105", version.versionName)
@@ -30,8 +34,7 @@ class AppVersionTest {
         val info =
             PackageInfo().apply {
                 versionName = "   "
-                @Suppress("DEPRECATION")
-                versionCode = 0
+                longVersionCode = 0L
             }
         val version = AppVersion.fromPackageInfo(info, fallbackName = "2.0.0", fallbackCode = 1)
         assertEquals("2.0.0", version.versionName)

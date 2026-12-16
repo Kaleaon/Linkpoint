@@ -147,8 +147,8 @@ class FilamentAtmosphereMaterialsTest {
             parsed.fragmentCode.contains("if (alpha1 <= 0.001)"),
         )
         assertTrue(
-            "clouds.mat must premultiply tone-mapped RGB by alpha1 for Filament transparent blending",
-            parsed.fragmentCode.contains("material.baseColor = vec4(mapped * alpha1, alpha1);"),
+            "clouds.mat must premultiply exposed tone-mapped RGB by alpha1 for Filament transparent blending",
+            parsed.fragmentCode.contains("material.baseColor = vec4(mapped * getExposure() * alpha1, alpha1);"),
         )
         assertFalse(
             "clouds.mat must not output un-premultiplied vec4(toneMapSky(color), alpha1)",
@@ -161,12 +161,12 @@ class FilamentAtmosphereMaterialsTest {
         val stars = MatFileParser.parse(readCanonicalMat("stars.mat"))
         assertTrue(stars.vertexCode!!.contains("getWorldCameraPosition() + p * 1050.0"))
         assertTrue(stars.fragmentCode.contains("discard;"))
-        assertTrue(stars.fragmentCode.contains("material.baseColor = vec4(col.rgb * col.a, col.a);"))
+        assertTrue(stars.fragmentCode.contains("material.baseColor = vec4(col.rgb * getExposure() * col.a, col.a);"))
 
         val aurora = MatFileParser.parse(readCanonicalMat("aurora_sky.mat"))
         assertTrue(aurora.vertexCode!!.contains("getWorldCameraPosition() + p * 1050.0"))
         assertTrue(aurora.fragmentCode.contains("discard;"))
-        assertTrue(aurora.fragmentCode.contains("material.baseColor = vec4(auroraCol * alpha, alpha);"))
+        assertTrue(aurora.fragmentCode.contains("material.baseColor = vec4(auroraCol * getExposure() * alpha, alpha);"))
 
         val godRays = MatFileParser.parse(readCanonicalMat("god_rays.mat"))
         assertTrue(godRays.vertexCode!!.contains("getWorldCameraPosition() + p * 1030.0"))
@@ -198,8 +198,8 @@ class FilamentAtmosphereMaterialsTest {
         assertTrue(underwater.depthCulling)
         assertEquals(false, underwater.depthWrite)
         assertTrue(
-            "underwater.mat must premultiply RGB by opacity for Filament transparent blending",
-            underwater.fragmentCode.contains("material.baseColor = vec4(color * opacity, opacity);"),
+            "underwater.mat must premultiply exposed RGB by opacity for Filament transparent blending",
+            underwater.fragmentCode.contains("material.baseColor = vec4(color * getExposure() * opacity, opacity);"),
         )
     }
 
@@ -259,8 +259,8 @@ class FilamentAtmosphereMaterialsTest {
             parsed.vertexCode!!.contains("material.uv0") && parsed.vertexCode!!.contains("material.uv1"),
         )
         assertTrue(
-            "weather_precip.mat must premultiply RGB by finalAlpha for Filament transparent blending",
-            parsed.fragmentCode.contains("material.baseColor = vec4(litTint * finalAlpha, finalAlpha);"),
+            "weather_precip.mat must premultiply exposed RGB by finalAlpha for Filament transparent blending",
+            parsed.fragmentCode.contains("material.baseColor = vec4(litTint * getExposure() * finalAlpha, finalAlpha);"),
         )
         assertTrue(
             "weather_precip.mat must use dropActive instead of reserved GLSL keyword active",
@@ -271,6 +271,42 @@ class FilamentAtmosphereMaterialsTest {
             "Materials.kt must load weather_precip via MobileMaterialCompiler.loadOrCompile",
             materialsSrc.contains("loadOrCompile(engine, context, \"weather_precip\", targetApi = targetApi)"),
         )
+    }
+
+    @Test
+    fun `unlit scene shaders and planar mirror apply camera exposure while HUD overlays stay unexposed`() {
+        val unlitSceneShaders = listOf(
+            "clouds.mat",
+            "underwater.mat",
+            "stars.mat",
+            "aurora_sky.mat",
+            "god_rays.mat",
+            "particle.mat",
+            "particle_add.mat",
+            "weather_precip.mat",
+        )
+        val exposureInPremultipliedBaseColor = Regex("""material\.baseColor\s*=\s*vec4\([^\n]*getExposure\(\)""")
+        for (name in unlitSceneShaders) {
+            val fragment = MatFileParser.parse(readCanonicalMat(name)).fragmentCode
+            assertTrue(
+                "$name must multiply linear scene RGB by getExposure() before premultiplied baseColor output",
+                exposureInPremultipliedBaseColor.find(fragment) != null,
+            )
+        }
+
+        val mirrorFragment = MatFileParser.parse(readCanonicalMat("prim_mirror.mat")).fragmentCode
+        assertTrue(
+            "prim_mirror.mat must scale reflected postAdd by getExposure() without scaling postLightingColor.a",
+            "material.postLightingColor = vec4(postAdd * getExposure(), 0.0);" in mirrorFragment,
+        )
+
+        for (hudName in listOf("flat.mat", "beacon.mat")) {
+            val hudFragment = MatFileParser.parse(readCanonicalMat(hudName)).fragmentCode
+            assertFalse(
+                "$hudName HUD/UI overlay shader must not scale output by getExposure()",
+                "getExposure()" in hudFragment,
+            )
+        }
     }
 
     @Test

@@ -1,7 +1,5 @@
 package app.linkpoint.core.tools
 
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -20,6 +18,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Configuration for the opt-in Lovense Standard API local bridge. */
 data class LovenseConfig(
@@ -177,7 +177,10 @@ sealed class LovenseEffect {
  * Lovense Standard API `OwnerSay` payloads.
  */
 object LovenseCommandParser {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
     private val PREFIX_REGEX = Regex("""^(?:@lovense|!lovense|#lovense|lovense)\s*[:|\s]\s*(.+)$""", RegexOption.IGNORE_CASE)
     private val VALID_COMMANDS = setOf("gettoys", "function", "preset", "pattern", "stop")
     private val KNOWN_FUNCTIONS = setOf(
@@ -220,7 +223,9 @@ object LovenseCommandParser {
 
         return when (cmdName) {
             "gettoys" -> LovenseCommand.GetToys(replyChannel = channel)
+
             "stop" -> LovenseCommand.Stop(toyId = toyId, replyChannel = channel)
+
             "function" -> {
                 val action = obj["action"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (action.isEmpty()) return null
@@ -240,6 +245,7 @@ object LovenseCommandParser {
                     )
                 }
             }
+
             "preset" -> {
                 val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (name.isEmpty()) return null
@@ -250,6 +256,7 @@ object LovenseCommandParser {
                     replyChannel = channel,
                 )
             }
+
             "pattern" -> {
                 val rule = obj["rule"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val strength = obj["strength"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -262,6 +269,7 @@ object LovenseCommandParser {
                     replyChannel = channel,
                 )
             }
+
             else -> null
         }
     }
@@ -298,10 +306,12 @@ object LovenseCommandParser {
                     ?: positional.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
                 LovenseCommand.GetToys(replyChannel = ch)
             }
+
             "stop" -> LovenseCommand.Stop(
                 toyId = toyId ?: tail.takeIf { it.isNotBlank() },
                 replyChannel = channel,
             )
+
             "function" -> {
                 val action = params["action"]
                     ?: tail.takeIf { it.isNotBlank() }
@@ -321,6 +331,7 @@ object LovenseCommandParser {
                     )
                 }
             }
+
             "preset" -> {
                 val name = params["name"]
                     ?: tail.takeIf { it.isNotBlank() }
@@ -333,6 +344,7 @@ object LovenseCommandParser {
                     replyChannel = channel,
                 )
             }
+
             "pattern" -> {
                 val rule = params["rule"]
                     ?: tail.takeIf { it.isNotBlank() }
@@ -349,6 +361,7 @@ object LovenseCommandParser {
                     replyChannel = channel,
                 )
             }
+
             else -> {
                 // Shorthand function command, e.g. `@lovense Vibrate:12 timeSec=5` or `@lovense Vibrate:10,Rotate:8`
                 if (head in KNOWN_FUNCTIONS && colonIdx >= 0) {
@@ -391,6 +404,7 @@ object LovenseCommandParser {
                 }
                 command.copy(action = clampedParts.joinToString(","))
             }
+
             is LovenseCommand.Pattern -> {
                 val clampedSteps = command.strength.split(';').map { rawStep ->
                     val trimmed = rawStep.trim()
@@ -399,9 +413,11 @@ object LovenseCommandParser {
                 }
                 command.copy(strength = clampedSteps.joinToString(";"))
             }
+
             is LovenseCommand.GetToys,
             is LovenseCommand.Preset,
-            is LovenseCommand.Stop -> command
+            is LovenseCommand.Stop,
+            -> command
         }
     }
 }
@@ -447,8 +463,7 @@ class LovenseEngine(
     val status: StateFlow<LovenseStatusSnapshot> = _status
 
     /** True if [rawMessage] is a recognized Lovense Standard API `OwnerSay` command. */
-    fun isLovenseCommand(rawMessage: String): Boolean =
-        LovenseCommandParser.isLovenseCommand(rawMessage)
+    fun isLovenseCommand(rawMessage: String): Boolean = LovenseCommandParser.isLovenseCommand(rawMessage)
 
     /** Update bridge configuration; disabling immediately stops active output and clears prompts. */
     fun updateConfig(newConfig: LovenseConfig) {
@@ -761,6 +776,7 @@ class LovenseEngine(
                     }
                 }
             }
+
             is LovenseCommand.Stop -> {
                 val toyKey = command.toyId?.takeIf { it.isNotBlank() } ?: ALL_TOYS_KEY
                 synchronized(stateLock) {
@@ -782,9 +798,11 @@ class LovenseEngine(
                     onEffect(LovenseEffect.ReplyOnChannel(ch, """{"type":"lovense_status","status":"stopped"}"""))
                 }
             }
+
             is LovenseCommand.Function,
             is LovenseCommand.Preset,
-            is LovenseCommand.Pattern -> {
+            is LovenseCommand.Pattern,
+            -> {
                 val clamped = LovenseCommandParser.clampIntensity(command, cfg.intensityCap)
                 val now = clock()
                 val toyKey = clamped.toyId?.takeIf { it.isNotBlank() } ?: ALL_TOYS_KEY

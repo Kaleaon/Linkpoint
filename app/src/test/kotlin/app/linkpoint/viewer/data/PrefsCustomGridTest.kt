@@ -7,17 +7,28 @@ import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.tools.Contact
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 
 private class InMemorySharedPreferences : SharedPreferences {
     val data = LinkedHashMap<String, Any?>()
+    val getStringCalls = LinkedHashMap<String, Int>()
     var editCalls = 0
     var applyCalls = 0
 
     override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
-    override fun getString(key: String?, defValue: String?): String? = (data[key] as? String) ?: defValue
+    override fun getString(key: String?, defValue: String?): String? {
+        if (key != null) {
+            getStringCalls[key] = (getStringCalls[key] ?: 0) + 1
+        }
+        return (data[key] as? String) ?: defValue
+    }
 
     @Suppress("UNCHECKED_CAST")
     override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = (data[key] as? Set<String>)?.toMutableSet() ?: defValues
@@ -399,5 +410,93 @@ class PrefsCustomGridTest {
         assertEquals("", decodedUnsafe[0].registerUrl)
         assertEquals("", decodedUnsafe[0].passwordUrl)
         assertEquals("", decodedUnsafe[0].helpUrl)
+    }
+
+    @Test
+    fun secretStoreCachesKeyHandleAcrossCallsAndEvictsOnFailure() {
+        val sp = InMemorySharedPreferences()
+        val keyLoads = AtomicInteger(0)
+        var failNextPutWithBrokenKey = false
+        val validKey: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val brokenKey: SecretKey = SecretKeySpec(byteArrayOf(1, 2, 3), "AES")
+        val store = SecretStore(sp, alias = "test_secrets") {
+            keyLoads.incrementAndGet()
+            if (failNextPutWithBrokenKey) brokenKey else validKey
+        }
+
+        store.put("k1", "secret-one")
+        store.put("k2", "secret-two")
+        assertEquals("secret-one", store.get("k1"))
+        assertEquals("secret-two", store.get("k2"))
+        assertEquals("SecretKey handle must be cached across repeated put/get calls", 1, keyLoads.get())
+
+        // Corrupt ciphertext forces a decrypt failure, removing the entry and evicting the cached key.
+        sp.data["k1"] = "not-valid-base64!!!"
+        assertEquals("", store.get("k1"))
+        assertFalse(sp.contains("k1"))
+
+        // Next call re-fetches the key handle and recovers cleanly.
+        assertEquals("secret-two", store.get("k2"))
+        assertEquals("Decrypt failure must evict cached SecretKey so next call re-loads it", 2, keyLoads.get())
+
+        // Trigger a put() failure with an invalid key size and verify eviction + recovery.
+        sp.data["k3"] = "not-valid-base64!!!"
+        assertEquals("", store.get("k3"))
+        failNextPutWithBrokenKey = true
+        store.put("k3", "will-fail")
+        assertFalse(sp.contains("k3"))
+        assertEquals(3, keyLoads.get())
+
+        failNextPutWithBrokenKey = false
+        store.put("k3", "recovered-secret")
+        assertEquals("recovered-secret", store.get("k3"))
+        assertEquals("Encrypt failure must evict cached SecretKey so next put recovers", 4, keyLoads.get())
+    }
+
+    @Test
+    fun mcpTokenGenerationAndRotationAvoidRedundantDecryptReads() {
+        val sp = InMemorySharedPreferences()
+        val keyLoads = AtomicInteger(0)
+        val validKey: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = SecretStore(sp, alias = "test_mcp_secrets") {
+            keyLoads.incrementAndGet()
+            validKey
+        }
+        val prefs = Prefs(sp = sp, secrets = store)
+
+        // First bearer token generation: 1 miss read + 1 put, no post-put re-read.
+        val bearer = prefs.mcpBearerToken
+        assertTrue(bearer.length >= 22)
+        assertEquals(1, sp.getStringCalls[Prefs.MCP_BEARER_TOKEN] ?: 0)
+        assertEquals(1, keyLoads.get())
+
+        // First relay token generation: reads MCP_BEARER_TOKEN once, reads MCP_RELAY_TOKEN once (miss),
+        // writes relay token once, and returns generated value directly without re-reading either key.
+        val relay = prefs.mcpRelayToken
+        assertTrue(relay.length >= 22)
+        assertNotEquals(bearer, relay)
+        assertEquals(2, sp.getStringCalls[Prefs.MCP_BEARER_TOKEN] ?: 0)
+        assertEquals(1, sp.getStringCalls[Prefs.MCP_RELAY_TOKEN] ?: 0)
+        assertEquals(1, keyLoads.get())
+
+        // Rotating bearer token writes directly without reading or re-decrypting MCP_BEARER_TOKEN.
+        val rotatedBearer = prefs.rotateMcpBearerToken()
+        assertTrue(rotatedBearer.length >= 22)
+        assertNotEquals(bearer, rotatedBearer)
+        assertEquals(2, sp.getStringCalls[Prefs.MCP_BEARER_TOKEN] ?: 0)
+
+        // Rotating relay token reads MCP_BEARER_TOKEN once to ensure distinctness, writes relay token,
+        // and does not re-decrypt MCP_RELAY_TOKEN.
+        val rotatedRelay = prefs.rotateMcpRelayToken()
+        assertTrue(rotatedRelay.length >= 22)
+        assertNotEquals(relay, rotatedRelay)
+        assertNotEquals(rotatedBearer, rotatedRelay)
+        assertEquals(3, sp.getStringCalls[Prefs.MCP_BEARER_TOKEN] ?: 0)
+        assertEquals(1, sp.getStringCalls[Prefs.MCP_RELAY_TOKEN] ?: 0)
+
+        // A separate Prefs instance over the same SharedPreferences reads the rotated values directly.
+        val separatePrefs = Prefs(sp = sp, secrets = SecretStore(sp, alias = "test_mcp_secrets") { validKey })
+        assertEquals(rotatedBearer, separatePrefs.mcpBearerToken)
+        assertEquals(rotatedRelay, separatePrefs.mcpRelayToken)
     }
 }

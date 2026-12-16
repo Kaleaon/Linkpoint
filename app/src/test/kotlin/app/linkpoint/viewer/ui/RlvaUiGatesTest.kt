@@ -48,11 +48,16 @@ class RlvaUiGatesTest {
 
         val worldScreen = readAppSource("app/linkpoint/viewer/ui/WorldScreen.kt")
         assertTrue("WorldScreen quick-touch must check maxTouchDistanceMeters()", worldScreen.contains("maxTouchDistanceMeters()"))
+        assertTrue("WorldScreen must check canAlwaysRun()", worldScreen.contains("canAlwaysRun()"))
+        assertTrue("WorldScreen must check canTempRun()", worldScreen.contains("canTempRun()"))
+        assertTrue("WorldScreen must check canSitGround()", worldScreen.contains("canSitGround()"))
         assertTrue("WorldScreen must render rlva_vision_sphere_overlay", worldScreen.contains("rlva_vision_sphere_overlay"))
         assertTrue("WorldScreen must observe rlvaVisionSphere", worldScreen.contains("rlvaVisionSphere"))
 
         val actionSheet = readAppSource("app/linkpoint/viewer/ui/WorldActionSheet.kt")
         assertTrue("WorldActionSheet must check maxTouchDistanceMeters()", actionSheet.contains("maxTouchDistanceMeters()"))
+        assertTrue("WorldActionSheet must check maxSitDistanceMeters()", actionSheet.contains("maxSitDistanceMeters()"))
+        assertTrue("WorldActionSheet must check canSit()", actionSheet.contains("canSit()"))
         assertTrue("WorldActionSheet must check canShowNames()", actionSheet.contains("canShowNames()"))
 
         val phototools = readAppSource("app/linkpoint/viewer/ui/PhototoolsDrawer.kt")
@@ -67,6 +72,10 @@ class RlvaUiGatesTest {
         assertTrue("Root must check canShowLocation()", root.contains("canShowLocation()"))
 
         val socialRlva = readAppSource("app/linkpoint/viewer/ui/SocialAndRlvaUi.kt")
+        assertTrue("RlvaAuditSheet must surface canAlwaysRun()", socialRlva.contains("canAlwaysRun()"))
+        assertTrue("RlvaAuditSheet must surface canTempRun()", socialRlva.contains("canTempRun()"))
+        assertTrue("RlvaAuditSheet must surface canSitGround()", socialRlva.contains("canSitGround()"))
+        assertTrue("RlvaAuditSheet must surface maxSitDistanceMeters()", socialRlva.contains("maxSitDistanceMeters()"))
         assertTrue("RlvaAuditSheet must always retain emergency clear chip", socialRlva.contains("rlva_emergency_clear"))
         assertTrue("RlvaAuditSheet must always retain disable RLVa chip", socialRlva.contains("rlva_disable_button"))
 
@@ -79,7 +88,7 @@ class RlvaUiGatesTest {
 
     @Test
     fun `more screens exposes rlva owner verification mode and trusted owners controls`() {
-        val moreScreens = readAppSource("app/linkpoint/viewer/ui/MoreScreens.kt")
+        val moreScreens = readAppSource("app/linkpoint/viewer/ui/SettingsScreen.kt")
         assertTrue("MoreScreens must expose OWNER_ONLY selector chip", moreScreens.contains("settings_rlva_mode_owner_only"))
         assertTrue("MoreScreens must expose TRUSTED_OWNERS selector chip", moreScreens.contains("settings_rlva_mode_trusted_owners"))
         assertTrue("MoreScreens must expose ALLOW_ALL selector chip", moreScreens.contains("settings_rlva_mode_allow_all"))

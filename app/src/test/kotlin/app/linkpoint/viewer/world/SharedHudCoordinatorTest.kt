@@ -1,6 +1,9 @@
 package app.linkpoint.viewer.world
 
 import android.graphics.Rect
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.FaceAppearance
@@ -8,12 +11,16 @@ import app.linkpoint.core.scene.HudLayout
 import app.linkpoint.core.scene.HudPick
 import app.linkpoint.core.scene.HudPrimPlacement
 import app.linkpoint.core.scene.LlMesh
+import app.linkpoint.core.scene.MediaEntry
 import app.linkpoint.core.scene.MeshFace
+import app.linkpoint.core.scene.MeshFetcher
 import app.linkpoint.core.scene.MeshLod
 import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.PickHit
 import app.linkpoint.core.scene.PrimParams
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.SceneStore
+import app.linkpoint.core.scene.SculptFetcher
 import app.linkpoint.core.scene.SculptInfo
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
@@ -23,6 +30,10 @@ import app.linkpoint.viewer.world.shared.SharedHudControlCoordinator
 import app.linkpoint.viewer.world.shared.SharedHudPassCoordinator
 import app.linkpoint.viewer.world.shared.SharedWorldPickingSupport
 import app.linkpoint.viewer.world.shared.SharedWornHudTracker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -41,6 +52,8 @@ class SharedHudCoordinatorTest {
         val position: Vec3,
         val uv: Vec3,
         val st: Vec3,
+        val normal: Vec3 = Vec3.ZERO,
+        val binormal: Vec3 = Vec3.ZERO,
     )
 
     private fun quadMeshFace(faceIndex: Int): MeshFace = MeshFace(
@@ -118,7 +131,7 @@ class SharedHudCoordinatorTest {
         val coordinator = SharedHudPassCoordinator(
             scene = scene,
             knownName = { null },
-            touchObject = { _, _, _, _, _ -> },
+            touchObject = { _, _, _, _, _, _, _ -> },
             requestMesh = {},
             peekMesh = { id, lod ->
                 if (id == meshId) LlMesh.Decoded(lod = lod, faces = listOf(sparseFace), hasSkin = false, skin = null) else null
@@ -148,9 +161,11 @@ class SharedHudCoordinatorTest {
         )
         assertNotNull("Expected center ray to pick sparse face 3", hit)
         assertEquals(3, hit!!.pick.faceIndex)
-        val expectedSt = HudLayout.stCoords(hit.pick.uv.x, hit.pick.uv.y, face3Appearance)
-        assertEquals(expectedSt.x, hit.pick.st.x, 1e-4f)
-        assertEquals(expectedSt.y, hit.pick.st.y, 1e-4f)
+        val expectedUv = HudLayout.stCoords(hit.pick.st.x, hit.pick.st.y, face3Appearance)
+        assertEquals(expectedUv.x, hit.pick.uv.x, 1e-4f)
+        assertEquals(expectedUv.y, hit.pick.uv.y, 1e-4f)
+        assertEquals(-1f, hit.pick.normal.x, 1e-4f)
+        assertEquals(1f, hit.pick.binormal.z, 1e-4f)
     }
 
     // ---- 2. Geometry signature inside fingerprint ----
@@ -162,7 +177,7 @@ class SharedHudCoordinatorTest {
         val coordinator = SharedHudPassCoordinator(
             scene = scene,
             knownName = { null },
-            touchObject = { _, _, _, _, _ -> },
+            touchObject = { _, _, _, _, _, _, _ -> },
             requestMesh = {},
             peekMesh = { _, _ -> null },
             hasMeshFailure = { false },
@@ -184,6 +199,144 @@ class SharedHudCoordinatorTest {
         assertNotEquals("Fingerprint must change when backend geometrySignature changes", fp1, fp2)
     }
 
+    @Test
+    fun `fingerprint changes when rootObj attachmentPoint changes without transform or geometry changes`() {
+        val scene = SceneStore()
+        val coordinator = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { _, _, _, _, _, _, _ -> },
+            requestMesh = {},
+            peekMesh = { _, _ -> null },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { it.params.hashCode() },
+        )
+
+        val rootTopLeft = SimObject(
+            localId = 10L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+            params = PrimParams(),
+        )
+        val rootBottomRight = rootTopLeft.copy(attachmentPoint = AttachmentPoint.HUD_BOTTOM_RIGHT)
+        val child = SimObject(localId = 11L, parentId = 10L, pcode = PCode.PRIM, params = PrimParams())
+
+        val fpTopLeft = coordinator.fingerprint(rootTopLeft, listOf(rootTopLeft, child))
+        val fpBottomRight = coordinator.fingerprint(rootBottomRight, listOf(rootBottomRight, child))
+
+        assertNotEquals("Fingerprint must change when rootObj.attachmentPoint changes", fpTopLeft, fpBottomRight)
+    }
+
+    @Test
+    fun `reattaching HUD to a new corner updates pickHud virtualNodes projectedHoverLabels and activateVirtualPrim`() {
+        val scene = SceneStore()
+        val hudId = 250L
+        val rootTopLeft = SimObject(
+            localId = hudId,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.2f, 0.2f),
+            text = "Status",
+            textColor = 0xFFFFFFFF.toInt(),
+        )
+        scene.putForTest(rootTopLeft)
+
+        val touches = ArrayList<RecordedTouch>()
+        val coordinator = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("tap", localId, faceIndex, position, uv, st, normal, binormal)
+            },
+            requestMesh = {},
+            peekMesh = { _, _ -> null },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { it.params.hashCode() },
+        )
+
+        val placements = listOf(HudPrimPlacement(rootTopLeft, Vec3.ZERO, Quat.IDENTITY))
+        val extents = HudLayout.extents(placements)!!
+        coordinator.publishSnapshots(listOf(hudId)) { id -> if (id == hudId) placements to extents else null }
+
+        // Initial corner: HUD_TOP_LEFT -> anchored at (0, 0) in 1000x1000 viewport, spanning [0..100, 0..100]
+        val initialHit = coordinator.pickHud(hudId, HudLayoutTransform(), 50f, 50f, 1000, 1000)
+        assertNotNull("Expected pickHud to hit at HUD_TOP_LEFT", initialHit)
+        assertEquals(AttachmentPoint.HUD_TOP_LEFT, initialHit!!.point.id)
+        assertNull(coordinator.pickHud(hudId, HudLayoutTransform(), 950f, 950f, 1000, 1000))
+
+        val initialNodes = coordinator.virtualNodes(listOf(hudId), { HudLayoutTransform() }, 1000, 1000)
+        assertEquals(1, initialNodes.size)
+        assertTrue("Expected initial virtual node in top-left quadrant", initialNodes[0].centerXPx < 500f && initialNodes[0].centerYPx < 500f)
+
+        val initialLabels = coordinator.projectedHoverLabels(listOf(hudId), { HudLayoutTransform() }, 1000, 1000)
+        assertEquals(1, initialLabels.size)
+        assertTrue("Expected initial hover label in top-left quadrant", initialLabels[0].screenX < 500f && initialLabels[0].screenY < 500f)
+
+        // Move worn HUD to HUD_BOTTOM_RIGHT without republishing snapshots yet (one-frame race window)
+        val rootBottomRight = rootTopLeft.copy(attachmentPoint = AttachmentPoint.HUD_BOTTOM_RIGHT)
+        scene.putForTest(rootBottomRight)
+
+        assertEquals(AttachmentPoint.HUD_BOTTOM_RIGHT, coordinator.snapshotFor(hudId)?.rootObj?.attachmentPoint)
+
+        // pickHud must now miss the old corner and hit the new corner
+        assertNull("Old HUD_TOP_LEFT corner must no longer pick after reattach", coordinator.pickHud(hudId, HudLayoutTransform(), 50f, 50f, 1000, 1000))
+        val movedHit = coordinator.pickHud(hudId, HudLayoutTransform(), 950f, 950f, 1000, 1000)
+        assertNotNull("Expected pickHud to hit at new HUD_BOTTOM_RIGHT corner", movedHit)
+        assertEquals(AttachmentPoint.HUD_BOTTOM_RIGHT, movedHit!!.point.id)
+
+        // virtualNodes must project to bottom-right quadrant
+        val movedNodes = coordinator.virtualNodes(listOf(hudId), { HudLayoutTransform() }, 1000, 1000)
+        assertEquals(1, movedNodes.size)
+        assertTrue("Expected moved virtual node in bottom-right quadrant", movedNodes[0].centerXPx > 500f && movedNodes[0].centerYPx > 500f)
+
+        // projectedHoverLabels must project to bottom-right quadrant
+        val movedLabels = coordinator.projectedHoverLabels(listOf(hudId), { HudLayoutTransform() }, 1000, 1000)
+        assertEquals(1, movedLabels.size)
+        assertTrue("Expected moved hover label in bottom-right quadrant", movedLabels[0].screenX > 500f && movedLabels[0].screenY > 500f)
+
+        // activateVirtualPrim at new corner must use HUD_BOTTOM_RIGHT touch position and ray-pick hit
+        val activated = coordinator.activateVirtualPrim(
+            visibleIds = listOf(hudId),
+            transformFor = { HudLayoutTransform() },
+            localId = hudId,
+            centerX = 950f,
+            centerY = 950f,
+            viewWidth = 1000,
+            viewHeight = 1000,
+        )
+        assertTrue(activated)
+        assertEquals(1, touches.size)
+        val expectedPos = HudLayout.touchPosition(
+            AttachmentPoint.of(AttachmentPoint.HUD_BOTTOM_RIGHT)!!,
+            950f,
+            950f,
+            1000f,
+            1000f,
+        )
+        assertEquals(expectedPos.x, touches[0].position.x, 1e-4f)
+        assertEquals(expectedPos.y, touches[0].position.y, 1e-4f)
+        assertEquals(expectedPos.z, touches[0].position.z, 1e-4f)
+        assertNotEquals("Expected ray-picked surface normal at new corner", Vec3.ZERO, touches[0].normal)
+
+        // Transient detach race: scene.get(hudId) == null falls back safely to cached snapshot without throwing
+        scene.clear()
+        val fallbackSnap = coordinator.snapshotFor(hudId)
+        assertNotNull("snapshotFor must fall back to cached snapshot when scene.get returns null", fallbackSnap)
+        assertEquals(AttachmentPoint.HUD_TOP_LEFT, fallbackSnap!!.rootObj.attachmentPoint)
+    }
+
     // ---- 3. Permanent asset failure gating ----
 
     @Test
@@ -197,7 +350,7 @@ class SharedHudCoordinatorTest {
         val coordinator = SharedHudPassCoordinator(
             scene = scene,
             knownName = { null },
-            touchObject = { _, _, _, _, _ -> },
+            touchObject = { _, _, _, _, _, _, _ -> },
             requestMesh = {},
             peekMesh = { _, _ -> null },
             hasMeshFailure = { it == failedMeshId },
@@ -233,7 +386,7 @@ class SharedHudCoordinatorTest {
         val coordinator = SharedHudPassCoordinator(
             scene = scene,
             knownName = { null },
-            touchObject = { _, _, _, _, _ -> },
+            touchObject = { _, _, _, _, _, _, _ -> },
             requestMesh = {},
             peekMesh = { id, lod ->
                 if (id == meshId) {
@@ -300,7 +453,7 @@ class SharedHudCoordinatorTest {
             fullId = childUuid,
             parentId = 200L,
             pcode = PCode.PRIM,
-            position = Vec3(0f, 0.1f, 0f),
+            position = Vec3(0f, -0.1f, 0f),
             rotation = Quat.IDENTITY,
             scale = Vec3(0.05f, 0.1f, 0.1f),
             text = "All Animations",
@@ -312,8 +465,8 @@ class SharedHudCoordinatorTest {
         val coordinator = SharedHudPassCoordinator(
             scene = scene,
             knownName = names::get,
-            touchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("tap", localId, faceIndex, position, uv, st)
+            touchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("tap", localId, faceIndex, position, uv, st, normal, binormal)
             },
             requestMesh = {},
             peekMesh = { _, _ -> null },
@@ -327,7 +480,7 @@ class SharedHudCoordinatorTest {
 
         val placements = listOf(
             HudPrimPlacement(root, Vec3.ZERO, Quat.IDENTITY),
-            HudPrimPlacement(child, Vec3(0f, 0.1f, 0f), Quat.IDENTITY),
+            HudPrimPlacement(child, Vec3(0f, -0.1f, 0f), Quat.IDENTITY),
         )
         val extents = HudLayout.extents(placements)!!
         coordinator.publishSnapshots(listOf(200L)) { id -> if (id == 200L) placements to extents else null }
@@ -386,10 +539,12 @@ class SharedHudCoordinatorTest {
         assertEquals(1, touches.size)
         assertEquals(202L, touches[0].localId)
         assertEquals(0, touches[0].faceIndex)
-        assertEquals(Vec3(0.5f, 0.5f, 0f), touches[0].uv)
-        val expectedFallbackSt = HudLayout.stCoords(0.5f, 0.5f, face0)
-        assertEquals(expectedFallbackSt.x, touches[0].st.x, 1e-4f)
-        assertEquals(expectedFallbackSt.y, touches[0].st.y, 1e-4f)
+        assertEquals(Vec3(0.5f, 0.5f, 0f), touches[0].st)
+        val expectedFallbackUv = HudLayout.stCoords(0.5f, 0.5f, face0)
+        assertEquals(expectedFallbackUv.x, touches[0].uv.x, 1e-4f)
+        assertEquals(expectedFallbackUv.y, touches[0].uv.y, 1e-4f)
+        assertEquals(Vec3.ZERO, touches[0].normal)
+        assertEquals(Vec3.ZERO, touches[0].binormal)
 
         coordinator.clearSnapshots()
     }
@@ -422,9 +577,9 @@ class SharedHudCoordinatorTest {
                 tapResult
             },
             activateVirtualPrim = { _, _, _, _, _ -> false },
-            beginTouchObject = { _, _, _, _, _ -> true },
-            updateTouchObject = { _, _, _, _, _ -> },
-            endTouchObject = { _, _, _, _, _ -> },
+            beginTouchObject = { _, _, _, _, _, _, _ -> true },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { _, _, _, _, _, _, _ -> },
         )
 
         // 1. No visible HUDs -> returns null (fall through to 3D world picking)
@@ -502,15 +657,15 @@ class SharedHudCoordinatorTest {
             pickHud = { _, _, _, _, _ -> repickResult },
             onTap = { _, _, _, _ -> true },
             activateVirtualPrim = { localId, _, _, _, _ -> localId == 401L },
-            beginTouchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("begin", localId, faceIndex, position, uv, st)
+            beginTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("begin", localId, faceIndex, position, uv, st, normal, binormal)
                 true
             },
-            updateTouchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("update", localId, faceIndex, position, uv, st)
+            updateTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("update", localId, faceIndex, position, uv, st, normal, binormal)
             },
-            endTouchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("end", localId, faceIndex, position, uv, st)
+            endTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("end", localId, faceIndex, position, uv, st, normal, binormal)
             },
         )
 
@@ -562,9 +717,9 @@ class SharedHudCoordinatorTest {
             pickHud = { _, _, _, _, _ -> null },
             onTap = { _, _, _, _ -> false },
             activateVirtualPrim = { _, _, _, _, _ -> false },
-            beginTouchObject = { _, _, _, _, _ -> false },
-            updateTouchObject = { _, _, _, _, _ -> },
-            endTouchObject = { _, _, _, _, _ -> },
+            beginTouchObject = { _, _, _, _, _, _, _ -> false },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { _, _, _, _, _, _, _ -> },
         )
 
         val compactExtents = HudLayout.extents(
@@ -660,7 +815,7 @@ class SharedHudCoordinatorTest {
         val coordinator = SharedHudPassCoordinator(
             scene = scene,
             knownName = { null },
-            touchObject = { _, _, _, _, _ -> },
+            touchObject = { _, _, _, _, _, _, _ -> },
             requestMesh = {},
             peekMesh = { _, _ -> null },
             hasMeshFailure = { false },
@@ -752,15 +907,15 @@ class SharedHudCoordinatorTest {
             pickHud = { _, _, _, _, _ -> repickResult },
             onTap = { _, _, _, _ -> true },
             activateVirtualPrim = { _, _, _, _, _ -> false },
-            beginTouchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("begin", localId, faceIndex, position, uv, st)
+            beginTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("begin", localId, faceIndex, position, uv, st, normal, binormal)
                 true
             },
-            updateTouchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("update", localId, faceIndex, position, uv, st)
+            updateTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("update", localId, faceIndex, position, uv, st, normal, binormal)
             },
-            endTouchObject = { localId, faceIndex, position, uv, st ->
-                touches += RecordedTouch("end", localId, faceIndex, position, uv, st)
+            endTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("end", localId, faceIndex, position, uv, st, normal, binormal)
             },
         )
 
@@ -815,5 +970,1094 @@ class SharedHudCoordinatorTest {
         assertEquals("end", cancelTouch.phase)
         assertEquals(401L, cancelTouch.localId)
         assertEquals(2, cancelTouch.faceIndex)
+    }
+
+    @Test
+    fun `updateWornHuds with null ownLocalId clears visibility exits edit mode cancels grab and preserves manual hides on return`() {
+        val scene = SceneStore()
+        val ownAvatarId = 1L
+        val hudA = SimObject(
+            localId = 801L,
+            fullId = UUID.randomUUID(),
+            parentId = ownAvatarId,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.2f, 0.2f),
+        )
+        val hudB = SimObject(
+            localId = 802L,
+            fullId = UUID.randomUUID(),
+            parentId = ownAvatarId,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.2f, 0.2f),
+        )
+        scene.putForTest(hudA)
+        scene.putForTest(hudB)
+
+        val multiHudState = MultiHudState()
+        val touches = ArrayList<RecordedTouch>()
+        var invalidations = 0
+        val hudTopLeft = AttachmentPoint.of(AttachmentPoint.HUD_TOP_LEFT)!!
+        val grabHit = HudPickHit(
+            hudRootId = 801L,
+            point = hudTopLeft,
+            pick = HudPick(801L, 0, Vec3.ZERO, Vec3(0.5f, 0.5f, 0f), Vec3(0.5f, 0.5f, 0f), 0.1f),
+            position = Vec3.ZERO,
+        )
+
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = { invalidations++ },
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ -> grabHit },
+            pickHud = { _, _, _, _, _ -> grabHit },
+            onTap = { _, _, _, _ -> true },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("begin", localId, faceIndex, position, uv, st, normal, binormal)
+                true
+            },
+            updateTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("update", localId, faceIndex, position, uv, st, normal, binormal)
+            },
+            endTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                touches += RecordedTouch("end", localId, faceIndex, position, uv, st, normal, binormal)
+            },
+        )
+
+        // Initial discovery auto-shows both HUDs; user manually hides 802L, starts a grab on 801L, and activates edit mode.
+        controls.updateWornHuds(ownAvatarId)
+        assertEquals(listOf(801L, 802L), controls.visibleHudIds)
+
+        controls.setHudVisible(802L, false)
+        assertEquals(listOf(801L), controls.visibleHudIds)
+
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 200f, 200f))
+        assertNotNull(controls.activeHudGrab)
+        controls.hudEditLayoutMode = true
+
+        val invalidationsBeforeNull = invalidations
+
+        // Transition ownLocalId to null: clears visibility & active target, cancels grab, exits edit mode, invalidates nodes.
+        controls.updateWornHuds(null)
+        assertTrue(controls.wornHuds.isEmpty())
+        assertTrue(controls.visibleHudIds.isEmpty())
+        assertNull(multiHudState.activeEditHudId)
+        assertNull(controls.displayedHudId)
+        assertFalse(controls.hudEditLayoutMode)
+        assertNull(controls.activeHudGrab)
+        assertEquals("end", touches.last().phase)
+        assertEquals(801L, touches.last().localId)
+        assertEquals(invalidationsBeforeNull + 1, invalidations)
+
+        // Repeated null update while already cleared does not spuriously invoke onVisibilityChanged().
+        controls.updateWornHuds(null)
+        assertEquals(invalidationsBeforeNull + 1, invalidations)
+
+        // Avatar returns: previously visible 801L reappears, manually hidden 802L remains hidden.
+        controls.updateWornHuds(ownAvatarId)
+        assertEquals(listOf(801L), controls.visibleHudIds)
+        assertFalse(802L in controls.visibleHudIds)
+    }
+
+    @Test
+    fun `stereo preview mode blocks dispatchHudTap and onHudGrabDown completely`() {
+        val scene = SceneStore()
+        val multiHudState = MultiHudState()
+        var stereoEnabled = true
+        var tapCalls = 0
+        var pickCalls = 0
+        var beginTouchCalls = 0
+        val hudCenterPoint = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
+        val hit = HudPickHit(
+            hudRootId = 700L,
+            point = hudCenterPoint,
+            pick = HudPick(700L, 0, Vec3.ZERO, Vec3(0.5f, 0.5f, 0f), Vec3(0.5f, 0.5f, 0f), 0.1f),
+            position = Vec3.ZERO,
+        )
+
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { stereoEnabled },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ ->
+                pickCalls++
+                hit
+            },
+            pickHud = { _, _, _, _, _ -> hit },
+            onTap = { _, _, _, _ ->
+                tapCalls++
+                true
+            },
+            activateVirtualPrim = { _, _, _, _, _ -> true },
+            beginTouchObject = { _, _, _, _, _, _, _ ->
+                beginTouchCalls++
+                true
+            },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { _, _, _, _, _, _, _ -> },
+        )
+
+        controls.setHudVisible(700L, true)
+
+        // Stereo preview ON: tap falls through (null) and grab returns false with zero HUD callbacks.
+        assertNull(controls.dispatchHudTap(null, 500f, 500f, 1000, 1000, isDiagnosticPick = false))
+        assertFalse(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertNull(controls.activeHudGrab)
+        assertEquals(0, tapCalls)
+        assertEquals(0, pickCalls)
+        assertEquals(0, beginTouchCalls)
+
+        // Stereo preview OFF: tap and grab work normally.
+        stereoEnabled = false
+        assertEquals(true, controls.dispatchHudTap(null, 500f, 500f, 1000, 1000, isDiagnosticPick = false))
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertEquals(1, tapCalls)
+        assertEquals(1, pickCalls)
+        assertEquals(1, beginTouchCalls)
+    }
+
+    @Test
+    fun `suppressAllHudsTemporarily and restoreTemporaryHudSuppression preserve multi-HUD visibility and cancel grabs`() {
+        val scene = SceneStore()
+        val multiHudState = MultiHudState()
+        val endedIds = ArrayList<Long>()
+        var invalidations = 0
+        val hudCenterPoint = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
+        val hit = HudPickHit(
+            hudRootId = 710L,
+            point = hudCenterPoint,
+            pick = HudPick(710L, 0, Vec3.ZERO, Vec3(0.5f, 0.5f, 0f), Vec3(0.5f, 0.5f, 0f), 0.1f),
+            position = Vec3.ZERO,
+        )
+
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = { invalidations++ },
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ -> hit },
+            pickHud = { _, _, _, _, _ -> hit },
+            onTap = { _, _, _, _ -> true },
+            activateVirtualPrim = { _, _, _, _, _ -> true },
+            beginTouchObject = { _, _, _, _, _, _, _ -> true },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { localId, _, _, _, _, _, _ -> endedIds += localId },
+        )
+
+        multiHudState.reconcileWornHuds(listOf(710L, 711L, 712L))
+        controls.setHudVisible(711L, false)
+        controls.focusForEditForTest(710L)
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        controls.hudEditLayoutMode = true
+
+        val snapshot = controls.suppressAllHudsTemporarily()
+        assertTrue(controls.visibleHudIds.isEmpty())
+        assertNull(controls.displayedHudId)
+        assertFalse(controls.hudEditLayoutMode)
+        assertNull(controls.activeHudGrab)
+        assertEquals(listOf(710L), endedIds)
+
+        controls.restoreTemporaryHudSuppression(snapshot)
+        assertEquals(listOf(710L, 712L), controls.visibleHudIds)
+        assertEquals(710L, controls.displayedHudId)
+        assertTrue(invalidations > 0)
+    }
+
+    @Test
+    fun `onHudGrabDown returns false without throwing when beginTouchObject fails while disconnected`() {
+        val scene = SceneStore()
+        val ownAvatarId = 1L
+        scene.putForTest(
+            SimObject(
+                localId = 901L,
+                fullId = UUID.randomUUID(),
+                parentId = ownAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_CENTER,
+            ),
+        )
+        val multiHudState = MultiHudState()
+        val hudCenter = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
+        val grabHit = HudPickHit(
+            hudRootId = 901L,
+            point = hudCenter,
+            pick = HudPick(901L, 0, Vec3.ZERO, Vec3(0.5f, 0.5f, 0f), Vec3(0.5f, 0.5f, 0f), 1f),
+            position = Vec3.ZERO,
+        )
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ -> grabHit },
+            pickHud = { _, _, _, _, _ -> grabHit },
+            onTap = { _, _, _, _ -> true },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { _, _, _, _, _, _, _ ->
+                throw IllegalStateException("Not connected to Second Life")
+            },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { _, _, _, _, _, _, _ -> },
+        )
+
+        controls.updateWornHuds(ownAvatarId)
+        assertFalse(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertNull(controls.activeHudGrab)
+    }
+
+    @Test
+    fun `pickHud, activateVirtualPrim, and grab fallbacks forward HudLayoutTransform to touchPosition`() {
+        val scene = SceneStore()
+        val meshId = UUID.randomUUID()
+        val hudRoot = SimObject(
+            localId = 950L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.4f, 0.3f),
+            sculpt = SculptInfo(assetId = meshId, type = 5),
+        )
+        scene.putForTest(hudRoot)
+
+        val point = AttachmentPoint.of(AttachmentPoint.HUD_TOP_LEFT)!!
+        val transform = HudLayoutTransform(
+            scaleFactor = 1.4f,
+            offsetX = 0.18f,
+            offsetY = -0.12f,
+            paddingH = 0.08f,
+            paddingTop = 0.06f,
+            paddingBottom = 0.04f,
+        )
+        val viewWidth = 1600
+        val viewHeight = 900
+        val aspect = viewWidth.toFloat() / viewHeight.toFloat()
+        val placements = listOf(HudPrimPlacement(hudRoot, Vec3.ZERO, Quat.IDENTITY))
+        val extents = HudLayout.extents(placements)!!
+
+        // Project a known HUD-local point onto the transformed landscape viewport.
+        val sampleLocal = Vec3(extents.min.x, 0.05f, -0.04f)
+        val fit = HudLayout.fitMatrix(
+            extents = extents,
+            userScale = transform.scaleFactor,
+            offsetH = transform.offsetX,
+            offsetV = transform.offsetY,
+            anchorY = point.anchorY,
+            anchorZ = point.anchorZ,
+            aspect = aspect,
+            paddingH = transform.paddingH,
+            paddingTop = transform.paddingTop,
+            paddingBottom = transform.paddingBottom,
+        )
+        val projected = HudLayout.applyMatrix(fit, sampleLocal)
+        val px = ((projected.x / aspect) + 1f) * 0.5f * viewWidth
+        val py = (1f - projected.y) * 0.5f * viewHeight
+        val expectedPos = Vec3(0f, point.anchorY + sampleLocal.y, point.anchorZ + sampleLocal.z)
+
+        val passTouches = ArrayList<RecordedTouch>()
+        val passCoordinator = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                passTouches += RecordedTouch("tap", localId, faceIndex, position, uv, st, normal, binormal)
+            },
+            requestMesh = {},
+            peekMesh = { id, lod ->
+                if (id == meshId) LlMesh.Decoded(lod = lod, faces = listOf(quadMeshFace(0)), hasSkin = false, skin = null) else null
+            },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { 0 },
+        )
+
+        // 1. pickHud returns transform-invariant touchPosition matching sampleLocal.
+        val hit = passCoordinator.pickHud(
+            hudRootId = 950L,
+            transform = transform,
+            x = px,
+            y = py,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+        )
+        assertNotNull("Expected transformed pickHud to hit HUD prim", hit)
+        assertEquals(expectedPos.y, hit!!.position.y, 1e-4f)
+        assertEquals(expectedPos.z, hit.position.z, 1e-4f)
+
+        // 2. activateVirtualPrim forwards transform into touchPosition.
+        assertTrue(
+            passCoordinator.activateVirtualPrim(
+                visibleIds = listOf(950L),
+                transformFor = { transform },
+                localId = 950L,
+                centerX = px,
+                centerY = py,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight,
+            ),
+        )
+        assertEquals(1, passTouches.size)
+        assertEquals(expectedPos.y, passTouches[0].position.y, 1e-4f)
+        assertEquals(expectedPos.z, passTouches[0].position.z, 1e-4f)
+
+        // 3. SharedHudControlCoordinator onHudGrabMove and onHudGrabUp fallbacks forward hudTransformFor(grab.hudRootId).
+        val multiHudState = MultiHudState()
+        multiHudState.setGlobalLayout(
+            globalScale = 1f,
+            paddingH = transform.paddingH,
+            paddingTop = transform.paddingTop,
+            paddingBottom = transform.paddingBottom,
+        )
+        multiHudState.restore(
+            displayedHudId = 950L,
+            scaleFactor = transform.scaleFactor,
+            offsetX = transform.offsetX,
+            offsetY = transform.offsetY,
+            visibleIds = listOf(950L),
+            savedLayouts = mapOf(950L to transform),
+            knownWornIds = listOf(950L),
+        )
+        val controlTouches = ArrayList<RecordedTouch>()
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { viewWidth to viewHeight },
+            pickAt = { _, _, _, _ -> hit },
+            pickHud = { _, _, _, _, _ -> null }, // Force touchPosition fallback on move & up
+            onTap = { _, _, _, _ -> true },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                controlTouches += RecordedTouch("begin", localId, faceIndex, position, uv, st, normal, binormal)
+                true
+            },
+            updateTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                controlTouches += RecordedTouch("update", localId, faceIndex, position, uv, st, normal, binormal)
+            },
+            endTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+                controlTouches += RecordedTouch("end", localId, faceIndex, position, uv, st, normal, binormal)
+            },
+        )
+
+        assertTrue(controls.onHudGrabDown(null, viewWidth, viewHeight, px, py))
+        controls.onHudGrabMove(viewWidth, viewHeight, px, py)
+        controls.onHudGrabUp(viewWidth, viewHeight, px, py)
+
+        assertEquals(listOf("begin", "update", "end"), controlTouches.map { it.phase })
+        assertEquals(expectedPos.y, controlTouches[1].position.y, 1e-4f)
+        assertEquals(expectedPos.z, controlTouches[1].position.z, 1e-4f)
+        assertEquals(expectedPos.y, controlTouches[2].position.y, 1e-4f)
+        assertEquals(expectedPos.z, controlTouches[2].position.z, 1e-4f)
+    }
+
+    @Test
+    fun `region transition preserves manual hide and per-HUD layout across reassigned localIds and staggered arrival`() {
+        val scene = SceneStore()
+        val sourceAvatarId = 10L
+        val hudAAttach = UUID.randomUUID()
+        val hudBAttach = UUID.randomUUID()
+        val hudA = SimObject(
+            localId = 811L,
+            fullId = UUID.randomUUID(),
+            parentId = sourceAvatarId,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+            attachItemId = hudAAttach,
+        )
+        val hudB = SimObject(
+            localId = 812L,
+            fullId = UUID.randomUUID(),
+            parentId = sourceAvatarId,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+            attachItemId = hudBAttach,
+        )
+        scene.putForTest(hudA)
+        scene.putForTest(hudB)
+
+        val multiHudState = MultiHudState()
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ -> null },
+            pickHud = { _, _, _, _, _ -> null },
+            onTap = { _, _, _, _ -> false },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { _, _, _, _, _, _, _ -> false },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { _, _, _, _, _, _, _ -> },
+        )
+
+        controls.updateWornHuds(sourceAvatarId)
+        assertEquals(listOf(811L, 812L), controls.visibleHudIds)
+        assertEquals(hudAAttach, controls.wornHuds.first { it.localId == 811L }.attachItemId)
+        assertEquals(hudA.fullId, controls.wornHuds.first { it.localId == 811L }.fullId)
+
+        // Customize HUD A layout and manually hide HUD B.
+        controls.startEditingHud(811L)
+        controls.adjustHudScale(0.30f)
+        controls.nudgeHudOffset(0.15f, -0.10f)
+        controls.setHudVisible(812L, false)
+        assertEquals(listOf(811L), controls.visibleHudIds)
+
+        // Region transition clears scene and drops ownLocalId to null.
+        scene.clear()
+        controls.updateWornHuds(null)
+        assertTrue(controls.visibleHudIds.isEmpty())
+
+        // Destination avatar root arrives before HUD ObjectUpdate packets (empty HUD list).
+        val destAvatarId = 20L
+        controls.updateWornHuds(destAvatarId)
+        assertTrue(controls.visibleHudIds.isEmpty())
+
+        // Staggered arrival: HUD A arrives first with a new localId and new fullId, same attachItemId.
+        scene.putForTest(
+            SimObject(
+                localId = 1811L,
+                fullId = UUID.randomUUID(),
+                parentId = destAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+                attachItemId = hudAAttach,
+            ),
+        )
+        controls.updateWornHuds(destAvatarId)
+        assertEquals(listOf(1811L), controls.visibleHudIds)
+        assertEquals(1.30f, controls.hudTransformFor(1811L).scaleFactor, 1e-4f)
+        assertEquals(0.15f, controls.hudTransformFor(1811L).offsetX, 1e-4f)
+        assertEquals(-0.10f, controls.hudTransformFor(1811L).offsetY, 1e-4f)
+
+        // HUD B arrives next with a new localId: must remain manually hidden.
+        scene.putForTest(
+            SimObject(
+                localId = 1812L,
+                fullId = UUID.randomUUID(),
+                parentId = destAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+                attachItemId = hudBAttach,
+            ),
+        )
+        controls.updateWornHuds(destAvatarId)
+        assertEquals(listOf(1811L), controls.visibleHudIds)
+        assertFalse(1812L in controls.visibleHudIds)
+
+        // Genuine detach of HUD B in destination region clears its manual-hide memory.
+        scene.clear()
+        scene.putForTest(
+            SimObject(
+                localId = 1811L,
+                fullId = UUID.randomUUID(),
+                parentId = destAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+                attachItemId = hudAAttach,
+            ),
+        )
+        controls.updateWornHuds(destAvatarId)
+        assertEquals(listOf(1811L), controls.visibleHudIds)
+
+        // Re-wearing HUD B auto-shows it again.
+        scene.putForTest(
+            SimObject(
+                localId = 1813L,
+                fullId = UUID.randomUUID(),
+                parentId = destAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+                attachItemId = hudBAttach,
+            ),
+        )
+        controls.updateWornHuds(destAvatarId)
+        assertEquals(listOf(1811L, 1813L), controls.visibleHudIds)
+    }
+
+    @Test
+    fun `direct ownLocalId change clears worn tracking and preserves preferences across reassigned localIds`() {
+        val scene = SceneStore()
+        val sourceAvatarId = 30L
+        val hudAAttach = UUID.randomUUID()
+        val hudBAttach = UUID.randomUUID()
+        scene.putForTest(
+            SimObject(
+                localId = 911L,
+                fullId = UUID.randomUUID(),
+                parentId = sourceAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_BOTTOM_LEFT,
+                attachItemId = hudAAttach,
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 912L,
+                fullId = UUID.randomUUID(),
+                parentId = sourceAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_BOTTOM_RIGHT,
+                attachItemId = hudBAttach,
+            ),
+        )
+
+        val multiHudState = MultiHudState()
+        var invalidations = 0
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = { invalidations++ },
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ -> null },
+            pickHud = { _, _, _, _, _ -> null },
+            onTap = { _, _, _, _ -> false },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { _, _, _, _, _, _, _ -> false },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { _, _, _, _, _, _, _ -> },
+        )
+
+        controls.updateWornHuds(sourceAvatarId)
+        controls.startEditingHud(911L)
+        controls.adjustHudScale(0.25f)
+        controls.setHudVisible(912L, false)
+
+        // Direct region crossing: ownLocalId jumps from 30L to 40L without an intermediate null frame,
+        // and destination HUDs have not arrived yet.
+        val destAvatarId = 40L
+        scene.clear()
+        val invalidationsBeforeSwitch = invalidations
+        controls.updateWornHuds(destAvatarId)
+        assertTrue(controls.visibleHudIds.isEmpty())
+        assertTrue(invalidations > invalidationsBeforeSwitch)
+
+        // Destination HUDs arrive with fresh localIds and preserved preferences.
+        scene.putForTest(
+            SimObject(
+                localId = 1911L,
+                fullId = UUID.randomUUID(),
+                parentId = destAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_BOTTOM_LEFT,
+                attachItemId = hudAAttach,
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 1912L,
+                fullId = UUID.randomUUID(),
+                parentId = destAvatarId,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_BOTTOM_RIGHT,
+                attachItemId = hudBAttach,
+            ),
+        )
+        controls.updateWornHuds(destAvatarId)
+        assertEquals(listOf(1911L), controls.visibleHudIds)
+        assertFalse(1912L in controls.visibleHudIds)
+        assertEquals(1.25f, controls.hudTransformFor(1911L).scaleFactor, 1e-4f)
+    }
+
+    // ---- 11. Shared Media routing in SharedHudControlCoordinator and SharedHudPassCoordinator ----
+
+    @Test
+    fun `onHudGrabDown routes first-click Shared Media face to callback without beginTouchObject or activeHudGrab`() {
+        val scene = SceneStore()
+        val multiHudState = MultiHudState()
+        val touches = ArrayList<RecordedTouch>()
+        val haptics = ArrayList<HapticEffect>()
+        val mediaPicks = ArrayList<PickHit>()
+        val hudCenterPoint = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
+
+        val mediaEntry = MediaEntry(
+            homeUrl = "https://example.com/wardrobe",
+            currentUrl = "https://example.com/wardrobe",
+            firstClickInteract = true,
+        )
+        val mediaPrim = SimObject(
+            localId = 510L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            mediaEntries = listOf(null, mediaEntry),
+        )
+        scene.putForTest(mediaPrim)
+
+        val pickedHit = HudPickHit(
+            hudRootId = 510L,
+            point = hudCenterPoint,
+            pick = HudPick(
+                localId = 510L,
+                faceIndex = 1,
+                position = Vec3(0f, 0.1f, 0.2f),
+                uv = Vec3(0.4f, 0.6f, 0f),
+                st = Vec3(0.4f, 0.6f, 0f),
+                depth = 0.1f,
+                normal = Vec3(-1f, 0f, 0f),
+                binormal = Vec3(0f, 0f, 1f),
+            ),
+            position = Vec3(0f, 0.1f, 0.2f),
+        )
+
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { false },
+            isDiagnosticPickMode = { false },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, effect -> haptics += effect },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ -> pickedHit },
+            pickHud = { _, _, _, _, _ -> pickedHit },
+            onTap = { _, _, _, _ -> false },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("begin", id, face, pos, uv, st, n, b)
+                true
+            },
+            updateTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("update", id, face, pos, uv, st, n, b)
+            },
+            endTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("end", id, face, pos, uv, st, n, b)
+            },
+            sceneObjectProvider = scene::get,
+            onHudMediaPickProvider = { { pick -> mediaPicks += pick } },
+        )
+        controls.setHudVisible(510L, true)
+
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertNull("Media first-click must not leave an activeHudGrab", controls.activeHudGrab)
+        assertTrue("Media first-click must not emit beginTouchObject", touches.isEmpty())
+        assertEquals(listOf(HapticEffect.HUD_TAP), haptics)
+        assertEquals(1, mediaPicks.size)
+        assertEquals(510L, mediaPicks[0].obj.localId)
+        assertEquals(1, mediaPicks[0].faceIndex)
+        assertEquals(0f, mediaPicks[0].distance, 1e-4f)
+        assertEquals(pickedHit.position, mediaPicks[0].worldPoint)
+        assertEquals(pickedHit.pick.uv, mediaPicks[0].uv)
+        assertEquals(pickedHit.pick.st, mediaPicks[0].st)
+    }
+
+    @Test
+    fun `onHudGrabDown falls back to LSL grab for non-media face or firstClickInteract disabled and respects mode guards`() {
+        val scene = SceneStore()
+        val multiHudState = MultiHudState()
+        val touches = ArrayList<RecordedTouch>()
+        val mediaPicks = ArrayList<PickHit>()
+        val hudCenterPoint = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
+
+        val manualOnlyEntry = MediaEntry(
+            homeUrl = "https://example.com/manual",
+            currentUrl = "https://example.com/manual",
+            firstClickInteract = false,
+        )
+        val firstClickEntry = MediaEntry(
+            homeUrl = "https://example.com/auto",
+            currentUrl = "https://example.com/auto",
+            firstClickInteract = true,
+        )
+        val prim = SimObject(
+            localId = 520L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            mediaEntries = listOf(manualOnlyEntry, firstClickEntry, null),
+        )
+        scene.putForTest(prim)
+
+        var pickedFace = 0
+        var stereoPreview = false
+        var diagnosticMode = false
+        val controls = SharedHudControlCoordinator(
+            multiHudState = multiHudState,
+            wornHudTracker = SharedWornHudTracker(scene) { null },
+            isDestroyed = { false },
+            isStereoPreviewEnabled = { stereoPreview },
+            isDiagnosticPickMode = { diagnosticMode },
+            surfaceProvider = { null },
+            invalidateVirtualNodes = {},
+            performHaptic = { _, _ -> },
+            focusedHudNodeProvider = { null },
+            surfaceSizeProvider = { 1000 to 1000 },
+            pickAt = { _, _, _, _ ->
+                HudPickHit(
+                    hudRootId = 520L,
+                    point = hudCenterPoint,
+                    pick = HudPick(520L, pickedFace, Vec3.ZERO, Vec3(0.5f, 0.5f, 0f), Vec3(0.5f, 0.5f, 0f), 0.1f),
+                    position = Vec3.ZERO,
+                )
+            },
+            pickHud = { _, _, _, _, _ -> null },
+            onTap = { _, _, _, _ -> false },
+            activateVirtualPrim = { _, _, _, _, _ -> false },
+            beginTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("begin", id, face, pos, uv, st, n, b)
+                true
+            },
+            updateTouchObject = { _, _, _, _, _, _, _ -> },
+            endTouchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("end", id, face, pos, uv, st, n, b)
+            },
+            sceneObjectProvider = scene::get,
+            onHudMediaPickProvider = { { pick -> mediaPicks += pick } },
+        )
+        controls.setHudVisible(520L, true)
+
+        // Face 0 has firstClickInteract = false -> normal LSL grab
+        pickedFace = 0
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertTrue(mediaPicks.isEmpty())
+        assertEquals(1, touches.size)
+        assertEquals("begin", touches[0].phase)
+        assertEquals(0, touches[0].faceIndex)
+        assertNotNull(controls.activeHudGrab)
+        controls.cancelActiveHudGrab()
+        touches.clear()
+
+        // Face 2 has no MediaEntry -> normal LSL grab
+        pickedFace = 2
+        assertTrue(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertTrue(mediaPicks.isEmpty())
+        assertEquals(1, touches.size)
+        assertEquals(2, touches[0].faceIndex)
+        controls.cancelActiveHudGrab()
+        touches.clear()
+
+        // Face 1 has firstClickInteract = true, but suppressed by edit / diagnostic / stereo modes
+        pickedFace = 1
+        controls.startEditingHud(520L)
+        assertFalse(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertTrue(mediaPicks.isEmpty())
+        controls.hudEditLayoutMode = false
+
+        diagnosticMode = true
+        assertFalse(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertTrue(mediaPicks.isEmpty())
+        diagnosticMode = false
+
+        stereoPreview = true
+        assertFalse(controls.onHudGrabDown(null, 1000, 1000, 500f, 500f))
+        assertTrue(mediaPicks.isEmpty())
+    }
+
+    @Test
+    fun `SharedHudPassCoordinator onTap and activateVirtualPrim route qualifying Shared Media faces before touchObject`() {
+        val scene = SceneStore()
+        val meshId = UUID.randomUUID()
+        val mediaPicks = ArrayList<PickHit>()
+        val touches = ArrayList<RecordedTouch>()
+
+        val firstClickEntry = MediaEntry(
+            homeUrl = "https://example.com/hud-ao",
+            currentUrl = "https://example.com/hud-ao",
+            firstClickInteract = true,
+        )
+        val manualEntry = MediaEntry(
+            homeUrl = "https://example.com/hud-manual",
+            currentUrl = "https://example.com/hud-manual",
+            firstClickInteract = false,
+        )
+        val mediaHud = SimObject(
+            localId = 530L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.1f, 0.5f, 0.5f),
+            sculpt = SculptInfo(assetId = meshId, type = 5),
+            mediaEntries = listOf(null, firstClickEntry),
+        )
+        val manualHud = SimObject(
+            localId = 531L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.1f, 0.5f, 0.5f),
+            sculpt = SculptInfo(assetId = meshId, type = 5),
+            mediaEntries = listOf(null, manualEntry),
+        )
+        scene.putForTest(mediaHud)
+        scene.putForTest(manualHud)
+
+        var meshAvailable = true
+        val face1 = quadMeshFace(faceIndex = 1)
+        val coordinator = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { id, face, pos, uv, st, n, b ->
+                touches += RecordedTouch("touch", id, face, pos, uv, st, n, b)
+            },
+            requestMesh = {},
+            peekMesh = { id, lod ->
+                if (meshAvailable && id == meshId) LlMesh.Decoded(lod = lod, faces = listOf(face1), hasSkin = false, skin = null) else null
+            },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { it.params.hashCode() },
+            onHudMediaPickProvider = { { pick -> mediaPicks += pick } },
+        )
+
+        // 1. onTap on first-click media HUD opens media without touchObject
+        assertTrue(coordinator.onTap(listOf(530L), { HudLayoutTransform() }, 500f, 500f, 1000, 1000))
+        assertEquals(1, mediaPicks.size)
+        assertEquals(530L, mediaPicks[0].obj.localId)
+        assertEquals(1, mediaPicks[0].faceIndex)
+        assertTrue(touches.isEmpty())
+
+        // 2. onTap on manual-only media HUD falls back to touchObject
+        assertTrue(coordinator.onTap(listOf(531L), { HudLayoutTransform() }, 500f, 500f, 1000, 1000))
+        assertEquals(1, mediaPicks.size)
+        assertEquals(1, touches.size)
+        assertEquals(531L, touches[0].localId)
+        assertEquals(1, touches[0].faceIndex)
+
+        // 3. TalkBack activateVirtualPrim on first-click media HUD opens media without touchObject
+        mediaPicks.clear()
+        touches.clear()
+        assertTrue(coordinator.activateVirtualPrim(listOf(530L), { HudLayoutTransform() }, 530L, 500f, 500f, 1000, 1000))
+        assertEquals(1, mediaPicks.size)
+        assertEquals(530L, mediaPicks[0].obj.localId)
+        assertEquals(1, mediaPicks[0].faceIndex)
+        assertTrue(touches.isEmpty())
+
+        // 4. TalkBack activateVirtualPrim while mesh geometry is still streaming still opens media on face 1
+        mediaPicks.clear()
+        meshAvailable = false
+        assertTrue(coordinator.activateVirtualPrim(listOf(530L), { HudLayoutTransform() }, 530L, 500f, 500f, 1000, 1000))
+        assertEquals(1, mediaPicks.size)
+        assertEquals(530L, mediaPicks[0].obj.localId)
+        assertEquals(1, mediaPicks[0].faceIndex)
+        assertTrue(touches.isEmpty())
+
+        // 5. TalkBack activateVirtualPrim on manual-only media HUD falls back to touchObject
+        mediaPicks.clear()
+        assertTrue(coordinator.activateVirtualPrim(listOf(531L), { HudLayoutTransform() }, 531L, 500f, 500f, 1000, 1000))
+        assertTrue(mediaPicks.isEmpty())
+        assertEquals(1, touches.size)
+        assertEquals(531L, touches[0].localId)
+    }
+
+    @Test
+    fun `SharedHudPassCoordinator onTap and activateVirtualPrim return false without throwing when touchObject throws IllegalStateException`() {
+        val scene = SceneStore()
+        val meshId = UUID.randomUUID()
+        val hudRoot = SimObject(
+            localId = 960L,
+            fullId = UUID.randomUUID(),
+            parentId = 1L,
+            pcode = PCode.PRIM,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.05f, 0.4f, 0.3f),
+            sculpt = SculptInfo(assetId = meshId, type = 5),
+        )
+        scene.putForTest(hudRoot)
+
+        val transform = HudLayoutTransform()
+        val viewWidth = 1000
+        val viewHeight = 1000
+        val centerX = 500f
+        val centerY = 500f
+
+        var withMeshAttempts = 0
+        val passWithMesh = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { _, _, _, _, _, _, _ ->
+                withMeshAttempts++
+                throw IllegalStateException("Not connected to Second Life")
+            },
+            requestMesh = {},
+            peekMesh = { id, lod ->
+                if (id == meshId) LlMesh.Decoded(lod = lod, faces = listOf(quadMeshFace(0)), hasSkin = false, skin = null) else null
+            },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { 0 },
+        )
+
+        assertFalse(
+            passWithMesh.onTap(
+                visibleIds = listOf(960L),
+                transformFor = { transform },
+                x = centerX,
+                y = centerY,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight,
+            ),
+        )
+        assertFalse(
+            passWithMesh.activateVirtualPrim(
+                visibleIds = listOf(960L),
+                transformFor = { transform },
+                localId = 960L,
+                centerX = centerX,
+                centerY = centerY,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight,
+            ),
+        )
+        assertEquals(2, withMeshAttempts)
+
+        // Also cover the default-face fallback branch in activateVirtualPrim when geometry is unavailable.
+        var fallbackAttempts = 0
+        val passWithoutMesh = SharedHudPassCoordinator(
+            scene = scene,
+            knownName = { null },
+            touchObject = { _, _, _, _, _, _, _ ->
+                fallbackAttempts++
+                throw IllegalStateException("Not connected to Second Life")
+            },
+            requestMesh = {},
+            peekMesh = { _, _ -> null },
+            hasMeshFailure = { false },
+            requestSculpt = { false },
+            peekSculpt = { null },
+            hasSculptFailure = { false },
+            lodFactorProvider = { 2.0f },
+            geometrySignature = { 0 },
+        )
+
+        assertFalse(
+            passWithoutMesh.activateVirtualPrim(
+                visibleIds = listOf(960L),
+                transformFor = { transform },
+                localId = 960L,
+                centerX = centerX,
+                centerY = centerY,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight,
+            ),
+        )
+        assertEquals(1, fallbackAttempts)
+    }
+
+    @Test
+    fun `SharedHudPassCoordinator session constructor guards touchObject while disconnected`() {
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val session = ViewerSession(
+                http = http,
+                scope = scope,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            val hudRoot = SimObject(
+                localId = 961L,
+                fullId = UUID.randomUUID(),
+                parentId = 1L,
+                pcode = PCode.PRIM,
+                attachmentPoint = AttachmentPoint.HUD_CENTER,
+                position = Vec3.ZERO,
+                rotation = Quat.IDENTITY,
+                scale = Vec3(0.05f, 0.4f, 0.3f),
+            )
+            session.scene.putForTest(hudRoot)
+
+            val coordinator = SharedHudPassCoordinator(
+                session = session,
+                meshes = MeshFetcher(http, scope, { null }),
+                sculpts = SculptFetcher(http, scope, { null }),
+                lodFactorProvider = { 2.0f },
+                geometrySignature = { 0 },
+            )
+
+            // Must not throw IllegalStateException when tapping or activating while disconnected.
+            val _ = coordinator.onTap(
+                visibleIds = listOf(961L),
+                transformFor = { HudLayoutTransform() },
+                x = 500f,
+                y = 500f,
+                viewWidth = 1000,
+                viewHeight = 1000,
+            )
+            val _ = coordinator.activateVirtualPrim(
+                visibleIds = listOf(961L),
+                transformFor = { HudLayoutTransform() },
+                localId = 961L,
+                centerX = 500f,
+                centerY = 500f,
+                viewWidth = 1000,
+                viewHeight = 1000,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun SharedHudControlCoordinator.focusForEditForTest(id: Long) {
+        multiHudState.focusForEdit(id)
     }
 }

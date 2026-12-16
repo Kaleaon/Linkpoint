@@ -1,12 +1,12 @@
 package app.linkpoint.viewer
 
 import app.linkpoint.core.model.ConnectionState
-import app.linkpoint.viewer.ui.Tab
+import app.linkpoint.viewer.ui.NavDestination
 
 /**
  * Pure, JVM-testable Picture-in-Picture eligibility and viewport lifecycle rules.
  *
- * PiP is only enabled when the resident is actively connected (or reconnecting) on [Tab.WORLD],
+ * PiP is only enabled when the resident is actively connected (or reconnecting) on [NavDestination.WORLD],
  * has opted into Picture-in-Picture in Settings, and the device supports Android PiP.
  */
 object PictureInPicturePolicy {
@@ -25,7 +25,7 @@ object PictureInPicturePolicy {
         val loggedIn = connectionState == ConnectionState.CONNECTED ||
             connectionState == ConnectionState.RECONNECTING
         if (!loggedIn) return false
-        return activeAppTab.equals(Tab.WORLD.name, ignoreCase = true)
+        return activeAppTab.equals(NavDestination.WORLD.name, ignoreCase = true)
     }
 
     /**

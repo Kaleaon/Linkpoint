@@ -20,6 +20,20 @@ class VoiceSignaling(private val http: Http) {
 
     companion object {
         private const val MAX_SIGNALING_RESPONSE_BYTES: Int = 1 * 1024 * 1024
+
+        /** True for HTTP statuses representing transient server, gateway, timeout, or throttling failures. */
+        internal fun isTransientHttpStatus(httpCode: Int): Boolean = httpCode >= 500 || httpCode == 408 || httpCode == 429
+    }
+
+    /** Structured outcome of a ProvisionVoiceAccountRequest POST, preserving HTTP status classification. */
+    sealed interface ProvisionResult {
+        data class Success(val answer: ProvisionAnswer) : ProvisionResult
+
+        data class Failure(
+            val httpCode: Int?,
+            val reason: String,
+            val retryable: Boolean,
+        ) : ProvisionResult
     }
 
     /** One POST's outcome: HTTP status plus the parsed LLSD reply, if any. */
@@ -113,6 +127,54 @@ class VoiceSignaling(private val http: Http) {
 
     /**
      * POST a provision request (spatial "local" or "multiagent") to
+     * ProvisionVoiceAccountRequest and parse the answer, preserving HTTP
+     * status outcomes so callers can distinguish transient (5xx, 408, 429)
+     * from permanent (4xx client refusal, malformed reply) failures.
+     * Transport exceptions propagate directly to the caller.
+     */
+    suspend fun provisionResult(
+        capUrl: String,
+        channelFields: Map<String, Any?>,
+        offerSdp: String,
+    ): ProvisionResult {
+        val fields = LinkedHashMap<String, Any?>(channelFields)
+        fields["voice_server_type"] = WEBRTC_VOICE_SERVER_TYPE
+        fields["jsep"] = mapOf("type" to "offer", "sdp" to offerSdp)
+        val reply = post(capUrl, fields)
+        if (!reply.successful) {
+            return ProvisionResult.Failure(
+                httpCode = reply.httpCode,
+                reason = "ProvisionVoiceAccountRequest failed (HTTP ${reply.httpCode})",
+                retryable = isTransientHttpStatus(reply.httpCode),
+            )
+        }
+        val root = reply.body ?: return ProvisionResult.Failure(
+            httpCode = reply.httpCode,
+            reason = "ProvisionVoiceAccountRequest returned unparseable reply",
+            retryable = false,
+        )
+        val jsep = root["jsep"].asLlsdMap() ?: return ProvisionResult.Failure(
+            httpCode = reply.httpCode,
+            reason = "ProvisionVoiceAccountRequest reply missing jsep",
+            retryable = false,
+        )
+        val answerSdp = jsep["sdp"] as? String ?: return ProvisionResult.Failure(
+            httpCode = reply.httpCode,
+            reason = "ProvisionVoiceAccountRequest reply missing jsep.sdp",
+            retryable = false,
+        )
+        val viewerSession = root["viewer_session"] as? String ?: return ProvisionResult.Failure(
+            httpCode = reply.httpCode,
+            reason = "ProvisionVoiceAccountRequest reply missing viewer_session",
+            retryable = false,
+        )
+        return ProvisionResult.Success(
+            ProvisionAnswer(viewerSession, answerSdp, parseIceServers(root["ice_servers"])),
+        )
+    }
+
+    /**
+     * POST a provision request (spatial "local" or "multiagent") to
      * ProvisionVoiceAccountRequest and parse the answer. The caller
      * builds the channel-specific fields; this adds voice_server_type +
      * jsep. Null on any failure (HTTP error, unparseable reply, missing
@@ -122,16 +184,7 @@ class VoiceSignaling(private val http: Http) {
         capUrl: String,
         channelFields: Map<String, Any?>,
         offerSdp: String,
-    ): ProvisionAnswer? {
-        val fields = LinkedHashMap<String, Any?>(channelFields)
-        fields["voice_server_type"] = WEBRTC_VOICE_SERVER_TYPE
-        fields["jsep"] = mapOf("type" to "offer", "sdp" to offerSdp)
-        val root = post(capUrl, fields).body ?: return null
-        val jsep = root["jsep"].asLlsdMap() ?: return null
-        val answerSdp = jsep["sdp"] as? String ?: return null
-        val viewerSession = root["viewer_session"] as? String ?: return null
-        return ProvisionAnswer(viewerSession, answerSdp, parseIceServers(root["ice_servers"]))
-    }
+    ): ProvisionAnswer? = (provisionResult(capUrl, channelFields, offerSdp) as? ProvisionResult.Success)?.answer
 
     /**
      * POST a moderation action to SpatialVoiceModerationRequest (U-62).

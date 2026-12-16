@@ -98,7 +98,7 @@ class ShellErgonomicsAndA11yContractTest {
             )
 
         // Initial seed does not count pre-existing history as unread.
-        assertEquals(0, tracker.update(seedLocal, seedGroup, Tab.WORLD))
+        assertEquals(0, tracker.update(seedLocal, seedGroup, NavDestination.WORLD))
 
         // Incoming local + incoming group increment while outgoing entries are ignored.
         val updatedLocal =
@@ -149,13 +149,13 @@ class ShellErgonomicsAndA11yContractTest {
                         )
                     ),
             )
-        assertEquals(2, tracker.update(updatedLocal, updatedGroup, Tab.WORLD))
+        assertEquals(2, tracker.update(updatedLocal, updatedGroup, NavDestination.WORLD))
 
         // Re-emitting the same snapshot does not double-count.
-        assertEquals(2, tracker.update(updatedLocal, updatedGroup, Tab.PEOPLE))
+        assertEquals(2, tracker.update(updatedLocal, updatedGroup, NavDestination.FRIENDS))
 
-        // Opening Tab.CHAT clears unread and treats messages arriving on Tab.CHAT as read.
-        assertEquals(0, tracker.update(updatedLocal, updatedGroup, Tab.CHAT))
+        // Opening NavDestination.CHAT clears unread and treats messages arriving on NavDestination.CHAT as read.
+        assertEquals(0, tracker.update(updatedLocal, updatedGroup, NavDestination.CHAT))
         val onChatTabLocal =
             updatedLocal +
                 ChatEntry(
@@ -167,9 +167,9 @@ class ShellErgonomicsAndA11yContractTest {
                     outgoing = false,
                     timestampMs = 6L,
                 )
-        assertEquals(0, tracker.update(onChatTabLocal, updatedGroup, Tab.CHAT))
+        assertEquals(0, tracker.update(onChatTabLocal, updatedGroup, NavDestination.CHAT))
 
-        // Switching away again only counts messages arriving after leaving Tab.CHAT.
+        // Switching away again only counts messages arriving after leaving NavDestination.CHAT.
         val afterLeavingLocal =
             onChatTabLocal +
                 ChatEntry(
@@ -181,7 +181,7 @@ class ShellErgonomicsAndA11yContractTest {
                     outgoing = false,
                     timestampMs = 7L,
                 )
-        assertEquals(1, tracker.update(afterLeavingLocal, updatedGroup, Tab.MAP))
+        assertEquals(1, tracker.update(afterLeavingLocal, updatedGroup, NavDestination.MAP))
     }
 
     @Test
@@ -190,7 +190,7 @@ class ShellErgonomicsAndA11yContractTest {
         val stringsShellXml = File(repoRoot(), "app/src/main/res/values/strings_shell.xml").readText()
 
         assertTrue(primitivesSrc.contains("internal data class ShellChromeState"))
-        assertTrue(primitivesSrc.contains("val tabBadges: Map<Tab, Int> = emptyMap()"))
+        assertTrue(primitivesSrc.contains("val destinationBadges: Map<NavDestination, Int> = emptyMap()"))
         assertTrue(primitivesSrc.contains("internal fun ShellTabBadge("))
         assertTrue(primitivesSrc.contains("MaterialTheme.colorScheme"))
         assertTrue(primitivesSrc.contains("pluralStringResource(R.plurals.shell_tab_unread_count"))
@@ -204,7 +204,7 @@ class ShellErgonomicsAndA11yContractTest {
             primitivesSrc.contains("Modifier.semantics { heading() }") ||
                 primitivesSrc.contains("modifier.semantics { heading() }"),
         )
-        assertTrue(primitivesSrc.contains("stringResource(tab.labelRes)"))
+        assertTrue(primitivesSrc.contains("stringResource(if (useRailLabel) destination.railLabelRes else destination.labelRes)"))
 
         assertFalse(
             "ShellChromePrimitives.kt must not contain hardcoded Color(0x...) literals",
@@ -227,7 +227,7 @@ class ShellErgonomicsAndA11yContractTest {
         val classicSrc = uiFile("ClassicAppShells.kt")
 
         // Main derives live chat unread counts and passes ShellChromeState to all 17 shells.
-        assertTrue(rootSrc.contains("rememberChatUnreadCount(session = session, selectedTab = tab)"))
+        assertTrue(rootSrc.contains("rememberChatUnreadCount(session = session, selectedDestination = destination)"))
         assertTrue(Regex("""val chromeState\s*=\s*ShellChromeState\(""").containsMatchIn(rootSrc))
 
         val rootShellNames =

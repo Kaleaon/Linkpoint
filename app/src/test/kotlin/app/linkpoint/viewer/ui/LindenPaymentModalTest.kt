@@ -2,14 +2,14 @@ package app.linkpoint.viewer.ui
 
 import app.linkpoint.core.model.ObjectPayPrice
 import app.linkpoint.core.model.PaymentValidationResult
-import java.io.File
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.util.UUID
 
 class LindenPaymentModalTest {
 
@@ -124,11 +124,36 @@ class LindenPaymentModalTest {
     }
 
     @Test
+    fun shouldOfferBuyLindenRequiresInsufficientBalanceAndValidatedUrl() {
+        val validUrl = "https://secondlife.com/my/lindex/buy.php"
+        val shortfall = PaymentValidationResult.InsufficientBalance(available = 50, requested = 250)
+
+        assertTrue(LindenPaymentModalDefaults.shouldOfferBuyLinden(shortfall, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(shortfall, null))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(shortfall, ""))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(shortfall, "   "))
+
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.Valid(50), validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.EmptyAmount, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.InvalidAmount, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.BalanceUnavailable, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.SelfTransferNotAllowed, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.CustomAmountHidden, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(PaymentValidationResult.ObjectNotPayable, validUrl))
+        assertFalse(LindenPaymentModalDefaults.shouldOfferBuyLinden(null, validUrl))
+    }
+
+    @Test
     fun entryPointsTopBarPillAndThemeGuardrailsAreWiredAcrossAllSixShells() {
         val modalSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LindenPaymentModal.kt").readText()
         assertTrue("Modal must use branded LinkpointLoadingState", modalSrc.contains("LinkpointLoadingState"))
-        assertTrue("Modal must use theme-adaptive ThemedToolPanel", modalSrc.contains("ThemedToolPanel"))
+        assertTrue("Modal must use theme-adaptive ThemedDialog", modalSrc.contains("ThemedDialog"))
         assertFalse("Modal must not hardcode Color(...) literals", Regex("""\bColor\s*\(""").containsMatchIn(modalSrc))
+        assertTrue("Modal must resolve validated Buy L$ URL", modalSrc.contains("BuyLandModalDefaults.validatedHttpsUrl("))
+        assertTrue("Modal must check shouldOfferBuyLinden", modalSrc.contains("LindenPaymentModalDefaults.shouldOfferBuyLinden("))
+        assertTrue("Modal must expose entry Buy L$ shortfall button", modalSrc.contains("payment_entry_buy_l_button"))
+        assertTrue("Modal must expose confirm Buy L$ shortfall button", modalSrc.contains("payment_confirm_buy_l_button"))
+        assertTrue("Modal must launch validated Buy L$ URL", modalSrc.contains("launchValidatedHttpsUrl("))
 
         val worldSheetSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/WorldActionSheet.kt").readText()
         assertFalse("WorldActionSheet must not send unconfirmed single-tap payObject", worldSheetSrc.contains("session.payObject("))
@@ -157,8 +182,8 @@ class LindenPaymentModalTest {
         )
         val rootShellsSrc = rootSrc.substringAfter("private fun PolishedGlassShell(")
         assertEquals(
-            "All 8 Root Layout Pack shells must render ShellHeaderRow or HeaderActionIcons(state)",
-            8,
+            "All 8 Root Layout Pack shells (9 header call sites including LcarsSplitFrameShell wide + compact branches) must render ShellHeaderRow or HeaderActionIcons(state)",
+            9,
             Regex("""(ShellHeaderRow\(\s*state\s*=\s*state|HeaderActionIcons\(\s*state\s*\))""").findAll(rootShellsSrc).count(),
         )
     }

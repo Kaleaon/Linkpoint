@@ -45,9 +45,9 @@ class NavigationAndSplitCockpitTest {
             listOf(
                 NavDestination.CHAT,
                 NavDestination.FRIENDS,
-                NavDestination.RADAR,
                 NavDestination.MAP,
                 NavDestination.WORLD,
+                NavDestination.INVENTORY,
                 NavDestination.MORE,
             ),
             NavDestination.COMPACT_ITEMS,
@@ -59,8 +59,10 @@ class NavigationAndSplitCockpitTest {
         NavDestination.COMPACT_ITEMS.forEach { primary ->
             assertEquals(primary, primary.compactSelection())
         }
+        assertEquals(NavDestination.FRIENDS, NavDestination.RADAR.compactSelection())
+        assertNull(NavDestination.RADAR.toCompatMoreSubscreen())
+        assertNull(NavDestination.INVENTORY.toCompatMoreSubscreen())
         listOf(
-            NavDestination.INVENTORY,
             NavDestination.OUTFITS,
             NavDestination.OBJECTS,
             NavDestination.PARCEL,
@@ -68,9 +70,16 @@ class NavigationAndSplitCockpitTest {
             NavDestination.MUTE_LIST,
         ).forEach { secondary ->
             assertEquals(NavDestination.MORE, secondary.compactSelection())
-            assertEquals(Tab.MORE, secondary.toCompatTab())
+            assertEquals("MORE", secondary.toTelemetryTabName())
             assertTrue(secondary.toCompatMoreSubscreen() != null)
         }
+        assertEquals("CHAT", NavDestination.CHAT.toTelemetryTabName())
+        assertEquals("PEOPLE", NavDestination.FRIENDS.toTelemetryTabName())
+        assertEquals("PEOPLE", NavDestination.RADAR.toTelemetryTabName())
+        assertEquals("MAP", NavDestination.MAP.toTelemetryTabName())
+        assertEquals("WORLD", NavDestination.WORLD.toTelemetryTabName())
+        assertEquals("MORE", NavDestination.INVENTORY.toTelemetryTabName())
+        assertEquals("MORE", NavDestination.MORE.toTelemetryTabName())
         assertNull(NavDestination.WORLD.toCompatMoreSubscreen())
         assertNull(NavDestination.MORE.toCompatMoreSubscreen())
     }

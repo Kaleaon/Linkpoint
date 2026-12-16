@@ -21,6 +21,7 @@ class ViewerUriRouterTest {
     ) : ViewerUriRouteTarget {
         var disconnectedTeleport: Pair<SlurlDestination, String?>? = null
         var confirmTeleport: SlurlDestination? = null
+        var openedWorldMap: SlurlDestination? = null
         var openedProfile: UUID? = null
         var openedIm: UUID? = null
         var openedGroupProfile: UUID? = null
@@ -39,6 +40,10 @@ class ViewerUriRouterTest {
 
         override fun onConfirmTeleport(destination: SlurlDestination) {
             confirmTeleport = destination
+        }
+
+        override fun onOpenWorldMap(destination: SlurlDestination) {
+            openedWorldMap = destination
         }
 
         override fun onOpenProfile(agentId: UUID) {
@@ -91,9 +96,12 @@ class ViewerUriRouterTest {
 
         assertTrue(router.route("secondlife://Ahern/128/128/25"))
         assertEquals(SlurlDestination("Ahern", 128, 128, 25), target.confirmTeleport)
+        assertNull(target.openedWorldMap)
 
+        target.confirmTeleport = null
         assertTrue(router.route("secondlife:///app/worldmap/Sandbox/40/50/25"))
-        assertEquals(SlurlDestination("Sandbox", 40, 50, 25), target.confirmTeleport)
+        assertEquals(SlurlDestination("Sandbox", 40, 50, 25), target.openedWorldMap)
+        assertNull(target.confirmTeleport)
 
         assertTrue(router.route("secondlife:///app/agent/$agentId/about"))
         assertEquals(agentId, target.openedProfile)
@@ -137,6 +145,16 @@ class ViewerUriRouterTest {
             target.disconnectedTeleport,
         )
         assertNull(target.confirmTeleport)
+        assertNull(target.openedWorldMap)
+
+        target.disconnectedTeleport = null
+        assertTrue(router.route("secondlife:///app/worldmap/Sandbox/40/50/25"))
+        assertEquals(
+            SlurlDestination("Sandbox", 40, 50, 25) to null,
+            target.disconnectedTeleport,
+        )
+        assertNull(target.confirmTeleport)
+        assertNull(target.openedWorldMap)
 
         // Session-only app actions return false when disconnected
         assertFalse(router.route("secondlife:///app/agent/$agentId/about"))

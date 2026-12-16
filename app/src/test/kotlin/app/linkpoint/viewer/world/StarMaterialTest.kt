@@ -105,7 +105,7 @@ class StarMaterialTest {
         // reproduce the viewer's BT_ADD_WITH_ALPHA — and does NOT tone-map the
         // small additive term (gamma-lifting it would brighten faint stars far
         // past the viewer).
-        assertTrue("premultiplied alpha", src.contains("material.baseColor = vec4(col.rgb * col.a, col.a);"))
+        assertTrue("premultiplied exposed alpha", src.contains("material.baseColor = vec4(col.rgb * getExposure() * col.a, col.a);"))
         // Assert on the call, not the name: the .mat's own comment mentions
         // toneMapSky (the s194 trap — a comment tripped the same assertion there).
         assertFalse("no tone mapping on the star term", src.contains("toneMapSky("))

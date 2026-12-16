@@ -260,8 +260,8 @@ class WorldScreenOverlayScopingTest {
                 rootBody.contains("host.updateLatestWorldStats(renderer.stats)"),
         )
 
-        val hudStart = src.indexOf("private fun BoxScope.WorldMinimapHud(")
-        val hudEnd = src.indexOf("private fun WorldAutopilotTopBanner(")
+        val hudStart = src.indexOf("fun BoxScope.WorldMinimapHud(")
+        val hudEnd = src.indexOf("fun WorldAutopilotTopBanner(")
         assertTrue("WorldMinimapHud must precede WorldAutopilotTopBanner", hudStart in 0 until hudEnd)
         val hudBody = src.substring(hudStart, hudEnd)
         val guardIdx = hudBody.indexOf("if (!showMinimap || !miniMapState.visible || !rlvaCanShowMinimap) return")

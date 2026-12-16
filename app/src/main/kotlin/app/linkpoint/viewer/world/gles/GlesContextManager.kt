@@ -7,6 +7,8 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.view.Surface
+import app.linkpoint.core.image.TextureCompressionProfile
+import app.linkpoint.core.image.TexturePixelFormat
 
 /** Typed outcome of an EGL make-current or swap-buffers operation. */
 internal enum class GlesEglStatus {
@@ -68,6 +70,56 @@ internal object GlesVersionPolicy {
 }
 
 /**
+ * Pure-JVM policy for probing OpenGL ES hardware compressed texture support and mapping
+ * [TexturePixelFormat] values to their OpenGL ES compressed internal format enums.
+ *
+ * Priority order matches Filament (`GpuTextures.selectCompressionProfile`):
+ * 1. `GL_KHR_texture_compression_astc_ldr` (`GL_COMPRESSED_RGBA_ASTC_4x4_KHR`, 1.0 B/px)
+ * 2. OpenGL ES 3.0 mandatory `ETC2_RGB8` (0.5 B/px) + `ETC2_EAC_RGBA8` (1.0 B/px)
+ * 3. `TextureCompressionProfile.UNCOMPRESSED` (`RGBA8`) fallback on legacy ES 2.0 devices.
+ */
+internal object GlesTextureCompressionPolicy {
+    const val EXT_ASTC_LDR: String = "GL_KHR_texture_compression_astc_ldr"
+    const val GL_COMPRESSED_RGBA_ASTC_4x4_KHR: Int = 0x93B0
+    const val GL_COMPRESSED_RGB8_ETC2: Int = 0x9274
+    const val GL_COMPRESSED_RGBA8_ETC2_EAC: Int = 0x9278
+
+    fun selectCompressionProfile(
+        glMajorVersion: Int,
+        extensions: String?,
+        compressedFormats: IntArray,
+    ): TextureCompressionProfile {
+        val hasAstcExt = extensions
+            ?.split(' ', '\t', '\n', '\r')
+            ?.any { it == EXT_ASTC_LDR } == true
+        val hasAstcFmt = compressedFormats.any { it == GL_COMPRESSED_RGBA_ASTC_4x4_KHR }
+        if (hasAstcExt || hasAstcFmt) {
+            return TextureCompressionProfile(
+                opaqueFormat = TexturePixelFormat.ASTC_4X4,
+                alphaFormat = TexturePixelFormat.ASTC_4X4,
+            )
+        }
+        val isEs3 = glMajorVersion >= 3
+        val hasEtc2Rgb = isEs3 || compressedFormats.any { it == GL_COMPRESSED_RGB8_ETC2 }
+        val hasEtc2Rgba = isEs3 || compressedFormats.any { it == GL_COMPRESSED_RGBA8_ETC2_EAC }
+        val opaque = when {
+            hasEtc2Rgb -> TexturePixelFormat.ETC2_RGB8
+            hasEtc2Rgba -> TexturePixelFormat.ETC2_EAC_RGBA8
+            else -> TexturePixelFormat.RGBA8
+        }
+        val alpha = if (hasEtc2Rgba) TexturePixelFormat.ETC2_EAC_RGBA8 else TexturePixelFormat.RGBA8
+        return TextureCompressionProfile(opaqueFormat = opaque, alphaFormat = alpha)
+    }
+
+    fun glCompressedInternalFormat(format: TexturePixelFormat): Int? = when (format) {
+        TexturePixelFormat.ASTC_4X4 -> GL_COMPRESSED_RGBA_ASTC_4x4_KHR
+        TexturePixelFormat.ETC2_RGB8 -> GL_COMPRESSED_RGB8_ETC2
+        TexturePixelFormat.ETC2_EAC_RGBA8 -> GL_COMPRESSED_RGBA8_ETC2_EAC
+        TexturePixelFormat.RGBA8, TexturePixelFormat.RG8 -> null
+    }
+}
+
+/**
  * Manages an [EGL14] display, OpenGL ES 3.0 (with automatic ES 2.0 fallback) context,
  * a persistent 1x1 offscreen pbuffer surface, and the active [Surface] window surface.
  *
@@ -96,6 +148,8 @@ internal class GlesContextManager {
     var maxTextureSize: Int = 2048
         private set
     var maxVertexUniformVectors: Int = 128
+        private set
+    var compressionProfile: TextureCompressionProfile = TextureCompressionProfile.UNCOMPRESSED
         private set
     var lastError: String? = null
         private set
@@ -266,6 +320,7 @@ internal class GlesContextManager {
             display = EGL14.EGL_NO_DISPLAY
         }
         config = null
+        compressionProfile = TextureCompressionProfile.UNCOMPRESSED
     }
 
     private fun chooseConfig(dpy: EGLDisplay, preferEs3: Boolean): EGLConfig? {
@@ -319,5 +374,21 @@ internal class GlesContextManager {
         if (tmp[0] > 0) maxTextureSize = tmp[0]
         GLES20.glGetIntegerv(GLES20.GL_MAX_VERTEX_UNIFORM_VECTORS, tmp, 0)
         if (tmp[0] > 0) maxVertexUniformVectors = tmp[0]
+        val extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS)
+        tmp[0] = 0
+        GLES20.glGetIntegerv(GLES20.GL_NUM_COMPRESSED_TEXTURE_FORMATS, tmp, 0)
+        val numCompressed = tmp[0].coerceAtLeast(0)
+        val compressedFormats = if (numCompressed > 0) {
+            IntArray(numCompressed).also { formats ->
+                GLES20.glGetIntegerv(GLES20.GL_COMPRESSED_TEXTURE_FORMATS, formats, 0)
+            }
+        } else {
+            IntArray(0)
+        }
+        compressionProfile = GlesTextureCompressionPolicy.selectCompressionProfile(
+            glMajorVersion = glMajorVersion,
+            extensions = extensions,
+            compressedFormats = compressedFormats,
+        )
     }
 }

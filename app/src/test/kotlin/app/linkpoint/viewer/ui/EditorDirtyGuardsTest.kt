@@ -298,10 +298,12 @@ class EditorDirtyGuardsTest {
         val outfitsSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt")
         val hostSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt")
 
-        // Requirement 1: NotecardEditorDialog dirty guard
+        // Requirement 1: NotecardEditorDialog dirty guard & embedded item preservation notice
         assertTrue(notecardSrc.contains("NotecardEditorLogic.hasUnsavedEdits"))
         assertTrue(notecardSrc.contains("ConfirmDestructiveDialog("))
         assertTrue(notecardSrc.contains("\"notecard_discard_confirm\""))
+        assertTrue(notecardSrc.contains("embeddedItemsBlock = mode.embeddedItemsBlock"))
+        assertTrue(notecardSrc.contains("\"notecard_editor_embedded_items_notice\""))
 
         // Requirement 2: InventoryPropertiesSheet dirty guard + swipe confirmValueChange
         assertTrue(dialogsSrc.contains("InventoryPropertiesEditorLogic.isDirty"))

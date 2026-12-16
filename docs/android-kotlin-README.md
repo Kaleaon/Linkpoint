@@ -142,7 +142,7 @@ HTTP; Second Life's own grids use HTTPS.
     python3 tools/opensim/live.py                 # everything below, then stops OpenSim; exit code = result
     python3 tools/opensim/live.py --tests '*OpenSimLiveSessionTest.teleport*'   # only some tests (--tests may be repeated)
     python3 tools/opensim/live.py --no-tests      # boot and populate OpenSim, leave it running (login http://127.0.0.1:9002/)
-    python3 tools/opensim/live.py --big           # also downloads (cached, 770 MB) and loads a real-world OAR and runs the big-content test
+    python3 tools/opensim/live.py --big           # also downloads (cached, 6.84 GB) and loads a real-world OAR and runs the big-content test
     python3 tools/opensim/live.py --oar X         # load your own OAR (.oar/.tgz) and run the big-content test on it
     python3 tools/opensim/live.py --keep          # leave OpenSim running afterwards
 
@@ -195,7 +195,7 @@ the usual download sites were unreachable from the build sandbox. Load any OAR y
 
 ### Real-world content test (Outworldz "Furniture Vault" OAR)
 
-Loaded `OAR-Furniture_Vault(1X1).tgz` (770 MB, from outworldz.com's free OAR list; not committed here) into OpenSim 0.9.3.0 and ran
+Loaded `OAR-Furniture_Vault(1X1).tgz` (6.84 GB, from outworldz.com's free OAR list; not committed here) into OpenSim 0.9.3.0 and ran
 `OpenSimLiveTest.realWorldContentSummary` (`OPENSIM_BIG=1`, `OPENSIM_ASSET_IDS=<ids held by the archive>`, see the test header).
 Measured on this sandbox (no GPU involved):
 

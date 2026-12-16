@@ -74,9 +74,9 @@ class CrystalGeometryTest {
                 CrystalPoint(256f, 242f),
                 CrystalPoint(270f, 256f),
                 CrystalPoint(256f, 270f),
-                CrystalPoint(242f, 256f)
+                CrystalPoint(242f, 256f),
             ),
-            CrystalGeometry.coreDiamond
+            CrystalGeometry.coreDiamond,
         )
     }
 
@@ -85,11 +85,11 @@ class CrystalGeometryTest {
         // Ridges
         assertEquals(
             listOf(CrystalPoint(120f, 170f), CrystalPoint(256f, 120f), CrystalPoint(392f, 170f)),
-            CrystalGeometry.top.ridge
+            CrystalGeometry.top.ridge,
         )
         assertEquals(
             listOf(CrystalPoint(120f, 342f), CrystalPoint(256f, 292f), CrystalPoint(392f, 342f)),
-            CrystalGeometry.bot.ridge
+            CrystalGeometry.bot.ridge,
         )
 
         // Static motes

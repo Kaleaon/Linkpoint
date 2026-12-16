@@ -1,5 +1,6 @@
 #include "linkpoint_texcomp.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -148,12 +149,120 @@ void test_uniform_void_extent_fast_path() {
           "void-extent block must preserve exact RGBA color");
 }
 
+void test_srgb_checkerboard_downsample() {
+    // 4x4 0/255 sRGB checkerboard with varying alpha (0 and 255 -> linear avg 128).
+    uint8_t src[4 * 4 * 4];
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const uint8_t v = ((x + y) & 1) == 0 ? 0 : 255;
+            uint8_t* p = src + (y * 4 + x) * 4;
+            p[0] = v;
+            p[1] = v;
+            p[2] = v;
+            p[3] = v;
+        }
+    }
+    uint8_t dst[2 * 2 * 4] = {};
+    linkpoint::texcomp::downsample_rgba_2x2(src, 4, 4, dst, linkpoint::texcomp::Usage::kSrgbColor);
+
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* p = dst + i * 4;
+        CHECK(std::abs(static_cast<int>(p[0]) - 188) <= 1, "sRGB mip 1 R must be 188 (+/- 1)");
+        CHECK(std::abs(static_cast<int>(p[1]) - 188) <= 1, "sRGB mip 1 G must be 188 (+/- 1)");
+        CHECK(std::abs(static_cast<int>(p[2]) - 188) <= 1, "sRGB mip 1 B must be 188 (+/- 1)");
+        CHECK(std::abs(static_cast<int>(p[3]) - 128) <= 1, "sRGB mip 1 alpha must average linearly to 128");
+    }
+
+    // Verify linear usage keeps linear box average (128).
+    uint8_t lin_dst[2 * 2 * 4] = {};
+    linkpoint::texcomp::downsample_rgba_2x2(src, 4, 4, lin_dst, linkpoint::texcomp::Usage::kLinearData);
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* p = lin_dst + i * 4;
+        CHECK(std::abs(static_cast<int>(p[0]) - 128) <= 1, "linear mip 1 R must be 128");
+        CHECK(std::abs(static_cast<int>(p[1]) - 128) <= 1, "linear mip 1 G must be 128");
+        CHECK(std::abs(static_cast<int>(p[2]) - 128) <= 1, "linear mip 1 B must be 128");
+        CHECK(std::abs(static_cast<int>(p[3]) - 128) <= 1, "linear mip 1 A must be 128");
+    }
+}
+
+void test_tangent_normal_downsample_renormalizes_and_preserves_alpha() {
+    // 4x4 alternating +/-45 degree tangent normals around Y:
+    // +45 deg: (sin 45, 0, cos 45) = (0.7071, 0, 0.7071) -> (218, 128, 218)
+    // -45 deg: (-0.7071, 0, 0.7071) -> (37, 128, 218)
+    // Alpha alternates 60 / 180 -> linear average 120.
+    uint8_t src[4 * 4 * 4];
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const bool pos = ((x + y) & 1) == 0;
+            uint8_t* p = src + (y * 4 + x) * 4;
+            p[0] = pos ? 218 : 37;
+            p[1] = 128;
+            p[2] = 218;
+            p[3] = pos ? 60 : 180;
+        }
+    }
+    uint8_t dst[2 * 2 * 4] = {};
+    linkpoint::texcomp::downsample_rgba_2x2(src, 4, 4, dst, linkpoint::texcomp::Usage::kTangentNormal);
+
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* p = dst + i * 4;
+        const float nx = static_cast<float>(p[0]) * (2.0f / 255.0f) - 1.0f;
+        const float ny = static_cast<float>(p[1]) * (2.0f / 255.0f) - 1.0f;
+        const float nz = static_cast<float>(p[2]) * (2.0f / 255.0f) - 1.0f;
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        CHECK(std::fabs(len - 1.0f) <= 0.02f, "tangent normal mip 1 must retain unit length (+/- 0.02)");
+        CHECK(nz > 0.98f, "averaged +/-45 deg normal must point along +Z");
+        CHECK(std::abs(static_cast<int>(p[3]) - 120) <= 1, "tangent normal alpha glossiness must average linearly");
+    }
+
+    // Degenerate opposing normals summing to zero must fall back to (0, 0, 1) -> (128, 128, 255).
+    uint8_t cancel_src[2 * 2 * 4] = {
+        255, 128, 128, 200,  // (+1, 0, 0)
+          0, 128, 128, 200,  // (-1, 0, 0)
+        255, 128, 128, 200,  // (+1, 0, 0)
+          0, 128, 128, 200,  // (-1, 0, 0)
+    };
+    uint8_t cancel_dst[4] = {};
+    linkpoint::texcomp::downsample_rgba_2x2(cancel_src, 2, 2, cancel_dst, linkpoint::texcomp::Usage::kTangentNormal);
+    CHECK(cancel_dst[0] == 128 && cancel_dst[1] == 128 && cancel_dst[2] == 255,
+          "zero-length normal fallback must produce (0, 0, 1)");
+    CHECK(cancel_dst[3] == 200, "zero-length normal fallback must preserve alpha");
+}
+
+void test_rg8_and_rgba8_level_packing() {
+    uint8_t src[2 * 2 * 4] = {
+        10, 20, 30, 40,
+        50, 60, 70, 80,
+        90, 100, 110, 120,
+        130, 140, 150, 160,
+    };
+    CHECK(linkpoint::texcomp::compressed_level_bytes(2, 2, linkpoint::texcomp::Format::kRg8) == 8,
+          "RG8 2x2 must be 8 bytes");
+    CHECK(linkpoint::texcomp::compressed_level_bytes(2, 2, linkpoint::texcomp::Format::kRgba8) == 16,
+          "RGBA8 2x2 must be 16 bytes");
+
+    uint8_t rg_out[8] = {};
+    CHECK(linkpoint::texcomp::compress_level_rgba(src, 2, 2, linkpoint::texcomp::Format::kRg8, rg_out, sizeof(rg_out)),
+          "RG8 pack succeeded");
+    CHECK(rg_out[0] == 10 && rg_out[1] == 20 && rg_out[2] == 50 && rg_out[3] == 60 &&
+              rg_out[4] == 90 && rg_out[5] == 100 && rg_out[6] == 130 && rg_out[7] == 140,
+          "RG8 pack preserves R and G channels");
+
+    uint8_t rgba_out[16] = {};
+    CHECK(linkpoint::texcomp::compress_level_rgba(src, 2, 2, linkpoint::texcomp::Format::kRgba8, rgba_out, sizeof(rgba_out)),
+          "RGBA8 pack succeeded");
+    CHECK(std::memcmp(src, rgba_out, sizeof(src)) == 0, "RGBA8 pack preserves all 4 channels");
+}
+
 }  // namespace
 
 int main() {
     test_opposing_channel_opaque_block();
     test_opposing_channel_alpha_block();
     test_uniform_void_extent_fast_path();
-    std::printf("All linkpoint_texcomp ASTC PCA tests passed!\n");
+    test_srgb_checkerboard_downsample();
+    test_tangent_normal_downsample_renormalizes_and_preserves_alpha();
+    test_rg8_and_rgba8_level_packing();
+    std::printf("All linkpoint_texcomp tests passed!\n");
     return 0;
 }

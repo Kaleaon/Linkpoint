@@ -118,15 +118,18 @@ object BvhToAnimEncoder {
             if (line.equals("MOTION", ignoreCase = true)) break
             when {
                 line.equals("HIERARCHY", ignoreCase = true) -> inHierarchy = true
+
                 line.startsWith("ROOT", ignoreCase = true) || line.startsWith("JOINT", ignoreCase = true) -> {
                     inEndSite = false
                     val parts = line.split(Regex("\\s+"), limit = 2)
                     currentJointName = parts.getOrNull(1)?.trim()?.ifBlank { "mPelvis" } ?: "mPelvis"
                 }
+
                 line.startsWith("End Site", ignoreCase = true) -> {
                     inEndSite = true
                     currentJointName = null
                 }
+
                 line.startsWith("CHANNELS", ignoreCase = true) && !inEndSite && currentJointName != null -> {
                     val tokens = line.split(Regex("\\s+"))
                     val count = tokens.getOrNull(1)?.toIntOrNull() ?: 0
@@ -162,11 +165,13 @@ object BvhToAnimEncoder {
                     declaredFrames = line.substringAfter(':').trim().toIntOrNull() ?: -1
                     lineIdx++
                 }
+
                 line.startsWith("Frame Time:", ignoreCase = true) -> {
                     frameTime = line.substringAfter(':').trim().toFloatOrNull() ?: -1f
                     lineIdx++
                     break
                 }
+
                 else -> lineIdx++
             }
         }

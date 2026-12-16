@@ -5,6 +5,7 @@ import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.OutfitActionResult
+import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
@@ -28,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -417,10 +419,10 @@ class AttachmentProtocolAndNameValueTest {
                 }
                 assertEquals(Pair(5 or 0x80, listOf(9001L)), sim.objectAttaches[0])
 
-                // Enable RLVa @detach:chest=n -> blocks detaching the Chest attachment
+                // Enable RLVa @detach:chest=n,addattach=n -> blocks attaching world objects and detaching the Chest attachment
                 session.setRlvaEnabled(true)
                 val collar = UUID.randomUUID()
-                session.rlva.processCommand(collar, "Collar", "@detach:chest=n,addoutfit=n")
+                val _ = session.rlva.processCommand(collar, "Collar", "@detach:chest=n,addattach=n")
                 assertFalse(session.attachWorldObject(localId = 9002L, attachmentPt = 0, add = true))
                 assertFalse(session.detachSceneObject(attachChildLocalId))
                 assertTrue(sim.objectDetaches.isEmpty())
@@ -485,8 +487,8 @@ class AttachmentProtocolAndNameValueTest {
 
                 session.setRlvaEnabled(true)
                 val collar = UUID.randomUUID()
-                // Global @detach=n must block detachWornObject("Top Right").
-                session.rlva.processCommand(collar, "Collar", "@detach=n")
+                // Global @remattach=n must block detachWornObject("Top Right").
+                val _ = session.rlva.processCommand(collar, "Collar", "@remattach=n")
                 assertFalse(session.detachWornObject(hudLocalId, "Top Right"))
                 assertTrue(sim.objectDetaches.isEmpty())
 
@@ -714,6 +716,95 @@ class AttachmentProtocolAndNameValueTest {
                     sim.linkedItems.any { it.second == otherAvatarAttachItemId },
                 )
             } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun attachWorldObjectResolvesChildPrimToLinksetRootAndRejectsAvatarsAndAttachments() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val worldRootFullId = UUID.randomUUID()
+        val worldChildFullId = UUID.randomUUID()
+        val worldAttachItemId = UUID.randomUUID()
+
+        AttachmentFakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(noopHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            val notices = CopyOnWriteArrayList<ViewerNotice>()
+            val noticeJob = scope.launch(Dispatchers.Unconfined) {
+                session.notices.collect { notices += it }
+            }
+            try {
+                session.connect(loginResult(sim, rootId, cofId))
+                setInventoryItems(session, mapOf(cofId to emptyList()))
+
+                val avatarLocalId = 100L
+                val wornRootLocalId = 200L
+                val wornChildLocalId = 201L
+                val worldRootLocalId = 4600L
+                val worldChildLocalId = 4601L
+
+                session.scene.putForTest(SimObject(localId = avatarLocalId, fullId = sim.agent, pcode = PCode.AVATAR))
+                session.scene.putForTest(
+                    SimObject(
+                        localId = wornRootLocalId,
+                        fullId = UUID.randomUUID(),
+                        parentId = avatarLocalId,
+                        attachmentPoint = 1,
+                    ),
+                )
+                session.scene.putForTest(
+                    SimObject(
+                        localId = wornChildLocalId,
+                        fullId = UUID.randomUUID(),
+                        parentId = wornRootLocalId,
+                    ),
+                )
+                session.scene.putForTest(SimObject(localId = worldRootLocalId, fullId = worldRootFullId, parentId = 0L))
+                session.scene.putForTest(SimObject(localId = worldChildLocalId, fullId = worldChildFullId, parentId = worldRootLocalId))
+
+                // Avatars and worn attachments must be rejected with an error notice and no ObjectAttach packet.
+                for (rejectedId in listOf(avatarLocalId, wornRootLocalId, wornChildLocalId)) {
+                    val before = notices.size
+                    assertFalse(session.attachWorldObject(localId = rejectedId, attachmentPt = 6, add = true))
+                    assertTrue(
+                        "attachWorldObject on localId=$rejectedId must emit ViewerNotice.Error",
+                        notices.drop(before).any { it is ViewerNotice.Error },
+                    )
+                }
+                assertTrue("No ObjectAttach packets may be sent for avatar or worn attachments", sim.objectAttaches.isEmpty())
+
+                // Attaching via a child prim resolves to the linkset root in both ObjectAttach and PendingWorldAttach.
+                assertTrue(session.attachWorldObject(localId = worldChildLocalId, attachmentPt = 6, add = true))
+                sim.activitySignal.awaitCondition(what = "ObjectAttach for root") { sim.objectAttaches.isNotEmpty() }
+                assertEquals(Pair(6 or Messages.ATTACHMENT_ADD_FLAG, listOf(worldRootLocalId)), sim.objectAttaches[0])
+
+                // Confirmed simulator ObjectUpdate arrives for the linkset root; PendingWorldAttach reconciliation must match it.
+                sim.inject(
+                    Outgoing(
+                        Msg.ObjectUpdate,
+                        buildFullObjectUpdateBody(
+                            localId = worldRootLocalId,
+                            state = stateByteForPoint(6), // Right Hand
+                            fullId = worldRootFullId,
+                            parentId = avatarLocalId,
+                            nameValues = "AttachItemID STRING RW SV $worldAttachItemId",
+                        ),
+                        true,
+                    ),
+                )
+                val _ = session.wornAttachmentIds.awaitState(what = "worldAttachItemId worn via root reconciliation") {
+                    worldAttachItemId in it
+                }
+                sim.activitySignal.awaitCondition(what = "worldAttachItemId COF link via root reconciliation") {
+                    sim.linkedItems.any { it.first == cofId && it.second == worldAttachItemId }
+                }
+                assertEquals("right hand", session.resolveAttachmentPointName(worldAttachItemId))
+            } finally {
+                noticeJob.cancel()
                 session.logout()
                 scope.cancel()
             }

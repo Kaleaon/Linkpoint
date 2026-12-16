@@ -7,12 +7,17 @@ import app.linkpoint.core.diagnostics.SceneDiagnosticsSnapshot
 import app.linkpoint.core.env.AuroraAtmosphereFrame
 import app.linkpoint.core.env.AuroraRenderSettings
 import app.linkpoint.core.scene.CameraPose
+import app.linkpoint.core.scene.CinematicLook
+import app.linkpoint.core.scene.CinematicLookSettings
 import app.linkpoint.core.scene.FilamentAntiAliasing
 import app.linkpoint.core.scene.FilamentDithering
+import app.linkpoint.core.scene.FilamentPowerLoadPolicy
 import app.linkpoint.core.scene.FilamentQualityLevel
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.FilamentShadowType
+import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.SpotProjector
+import app.linkpoint.core.scene.ToneMapperCurve
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WaterAabb
 import org.junit.Assert.assertEquals
@@ -20,6 +25,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
+import kotlin.math.log2
 
 class FilamentRenderPolicyTest {
 
@@ -124,7 +130,7 @@ class FilamentRenderPolicyTest {
         assertTrue("Post-processing must stay enabled when bloom is disabled by debug filter", disabledByFilter.postProcessingEnabled)
         assertFalse(disabledByFilter.bloomEnabled)
         assertEquals(0f, disabledByFilter.bloomStrength, 0.0001f)
-        assertEquals("LINEAR", disabledByFilter.toneMappingLabel)
+        assertEquals("GENERIC", disabledByFilter.toneMappingLabel)
 
         val disabledByUser = FilamentRenderPolicy.resolvePostProcess(
             glowOn = false,
@@ -135,7 +141,180 @@ class FilamentRenderPolicyTest {
         assertTrue("Post-processing must stay enabled when glow is toggled off", disabledByUser.postProcessingEnabled)
         assertFalse(disabledByUser.bloomEnabled)
         assertEquals(0f, disabledByUser.bloomStrength, 0.0001f)
-        assertEquals("LINEAR", disabledByUser.toneMappingLabel)
+        assertEquals("GENERIC", disabledByUser.toneMappingLabel)
+    }
+
+    @Test
+    fun `post process reports active tone mapper curve and adaptive exposure only adjusts EV offset`() {
+        val settings = AuroraRenderSettings(bloomStrength = 0.6f)
+        val frame = sampleAuroraFrame(bloomStrength = 0.6f)
+
+        val expectedLabels = mapOf(
+            ToneMapperCurve.NEUTRAL to "GENERIC",
+            ToneMapperCurve.ACES to "ACES",
+            ToneMapperCurve.FILMIC to "FILMIC",
+            ToneMapperCurve.LINEAR to "LINEAR",
+        )
+        for ((curve, expected) in expectedLabels) {
+            assertEquals(expected, FilamentRenderPolicy.toneMappingLabel(curve))
+            val withBloom = FilamentRenderPolicy.resolvePostProcess(
+                glowOn = true,
+                auroraSettings = settings,
+                auroraFrame = frame,
+                toneMapper = curve,
+            )
+            val withoutBloom = FilamentRenderPolicy.resolvePostProcess(
+                glowOn = false,
+                auroraSettings = settings,
+                auroraFrame = frame,
+                toneMapper = curve,
+            )
+            assertEquals(expected, withBloom.toneMappingLabel)
+            assertEquals(expected, withoutBloom.toneMappingLabel)
+        }
+
+        val neutralBase = CinematicLook.resolve(CinematicLookSettings.DEFAULT)
+        assertFalse("Neutral default look must stay active = false for HIGH LUT", neutralBase.active)
+        assertEquals(ToneMapperCurve.NEUTRAL, neutralBase.toneMapper)
+
+        val adaptiveOff = FilamentRenderPolicy.applyAdaptiveExposure(
+            baseGrade = neutralBase,
+            adaptiveExposureEnabled = false,
+            adaptiveExposureEv = -0.75f,
+        )
+        assertEquals(neutralBase, adaptiveOff)
+
+        val adaptiveOn = FilamentRenderPolicy.applyAdaptiveExposure(
+            baseGrade = neutralBase,
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = -0.75f,
+        )
+        assertEquals(
+            "Changing adaptiveExposureEv must not mutate ResolvedCinematicGrade",
+            neutralBase,
+            adaptiveOn,
+        )
+        assertFalse("Adaptive exposure must not mark neutral look as Phototools active", adaptiveOn.active)
+        assertEquals("Adaptive exposure must not switch ToneMapperCurve", ToneMapperCurve.NEUTRAL, adaptiveOn.toneMapper)
+        assertEquals(0f, adaptiveOn.exposureEv, 0.0001f)
+
+        val phototoolsLinear = CinematicLook.resolve(
+            CinematicLookSettings(toneMapper = ToneMapperCurve.LINEAR, exposureEv = 0.5f),
+        )
+        assertTrue(phototoolsLinear.active)
+        val phototoolsWithAdaptive = FilamentRenderPolicy.applyAdaptiveExposure(
+            baseGrade = phototoolsLinear,
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = 0.4f,
+        )
+        assertEquals(
+            "Phototools static ResolvedCinematicGrade must remain unchanged when adaptiveExposureEv changes",
+            phototoolsLinear,
+            phototoolsWithAdaptive,
+        )
+        assertTrue(phototoolsWithAdaptive.active)
+        assertEquals(ToneMapperCurve.LINEAR, phototoolsWithAdaptive.toneMapper)
+        assertEquals(0.5f, phototoolsWithAdaptive.exposureEv, 0.0001f)
+    }
+
+    @Test
+    fun `resolveCameraExposure maps EV 0 to 1_0 baseline, clamps EV, preserves DoF aperture, and gates redundant updates`() {
+        fun photometricExposure(aperture: Float, shutterSpeed: Float, sensitivity: Float): Float = (shutterSpeed * sensitivity) / (120.0f * aperture * aperture)
+
+        // Baseline: EV = 0 with DoF off matches Filament Camera.setExposure(1.0f) -> (1.0f, 1.2f, 100.0f).
+        val baseline = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = 0f,
+        )
+        assertEquals(FilamentRenderPolicy.DEFAULT_CAMERA_APERTURE_FSTOP, baseline.aperture, 0.0001f)
+        assertEquals(FilamentRenderPolicy.BASELINE_CAMERA_SHUTTER_SPEED_SECONDS, baseline.shutterSpeed, 0.0001f)
+        assertEquals(FilamentRenderPolicy.BASELINE_CAMERA_SENSITIVITY_ISO, baseline.sensitivity, 0.0001f)
+        assertEquals(1.0f, baseline.exposureMultiplier, 0.0001f)
+        assertEquals(0f, baseline.adaptiveExposureEv, 0.0001f)
+        assertEquals(1.0f, photometricExposure(baseline.aperture, baseline.shutterSpeed, baseline.sensitivity), 0.0001f)
+
+        // Disabled adaptive exposure ignores EV offset and holds 1.0 baseline.
+        val disabled = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = false,
+            adaptiveExposureEv = -1.0f,
+        )
+        assertEquals(baseline, disabled)
+
+        // Non-finite EV falls back to 1.0 baseline.
+        val nonFinite = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = Float.NaN,
+        )
+        assertEquals(baseline, nonFinite)
+
+        // Clamping to [AdaptiveExposure.MIN_EV, AdaptiveExposure.MAX_EV] = [-1.2, 1.0].
+        val brightClamped = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = -5.0f,
+        )
+        assertEquals(-1.2f, brightClamped.adaptiveExposureEv, 0.0001f)
+        assertEquals(
+            Math.pow(2.0, -1.2).toFloat(),
+            brightClamped.exposureMultiplier,
+            0.0001f,
+        )
+        assertEquals(
+            brightClamped.exposureMultiplier,
+            photometricExposure(brightClamped.aperture, brightClamped.shutterSpeed, brightClamped.sensitivity),
+            0.0001f,
+        )
+
+        val darkClamped = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = 4.0f,
+        )
+        assertEquals(1.0f, darkClamped.adaptiveExposureEv, 0.0001f)
+        assertEquals(2.0f, darkClamped.exposureMultiplier, 0.0001f)
+        assertEquals(200.0f, darkClamped.sensitivity, 0.0001f)
+        assertEquals(
+            2.0f,
+            photometricExposure(darkClamped.aperture, darkClamped.shutterSpeed, darkClamped.sensitivity),
+            0.0001f,
+        )
+
+        // DoF active: aperture stays fixed to dofApertureFStop across adaptive exposure ramps,
+        // while sensitivity compensates aperture^2 so photometric exposure still equals 2^EV.
+        val dofBaseline = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = 0f,
+            dofEnabled = true,
+            dofApertureFStop = 2.8f,
+        )
+        val dofDark = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = 1.0f,
+            dofEnabled = true,
+            dofApertureFStop = 2.8f,
+        )
+        val dofBright = FilamentRenderPolicy.resolveCameraExposure(
+            adaptiveExposureEnabled = true,
+            adaptiveExposureEv = -1.0f,
+            dofEnabled = true,
+            dofApertureFStop = 2.8f,
+        )
+        assertEquals(2.8f, dofBaseline.aperture, 0.0001f)
+        assertEquals(2.8f, dofDark.aperture, 0.0001f)
+        assertEquals(2.8f, dofBright.aperture, 0.0001f)
+        assertEquals(1.0f, photometricExposure(dofBaseline.aperture, dofBaseline.shutterSpeed, dofBaseline.sensitivity), 0.0005f)
+        assertEquals(2.0f, photometricExposure(dofDark.aperture, dofDark.shutterSpeed, dofDark.sensitivity), 0.0005f)
+        assertEquals(0.5f, photometricExposure(dofBright.aperture, dofBright.shutterSpeed, dofBright.sensitivity), 0.0005f)
+
+        // Update epsilon skips redundant JNI calls when steady and triggers on meaningful deltas.
+        assertTrue(FilamentRenderPolicy.shouldUpdateCameraExposure(null, baseline))
+        assertFalse(FilamentRenderPolicy.shouldUpdateCameraExposure(baseline, baseline))
+        assertFalse(
+            FilamentRenderPolicy.shouldUpdateCameraExposure(
+                baseline,
+                baseline.copy(sensitivity = baseline.sensitivity + 0.01f),
+            ),
+        )
+        assertTrue(FilamentRenderPolicy.shouldUpdateCameraExposure(baseline, darkClamped))
+        assertTrue(FilamentRenderPolicy.shouldUpdateCameraExposure(baseline, dofBaseline))
     }
 
     @Test
@@ -264,6 +443,36 @@ class FilamentRenderPolicyTest {
                 rawStrength = 0.75f,
                 showSky = true,
                 filter = RenderDebugFilter(isolatedLocalId = 42L),
+            ),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            FilamentRenderPolicy.resolveGodRaysStrength(
+                rawStrength = 1.0f,
+                showSky = true,
+                filter = RenderDebugFilter(),
+                capOptionalPostFx = true,
+            ),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            FilamentRenderPolicy.resolveSkyAuroraStrength(
+                rawStrength = 0.75f,
+                showSky = true,
+                filter = RenderDebugFilter(),
+                capOptionalPostFx = true,
+            ),
+            0.0001f,
+        )
+        assertEquals(
+            0.75f,
+            FilamentRenderPolicy.resolveSkyAuroraStrength(
+                rawStrength = 0.75f,
+                showSky = true,
+                filter = RenderDebugFilter(),
+                capOptionalPostFx = false,
             ),
             0.0001f,
         )
@@ -420,7 +629,7 @@ class FilamentRenderPolicyTest {
                 gpuOverloaded = false,
             ),
         )
-        // Low preset without custom water prims -> analytic water only; with water prims -> allowed.
+        // Low preset (shadowDetail == 0) always uses analytic water, even with custom water prims.
         assertFalse(
             FilamentRenderPolicy.shouldRunRefractionPass(
                 showWater = true,
@@ -435,7 +644,7 @@ class FilamentRenderPolicyTest {
                 gpuOverloaded = false,
             ),
         )
-        assertTrue(
+        assertFalse(
             FilamentRenderPolicy.shouldRunRefractionPass(
                 showWater = true,
                 isolatedObject = false,
@@ -445,6 +654,21 @@ class FilamentRenderPolicyTest {
                 regionWaterHeight = 20f,
                 cameraForwardZ = -0.2f,
                 shadowDetail = 0,
+                batterySaver = false,
+                gpuOverloaded = false,
+            ),
+        )
+        // Mid+ preset (shadowDetail >= 1) with water prims still permits refraction at altitude.
+        assertTrue(
+            FilamentRenderPolicy.shouldRunRefractionPass(
+                showWater = true,
+                isolatedObject = false,
+                isUnderwater = false,
+                hasWaterPrims = true,
+                cameraZ = 500f,
+                regionWaterHeight = 20f,
+                cameraForwardZ = -0.2f,
+                shadowDetail = 1,
                 batterySaver = false,
                 gpuOverloaded = false,
             ),
@@ -493,6 +717,105 @@ class FilamentRenderPolicyTest {
                 gpuOverloaded = false,
             ),
         )
+    }
+
+    @Test
+    fun `shared power-and-load policy disables optional post-FX, refraction, view upgrades, and IBL rebuilds under any guard`() {
+        val normal: FilamentPowerLoadPolicy = FilamentRenderPolicy.resolvePowerLoadPolicy()
+        assertFalse(normal.isConstrained)
+        assertTrue(normal.allowOptionalPostFx)
+        assertTrue(normal.allowWaterRefraction)
+        assertTrue(normal.allowDynamicIblRebuilds)
+        assertTrue(normal.allowHighViewQuality)
+
+        val settings = AuroraRenderSettings(bloomStrength = 0.8f)
+        val frame = sampleAuroraFrame(bloomStrength = 0.8f)
+
+        val normalPost = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            powerPolicy = normal,
+        )
+        assertTrue(normalPost.bloomEnabled)
+        assertTrue(
+            FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                dynamicSkyIbl = true,
+                powerPolicy = normal,
+            ).ssaoEnabled,
+        )
+        assertTrue(
+            FilamentRenderPolicy.shouldRunRefractionPass(
+                showWater = true,
+                isolatedObject = false,
+                isUnderwater = false,
+                hasWaterPrims = true,
+                cameraZ = 25f,
+                regionWaterHeight = 20f,
+                cameraForwardZ = -0.2f,
+                shadowDetail = 2,
+                batterySaver = false,
+                gpuOverloaded = false,
+                powerPolicy = normal,
+            ),
+        )
+        assertFalse(FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail = 2, powerPolicy = normal))
+        assertTrue(FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail = 0, powerPolicy = normal))
+
+        val constrainedPolicies = listOf(
+            FilamentRenderPolicy.resolvePowerLoadPolicy(batterySaverEnabled = true),
+            FilamentRenderPolicy.resolvePowerLoadPolicy(gpuOverloaded = true),
+            FilamentRenderPolicy.resolvePowerLoadPolicy(thermalThrottling = true),
+            FilamentRenderPolicy.resolvePowerLoadPolicy(conserveMode = true),
+        )
+        for (policy in constrainedPolicies) {
+            assertTrue(policy.isConstrained)
+            assertFalse(policy.allowOptionalPostFx)
+            assertFalse(policy.allowWaterRefraction)
+            assertFalse(policy.allowDynamicIblRebuilds)
+            assertFalse(policy.allowHighViewQuality)
+
+            val post = FilamentRenderPolicy.resolvePostProcess(
+                glowOn = true,
+                auroraSettings = settings,
+                auroraFrame = frame,
+                powerPolicy = policy,
+            )
+            assertFalse("Bloom must disable under $policy", post.bloomEnabled)
+            assertEquals(0f, post.bloomStrength, 1e-5f)
+
+            val viewQuality = FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                dynamicSkyIbl = true,
+                powerPolicy = policy,
+            )
+            assertFalse("MSAA must disable under $policy", viewQuality.msaaEnabled)
+            assertFalse("SSAO must disable under $policy", viewQuality.ssaoEnabled)
+            assertFalse("SSR must disable under $policy", viewQuality.ssrEnabled)
+            assertEquals(FilamentShadowType.PCF, viewQuality.shadowType)
+
+            assertFalse(
+                "Refraction pass must disable under $policy",
+                FilamentRenderPolicy.shouldRunRefractionPass(
+                    showWater = true,
+                    isolatedObject = false,
+                    isUnderwater = false,
+                    hasWaterPrims = true,
+                    cameraZ = 25f,
+                    regionWaterHeight = 20f,
+                    cameraForwardZ = -0.2f,
+                    shadowDetail = 3,
+                    batterySaver = false,
+                    gpuOverloaded = false,
+                    powerPolicy = policy,
+                ),
+            )
+            assertTrue(
+                "Inactive refraction target should release under $policy",
+                FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail = 3, powerPolicy = policy),
+            )
+        }
     }
 
     @Test
@@ -1096,9 +1419,9 @@ class FilamentRenderPolicyTest {
             )
         }
 
-        // Structural version advance, motion batch, or avatar movement must trigger a redraw immediately.
+        // Structural version advance must trigger a redraw immediately even at framesSinceLastRedraw = 0 and moderateLoad = true.
         assertTrue(
-            "Structural version change must trigger shadow redraw",
+            "Structural version change must trigger shadow redraw immediately",
             FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
                 hasValidTarget = true,
                 wasActivePreviousFrame = true,
@@ -1108,33 +1431,388 @@ class FilamentRenderPolicyTest {
                 structuralVersionChanged = true,
                 hasSceneMotion = false,
                 avatarMoved = false,
+                moderateLoad = true,
             ),
         )
+
+        // Motion and avatar dirty flags obey normal (3-frame) and moderate-load (6-frame) cadences.
+        val normalCadence = FilamentRenderPolicy.PROJECTOR_SHADOW_MOTION_CADENCE_FRAMES
+        val moderateCadence = FilamentRenderPolicy.PROJECTOR_SHADOW_MODERATE_LOAD_CADENCE_FRAMES
+        for (frame in 0 until normalCadence) {
+            assertFalse(
+                "hasSceneMotion at frame $frame (< $normalCadence) must throttle",
+                FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
+                    hasValidTarget = true,
+                    wasActivePreviousFrame = true,
+                    framesSinceLastRedraw = frame,
+                    previousProjector = base,
+                    currentProjector = base,
+                    structuralVersionChanged = false,
+                    hasSceneMotion = true,
+                    avatarMoved = false,
+                    moderateLoad = false,
+                ),
+            )
+            assertFalse(
+                "avatarMoved at frame $frame (< $normalCadence) must throttle",
+                FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
+                    hasValidTarget = true,
+                    wasActivePreviousFrame = true,
+                    framesSinceLastRedraw = frame,
+                    previousProjector = base,
+                    currentProjector = base,
+                    structuralVersionChanged = false,
+                    hasSceneMotion = false,
+                    avatarMoved = true,
+                    moderateLoad = false,
+                ),
+            )
+        }
         assertTrue(
-            "Non-empty motion batch must trigger shadow redraw",
+            "hasSceneMotion must trigger shadow redraw at normal cadence ($normalCadence)",
             FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
                 hasValidTarget = true,
                 wasActivePreviousFrame = true,
-                framesSinceLastRedraw = 0,
+                framesSinceLastRedraw = normalCadence,
                 previousProjector = base,
                 currentProjector = base,
                 structuralVersionChanged = false,
                 hasSceneMotion = true,
                 avatarMoved = false,
+                moderateLoad = false,
             ),
         )
         assertTrue(
-            "Avatar movement must trigger shadow redraw",
+            "avatarMoved must trigger shadow redraw at normal cadence ($normalCadence)",
             FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
                 hasValidTarget = true,
                 wasActivePreviousFrame = true,
-                framesSinceLastRedraw = 0,
+                framesSinceLastRedraw = normalCadence,
                 previousProjector = base,
                 currentProjector = base,
                 structuralVersionChanged = false,
                 hasSceneMotion = false,
                 avatarMoved = true,
+                moderateLoad = false,
             ),
         )
+
+        for (frame in 0 until moderateCadence) {
+            assertFalse(
+                "Moderate load must throttle in-cone motion at frame $frame (< $moderateCadence)",
+                FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
+                    hasValidTarget = true,
+                    wasActivePreviousFrame = true,
+                    framesSinceLastRedraw = frame,
+                    previousProjector = base,
+                    currentProjector = base,
+                    structuralVersionChanged = false,
+                    hasSceneMotion = true,
+                    avatarMoved = true,
+                    moderateLoad = true,
+                ),
+            )
+        }
+        assertTrue(
+            "Moderate load must trigger shadow redraw at moderate cadence ($moderateCadence)",
+            FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
+                hasValidTarget = true,
+                wasActivePreviousFrame = true,
+                framesSinceLastRedraw = moderateCadence,
+                previousProjector = base,
+                currentProjector = base,
+                structuralVersionChanged = false,
+                hasSceneMotion = true,
+                avatarMoved = true,
+                moderateLoad = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `shouldRedrawProjectorShadowPass regression prevents per-frame redraws on continuous motion`() {
+        val base = sampleProjector()
+
+        fun simulateRedraws(frames: Int, hasSceneMotion: Boolean, avatarMoved: Boolean, moderateLoad: Boolean): Int {
+            var redraws = 0
+            var sinceRedraw = 0
+            repeat(frames) {
+                val redraw = FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
+                    hasValidTarget = true,
+                    wasActivePreviousFrame = true,
+                    framesSinceLastRedraw = sinceRedraw,
+                    previousProjector = base,
+                    currentProjector = base,
+                    structuralVersionChanged = false,
+                    hasSceneMotion = hasSceneMotion,
+                    avatarMoved = avatarMoved,
+                    moderateLoad = moderateLoad,
+                )
+                if (redraw) {
+                    redraws++
+                    sinceRedraw = 0
+                } else {
+                    sinceRedraw++
+                }
+            }
+            return redraws
+        }
+
+        val stationary = simulateRedraws(600, hasSceneMotion = false, avatarMoved = false, moderateLoad = false)
+        val normalMotion = simulateRedraws(600, hasSceneMotion = true, avatarMoved = false, moderateLoad = false)
+        val normalAvatar = simulateRedraws(600, hasSceneMotion = false, avatarMoved = true, moderateLoad = false)
+        val moderateMotion = simulateRedraws(600, hasSceneMotion = true, avatarMoved = true, moderateLoad = true)
+
+        assertTrue("Stationary 600-frame redraws must be <= 20, got $stationary", stationary in 1..20)
+        assertTrue("Normal-load scene motion must not redraw every frame (<= 200/600), got $normalMotion", normalMotion in 1..200)
+        assertTrue("Normal-load avatar motion must not redraw every frame (<= 200/600), got $normalAvatar", normalAvatar in 1..200)
+        assertTrue("Moderate-load motion must throttle further (<= 100/600), got $moderateMotion", moderateMotion in 1..100)
+        assertTrue("Moderate load ($moderateMotion) must draw strictly less than normal load ($normalMotion)", moderateMotion < normalMotion)
+    }
+
+    @Test
+    fun `RenderTierPolicy and FilamentRenderPolicy enforce CONSTRAINED caps while preserving STANDARD and HIGH_END`() {
+        val constrainedPolicy = RenderTierPolicy.forTier(DeviceTier.CONSTRAINED)
+        assertEquals(DeviceTier.CONSTRAINED, constrainedPolicy.tier)
+        assertEquals(RenderTierPolicy.CONSTRAINED_DYNAMIC_RES_MAX_SCALE, constrainedPolicy.dynamicResMaxScale, 0.001f)
+        assertEquals(RenderTierPolicy.CONSTRAINED_DYNAMIC_RES_MIN_SCALE, constrainedPolicy.dynamicResMinScale, 0.001f)
+        assertFalse(constrainedPolicy.allowHighQualityUpscaling)
+        assertTrue(constrainedPolicy.forceDynamicResolution)
+        assertEquals(FilamentDithering.NONE, constrainedPolicy.dithering)
+        assertEquals(1, constrainedPolicy.maxSunShadowCascades)
+        assertEquals(1024, constrainedPolicy.maxShadowMapSize)
+        assertEquals(FilamentShadowType.PCF, constrainedPolicy.maxShadowType)
+        assertFalse(constrainedPolicy.allowWaterRefraction)
+        assertFalse(constrainedPolicy.allowHeavyPostAndAa)
+        assertTrue(constrainedPolicy.capOptionalPostFx)
+        assertEquals(256, constrainedPolicy.maxUnlitMaterialInstances)
+        assertEquals(256, constrainedPolicy.maxLitMaterialInstances)
+        assertEquals(128, constrainedPolicy.maxLitMaskedMaterialInstances)
+        assertEquals(128, constrainedPolicy.maxLitBlendMaterialInstances)
+        assertEquals(768, constrainedPolicy.totalMaterialCacheSlots)
+
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            val policy = RenderTierPolicy.forTier(tier)
+            assertEquals(tier, policy.tier)
+            assertEquals(1.0f, policy.dynamicResMaxScale, 0.001f)
+            assertTrue(policy.allowHighQualityUpscaling)
+            assertFalse(policy.forceDynamicResolution)
+            assertEquals(FilamentDithering.TEMPORAL, policy.dithering)
+            assertEquals(4, policy.maxSunShadowCascades)
+            assertEquals(2048, policy.maxShadowMapSize)
+            assertEquals(FilamentShadowType.PCSS, policy.maxShadowType)
+            assertTrue(policy.allowWaterRefraction)
+            assertTrue(policy.allowHeavyPostAndAa)
+            assertFalse(policy.capOptionalPostFx)
+            assertEquals(1536, policy.totalMaterialCacheSlots)
+        }
+
+        // resolveViewQuality on CONSTRAINED disables MSAA/SSAO/SSR, uses PCF, and sets dithering NONE.
+        val constrainedView = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = 6,
+            dynamicSkyIbl = true,
+            batterySaver = false,
+            gpuOverloaded = false,
+            thermalThrottling = false,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertEquals(FilamentDithering.NONE, constrainedView.dithering)
+        assertFalse(constrainedView.msaaEnabled)
+        assertEquals(1, constrainedView.msaaSampleCount)
+        assertFalse(constrainedView.ssaoEnabled)
+        assertFalse(constrainedView.ssrEnabled)
+        assertEquals(FilamentShadowType.PCF, constrainedView.shadowType)
+
+        // shouldRunRefractionPass returns false on CONSTRAINED even with high shadow detail and water prims.
+        assertFalse(
+            FilamentRenderPolicy.shouldRunRefractionPass(
+                showWater = true,
+                isolatedObject = false,
+                isUnderwater = false,
+                hasWaterPrims = true,
+                cameraZ = 24f,
+                regionWaterHeight = 20f,
+                cameraForwardZ = -0.2f,
+                shadowDetail = 3,
+                batterySaver = false,
+                gpuOverloaded = false,
+                deviceTier = DeviceTier.CONSTRAINED,
+            ),
+        )
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            assertTrue(
+                FilamentRenderPolicy.shouldRunRefractionPass(
+                    showWater = true,
+                    isolatedObject = false,
+                    isUnderwater = false,
+                    hasWaterPrims = true,
+                    cameraZ = 24f,
+                    regionWaterHeight = 20f,
+                    cameraForwardZ = -0.2f,
+                    shadowDetail = 3,
+                    batterySaver = false,
+                    gpuOverloaded = false,
+                    deviceTier = tier,
+                ),
+            )
+        }
+
+        // Sun cascades capped to <= 1 (and 0 when shadowDetail == 0) and shadow map size <= 1024 on CONSTRAINED.
+        assertEquals(0, FilamentRenderPolicy.resolveSunCascadeCount(shadowDetail = 0, deviceTier = DeviceTier.CONSTRAINED))
+        assertEquals(1, FilamentRenderPolicy.resolveSunCascadeCount(shadowDetail = 3, deviceTier = DeviceTier.CONSTRAINED))
+        assertEquals(1024, FilamentRenderPolicy.resolveShadowMapMaxSize(shadowDetail = 3, deviceTier = DeviceTier.CONSTRAINED))
+
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            assertEquals(4, FilamentRenderPolicy.resolveSunCascadeCount(shadowDetail = 3, deviceTier = tier))
+            assertEquals(2048, FilamentRenderPolicy.resolveShadowMapMaxSize(shadowDetail = 3, deviceTier = tier))
+            val ultra = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = true, deviceTier = tier)
+            assertEquals(FilamentDithering.TEMPORAL, ultra.dithering)
+            assertTrue(ultra.msaaEnabled)
+            assertTrue(ultra.ssaoEnabled)
+            assertTrue(ultra.ssrEnabled)
+            assertEquals(FilamentShadowType.PCSS, ultra.shadowType)
+        }
+    }
+
+    @Test
+    fun `resolveDofCameraExposure preserves default EV100 across f-stop range and clamps edge cases`() {
+        val defaultExposure = FilamentRenderPolicy.DEFAULT_CAMERA_EXPOSURE
+        assertEquals(16f, defaultExposure.aperture, 1e-6f)
+        assertEquals(1f / 125f, defaultExposure.shutterSpeed, 1e-7f)
+        assertEquals(100f, defaultExposure.sensitivity, 1e-6f)
+
+        fun ev100(aperture: Float, shutterSpeed: Float, sensitivity: Float): Double = log2(((aperture.toDouble() * aperture.toDouble()) / shutterSpeed.toDouble()) * (100.0 / sensitivity.toDouble()))
+
+        val defaultEv100 = ev100(
+            defaultExposure.aperture,
+            defaultExposure.shutterSpeed,
+            defaultExposure.sensitivity,
+        )
+
+        val fStops = listOf(1.4f, 1.8f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f)
+        var prevShutter = 0f
+        for (fStop in fStops) {
+            val exposure = FilamentRenderPolicy.resolveDofCameraExposure(fStop)
+            assertEquals(fStop, exposure.aperture, 1e-6f)
+            assertEquals(100f, exposure.sensitivity, 1e-6f)
+            assertTrue("Shutter speed must be finite for f/$fStop", exposure.shutterSpeed.isFinite())
+            assertTrue("Shutter speed must be positive for f/$fStop", exposure.shutterSpeed > 0f)
+            assertTrue(
+                "Shutter speed must stay >= 1/16327s for f/$fStop",
+                exposure.shutterSpeed >= 1f / 16327f,
+            )
+            assertTrue(
+                "Shutter speed must increase monotonically with f-stop",
+                exposure.shutterSpeed > prevShutter,
+            )
+            prevShutter = exposure.shutterSpeed
+            val actualEv100 = ev100(exposure.aperture, exposure.shutterSpeed, exposure.sensitivity)
+            assertEquals(
+                "EV100 must remain constant at f/$fStop",
+                defaultEv100,
+                actualEv100,
+                1e-4,
+            )
+        }
+
+        // At f/16, helper matches Filament's default camera exposure exactly.
+        assertEquals(defaultExposure, FilamentRenderPolicy.resolveDofCameraExposure(16f))
+
+        // Out-of-range and non-finite f-stops clamp cleanly to 1.4..16 with constant EV100.
+        val minClamped = FilamentRenderPolicy.resolveDofCameraExposure(0.5f)
+        assertEquals(1.4f, minClamped.aperture, 1e-6f)
+        assertEquals(defaultEv100, ev100(minClamped.aperture, minClamped.shutterSpeed, minClamped.sensitivity), 1e-4)
+
+        val negativeClamped = FilamentRenderPolicy.resolveDofCameraExposure(-4f)
+        assertEquals(1.4f, negativeClamped.aperture, 1e-6f)
+
+        val maxClamped = FilamentRenderPolicy.resolveDofCameraExposure(32f)
+        assertEquals(defaultExposure, maxClamped)
+
+        for (nonFinite in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            val fallback = FilamentRenderPolicy.resolveDofCameraExposure(nonFinite)
+            assertEquals(defaultExposure, fallback)
+            assertTrue(fallback.shutterSpeed.isFinite() && fallback.shutterSpeed > 0f)
+        }
+    }
+
+    @Test
+    fun `resolveViewQuality enforces tier-aware HDR precision and full SSAO options across presets and throttles`() {
+        assertEquals(FilamentQualityLevel.MEDIUM, RenderTierPolicy.forTier(DeviceTier.CONSTRAINED).hdrColorBufferQuality)
+        assertEquals(FilamentQualityLevel.HIGH, RenderTierPolicy.forTier(DeviceTier.STANDARD).hdrColorBufferQuality)
+        assertEquals(FilamentQualityLevel.HIGH, RenderTierPolicy.forTier(DeviceTier.HIGH_END).hdrColorBufferQuality)
+
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            // Preset 0 (Low): SSAO disabled -> MEDIUM HDR, LOW upsampling, no bent normals/SSCT.
+            val low = FilamentRenderPolicy.resolveViewQuality(presetLevel = 0, deviceTier = tier)
+            assertEquals(FilamentQualityLevel.MEDIUM, low.hdrColorBufferQuality)
+            assertFalse(low.ssaoEnabled)
+            assertEquals(FilamentQualityLevel.LOW, low.ssaoUpsampling)
+            assertFalse(low.ssaoBentNormals)
+            assertFalse(low.ssaoSsctEnabled)
+
+            // Presets 1..3 (Low-Mid, Mid, Mid-High): half-res SSAO -> MEDIUM HDR, HIGH bilateral upsampling, no bent normals/SSCT.
+            for (preset in 1..3) {
+                val plan = FilamentRenderPolicy.resolveViewQuality(presetLevel = preset, deviceTier = tier)
+                assertEquals("Preset $preset on $tier must use MEDIUM HDR", FilamentQualityLevel.MEDIUM, plan.hdrColorBufferQuality)
+                assertTrue("Preset $preset on $tier must enable SSAO", plan.ssaoEnabled)
+                assertEquals("Preset $preset on $tier must use 0.5f SSAO", 0.5f, plan.ssaoResolution, 0.001f)
+                assertEquals("Preset $preset on $tier must enable bilateral upsampling", FilamentQualityLevel.HIGH, plan.ssaoUpsampling)
+                assertFalse("Preset $preset on $tier must disable bent normals", plan.ssaoBentNormals)
+                assertFalse("Preset $preset on $tier must disable SSCT", plan.ssaoSsctEnabled)
+            }
+
+            // Preset 4 (High): full-res SSAO -> HIGH HDR, LOW upsampling, bent normals on, SSCT off.
+            val high = FilamentRenderPolicy.resolveViewQuality(presetLevel = 4, deviceTier = tier)
+            assertEquals(FilamentQualityLevel.HIGH, high.hdrColorBufferQuality)
+            assertTrue(high.ssaoEnabled)
+            assertEquals(1.0f, high.ssaoResolution, 0.001f)
+            assertEquals(FilamentQualityLevel.LOW, high.ssaoUpsampling)
+            assertTrue(high.ssaoBentNormals)
+            assertFalse(high.ssaoSsctEnabled)
+
+            // Presets 5..6 (High-Ultra, Ultra): full-res SSAO -> HIGH HDR, LOW upsampling, bent normals on, SSCT on.
+            for (preset in 5..6) {
+                val plan = FilamentRenderPolicy.resolveViewQuality(presetLevel = preset, deviceTier = tier)
+                assertEquals("Preset $preset on $tier must use HIGH HDR", FilamentQualityLevel.HIGH, plan.hdrColorBufferQuality)
+                assertTrue("Preset $preset on $tier must enable SSAO", plan.ssaoEnabled)
+                assertEquals("Preset $preset on $tier must use 1.0f SSAO", 1.0f, plan.ssaoResolution, 0.001f)
+                assertEquals("Preset $preset on $tier must disable bilateral upsampling at full-res", FilamentQualityLevel.LOW, plan.ssaoUpsampling)
+                assertTrue("Preset $preset on $tier must enable bent normals", plan.ssaoBentNormals)
+                assertTrue("Preset $preset on $tier must enable SSCT", plan.ssaoSsctEnabled)
+            }
+        }
+
+        // DeviceTier.CONSTRAINED forces MEDIUM HDR and disables all advanced SSAO even on Ultra.
+        for (preset in 0..6) {
+            val constrained = FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = preset,
+                deviceTier = DeviceTier.CONSTRAINED,
+            )
+            assertEquals(FilamentQualityLevel.MEDIUM, constrained.hdrColorBufferQuality)
+            assertFalse(constrained.ssaoEnabled)
+            assertEquals(FilamentQualityLevel.LOW, constrained.ssaoUpsampling)
+            assertFalse(constrained.ssaoBentNormals)
+            assertFalse(constrained.ssaoSsctEnabled)
+        }
+
+        // All throttle guards immediately step HDR down to MEDIUM and disable upsampling, bent normals, and SSCT.
+        val throttledPlans = listOf(
+            FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, deviceTier = DeviceTier.HIGH_END, batterySaver = true),
+            FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, deviceTier = DeviceTier.HIGH_END, gpuOverloaded = true),
+            FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, deviceTier = DeviceTier.HIGH_END, thermalThrottling = true),
+            FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                deviceTier = DeviceTier.HIGH_END,
+                powerPolicy = FilamentPowerLoadPolicy(conserveMode = true),
+            ),
+        )
+        for (plan in throttledPlans) {
+            assertEquals(FilamentQualityLevel.MEDIUM, plan.hdrColorBufferQuality)
+            assertFalse(plan.ssaoEnabled)
+            assertEquals(FilamentQualityLevel.LOW, plan.ssaoUpsampling)
+            assertFalse(plan.ssaoBentNormals)
+            assertFalse(plan.ssaoSsctEnabled)
+        }
     }
 }

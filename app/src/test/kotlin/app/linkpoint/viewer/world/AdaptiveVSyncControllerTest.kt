@@ -225,7 +225,7 @@ class AdaptiveVSyncControllerTest {
             val hot120 = controller.resolve(VSyncMode.ADAPTIVE, 120f, hot)
             assertEquals(4, hot120.vsyncInterval)
             assertEquals(30f, hot120.targetFps, 0.1f)
-            assertTrue(hot120.statusBadge.contains("thermal"))
+            assertTrue(hot120.statusBadge.startsWith("Thermal"))
 
             val hot60 = controller.resolve(VSyncMode.ADAPTIVE, 60f, hot)
             assertEquals(2, hot60.vsyncInterval)
@@ -270,12 +270,10 @@ class AdaptiveVSyncControllerTest {
         assertTrue(controller.recordFrameHealth(gpuFallenBehind = true))
         assertTrue(controller.isSteppedDownForLoad)
 
-        // STRICT and LOW_LATENCY must keep vsyncInterval == 1 even under GPU overload or thermal pressure.
+        // STRICT and LOW_LATENCY keep vsyncInterval == 1 under GPU overload and NORMAL/ELEVATED thermal pressure.
         for (power in listOf(
             DevicePowerState(isCharging = true, batteryPercent = 90, thermalHeadroom = 0.50f),
             DevicePowerState(isCharging = true, batteryPercent = 90, thermalHeadroom = 0.82f),
-            DevicePowerState(isCharging = true, batteryPercent = 90, thermalHeadroom = 0.95f),
-            DevicePowerState(isCharging = true, batteryPercent = 90, thermalThrottling = true),
         )) {
             val strict = controller.resolve(VSyncMode.STRICT, 120f, power)
             assertEquals(1, strict.vsyncInterval)
@@ -286,6 +284,26 @@ class AdaptiveVSyncControllerTest {
             assertEquals(1, lowLat.vsyncInterval)
             assertEquals(120f, lowLat.targetFps, 0.1f)
             assertFalse(lowLat.steppedDownForLoad)
+        }
+
+        // STRICT and LOW_LATENCY enforce the 30 FPS protective cap once THROTTLED thermal protection activates.
+        for (power in listOf(
+            DevicePowerState(isCharging = true, batteryPercent = 90, thermalHeadroom = 0.95f),
+            DevicePowerState(isCharging = true, batteryPercent = 90, thermalThrottling = true),
+        )) {
+            val strict = controller.resolve(VSyncMode.STRICT, 120f, power)
+            assertEquals(4, strict.vsyncInterval)
+            assertEquals(30f, strict.targetFps, 0.1f)
+            assertTrue(strict.fixedSourceCompatibility)
+            assertFalse(strict.steppedDownForLoad)
+            assertEquals("Thermal 30Hz", strict.statusBadge)
+
+            val lowLat = controller.resolve(VSyncMode.LOW_LATENCY, 120f, power)
+            assertEquals(4, lowLat.vsyncInterval)
+            assertEquals(30f, lowLat.targetFps, 0.1f)
+            assertTrue(lowLat.fixedSourceCompatibility)
+            assertFalse(lowLat.steppedDownForLoad)
+            assertEquals("Thermal 30Hz", lowLat.statusBadge)
         }
 
         // ADAPTIVE stays off 30 FPS eco during ELEVATED (stepping only for load) and enters 30 FPS eco on THROTTLING.
@@ -444,5 +462,231 @@ class AdaptiveVSyncControllerTest {
             }
         }
         assertTrue("Expected <= 60 FPS on 90 Hz (got $rendered90Hz)", rendered90Hz in 40..60)
+    }
+
+    @Test
+    fun `sliding window detects alternating 50 percent and 1-in-3 GPU drop patterns within 1 second at 60Hz`() {
+        // 50% alternating behind pattern (true/false) steps down within 60 frames (1s at 60Hz).
+        val alternating = AdaptiveVSyncController()
+        var alternatingTriggerFrame = -1
+        for (frame in 1..60) {
+            val behind = frame % 2 == 1
+            if (alternating.recordFrameHealth(gpuFallenBehind = behind)) {
+                alternatingTriggerFrame = frame
+                break
+            }
+        }
+        assertTrue(
+            "Expected alternating 50% drops to trigger within 60 frames (got $alternatingTriggerFrame)",
+            alternatingTriggerFrame in 1..60,
+        )
+        assertTrue(alternating.isSteppedDownForLoad)
+
+        // 1-in-3 (33%) drop pattern steps down within 60 frames even after a clean warm-up window.
+        val oneInThree = AdaptiveVSyncController()
+        repeat(60) { assertFalse(oneInThree.recordFrameHealth(gpuFallenBehind = false)) }
+        var oneInThreeTriggerFrame = -1
+        for (frame in 1..60) {
+            val behind = frame % 3 == 1
+            if (oneInThree.recordFrameHealth(gpuFallenBehind = behind)) {
+                oneInThreeTriggerFrame = frame
+                break
+            }
+        }
+        assertTrue(
+            "Expected 1-in-3 drops to trigger within 60 frames after warm-up (got $oneInThreeTriggerFrame)",
+            oneInThreeTriggerFrame in 1..60,
+        )
+        assertTrue(oneInThree.isSteppedDownForLoad)
+    }
+
+    @Test
+    fun `sliding window absorbs isolated single-frame misses and prevents oscillation during recovery`() {
+        val controller = AdaptiveVSyncController()
+
+        // Isolated single-frame misses spaced out over 2 seconds must never trigger step-down.
+        for (frame in 1..120) {
+            val isolatedGlitch = frame == 10 || frame == 50 || frame == 95
+            assertFalse(
+                "Isolated glitch at frame $frame should not trigger step-down",
+                controller.recordFrameHealth(gpuFallenBehind = isolatedGlitch),
+            )
+            assertFalse(controller.isSteppedDownForLoad)
+        }
+
+        // Engage load step-down via alternating drops.
+        var steppedDown = false
+        for (frame in 1..60) {
+            if (controller.recordFrameHealth(gpuFallenBehind = frame % 2 == 1)) {
+                steppedDown = true
+                break
+            }
+        }
+        assertTrue(steppedDown)
+        assertTrue(controller.isSteppedDownForLoad)
+
+        // Continued alternating or 1-in-3 drops must never oscillate back to healthy.
+        for (frame in 1..180) {
+            assertFalse(controller.recordFrameHealth(gpuFallenBehind = frame % 2 == 1))
+            assertTrue(controller.isSteppedDownForLoad)
+        }
+        for (frame in 1..180) {
+            assertFalse(controller.recordFrameHealth(gpuFallenBehind = frame % 3 == 1))
+            assertTrue(controller.isSteppedDownForLoad)
+        }
+
+        // A brief lull shorter than the recovery window + low-drop-ratio gate must not clear step-down.
+        repeat(AdaptiveVSyncController.DEFAULT_STEP_UP_HEALTHY_FRAMES / 2) {
+            assertFalse(controller.recordFrameHealth(gpuFallenBehind = false))
+            assertTrue(controller.isSteppedDownForLoad)
+        }
+
+        // Sustained healthy frames clear isSteppedDownForLoad once rolling ratio drops below recovery threshold.
+        var recovered = false
+        for (frame in 1..AdaptiveVSyncController.DEFAULT_STEP_UP_HEALTHY_FRAMES + AdaptiveVSyncController.DEFAULT_HEALTH_WINDOW_FRAMES) {
+            if (controller.recordFrameHealth(gpuFallenBehind = false)) {
+                recovered = true
+                break
+            }
+        }
+        assertTrue("Expected sustained healthy frames to clear load step-down", recovered)
+        assertFalse(controller.isSteppedDownForLoad)
+
+        // resetLoadState clears sliding window history as well.
+        repeat(10) { val _ = controller.recordFrameHealth(gpuFallenBehind = it % 2 == 0) }
+        assertTrue(controller.rollingBehindRatio > 0f)
+        controller.resetLoadState()
+        assertEquals(0f, controller.rollingBehindRatio, 0.0001f)
+        assertFalse(controller.isSteppedDownForLoad)
+    }
+
+    @Test
+    fun `osPowerSaveMode and thermal protection cap STRICT and LOW_LATENCY to 30 FPS across 60Hz 90Hz and 120Hz displays`() {
+        val controller = AdaptiveVSyncController()
+        val refreshToDivisor = listOf(60f to 2, 90f to 3, 120f to 4)
+        val protectiveCases = listOf(
+            DevicePowerState(isCharging = true, batteryPercent = 90, osPowerSaveMode = true) to "Saver",
+            DevicePowerState(isCharging = true, batteryPercent = 90, thermalThrottling = true) to "Thermal",
+            DevicePowerState(isCharging = true, batteryPercent = 90, thermalHeadroom = 0.95f) to "Thermal",
+        )
+
+        for ((power, expectedPrefix) in protectiveCases) {
+            for (mode in VSyncMode.entries) {
+                for ((hz, expectedDivisor) in refreshToDivisor) {
+                    val decision = controller.resolve(mode, hz, power)
+                    assertEquals(expectedDivisor, decision.vsyncInterval)
+                    assertEquals(30f, decision.targetFps, 0.1f)
+                    assertEquals(30f, decision.surfaceFrameRateHint, 0.1f)
+                    assertTrue(decision.fixedSourceCompatibility)
+                    assertEquals("$expectedPrefix 30Hz", decision.statusBadge)
+
+                    // Higher user cap (60 FPS) must not override protective 30 FPS cap.
+                    val withHigherCap = controller.resolve(mode, hz, power, userFrameRateCap = FrameRateCap.FPS_60)
+                    assertEquals(30f, withHigherCap.targetFps, 0.1f)
+                    assertEquals("$expectedPrefix 30Hz", withHigherCap.statusBadge)
+
+                    // Lower user cap (24 FPS) still clamps below 30 FPS.
+                    val withLowerCap = controller.resolve(mode, hz, power, userFrameRateCap = FrameRateCap.FPS_24)
+                    assertEquals(24f, withLowerCap.targetFps, 0.1f)
+                    assertEquals("$expectedPrefix 24Hz (cap)", withLowerCap.statusBadge)
+                }
+            }
+        }
+
+        // Normal unplugged battery above low-battery threshold keeps STRICT and LOW_LATENCY at native refresh rate.
+        val normalUnplugged = DevicePowerState(isCharging = false, batteryPercent = 55)
+        for ((hz, _) in refreshToDivisor) {
+            val strict = controller.resolve(VSyncMode.STRICT, hz, normalUnplugged)
+            assertEquals(1, strict.vsyncInterval)
+            assertEquals(hz, strict.targetFps, 0.1f)
+
+            val lowLat = controller.resolve(VSyncMode.LOW_LATENCY, hz, normalUnplugged)
+            assertEquals(1, lowLat.vsyncInterval)
+            assertEquals(hz, lowLat.targetFps, 0.1f)
+        }
+    }
+
+    @Test
+    fun `status badges distinguish PiP, thermal protection, OS Battery Saver, and in-app Battery Saver`() {
+        val controller = AdaptiveVSyncController()
+        val cases = listOf(
+            DevicePowerState(inPictureInPicture = true, thermalThrottling = true, osPowerSaveMode = true, appBatterySaver = true) to "PiP",
+            DevicePowerState(thermalThrottling = true, osPowerSaveMode = true, appBatterySaver = true) to "Thermal",
+            DevicePowerState(osPowerSaveMode = true, appBatterySaver = true) to "Saver",
+            DevicePowerState(appBatterySaver = true) to "Eco",
+        )
+
+        val prefixes = mutableSetOf<String>()
+        for ((power, expectedPrefix) in cases) {
+            prefixes += expectedPrefix
+            for (mode in VSyncMode.entries) {
+                val base = controller.resolve(mode, 120f, power)
+                assertEquals("$expectedPrefix 30Hz", base.statusBadge)
+                val capped = controller.resolve(mode, 120f, power, userFrameRateCap = FrameRateCap.FPS_24)
+                assertEquals("$expectedPrefix 24Hz (cap)", capped.statusBadge)
+            }
+        }
+        assertEquals(4, prefixes.size)
+    }
+
+    @Test
+    fun `Android Game Mode switches pacing across BATTERY, STANDARD, and PERFORMANCE while preserving thermal protection`() {
+        val controller = AdaptiveVSyncController()
+
+        // Unplugged 120 Hz on STANDARD -> half-rate 60 FPS battery-balanced pacing
+        val standard = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 120f,
+            power = DevicePowerState(
+                isCharging = false,
+                batteryPercent = 80,
+                gameMode = AndroidGameMode.STANDARD,
+            ),
+        )
+        assertEquals(2, standard.vsyncInterval)
+        assertEquals(60f, standard.targetFps, 0.01f)
+
+        // Unplugged 120 Hz on PERFORMANCE -> unlocks native 120 Hz refresh pacing
+        val performance = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 120f,
+            power = DevicePowerState(
+                isCharging = false,
+                batteryPercent = 80,
+                gameMode = AndroidGameMode.PERFORMANCE,
+            ),
+        )
+        assertEquals(1, performance.vsyncInterval)
+        assertEquals(120f, performance.targetFps, 0.01f)
+
+        // Thermal protection MUST override GAME_MODE_PERFORMANCE to prevent overheating
+        val performanceThermal = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 120f,
+            power = DevicePowerState(
+                isCharging = false,
+                batteryPercent = 80,
+                thermalThrottling = true,
+                gameMode = AndroidGameMode.PERFORMANCE,
+            ),
+        )
+        assertEquals(4, performanceThermal.vsyncInterval)
+        assertEquals(30f, performanceThermal.targetFps, 0.01f)
+
+        // GAME_MODE_BATTERY enforces 30 FPS eco pacing even when charging or in STRICT/LOW_LATENCY mode
+        for (mode in VSyncMode.entries) {
+            val battery = controller.resolve(
+                mode = mode,
+                displayRefreshHz = 120f,
+                power = DevicePowerState(
+                    isCharging = true,
+                    batteryPercent = 100,
+                    gameMode = AndroidGameMode.BATTERY,
+                ),
+            )
+            assertEquals("Expected 30 FPS eco divisor for $mode", 4, battery.vsyncInterval)
+            assertEquals("Expected 30 FPS target for $mode", 30f, battery.targetFps, 0.01f)
+            assertTrue("Expected Game Eco badge for $mode (got ${battery.statusBadge})", battery.statusBadge.startsWith("Game Eco"))
+        }
     }
 }

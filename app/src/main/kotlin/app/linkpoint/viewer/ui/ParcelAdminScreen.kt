@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.ui
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -20,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MusicNote
@@ -51,6 +53,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import app.linkpoint.core.model.ParcelAccessEntry
 import app.linkpoint.core.model.ParcelFlags
 import app.linkpoint.core.model.ParcelInfo
@@ -64,6 +67,7 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.audio.StreamStatus
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.SliderValueUnit
@@ -95,6 +99,7 @@ private enum class ParcelAdminTab(
     val label: String,
 ) {
     GENERAL("General"),
+    MEDIA("Media"),
     PERMISSIONS("Options"),
     OBJECTS("Objects"),
     ACCESS("Access & Return"),
@@ -152,6 +157,7 @@ fun ParcelAdminScreen(host: ViewerHost) {
     val subViewSelections by host.subViews.activeSubViews.collectAsState()
     val activeSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_PARCEL] ?: "general"
     val activeTab = when (activeSubView) {
+        "media" -> ParcelAdminTab.MEDIA
         "permissions" -> ParcelAdminTab.PERMISSIONS
         "objects" -> ParcelAdminTab.OBJECTS
         "access" -> ParcelAdminTab.ACCESS
@@ -427,7 +433,61 @@ fun ParcelAdminScreen(host: ViewerHost) {
                             }
                         }
 
-                        // Inline parcel music stream bar backed by host.parcelAudio
+                        ThemedSectionTitle(stringResource(R.string.settings_parcel_admin_details_section_title))
+                        val ownerLabel =
+                            p.ownerId?.takeIf { it != Messages.NULL_UUID }?.let { oid ->
+                                resolveResidentDisplayName(knownNames[oid], "Loading resident...")
+                            } ?: "—"
+                        Text(
+                            stringResource(R.string.settings_parcel_admin_owner_uuid, ownerLabel),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        ThemedTextField(
+                            value = name,
+                            onValueChange = { if (canManage) name = it },
+                            readOnly = !canManage,
+                            label = { Text(stringResource(R.string.settings_parcel_admin_parcel_name)) },
+                            singleLine = true,
+                            modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .worldTextInputFocus(host.worldInput)
+                                .testTag("parcel_name_input"),
+                        )
+                        ThemedTextField(
+                            value = description,
+                            onValueChange = { if (canManage) description = it },
+                            readOnly = !canManage,
+                            label = { Text(stringResource(R.string.settings_parcel_admin_description)) },
+                            minLines = 2,
+                            modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .worldTextInputFocus(host.worldInput),
+                        )
+                        ThemedButton(
+                            onClick = {
+                                saveParcelProperties(
+                                    updateFlags = ParcelUpdateFlags.GENERAL,
+                                    confirmedMessageRes = R.string.settings_parcel_admin_saved_confirmed,
+                                )
+                            },
+                            enabled = canManage && !saving,
+                            modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(
+                                    minHeight = 48.dp,
+                                ).testTag("parcel_save_general"),
+                        ) {
+                            Text(stringResource(R.string.settings_parcel_admin_save_parcel_changes))
+                        }
+                    }
+
+                    ParcelAdminTab.MEDIA -> {
+                        val cs = MaterialTheme.colorScheme
+                        val look = LocalLinkpointLook.current
                         val isMusicActive =
                             audioSettings.musicOn && (
                                 audioState.music == StreamStatus.PLAYING ||
@@ -440,10 +500,12 @@ fun ParcelAdminScreen(host: ViewerHost) {
                                 ?: audioState.activeMusicUrl?.takeIf { it.isNotBlank() }
                                 ?: p.musicUrl.takeIf { it.isNotBlank() }
                                 ?: stringResource(R.string.parcel_audio_no_stream)
+                        val externalMediaUrl = validatedExternalParcelMediaUrl(mediaUrl)
+
                         Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = cs.surfaceContainerLow,
-                            border = BorderStroke(1.dp, cs.outlineVariant),
+                            shape = look.cardShape,
+                            color = look.cardSurface,
+                            border = look.cardBorder ?: BorderStroke(1.dp, cs.outlineVariant),
                             modifier =
                             Modifier
                                 .fillMaxWidth()
@@ -454,7 +516,7 @@ fun ParcelAdminScreen(host: ViewerHost) {
                                 Modifier
                                     .fillMaxWidth()
                                     .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -464,17 +526,26 @@ fun ParcelAdminScreen(host: ViewerHost) {
                                     Row(
                                         modifier = Modifier.weight(1f),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.MusicNote,
-                                            contentDescription = null,
-                                            tint = cs.primary,
-                                        )
+                                        Surface(
+                                            shape = look.chipShape,
+                                            color = cs.surfaceContainer,
+                                            border = BorderStroke(1.dp, cs.outlineVariant),
+                                            modifier = Modifier.size(40.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.MusicNote,
+                                                    contentDescription = null,
+                                                    tint = cs.primary,
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = streamDisplayName,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -538,45 +609,12 @@ fun ParcelAdminScreen(host: ViewerHost) {
                                         sliderModifier = Modifier.testTag("parcel_audio_volume_slider"),
                                         valueRange = 0f..1f,
                                         unit = SliderValueUnit.PERCENT,
-                                        showHeader = false,
+                                        showHeader = true,
                                     )
                                 }
                             }
                         }
 
-                        ThemedSectionTitle("Parcel Details & Media Streams")
-                        val ownerLabel =
-                            p.ownerId?.takeIf { it != Messages.NULL_UUID }?.let { oid ->
-                                resolveResidentDisplayName(knownNames[oid], "Loading resident...")
-                            } ?: "—"
-                        Text(
-                            stringResource(R.string.settings_parcel_admin_owner_uuid, ownerLabel),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        ThemedTextField(
-                            value = name,
-                            onValueChange = { if (canManage) name = it },
-                            readOnly = !canManage,
-                            label = { Text(stringResource(R.string.settings_parcel_admin_parcel_name)) },
-                            singleLine = true,
-                            modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .worldTextInputFocus(host.worldInput)
-                                .testTag("parcel_name_input"),
-                        )
-                        ThemedTextField(
-                            value = description,
-                            onValueChange = { if (canManage) description = it },
-                            readOnly = !canManage,
-                            label = { Text(stringResource(R.string.settings_parcel_admin_description)) },
-                            minLines = 2,
-                            modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .worldTextInputFocus(host.worldInput),
-                        )
                         ThemedTextField(
                             value = musicUrl,
                             onValueChange = { if (canManage) musicUrl = it },
@@ -586,7 +624,8 @@ fun ParcelAdminScreen(host: ViewerHost) {
                             modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .worldTextInputFocus(host.worldInput),
+                                .worldTextInputFocus(host.worldInput)
+                                .testTag("parcel_music_url_input"),
                         )
                         ThemedTextField(
                             value = mediaUrl,
@@ -597,12 +636,44 @@ fun ParcelAdminScreen(host: ViewerHost) {
                             modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .worldTextInputFocus(host.worldInput),
+                                .worldTextInputFocus(host.worldInput)
+                                .testTag("parcel_media_url_input"),
                         )
                         ThemedButton(
                             onClick = {
+                                val safeUrl = validatedExternalParcelMediaUrl(mediaUrl)
+                                if (safeUrl != null) {
+                                    val _ =
+                                        runCatching {
+                                            ctx.startActivity(
+                                                Intent(
+                                                    Intent.ACTION_VIEW,
+                                                    safeUrl.toUri(),
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                            )
+                                        }
+                                }
+                            },
+                            enabled = externalMediaUrl != null,
+                            variant = ThemedButtonVariant.OUTLINED,
+                            modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("parcel_open_shared_media"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.settings_parcel_admin_open_shared_media))
+                        }
+                        ThemedButton(
+                            onClick = {
                                 saveParcelProperties(
-                                    updateFlags = ParcelUpdateFlags.GENERAL,
+                                    updateFlags = ParcelUpdateFlags.MUSIC_URL or ParcelUpdateFlags.MEDIA_URL,
                                     confirmedMessageRes = R.string.settings_parcel_admin_saved_confirmed,
                                 )
                             },
@@ -610,9 +681,8 @@ fun ParcelAdminScreen(host: ViewerHost) {
                             modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(
-                                    minHeight = 48.dp,
-                                ).testTag("parcel_save_general"),
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("parcel_save_media"),
                         ) {
                             Text(stringResource(R.string.settings_parcel_admin_save_parcel_changes))
                         }

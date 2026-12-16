@@ -1,6 +1,12 @@
 package app.linkpoint.viewer.net
 
 import com.sun.net.httpserver.HttpServer
+import okhttp3.Dns
+import okhttp3.Request
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -9,12 +15,6 @@ import java.net.SocketAddress
 import java.net.UnknownHostException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
-import okhttp3.Dns
-import okhttp3.Request
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
-import org.junit.Test
 
 class ParcelMediaHttpGuardTest {
 
@@ -134,8 +134,7 @@ class ParcelMediaHttpGuardTest {
                 }
             }
             val loopbackRedirectingSocketFactory = object : SocketFactory() {
-                private fun route(addr: InetAddress): InetAddress =
-                    if (addr.address.contentEquals(publicIp.address)) InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) else addr
+                private fun route(addr: InetAddress): InetAddress = if (addr.address.contentEquals(publicIp.address)) InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) else addr
 
                 override fun createSocket(): Socket = object : Socket() {
                     override fun connect(endpoint: SocketAddress, timeout: Int) {
@@ -148,11 +147,9 @@ class ParcelMediaHttpGuardTest {
                     }
                 }
                 override fun createSocket(host: String, p: Int): Socket = Socket(host, p)
-                override fun createSocket(host: String, p: Int, localHost: InetAddress, localPort: Int): Socket =
-                    Socket(host, p, localHost, localPort)
+                override fun createSocket(host: String, p: Int, localHost: InetAddress, localPort: Int): Socket = Socket(host, p, localHost, localPort)
                 override fun createSocket(host: InetAddress, p: Int): Socket = Socket(route(host), p)
-                override fun createSocket(address: InetAddress, p: Int, localAddress: InetAddress, localPort: Int): Socket =
-                    Socket(route(address), p, localAddress, localPort)
+                override fun createSocket(address: InetAddress, p: Int, localAddress: InetAddress, localPort: Int): Socket = Socket(route(address), p, localAddress, localPort)
             }
 
             // Route publicIp to our local HttpServer only at the raw Socket layer so OkHttp's

@@ -32,12 +32,10 @@ object WaterPrim {
      * Water colour = face 0 colour; clarity = face 0 alpha (spec §2).
      * Lower alpha means clearer water.
      */
-    fun clarityFromFaceAlpha(alpha: Float): Float =
-        max((25f - 25f * alpha.coerceIn(0f, 1f)) / 2f, MIN_CLARITY)
+    fun clarityFromFaceAlpha(alpha: Float): Float = max((25f - 25f * alpha.coerceIn(0f, 1f)) / 2f, MIN_CLARITY)
 
     /** SL fog is `0.98^(distance*density)`; density from clarity (spec §2). */
-    fun fogDensityFromClarity(clarity: Float): Float =
-        (-1.0 / (clarity.coerceAtLeast(MIN_CLARITY).toDouble() * ln(0.98))).toFloat()
+    fun fogDensityFromClarity(clarity: Float): Float = (-1.0 / (clarity.coerceAtLeast(MIN_CLARITY).toDouble() * ln(0.98))).toFloat()
 
     /** The surface is the faces whose normal points up in the prim's local frame (spec §4). */
     fun isSurfaceFace(scaledNormalZ: Float): Boolean = scaledNormalZ > 0.5f
@@ -72,7 +70,10 @@ object WaterPrim {
         if (description.isBlank()) return s
         for (token in description.trim().split(Regex("\\s+"))) {
             if (token.isEmpty()) continue
-            if (token == "d") { s = s.copy(isDisplacer = true); continue }
+            if (token == "d") {
+                s = s.copy(isDisplacer = true)
+                continue
+            }
             val key = token[0]
             val value = token.substring(1)
             if (value.isEmpty()) continue
@@ -84,29 +85,50 @@ object WaterPrim {
                     "0" -> s = s.copy(displacerCut = DisplacerCut.NONE)
                     // Anything else: bad value, ignored.
                 }
+
                 'k' -> parseFloat(value)?.let { s = s.copy(wakeStrength = it.coerceIn(0f, 10f)) }
+
                 'u' -> parseFloat(value)?.let { s = s.copy(underwaterFogModifier = it.coerceIn(0f, 20f)) }
+
                 'n' -> parseVec3(value)?.let { s = s.copy(waveletNormalScale = it.map { v -> v.coerceIn(0f, 10f) }.toFloatArray()) }
+
                 'w' -> parseVec2(value)?.let { s = s.copy(largeWaveDirection = it.map { v -> v.coerceIn(-20f, 20f) }.toFloatArray()) }
+
                 'v' -> parseVec2(value)?.let { s = s.copy(smallWaveDirection = it.map { v -> v.coerceIn(-20f, 20f) }.toFloatArray()) }
+
                 'r' -> parseVec2(value)?.let { s = s.copy(fresnel = it.map { v -> v.coerceIn(0f, 1f) }.toFloatArray()) }
+
                 'a' -> parseFloat(value)?.let { s = s.copy(refractionAbove = it.coerceIn(0f, 3f)) }
+
                 'b' -> parseFloat(value)?.let { s = s.copy(refractionBelow = it.coerceIn(0f, 3f)) }
+
                 'l' -> parseFloat(value)?.let { s = s.copy(blurMultiplier = it.coerceIn(-0.5f, 0.5f)) }
+
                 'm' -> parseUuid(value)?.let { s = s.copy(normalMapId = it) }
+
                 'R' -> when (value) {
                     "i" -> s = s.copy(refractionMode = RefractionMode.IOR)
                     "s" -> s = s.copy(refractionMode = RefractionMode.SIMPLE)
                 }
+
                 'D' -> parseFloat(value)?.let { s = s.copy(refractionDepth = it.coerceIn(0.1f, 50f)) }
+
                 'P' -> parseFloat(value)?.let { s = s.copy(dispersion = it.coerceIn(0f, 1f)) }
+
                 'W' -> parseFloat(value)?.let { s = s.copy(windSpeed = it.coerceIn(0.1f, 50f)) }
+
                 'O' -> parseFloat(value)?.let { s = s.copy(windRotation = ((it % 360f) + 360f) % 360f) }
+
                 'T' -> parseFloat(value)?.let { s = s.copy(turbulence = it.coerceIn(0f, 1f)) }
+
                 'S' -> parseFloat(value)?.let { s = s.copy(timeScale = it.coerceIn(0f, 4f)) }
+
                 'C' -> parseFloat(value)?.let { s = s.copy(caustics = it.coerceIn(0f, 10f)) }
+
                 'V' -> parseBool01(value)?.let { s = s.copy(volumetricLighting = it) }
+
                 'Y' -> parseBool01(value)?.let { s = s.copy(dynamicWaves = it) }
+
                 'U' -> parseBool01(value)?.let { s = s.copy(underwaterEffect = it) }
                 // Unknown keys (including the removed c/f/t/q) are ignored.
             }
@@ -228,8 +250,7 @@ data class WaterPrimSettings(
 }
 
 /** Null-safe float-array equality (a top-level function, not an extension, so the stdlib `contentEquals` is what the non-null branch calls). */
-private fun floatArrayEquals(a: FloatArray?, b: FloatArray?): Boolean =
-    if (a == null || b == null) a == null && b == null else a.contentEquals(b)
+private fun floatArrayEquals(a: FloatArray?, b: FloatArray?): Boolean = if (a == null || b == null) a == null && b == null else a.contentEquals(b)
 
 /**
  * Which marked prims still need their description fetched (spec §1: viewers

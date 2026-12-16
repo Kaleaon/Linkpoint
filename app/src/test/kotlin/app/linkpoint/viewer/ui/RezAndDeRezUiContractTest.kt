@@ -103,14 +103,22 @@ class RezAndDeRezUiContractTest {
     fun worldActionSheetExposesTakeCopyReturnAndConfirmedDeleteDrawer() {
         val worldSrc = readAppSource("app/linkpoint/viewer/ui/WorldActionSheet.kt")
 
-        // Take Copy and Return chips
+        // World derez, delete, and attach actions must pass the resolved linkset root ID
         assertTrue(
-            "WorldActionSheet must expose world_action_take_copy chip calling takeCopyObject",
-            worldSrc.contains("testTag(\"world_action_take_copy\")") && worldSrc.contains("session.takeCopyObject(obj.localId)"),
+            "WorldActionSheet must expose world_action_attach chip calling attachWorldObject with resolved linkset root",
+            worldSrc.contains("testTag(\"world_action_attach\")") && worldSrc.contains("session.attachWorldObject(worldActionRoot.localId"),
         )
         assertTrue(
-            "WorldActionSheet must expose world_action_return chip calling returnObject",
-            worldSrc.contains("testTag(\"world_action_return\")") && worldSrc.contains("session.returnObject(obj.localId)"),
+            "WorldActionSheet must expose world_action_take chip calling takeObject with resolved linkset root",
+            worldSrc.contains("testTag(\"world_action_take\")") && worldSrc.contains("session.takeObject(worldActionRoot.localId)"),
+        )
+        assertTrue(
+            "WorldActionSheet must expose world_action_take_copy chip calling takeCopyObject with resolved linkset root",
+            worldSrc.contains("testTag(\"world_action_take_copy\")") && worldSrc.contains("session.takeCopyObject(worldActionRoot.localId)"),
+        )
+        assertTrue(
+            "WorldActionSheet must expose world_action_return chip calling returnObject with resolved linkset root",
+            worldSrc.contains("testTag(\"world_action_return\")") && worldSrc.contains("session.returnObject(worldActionRoot.localId)"),
         )
 
         // Delete chip must toggle inline confirmation drawer instead of calling deleteObject immediately
@@ -138,12 +146,12 @@ class RezAndDeRezUiContractTest {
             worldSrc.contains("testTag(\"world_delete_confirm_drawer\")"),
         )
         assertTrue(
-            "Delete confirmation drawer must offer Move to Trash calling session.trashObject",
-            worldSrc.contains("testTag(\"world_delete_move_to_trash\")") && worldSrc.contains("session.trashObject(obj.localId)"),
+            "Delete confirmation drawer must offer Move to Trash calling session.trashObject with resolved linkset root",
+            worldSrc.contains("testTag(\"world_delete_move_to_trash\")") && worldSrc.contains("session.trashObject(worldActionRoot.localId)"),
         )
         assertTrue(
-            "Delete confirmation drawer must offer Delete Permanently calling session.deleteObject",
-            worldSrc.contains("testTag(\"world_delete_permanently\")") && worldSrc.contains("session.deleteObject(obj.localId)"),
+            "Delete confirmation drawer must offer Delete Permanently calling session.deleteObject with resolved linkset root",
+            worldSrc.contains("testTag(\"world_delete_permanently\")") && worldSrc.contains("session.deleteObject(worldActionRoot.localId)"),
         )
         assertTrue(
             "Delete confirmation drawer must offer Cancel",

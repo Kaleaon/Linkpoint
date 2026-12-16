@@ -18,13 +18,18 @@ import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Outgoing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Clean-room controller for Second Life group administration:
@@ -53,7 +58,19 @@ class GroupAdminController(
     private val onSystemMessage: (String) -> Unit,
     private val onErrorNotice: (String) -> Unit,
     private val createGroupTimeoutMs: Long = CREATE_GROUP_TIMEOUT_MS,
+    private val scope: CoroutineScope? = null,
+    private val roleMembersFlushWindowMs: Long = DEFAULT_ROLE_MEMBERS_FLUSH_WINDOW_MS,
 ) {
+    private class RoleMemberBuffer(
+        val groupId: UUID,
+        val requestId: UUID,
+    ) {
+        val mutableRoles = LinkedHashMap<UUID, MutableSet<UUID>>()
+        val cachedSnapshots = LinkedHashMap<UUID, Set<UUID>>()
+        val dirtyMembers = LinkedHashSet<UUID>()
+        var pairCount: Int = 0
+    }
+
     private val _groupBanLists = MutableStateFlow<Map<UUID, GroupBanListState>>(emptyMap())
 
     /** Per-group ban list state fetched from the `GroupBanList` capability. */
@@ -65,7 +82,12 @@ class GroupAdminController(
     val groupRoleMembers: StateFlow<Map<UUID, Map<UUID, Set<UUID>>>> = _groupRoleMembers
 
     private val activeRoleMemberRequests = ConcurrentHashMap<UUID, UUID>()
-    private val roleMemberBuffers = ConcurrentHashMap<UUID, MutableMap<UUID, MutableSet<UUID>>>()
+    private val roleMemberBuffers = ConcurrentHashMap<UUID, RoleMemberBuffer>()
+    private val dirtyRoleMemberGroups = ConcurrentHashMap<UUID, UUID>()
+    private val roleMembersFlushScheduled = AtomicBoolean(false)
+    private val roleMembersFlushLock = Any()
+    private val roleMemberPublishLock = Any()
+    private var roleMembersFlushJob: Job? = null
     private val createGroupLock = Any()
 
     @Volatile
@@ -260,10 +282,14 @@ class GroupAdminController(
     fun requestGroupRoleMembers(groupId: UUID) {
         requireConnected()
         val reqId = UUID.randomUUID()
-        activeRoleMemberRequests.put(groupId, reqId)?.let { oldReq ->
-            val _ = roleMemberBuffers.remove(oldReq)
+        synchronized(roleMemberPublishLock) {
+            val _ = dirtyRoleMemberGroups.remove(groupId)
+            activeRoleMemberRequests.put(groupId, reqId)?.let { oldReq ->
+                val _ = roleMemberBuffers.remove(oldReq)
+            }
+            roleMemberBuffers[reqId] = RoleMemberBuffer(groupId = groupId, requestId = reqId)
         }
-        roleMemberBuffers[reqId] = LinkedHashMap()
+        cancelRoleMembersFlushIfIdle()
         sendPacket(Messages.groupRoleMembersRequest(agentId(), sessionId(), groupId, reqId))
     }
 
@@ -271,25 +297,102 @@ class GroupAdminController(
     fun onGroupRoleMembersReply(reply: Incoming.GroupRoleMembersReply) {
         val expected = activeRoleMemberRequests[reply.groupId]
         if (expected != null && expected != reply.requestId) return
-        val buf = roleMemberBuffers.computeIfAbsent(reply.requestId) { LinkedHashMap() }
-        val (snapshot, pairCount) = synchronized(buf) {
+        val buf = roleMemberBuffers.computeIfAbsent(reply.requestId) {
+            RoleMemberBuffer(groupId = reply.groupId, requestId = reply.requestId)
+        }
+        val isComplete = synchronized(buf) {
             for (pair in reply.pairs) {
-                val set = buf.computeIfAbsent(pair.memberId) { LinkedHashSet() }
-                val _ = set.add(pair.roleId)
+                val set = buf.mutableRoles.computeIfAbsent(pair.memberId) { LinkedHashSet() }
+                if (set.add(pair.roleId)) {
+                    buf.pairCount++
+                    val _ = buf.dirtyMembers.add(pair.memberId)
+                }
             }
-            val copy = LinkedHashMap<UUID, Set<UUID>>(buf.size)
-            var count = 0
-            for ((memberId, roleSet) in buf) {
-                val frozen = roleSet.toSet()
-                copy[memberId] = frozen
-                count += frozen.size
+            reply.pairs.isEmpty() || buf.pairCount >= reply.totalPairs
+        }
+        if (isComplete) {
+            synchronized(roleMemberPublishLock) {
+                val currentExpected = activeRoleMemberRequests[reply.groupId]
+                if (currentExpected != null && currentExpected != reply.requestId) return
+                val _ = dirtyRoleMemberGroups.remove(reply.groupId, reply.requestId)
+                val _ = roleMemberBuffers.remove(reply.requestId)
+                val snapshot = synchronized(buf) { buildRoleMembersSnapshotLocked(buf) }
+                _groupRoleMembers.update { it + (reply.groupId to snapshot) }
             }
-            copy to count
+            cancelRoleMembersFlushIfIdle()
+        } else {
+            val currentExpected = activeRoleMemberRequests[reply.groupId]
+            if (currentExpected == null || currentExpected == reply.requestId) {
+                dirtyRoleMemberGroups[reply.groupId] = reply.requestId
+                scheduleRoleMembersFlush()
+            }
         }
-        _groupRoleMembers.update { it + (reply.groupId to snapshot) }
-        if (reply.pairs.isEmpty() || pairCount >= reply.totalPairs) {
-            val _ = roleMemberBuffers.remove(reply.requestId)
+    }
+
+    /**
+     * Immediately publish any coalesced `GroupRoleMembersReply` snapshots.
+     * Invoked automatically on the coalescing window and callable from deterministic unit tests.
+     */
+    fun flushPendingRoleMembers() {
+        flushPendingRoleMembers(fromScheduledJob = false)
+    }
+
+    private fun scheduleRoleMembersFlush() {
+        val coroutineScope = scope ?: return
+        if (!roleMembersFlushScheduled.compareAndSet(false, true)) return
+        synchronized(roleMembersFlushLock) {
+            if (!roleMembersFlushScheduled.get()) return
+            roleMembersFlushJob?.cancel()
+            roleMembersFlushJob = coroutineScope.launch {
+                delay(roleMembersFlushWindowMs)
+                flushPendingRoleMembers(fromScheduledJob = true)
+            }
         }
+    }
+
+    private fun cancelRoleMembersFlushIfIdle() {
+        if (dirtyRoleMemberGroups.isNotEmpty()) return
+        synchronized(roleMembersFlushLock) {
+            if (dirtyRoleMemberGroups.isEmpty()) {
+                roleMembersFlushScheduled.set(false)
+                roleMembersFlushJob?.cancel()
+                roleMembersFlushJob = null
+            }
+        }
+    }
+
+    private fun flushPendingRoleMembers(fromScheduledJob: Boolean) {
+        synchronized(roleMembersFlushLock) {
+            if (fromScheduledJob && !roleMembersFlushScheduled.get()) return
+            roleMembersFlushScheduled.set(false)
+            if (!fromScheduledJob) {
+                roleMembersFlushJob?.cancel()
+            }
+            roleMembersFlushJob = null
+        }
+        if (dirtyRoleMemberGroups.isEmpty()) return
+        val pending = dirtyRoleMemberGroups.entries.map { it.key to it.value }
+        for ((groupId, reqId) in pending) {
+            synchronized(roleMemberPublishLock) {
+                if (!dirtyRoleMemberGroups.remove(groupId, reqId)) return@synchronized
+                val expected = activeRoleMemberRequests[groupId]
+                if (expected != null && expected != reqId) return@synchronized
+                val buf = roleMemberBuffers[reqId] ?: return@synchronized
+                val snapshot = synchronized(buf) { buildRoleMembersSnapshotLocked(buf) }
+                _groupRoleMembers.update { it + (groupId to snapshot) }
+            }
+        }
+    }
+
+    private fun buildRoleMembersSnapshotLocked(buf: RoleMemberBuffer): Map<UUID, Set<UUID>> {
+        if (buf.dirtyMembers.isNotEmpty()) {
+            for (memberId in buf.dirtyMembers) {
+                val roleSet = buf.mutableRoles[memberId] ?: continue
+                buf.cachedSnapshots[memberId] = roleSet.toSet()
+            }
+            buf.dirtyMembers.clear()
+        }
+        return LinkedHashMap(buf.cachedSnapshots)
     }
 
     /**
@@ -322,12 +425,14 @@ class GroupAdminController(
         for (chunk in changes.chunked(255)) {
             sendPacket(Messages.groupRoleChanges(agentId(), sessionId(), groupId, chunk))
         }
-        _groupRoleMembers.update { outer ->
-            val currentGroupMap = outer[groupId].orEmpty()
-            val updatedMemberRoles = (currentGroupMap[memberId].orEmpty() + filteredAdd) - filteredRemove.toSet()
-            outer + (groupId to (currentGroupMap + (memberId to updatedMemberRoles)))
+        synchronized(roleMemberPublishLock) {
+            _groupRoleMembers.update { outer ->
+                val currentGroupMap = outer[groupId].orEmpty()
+                val updatedMemberRoles = (currentGroupMap[memberId].orEmpty() + filteredAdd) - filteredRemove.toSet()
+                outer + (groupId to (currentGroupMap + (memberId to updatedMemberRoles)))
+            }
+            requestGroupRoleMembers(groupId)
         }
-        requestGroupRoleMembers(groupId)
         requestGroupRoles(groupId)
         return true
     }
@@ -500,22 +605,44 @@ class GroupAdminController(
         val _ = wait?.complete(result)
     }
 
+    /** Cancel pending role-member flushes and clear cached state for a single [groupId] (e.g. on leave). */
+    fun clearGroup(groupId: UUID) {
+        synchronized(roleMemberPublishLock) {
+            val _ = dirtyRoleMemberGroups.remove(groupId)
+            activeRoleMemberRequests.remove(groupId)?.let { oldReq ->
+                val _ = roleMemberBuffers.remove(oldReq)
+            }
+            _groupRoleMembers.update { it - groupId }
+            _groupBanLists.update { it - groupId }
+        }
+        cancelRoleMembersFlushIfIdle()
+    }
+
     /** Clear all in-flight waits and cached state on disconnect/session reset. */
     fun clear() {
         synchronized(createGroupLock) {
             pendingCreateGroup?.cancel()
             pendingCreateGroup = null
         }
-        activeRoleMemberRequests.clear()
-        roleMemberBuffers.clear()
-        _groupBanLists.value = emptyMap()
-        _groupRoleMembers.value = emptyMap()
+        synchronized(roleMembersFlushLock) {
+            roleMembersFlushScheduled.set(false)
+            roleMembersFlushJob?.cancel()
+            roleMembersFlushJob = null
+        }
+        synchronized(roleMemberPublishLock) {
+            dirtyRoleMemberGroups.clear()
+            activeRoleMemberRequests.clear()
+            roleMemberBuffers.clear()
+            _groupBanLists.value = emptyMap()
+            _groupRoleMembers.value = emptyMap()
+        }
     }
 
     companion object {
         const val BAN_ACTION_CREATE: Int = 1
         const val BAN_ACTION_DELETE: Int = 2
         private const val CREATE_GROUP_TIMEOUT_MS: Long = 10_000L
+        internal const val DEFAULT_ROLE_MEMBERS_FLUSH_WINDOW_MS: Long = 75L
 
         /** Append `group_id=<uuid>` query parameter to a `GroupBanList` capability URL. */
         fun buildGroupBanListUrl(baseUrl: String, groupId: UUID): String {

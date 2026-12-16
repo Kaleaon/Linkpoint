@@ -4,22 +4,38 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.OutfitActionResult
+import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireReader
+import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 
 class RezAndDeRezTest {
 
@@ -463,6 +479,643 @@ class RezAndDeRezTest {
                 ),
                 decoded,
             )
+        } finally {
+            try {
+                session.logout()
+            } catch (_: Throwable) {
+            }
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun derezAndDeleteResolveChildPrimsToLinksetRootAndRejectAvatarsAndAttachments() = runBlocking {
+        val sim = FakeSim()
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        val notices = CopyOnWriteArrayList<ViewerNotice>()
+        val noticeJob = scope.launch(Dispatchers.Unconfined) {
+            session.notices.collect { notices += it }
+        }
+        try {
+            session.connect(buildLogin(sim, ""))
+
+            val avatarLocalId = 10L
+            val attachRootLocalId = 20L
+            val attachChildLocalId = 21L
+            val worldRootLocalId = 500L
+            val worldChildLocalId = 501L
+            val worldGrandchildLocalId = 502L
+
+            session.scene.putForTest(SimObject(localId = avatarLocalId, fullId = sim.agent, pcode = PCode.AVATAR))
+            session.scene.putForTest(
+                SimObject(
+                    localId = attachRootLocalId,
+                    fullId = UUID.randomUUID(),
+                    parentId = avatarLocalId,
+                    attachmentPoint = 1,
+                ),
+            )
+            session.scene.putForTest(
+                SimObject(
+                    localId = attachChildLocalId,
+                    fullId = UUID.randomUUID(),
+                    parentId = attachRootLocalId,
+                ),
+            )
+            session.scene.putForTest(SimObject(localId = worldRootLocalId, fullId = UUID.randomUUID(), parentId = 0L))
+            session.scene.putForTest(SimObject(localId = worldChildLocalId, fullId = UUID.randomUUID(), parentId = worldRootLocalId))
+            session.scene.putForTest(SimObject(localId = worldGrandchildLocalId, fullId = UUID.randomUUID(), parentId = worldChildLocalId))
+
+            // Avatars and worn attachments (both root and child prims) must be rejected with an error notice and zero packets.
+            for (rejectedId in listOf(avatarLocalId, attachRootLocalId, attachChildLocalId)) {
+                val beforeCount = notices.size
+                session.takeObject(rejectedId)
+                session.takeCopyObject(rejectedId)
+                session.returnObject(rejectedId)
+                session.trashObject(rejectedId)
+                session.deleteObject(rejectedId)
+                val addedErrors = notices.drop(beforeCount).filterIsInstance<ViewerNotice.Error>()
+                assertEquals(
+                    "All 5 derez/delete calls on localId=$rejectedId must emit ViewerNotice.Error",
+                    5,
+                    addedErrors.size,
+                )
+            }
+            assertTrue(
+                "No DeRezObject packets may be sent for avatar or worn attachments",
+                sim.receivedPackets.none { it.first == Msg.DeRezObject },
+            )
+            assertTrue(
+                "No ObjectDelete packets may be sent for avatar or worn attachments",
+                sim.receivedPackets.none { it.first == Msg.ObjectDelete },
+            )
+
+            // Child prims of a rezzed world linkset must resolve to the linkset root localId.
+            session.takeObject(worldChildLocalId)
+            session.takeCopyObject(worldGrandchildLocalId)
+            session.returnObject(worldChildLocalId)
+            session.trashObject(worldGrandchildLocalId)
+            session.deleteObject(worldChildLocalId)
+
+            val derezPackets = sim.awaitState(what = "4 resolved DeRezObject packets") { f ->
+                val found = f.receivedPackets.filter { it.first == Msg.DeRezObject }
+                if (found.size >= 4) found else null
+            }
+            val deletePackets = sim.awaitState(what = "1 resolved ObjectDelete packet") { f ->
+                val found = f.receivedPackets.filter { it.first == Msg.ObjectDelete }
+                if (found.isNotEmpty()) found else null
+            }
+
+            assertEquals(4, derezPackets.size)
+            for ((_, body) in derezPackets) {
+                val r = WireReader(body)
+                assertEquals(sim.agent, r.uuid())
+                r.uuid() // SessionID
+                r.uuid() // GroupID
+                r.u8() // Destination
+                r.uuid() // DestinationID
+                r.uuid() // TransactionID
+                assertEquals(1, r.u8()) // PacketCount
+                assertEquals(0, r.u8()) // PacketNumber
+                assertEquals(1, r.u8()) // ObjectData count
+                assertEquals(worldRootLocalId, r.u32())
+            }
+
+            assertEquals(1, deletePackets.size)
+            val dr = WireReader(deletePackets[0].second)
+            assertEquals(sim.agent, dr.uuid())
+            dr.uuid() // SessionID
+            dr.u8() // Force
+            assertEquals(1, dr.u8()) // ObjectData count
+            assertEquals(worldRootLocalId, dr.u32())
+        } finally {
+            noticeJob.cancel()
+            try {
+                session.logout()
+            } catch (_: Throwable) {
+            }
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun rezRejectsUnloadedLinksAndNonRezzableItemsWithoutSendingPacket() = runBlocking {
+        val sim = FakeSim()
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        val errorNoticesDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            session.notices.filterIsInstance<ViewerNotice.Error>().take(2).toList()
+        }
+        try {
+            session.connect(buildLogin(sim, ""))
+
+            val unloadedLink = InventoryItem(
+                id = UUID.fromString("66666666-1111-4111-8111-111111111111"),
+                parentId = outfitFolderId,
+                name = "Unloaded Crate Link",
+                assetType = 24, // AT_LINK
+                invType = 6,
+                description = "",
+                assetId = UUID.fromString("77777777-2222-4222-8222-222222222222"),
+            )
+            val notecard = InventoryItem(
+                id = UUID.fromString("88888888-3333-4333-8333-333333333333"),
+                parentId = objectsId,
+                name = "Readme Notecard",
+                assetType = 7, // AT_NOTECARD
+                invType = 7,
+                description = "",
+                assetId = UUID.fromString("99999999-4444-4444-8444-444444444444"),
+            )
+
+            try {
+                session.rezInventoryItem(unloadedLink)
+                fail("Expected IllegalArgumentException for unloaded AT_LINK")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(e.message.orEmpty().contains("Open the original item's folder first"))
+            }
+            val unloadedResult = session.rezInventoryItemResult(unloadedLink)
+            assertTrue("Expected Failed for unloaded AT_LINK, got $unloadedResult", unloadedResult is OutfitActionResult.Failed)
+
+            try {
+                session.rezInventoryItem(notecard)
+                fail("Expected IllegalArgumentException for non-rezzable item")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(e.message.orEmpty().contains("cannot be rezzed in world"))
+            }
+            val notecardResult = session.rezInventoryItemResult(notecard)
+            assertTrue("Expected UnsupportedItem for notecard, got $notecardResult", notecardResult is OutfitActionResult.UnsupportedItem)
+
+            val errorNotices = withTimeout(5_000L) { errorNoticesDeferred.await() }
+            assertEquals(2, errorNotices.size)
+            assertTrue(errorNotices[0].text.contains("Open the original item's folder first"))
+            assertTrue(errorNotices[1].text.contains("cannot be rezzed in world"))
+            assertTrue(
+                "No RezObject packet should be sent for rejected items",
+                sim.receivedPackets.none { it.first == Msg.RezObject },
+            )
+        } finally {
+            errorNoticesDeferred.cancel()
+            try {
+                session.logout()
+            } catch (_: Throwable) {
+            }
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun rezReconcilesNoCopyItemsOnSimulatorRemovalAndRetainsCopyableItems() = runBlocking {
+        val sim = FakeSim()
+        val copyableId = UUID.fromString("11111111-aaaa-4aaa-8aaa-111111111111")
+        val copyableAssetId = UUID.fromString("11111111-bbbb-4bbb-8bbb-111111111111")
+        val noCopyDirectId = UUID.fromString("22222222-aaaa-4aaa-8aaa-222222222222")
+        val noCopyDirectAssetId = UUID.fromString("22222222-bbbb-4bbb-8bbb-222222222222")
+        val noCopyLinkedTargetId = UUID.fromString("33333333-aaaa-4aaa-8aaa-333333333333")
+        val noCopyLinkedTargetAssetId = UUID.fromString("33333333-bbbb-4bbb-8bbb-333333333333")
+        val noCopyLinkId = UUID.fromString("44444444-aaaa-4aaa-8aaa-444444444444")
+
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when (url) {
+                "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://sim.test/fetch")).toByteArray(),
+                )
+
+                "http://sim.test/fetch" -> HttpResponse(
+                    200,
+                    Llsd.toXml(
+                        mapOf(
+                            "folders" to listOf(
+                                mapOf(
+                                    "folder_id" to objectsId,
+                                    "categories" to emptyList<Any>(),
+                                    "items" to listOf(
+                                        mapOf(
+                                            "item_id" to copyableId,
+                                            "parent_id" to objectsId,
+                                            "name" to "Copyable Chair",
+                                            "desc" to "",
+                                            "type" to 6,
+                                            "inv_type" to 6,
+                                            "asset_id" to copyableAssetId,
+                                            "flags" to 0,
+                                            "created_at" to 1712345678,
+                                            "permissions" to mapOf(
+                                                "creator_id" to sim.agent,
+                                                "owner_id" to sim.agent,
+                                                "group_id" to Messages.NULL_UUID,
+                                                "is_owner_group" to false,
+                                                "base_mask" to 0x0008C000,
+                                                "owner_mask" to 0x0008C000, // PERM_COPY set
+                                                "group_mask" to 0,
+                                                "everyone_mask" to 0,
+                                                "next_owner_mask" to 0x00008000,
+                                            ),
+                                        ),
+                                        mapOf(
+                                            "item_id" to noCopyDirectId,
+                                            "parent_id" to objectsId,
+                                            "name" to "No-Copy Vase",
+                                            "desc" to "",
+                                            "type" to 6,
+                                            "inv_type" to 6,
+                                            "asset_id" to noCopyDirectAssetId,
+                                            "flags" to 0,
+                                            "created_at" to 1712345678,
+                                            "permissions" to mapOf(
+                                                "creator_id" to sim.agent,
+                                                "owner_id" to sim.agent,
+                                                "group_id" to Messages.NULL_UUID,
+                                                "is_owner_group" to false,
+                                                "base_mask" to 0x00082000,
+                                                "owner_mask" to 0x00082000, // transfer + move, no PERM_COPY
+                                                "group_mask" to 0,
+                                                "everyone_mask" to 0,
+                                                "next_owner_mask" to 0x00002000,
+                                            ),
+                                        ),
+                                        mapOf(
+                                            "item_id" to noCopyLinkedTargetId,
+                                            "parent_id" to objectsId,
+                                            "name" to "No-Copy Gacha",
+                                            "desc" to "",
+                                            "type" to 6,
+                                            "inv_type" to 6,
+                                            "asset_id" to noCopyLinkedTargetAssetId,
+                                            "flags" to 0,
+                                            "created_at" to 1712345678,
+                                            "permissions" to mapOf(
+                                                "creator_id" to sim.agent,
+                                                "owner_id" to sim.agent,
+                                                "group_id" to Messages.NULL_UUID,
+                                                "is_owner_group" to false,
+                                                "base_mask" to 0x00082000,
+                                                "owner_mask" to 0x00082000, // no PERM_COPY
+                                                "group_mask" to 0,
+                                                "everyone_mask" to 0,
+                                                "next_owner_mask" to 0x00002000,
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                mapOf(
+                                    "folder_id" to outfitFolderId,
+                                    "categories" to emptyList<Any>(),
+                                    "items" to listOf(
+                                        mapOf(
+                                            "item_id" to noCopyLinkId,
+                                            "parent_id" to outfitFolderId,
+                                            "name" to "Link to No-Copy Gacha",
+                                            "desc" to "",
+                                            "type" to 24, // AT_LINK
+                                            "inv_type" to 6,
+                                            "asset_id" to noCopyLinkedTargetId,
+                                            "flags" to 0,
+                                            "created_at" to 1712345678,
+                                            "permissions" to mapOf(
+                                                "creator_id" to sim.agent,
+                                                "owner_id" to sim.agent,
+                                                "group_id" to Messages.NULL_UUID,
+                                                "is_owner_group" to false,
+                                                "base_mask" to 0x0008C000,
+                                                "owner_mask" to 0x0008C000,
+                                                "group_mask" to 0,
+                                                "everyone_mask" to 0,
+                                                "next_owner_mask" to 0x00008000,
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ).toByteArray(),
+                )
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        try {
+            val login = buildLogin(sim, "http://sim.test/seed")
+            session.connect(login)
+            val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2 cap") { "FetchInventoryDescendents2" in it }
+            session.fetchInventoryFolder(objectsId)
+
+            val copyableItem = session.inventory.value.findItem(copyableId)!!
+            val noCopyDirectItem = session.inventory.value.findItem(noCopyDirectId)!!
+            val noCopyLinkItem = session.inventory.value.findItem(noCopyLinkId)!!
+
+            // 1. Copyable item remains in inventory after rezzing and does not mark folder stale
+            val copyResult = session.rezInventoryItemResult(copyableItem)
+            assertTrue(copyResult is OutfitActionResult.Success)
+            assertNotNull(session.inventory.value.findItem(copyableId))
+            assertTrue(objectsId in session.inventory.value.loaded)
+
+            // 2. Direct no-copy item is retained until simulator confirms removal, and duplicate rez is guarded
+            val noCopyResult = session.rezInventoryItemResult(noCopyDirectItem)
+            assertTrue(noCopyResult is OutfitActionResult.Success)
+            assertNotNull(
+                "No-copy item must not be deleted before simulator confirmation",
+                session.inventory.value.findItem(noCopyDirectId),
+            )
+            assertTrue(
+                "Parent folder must be marked stale while no-copy rez is in flight",
+                objectsId !in session.inventory.value.loaded,
+            )
+            val duplicateResult = session.rezInventoryItemResult(noCopyDirectItem)
+            assertTrue(
+                "Duplicate no-copy rez while in flight must be rejected, got $duplicateResult",
+                duplicateResult is OutfitActionResult.Failed,
+            )
+
+            // Simulator confirms removal via RemoveInventoryItem -> item is removed promptly
+            sim.inject(Messages.removeInventoryItem(sim.agent, UUID.fromString(login.sessionId), noCopyDirectId))
+            val _ = session.inventory.awaitState(what = "noCopyDirectId removed via RemoveInventoryItem") { inv ->
+                inv.findItem(noCopyDirectId) == null
+            }
+
+            // 3. Rezzing a no-copy item via a loaded AT_LINK reconciles the resolved target item, not the link
+            val _ = session.rezInventoryItem(noCopyLinkItem)
+            assertNotNull(session.inventory.value.findItem(noCopyLinkedTargetId))
+            assertNotNull(session.inventory.value.findItem(noCopyLinkId))
+            sim.inject(Messages.removeInventoryItem(sim.agent, UUID.fromString(login.sessionId), noCopyLinkedTargetId))
+            val _ = session.inventory.awaitState(what = "noCopyLinkedTargetId removed via RemoveInventoryItem") { inv ->
+                inv.findItem(noCopyLinkedTargetId) == null
+            }
+            assertNotNull(session.inventory.value.findItem(noCopyLinkId))
+
+            val packets = sim.awaitState(what = "3 RezObject packets (duplicate blocked)") { f ->
+                val found = f.receivedPackets.filter { it.first == Msg.RezObject }
+                if (found.size >= 3) found else null
+            }
+            assertEquals(3, packets.size)
+        } finally {
+            try {
+                session.logout()
+            } catch (_: Throwable) {
+            }
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun failedNoCopyRezPreservesItemAfterDelayedFolderRefreshAndAllowsRetry() = runBlocking {
+        val sim = FakeSim()
+        val noCopyId = UUID.fromString("55555555-aaaa-4aaa-8aaa-555555555555")
+        val noCopyAssetId = UUID.fromString("55555555-bbbb-4bbb-8bbb-555555555555")
+        val fetchCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when (url) {
+                "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://sim.test/fetch")).toByteArray(),
+                )
+
+                "http://sim.test/fetch" -> {
+                    fetchCount.incrementAndGet()
+                    HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "folders" to listOf(
+                                    mapOf(
+                                        "folder_id" to objectsId,
+                                        "categories" to emptyList<Any>(),
+                                        "items" to listOf(
+                                            mapOf(
+                                                "item_id" to noCopyId,
+                                                "parent_id" to objectsId,
+                                                "name" to "No-Copy Sculpture",
+                                                "desc" to "",
+                                                "type" to 6,
+                                                "inv_type" to 6,
+                                                "asset_id" to noCopyAssetId,
+                                                "flags" to 0,
+                                                "created_at" to 1712345678,
+                                                "permissions" to mapOf(
+                                                    "creator_id" to sim.agent,
+                                                    "owner_id" to sim.agent,
+                                                    "group_id" to Messages.NULL_UUID,
+                                                    "is_owner_group" to false,
+                                                    "base_mask" to 0x00082000,
+                                                    "owner_mask" to 0x00082000, // no PERM_COPY
+                                                    "group_mask" to 0,
+                                                    "everyone_mask" to 0,
+                                                    "next_owner_mask" to 0x00002000,
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ).toByteArray(),
+                    )
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        session.noCopyRezReconcileDelayMs = 150L
+        try {
+            session.connect(buildLogin(sim, "http://sim.test/seed"))
+            val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2 cap") { "FetchInventoryDescendents2" in it }
+            session.fetchInventoryFolder(objectsId)
+            assertEquals(1, fetchCount.get())
+
+            val noCopyItem = session.inventory.value.findItem(noCopyId)!!
+            val firstResult = session.rezInventoryItemResult(noCopyItem)
+            assertTrue(firstResult is OutfitActionResult.Success)
+            assertNotNull(session.inventory.value.findItem(noCopyId))
+            assertTrue(objectsId !in session.inventory.value.loaded)
+
+            // Wait for delayed reconciliation fetch to complete (simulator rejected rez, so item is still returned)
+            val _ = session.inventory.awaitState(what = "parent folder reloaded after failed no-copy rez") { inv ->
+                objectsId in inv.loaded && fetchCount.get() >= 2
+            }
+            assertNotNull(
+                "Failed no-copy rez must preserve item in local inventory",
+                session.inventory.value.findItem(noCopyId),
+            )
+
+            // Pending-rez guard must be cleared after reconciliation so the user can retry
+            val retryResult = session.rezInventoryItemResult(noCopyItem)
+            assertTrue("Expected retry to succeed after reconcile, got $retryResult", retryResult is OutfitActionResult.Success)
+            val packets = sim.awaitState(what = "2 RezObject packets after retry") { f ->
+                val found = f.receivedPackets.filter { it.first == Msg.RezObject }
+                if (found.size >= 2) found else null
+            }
+            assertEquals(2, packets.size)
+        } finally {
+            try {
+                session.logout()
+            } catch (_: Throwable) {
+            }
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun confirmedNoCopyRezWithoutRemovePacketRemovesItemOnDelayedFolderRefresh() = runBlocking {
+        val sim = FakeSim()
+        val noCopyId = UUID.fromString("66666666-aaaa-4aaa-8aaa-666666666666")
+        val noCopyAssetId = UUID.fromString("66666666-bbbb-4bbb-8bbb-666666666666")
+        val itemPresentOnServer = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when (url) {
+                "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://sim.test/fetch")).toByteArray(),
+                )
+
+                "http://sim.test/fetch" -> {
+                    val items = if (itemPresentOnServer.get()) {
+                        listOf(
+                            mapOf(
+                                "item_id" to noCopyId,
+                                "parent_id" to objectsId,
+                                "name" to "No-Copy Lamp",
+                                "desc" to "",
+                                "type" to 6,
+                                "inv_type" to 6,
+                                "asset_id" to noCopyAssetId,
+                                "flags" to 0,
+                                "created_at" to 1712345678,
+                                "permissions" to mapOf(
+                                    "creator_id" to sim.agent,
+                                    "owner_id" to sim.agent,
+                                    "group_id" to Messages.NULL_UUID,
+                                    "is_owner_group" to false,
+                                    "base_mask" to 0x00082000,
+                                    "owner_mask" to 0x00082000, // no PERM_COPY
+                                    "group_mask" to 0,
+                                    "everyone_mask" to 0,
+                                    "next_owner_mask" to 0x00002000,
+                                ),
+                            ),
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "folders" to listOf(
+                                    mapOf(
+                                        "folder_id" to objectsId,
+                                        "categories" to emptyList<Any>(),
+                                        "items" to items,
+                                    ),
+                                ),
+                            ),
+                        ).toByteArray(),
+                    )
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        session.noCopyRezReconcileDelayMs = 150L
+        try {
+            session.connect(buildLogin(sim, "http://sim.test/seed"))
+            val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2 cap") { "FetchInventoryDescendents2" in it }
+            session.fetchInventoryFolder(objectsId)
+
+            val noCopyItem = session.inventory.value.findItem(noCopyId)!!
+            // Simulate server removing the item silently without sending RemoveInventoryItem
+            itemPresentOnServer.set(false)
+            val result = session.rezInventoryItemResult(noCopyItem)
+            assertTrue(result is OutfitActionResult.Success)
+
+            val _ = session.inventory.awaitState(what = "noCopyId removed via delayed folder refresh") { inv ->
+                objectsId in inv.loaded && inv.findItem(noCopyId) == null
+            }
+            assertNull(session.inventory.value.findItem(noCopyId))
         } finally {
             try {
                 session.logout()

@@ -2,25 +2,33 @@
 
 package app.linkpoint.core.voice
 
+import app.linkpoint.core.BackgroundPowerProfile
+import app.linkpoint.core.net.HttpStatusException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
@@ -77,6 +85,10 @@ class VoiceChannelSession(
     private val iceGatheringTimeoutMs: Long = ICE_GATHERING_TIMEOUT_MS,
     /** Invoked when ICE transitions to CONNECTED/COMPLETED so the controller can reset retry budgets. */
     private val onIceConnected: () -> Unit = {},
+    /** Power profile driving foreground vs background-paused spatial update throttling. */
+    private val powerProfile: StateFlow<BackgroundPowerProfile> = MutableStateFlow(BackgroundPowerProfile.FOREGROUND),
+    /** Monotonic clock in milliseconds for spatial throttle deadlines. */
+    private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val scope: CoroutineScope =
         CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
@@ -181,6 +193,9 @@ class VoiceChannelSession(
     /** Latest spatial update awaiting the ticker; single slot, latest wins. */
     private val pendingSpatial: AtomicReference<SpatialUpdate?> = AtomicReference(null)
     private var lastSentSpatial: SpatialUpdate? = null
+    private val spatialWake = Channel<Unit>(Channel.CONFLATED)
+    private val _spatialTickerWakeCount = AtomicLong(0L)
+    internal val spatialTickerWakeCount: Long get() = _spatialTickerWakeCount.get()
 
     // ------------------------------------------------------------------
     // Lifecycle
@@ -196,13 +211,13 @@ class VoiceChannelSession(
         check(_state.value == VoiceSessionState.IDLE) { "Voice session is not idle" }
         if (availability is VoiceAvailability.Unavailable) {
             fail(availability.reason)
-            throw VoiceException(availability.reason)
+            throw VoiceException(availability.reason, VoiceFailureKind.PERMANENT)
         }
         isPrimary = primary
         _state.value = VoiceSessionState.CONNECTING
         try {
             val provisionUrl = caps()["ProvisionVoiceAccountRequest"]
-                ?: throw VoiceException("ProvisionVoiceAccountRequest cap not granted")
+                ?: throw VoiceException("ProvisionVoiceAccountRequest cap not granted", VoiceFailureKind.PERMANENT)
             val channelFields = LinkedHashMap<String, Any?>()
             isSpatial = spec is VoiceChannelSpec.Local
 
@@ -220,10 +235,13 @@ class VoiceChannelSession(
                             if (info.voiceServerType.isNotEmpty() &&
                                 info.voiceServerType != WEBRTC_VOICE_SERVER_TYPE
                             ) {
-                                throw VoiceException("Parcel voice server is ${info.voiceServerType}, not WebRTC")
+                                throw VoiceException(
+                                    "Parcel voice server is ${info.voiceServerType}, not WebRTC",
+                                    VoiceFailureKind.PERMANENT,
+                                )
                             }
                             if (info.channelUri.isEmpty()) {
-                                throw VoiceException("Voice is disabled on this parcel")
+                                throw VoiceException("Voice is disabled on this parcel", VoiceFailureKind.PERMANENT)
                             }
                             if (parcelId == null && info.parcelLocalId != 0) {
                                 parcelId = info.parcelLocalId
@@ -276,8 +294,15 @@ class VoiceChannelSession(
             val munged = SdpMunger.mungeSecondLifeOpusSdp(offer)
             pc.setLocalDescription(munged)
 
-            val answer = signaling.provision(provisionUrl, channelFields, munged)
-                ?: throw VoiceException("ProvisionVoiceAccountRequest failed")
+            val answer = when (val provisionResult = signaling.provisionResult(provisionUrl, channelFields, munged)) {
+                is VoiceSignaling.ProvisionResult.Success -> provisionResult.answer
+
+                is VoiceSignaling.ProvisionResult.Failure -> throw VoiceException(
+                    message = provisionResult.reason,
+                    kind = if (provisionResult.retryable) VoiceFailureKind.TRANSIENT else VoiceFailureKind.PERMANENT,
+                    httpStatus = provisionResult.httpCode,
+                )
+            }
             viewerSession = answer.viewerSession
             if (answer.iceServers.isNotEmpty()) {
                 onIceServersProvisioned(answer.iceServers)
@@ -291,16 +316,32 @@ class VoiceChannelSession(
             if (isSpatial) {
                 startSpatialTicker()
             }
+        } catch (e: CancellationException) {
+            scope.cancel()
+            closePeer()
+            if (_state.value != VoiceSessionState.CLOSING) {
+                _state.value = VoiceSessionState.CLOSED
+            }
+            throw e
         } catch (e: VoiceException) {
             fail(e.message ?: "Voice failed")
             scope.cancel()
             closePeer()
             throw e
         } catch (e: Exception) {
+            val kind = when {
+                e is HttpStatusException ->
+                    if (e.isPermanentClientError) VoiceFailureKind.PERMANENT else VoiceFailureKind.TRANSIENT
+
+                e is IOException || e is TimeoutException -> VoiceFailureKind.TRANSIENT
+
+                else -> VoiceFailureKind.PERMANENT
+            }
+            val status = (e as? HttpStatusException)?.status
             fail(e.message ?: "Voice failed")
             scope.cancel()
             closePeer()
-            throw VoiceException(e.message ?: "Voice failed")
+            throw VoiceException(e.message ?: "Voice failed", kind = kind, httpStatus = status, cause = e)
         }
     }
 
@@ -349,6 +390,7 @@ class VoiceChannelSession(
     }
 
     private fun closePeer() {
+        spatialWake.close()
         val dc = dataChannel
         val currentPeer = peer
         dataChannel = null
@@ -456,7 +498,11 @@ class VoiceChannelSession(
         lh: SlData.Heading,
     ) {
         if (!isSpatial) return
-        pendingSpatial.set(SpatialUpdate(sp, sh, lp, lh))
+        val next = SpatialUpdate(sp, sh, lp, lh)
+        val prev = pendingSpatial.getAndSet(next)
+        if (prev != next) {
+            val _ = spatialWake.trySend(Unit)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -483,12 +529,35 @@ class VoiceChannelSession(
     private fun startSpatialTicker() {
         if (!isSpatial) return
         scope.launch {
+            var lastSentAtMs = Long.MIN_VALUE
             while (isActive) {
-                delay(spatialIntervalMs)
-                val update = pendingSpatial.get() ?: continue
-                if (update == lastSentSpatial) continue
-                if (sendData(SlData.spatialFrame(update.sp, update.sh, update.lp, update.lh))) {
-                    lastSentSpatial = update
+                val update = pendingSpatial.get()
+                if (update == null || update == lastSentSpatial || dataChannel?.isOpen != true) {
+                    val result = spatialWake.receiveCatching()
+                    if (result.isClosed || !isActive) return@launch
+                    continue
+                }
+                val profile = powerProfile.value
+                val intervalMs = if (profile.isBackgroundPaused) {
+                    profile.backgroundVoiceSpatialTickMs
+                } else {
+                    spatialIntervalMs
+                }.coerceAtLeast(0L)
+                if (lastSentAtMs != Long.MIN_VALUE && intervalMs > 0L) {
+                    val remainingMs = (lastSentAtMs + intervalMs) - monotonicClock()
+                    if (remainingMs > 0L) {
+                        val profileChanged = withTimeoutOrNull(remainingMs) {
+                            powerProfile.first { it.isBackgroundPaused != profile.isBackgroundPaused }
+                        } != null
+                        if (profileChanged) continue
+                    }
+                }
+                val latest = pendingSpatial.get() ?: continue
+                if (latest == lastSentSpatial) continue
+                _spatialTickerWakeCount.incrementAndGet()
+                if (sendData(SlData.spatialFrame(latest.sp, latest.sh, latest.lp, latest.lh))) {
+                    lastSentSpatial = latest
+                    lastSentAtMs = monotonicClock()
                 }
             }
         }
@@ -736,6 +805,7 @@ class VoiceChannelSession(
     private val channelListener = object : VoiceDataChannelListener {
         override fun onOpen() {
             scope.launch { maybeSendJoin() }
+            val _ = spatialWake.trySend(Unit)
         }
 
         override fun onMessage(text: String) {

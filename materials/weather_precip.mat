@@ -17,6 +17,7 @@ material {
     depthWrite : false,
     doubleSided : true,
     flipUV : false,
+    variantFilter : [ shadowReceiver, skinning, vsm, ssr, stereo ],
     requires : [ uv0, uv1 ],
     parameters : [
         { type : float3, name : uCameraPos },
@@ -117,6 +118,6 @@ fragment {
 
         vec3 litTint = materialParams.uTint * (1.0 + materialParams.uLightningBoost * 0.65);
         // Premultiplied alpha for Filament transparent blending.
-        material.baseColor = vec4(litTint * finalAlpha, finalAlpha);
+        material.baseColor = vec4(litTint * getExposure() * finalAlpha, finalAlpha);
     }
 }

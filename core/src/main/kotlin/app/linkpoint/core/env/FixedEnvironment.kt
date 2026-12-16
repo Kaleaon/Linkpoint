@@ -26,11 +26,18 @@ import java.util.UUID
  *   0.0 on track 1, one water keyframe at 0.0 on track 0, day length default 14400 s.
  */
 enum class EnvironmentSelection(val value: Int) {
-    EDIT(0), LOCAL(1), PUSH(2), PARCEL(3), REGION(4), DEFAULT(5);
+    EDIT(0),
+    LOCAL(1),
+    PUSH(2),
+    PARCEL(3),
+    REGION(4),
+    DEFAULT(5),
+    ;
 
     companion object {
         /** Sentinel: the currently selected slot (llenvironment.h:97-107). */
         const val CURRENT = -1
+
         /** Sentinel: no selection (llenvironment.h:97-107). */
         const val NONE = -2
         fun fromValue(v: Int): EnvironmentSelection? = entries.firstOrNull { it.value == v }
@@ -41,12 +48,16 @@ enum class EnvironmentSelection(val value: Int) {
 object KnownSkies {
     /** Menu "sunrise". */
     val SUNRISE: UUID = UUID.fromString("01e41537-ff51-2f1f-8ef7-17e4df760bfb")
+
     /** Menu "noon". */
     val MIDDAY: UUID = UUID.fromString("c46226b4-0e43-5a56-9708-d27ca1df3292")
+
     /** Menu "legacy noon". */
     val LEGACY_MIDDAY: UUID = UUID.fromString("6c83e853-e7f8-cad7-8ee6-5f31c453721c")
+
     /** Menu "sunset". */
     val SUNSET: UUID = UUID.fromString("084e26cd-a900-28e8-08d0-64a9de5c15e2")
+
     /** Menu "midnight". */
     val MIDNIGHT: UUID = UUID.fromString("8a01b97a-cb20-c1ea-ac63-f7ea84ad0090")
 }

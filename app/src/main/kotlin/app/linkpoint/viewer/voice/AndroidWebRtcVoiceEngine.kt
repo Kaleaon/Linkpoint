@@ -14,9 +14,11 @@ import app.linkpoint.core.voice.VoicePeerConnection
 import app.linkpoint.core.voice.VoicePeerListener
 import app.linkpoint.core.voice.VoiceProcessingSettings
 import app.linkpoint.viewer.audio.AppAudioFocusCoordinator
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.AudioTrackSink
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -35,6 +37,21 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
+ * Callback receiving decoded remote WebRTC audio PCM frames when live captions are opted in.
+ * Invoked directly on WebRTC's audio decode thread; implementations must be strictly non-blocking.
+ */
+fun interface VoiceRemoteAudioSink {
+    fun onRemoteAudioData(
+        audioData: ByteBuffer,
+        bitsPerSample: Int,
+        sampleRate: Int,
+        numberOfChannels: Int,
+        numberOfFrames: Int,
+        absoluteCaptureTimestampMs: Long,
+    )
+}
+
+/**
  * Pure-Kotlin Android WebRTC implementation of `:core`'s [VoiceEngine] contract backed by
  * `io.getstream:stream-webrtc-android`.
  *
@@ -48,6 +65,8 @@ import kotlin.coroutines.resumeWithException
 class AndroidWebRtcVoiceEngine(
     private val context: Context,
     private val audioFocusCoordinator: AppAudioFocusCoordinator? = null,
+    private val onAudioModeChanged: () -> Unit = {},
+    defaultHandheldSpeaker: Boolean = false,
 ) : VoiceEngine {
 
     private val appContext = context.applicationContext
@@ -56,10 +75,60 @@ class AndroidWebRtcVoiceEngine(
 
     @Volatile private var processing = VoiceProcessingSettings.DEFAULT
     private var factory: PeerConnectionFactory? = null
+    private val admLock = Any()
     private var audioDeviceModule: JavaAudioDeviceModule? = null
+
+    @Volatile private var speakerMuted: Boolean = false
+
+    @Volatile private var remoteAudioTapEnabled: Boolean = false
+
+    @Volatile private var remoteAudioSink: VoiceRemoteAudioSink? = null
     private var apmFactory: LinkpointAudioProcessingFactory? = null
     private val activePeers = CopyOnWriteArrayList<AndroidPeerConnection>()
-    private val audioLeaseManager = VoiceAudioLeaseManager(appContext, audioFocusCoordinator)
+    private val audioLeaseManager = VoiceAudioLeaseManager(
+        appContext = appContext,
+        coordinator = audioFocusCoordinator,
+        setSpeakerMute = ::setSpeakerMute,
+        onAudioModeChanged = onAudioModeChanged,
+        defaultHandheldSpeaker = defaultHandheldSpeaker,
+    )
+
+    /** Live stream of available voice output devices and the active communication route. */
+    val audioRoutingState: StateFlow<VoiceAudioRoutingState>
+        get() = audioLeaseManager.controller.routingState
+
+    /** Routes voice output to [deviceType] (Speaker, Earpiece, Bluetooth, USB, or Wired). */
+    fun selectAudioRoute(deviceType: Int): Boolean = audioLeaseManager.controller.selectRoute(deviceType)
+
+    /** Toggles between built-in Speakerphone and Earpiece (or available non-speaker fallback). */
+    fun toggleSpeakerphone(): Boolean = audioLeaseManager.controller.toggleSpeakerphone()
+
+    /** Updates the default handheld route preference (`true` = Speaker, `false` = Earpiece). */
+    fun setDefaultHandheldSpeaker(speakerDefault: Boolean) {
+        audioLeaseManager.controller.setDefaultHandheldSpeaker(speakerDefault)
+    }
+
+    /** Refreshes the list of available audio output routes for UI display. */
+    fun refreshAudioRoutes() {
+        audioLeaseManager.controller.refreshAvailableRoutes()
+    }
+
+    internal fun setSpeakerMute(muted: Boolean) {
+        synchronized(admLock) {
+            speakerMuted = muted
+            val adm = audioDeviceModule ?: return
+            val _ = runCatching { adm.setSpeakerMute(muted) }
+        }
+    }
+
+    /**
+     * Enables or disables non-blocking tapping of decoded remote WebRTC audio frames for
+     * opt-in live captioning. Safe to toggle mid-call; works even when speaker output is muted.
+     */
+    fun setRemoteAudioTap(enabled: Boolean, sink: VoiceRemoteAudioSink?) {
+        remoteAudioSink = if (enabled) sink else null
+        remoteAudioTapEnabled = enabled && sink != null
+    }
 
     private fun ensureFactory(): PeerConnectionFactory {
         factory?.let { return it }
@@ -82,7 +151,10 @@ class AndroidWebRtcVoiceEngine(
                 .setUseHardwareAcousticEchoCanceler(false)
                 .setUseHardwareNoiseSuppressor(false)
                 .createAudioDeviceModule()
-            audioDeviceModule = adm
+            synchronized(admLock) {
+                audioDeviceModule = adm
+                val _ = runCatching { adm.setSpeakerMute(speakerMuted) }
+            }
             apmFactory = customApm
             val builder = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(adm)
@@ -118,6 +190,8 @@ class AndroidWebRtcVoiceEngine(
                 rtcConfig = rtcConfig,
                 processingProvider = { processing },
                 audioLeaseManager = audioLeaseManager,
+                remoteAudioTapEnabledProvider = { remoteAudioTapEnabled },
+                remoteAudioSinkProvider = { remoteAudioSink },
                 onClosed = { activePeers.remove(peer) },
             )
             activePeers.add(peer)
@@ -126,6 +200,7 @@ class AndroidWebRtcVoiceEngine(
     }
 
     fun release() {
+        setRemoteAudioTap(false, null)
         synchronized(this) {
             val peersToClose = activePeers.toList()
             activePeers.clear()
@@ -142,10 +217,14 @@ class AndroidWebRtcVoiceEngine(
                 factory?.dispose()
             } catch (_: Exception) {}
             factory = null
-            try {
-                audioDeviceModule?.release()
-            } catch (_: Exception) {}
-            audioDeviceModule = null
+            synchronized(admLock) {
+                val adm = audioDeviceModule
+                audioDeviceModule = null
+                speakerMuted = false
+                try {
+                    adm?.release()
+                } catch (_: Exception) {}
+            }
         }
         val _ = runCatching { audioLeaseManager.releaseAll() }
     }
@@ -166,6 +245,7 @@ internal interface VoiceAudioLease {
  * transition.
  */
 internal class VoiceAudioLeaseManager internal constructor(
+    private val setSpeakerMute: (Boolean) -> Unit = {},
     controllerFactory: (
         onFocusSuspended: () -> Unit,
         onFocusRestored: () -> Unit,
@@ -175,7 +255,11 @@ internal class VoiceAudioLeaseManager internal constructor(
     constructor(
         appContext: Context,
         coordinator: AppAudioFocusCoordinator? = null,
+        setSpeakerMute: (Boolean) -> Unit = {},
+        onAudioModeChanged: () -> Unit = {},
+        defaultHandheldSpeaker: Boolean = false,
     ) : this(
+        setSpeakerMute = setSpeakerMute,
         controllerFactory = { onSuspended, onRestored, onLostPermanently ->
             VoiceAudioFocusController(
                 context = appContext,
@@ -183,18 +267,27 @@ internal class VoiceAudioLeaseManager internal constructor(
                 onFocusRestored = onRestored,
                 onFocusLostPermanently = onLostPermanently,
                 coordinator = coordinator,
+                onAudioModeChanged = onAudioModeChanged,
+                defaultHandheldSpeaker = defaultHandheldSpeaker,
             )
         },
     )
 
     private val controllerLock = Any()
     private val listenersLock = Any()
+    private val speakerMuteLock = Any()
     private val activeLeases = LinkedHashSet<LeaseToken>()
 
+    @Volatile
+    private var speakerMuted: Boolean = false
+
+    val isSpeakerMuted: Boolean
+        get() = speakerMuted
+
     internal val controller: VoiceAudioFocusController = controllerFactory(
-        { notifyActiveLeases { it.onFocusSuspended() } },
-        { notifyActiveLeases { it.onFocusRestored() } },
-        { notifyActiveLeases { it.onFocusLostPermanently() } },
+        { handleFocusSuspended() },
+        { handleFocusRestored() },
+        { handleFocusLostPermanently() },
     )
 
     val activeLeaseCount: Int
@@ -219,6 +312,7 @@ internal class VoiceAudioLeaseManager internal constructor(
             if (shouldAcquire) {
                 val _ = controller.acquire()
             }
+            updateSpeakerMute(!controller.isAcquired || controller.isFocusMuted)
         }
         return token
     }
@@ -229,6 +323,7 @@ internal class VoiceAudioLeaseManager internal constructor(
                 activeLeases.clear()
             }
             controller.release()
+            updateSpeakerMute(false)
         }
     }
 
@@ -240,6 +335,7 @@ internal class VoiceAudioLeaseManager internal constructor(
             }
             if (shouldRelease) {
                 controller.release()
+                updateSpeakerMute(false)
             }
         }
     }
@@ -248,12 +344,40 @@ internal class VoiceAudioLeaseManager internal constructor(
         val granted = synchronized(controllerLock) {
             val isActive = synchronized(listenersLock) { token in activeLeases }
             if (!isActive) return false
-            controller.reacquire()
+            val reacquired = controller.reacquire()
+            updateSpeakerMute(!reacquired || !controller.isAcquired || controller.isFocusMuted)
+            reacquired
         }
         if (granted) {
             notifyActiveLeases { it.onFocusRestored() }
         }
         return granted
+    }
+
+    private fun handleFocusSuspended() {
+        updateSpeakerMute(true)
+        notifyActiveLeases { it.onFocusSuspended() }
+    }
+
+    private fun handleFocusRestored() {
+        val hasActiveLeases = synchronized(listenersLock) { activeLeases.isNotEmpty() }
+        if (hasActiveLeases) {
+            updateSpeakerMute(false)
+        }
+        notifyActiveLeases { it.onFocusRestored() }
+    }
+
+    private fun handleFocusLostPermanently() {
+        updateSpeakerMute(true)
+        notifyActiveLeases { it.onFocusLostPermanently() }
+    }
+
+    private fun updateSpeakerMute(muted: Boolean) {
+        synchronized(speakerMuteLock) {
+            if (speakerMuted == muted) return
+            speakerMuted = muted
+            val _ = runCatching { setSpeakerMute(muted) }
+        }
     }
 
     private fun notifyActiveLeases(action: (LeaseToken) -> Unit) {
@@ -321,6 +445,8 @@ private class AndroidPeerConnection(
     rtcConfig: PeerConnection.RTCConfiguration,
     private val processingProvider: () -> VoiceProcessingSettings,
     private val audioLeaseManager: VoiceAudioLeaseManager,
+    private val remoteAudioTapEnabledProvider: () -> Boolean,
+    private val remoteAudioSinkProvider: () -> VoiceRemoteAudioSink?,
     private val onClosed: () -> Unit,
 ) : VoicePeerConnection {
 
@@ -338,20 +464,120 @@ private class AndroidPeerConnection(
     @Volatile private var userMicrophoneEnabled: Boolean = true
 
     @Volatile private var focusSuspended: Boolean = false
+    private var hasMicrophoneTrack: Boolean = false
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
     private var dataChannel: AndroidDataChannel? = null
+    private val remoteAudioTracks = LinkedHashSet<AudioTrack>()
+    private val remoteAudioTrackSink = AudioTrackSink {
+            audioData,
+            bitsPerSample,
+            sampleRate,
+            numberOfChannels,
+            numberOfFrames,
+            absoluteCaptureTimestampMs,
+        ->
+        if (closed.get() || !remoteAudioTapEnabledProvider()) return@AudioTrackSink
+        val sink = remoteAudioSinkProvider() ?: return@AudioTrackSink
+        val _ = runCatching {
+            sink.onRemoteAudioData(
+                audioData = audioData,
+                bitsPerSample = bitsPerSample,
+                sampleRate = sampleRate,
+                numberOfChannels = numberOfChannels,
+                numberOfFrames = numberOfFrames,
+                absoluteCaptureTimestampMs = absoluteCaptureTimestampMs,
+            )
+        }
+    }
     private val audioLease: VoiceAudioLease
 
     private fun effectiveMicrophoneEnabled(): Boolean = userMicrophoneEnabled && !focusSuspended
 
-    private fun setFocusSuspended(suspended: Boolean) {
-        val changed = focusSuspended != suspended
-        focusSuspended = suspended
-        synchronized(peerLock) {
-            if (!closed.get()) {
+    private fun hasRecordAudioPermission(): Boolean = ContextCompat.checkSelfPermission(
+        appContext,
+        Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    private fun disposeAudioCaptureLocked(
+        track: AudioTrack?,
+        source: AudioSource?,
+    ) {
+        try {
+            track?.setEnabled(false)
+            track?.dispose()
+        } catch (_: Exception) {}
+        try {
+            source?.dispose()
+        } catch (_: Exception) {}
+    }
+
+    private fun detachMicrophoneCaptureLocked() {
+        val track = audioTrack
+        val source = audioSource
+        if (track == null && source == null) return
+        val sender = audioSender
+        val detached = if (sender != null) {
+            try {
+                sender.setTrack(null, false)
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            true
+        }
+        if (detached) {
+            audioTrack = null
+            audioSource = null
+            disposeAudioCaptureLocked(track, source)
+        } else {
+            try {
+                track?.setEnabled(false)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun reattachMicrophoneCaptureLocked(settings: VoiceProcessingSettings) {
+        val sender = audioSender ?: return
+        if (!hasMicrophoneTrack) return
+        if (audioTrack != null && audioSource != null) {
+            try {
                 audioTrack?.setEnabled(effectiveMicrophoneEnabled())
+            } catch (_: Exception) {}
+            return
+        }
+        if (!hasRecordAudioPermission()) {
+            // Permission was revoked during transient interruption: stay safely in listen-only mode.
+            return
+        }
+        val newSource = factory.createAudioSource(buildAudioConstraints(settings))
+        val newTrack = factory.createAudioTrack("ARDAMSa0", newSource)
+        newTrack.setEnabled(effectiveMicrophoneEnabled())
+        val attached = try {
+            sender.setTrack(newTrack, false)
+        } catch (_: Exception) {
+            false
+        }
+        if (attached) {
+            audioSource = newSource
+            audioTrack = newTrack
+        } else {
+            disposeAudioCaptureLocked(newTrack, newSource)
+        }
+    }
+
+    private fun setFocusSuspended(suspended: Boolean) {
+        val changed: Boolean
+        synchronized(peerLock) {
+            changed = focusSuspended != suspended
+            focusSuspended = suspended
+            if (!closed.get()) {
+                if (suspended) {
+                    detachMicrophoneCaptureLocked()
+                } else {
+                    reattachMicrophoneCaptureLocked(processingProvider())
+                }
             }
         }
         if (changed && !closed.get()) {
@@ -395,7 +621,15 @@ private class AndroidPeerConnection(
         override fun onRemoveStream(stream: MediaStream?) = Unit
         override fun onDataChannel(dc: DataChannel?) = Unit
         override fun onRenegotiationNeeded() = Unit
-        override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) = Unit
+        override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
+            val remoteTrack = receiver?.track() as? AudioTrack ?: return
+            synchronized(peerLock) {
+                if (closed.get()) return
+                if (remoteAudioTracks.add(remoteTrack)) {
+                    val _ = runCatching { remoteTrack.addSink(remoteAudioTrackSink) }
+                }
+            }
+        }
     }
 
     private val pc: PeerConnection = factory.createPeerConnection(rtcConfig, pcObserver)
@@ -426,11 +660,7 @@ private class AndroidPeerConnection(
     }
 
     override fun addMicrophoneTrack(): Boolean {
-        val hasMicPerm = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMicPerm) {
+        if (!hasRecordAudioPermission()) {
             // Listen-only: still negotiate audio receive without capturing mic.
             return false
         }
@@ -441,18 +671,16 @@ private class AndroidPeerConnection(
             track.setEnabled(effectiveMicrophoneEnabled())
             val sender = pc.addTrack(track, listOf("ARDAMS"))
             if (sender == null) {
-                try {
-                    track.setEnabled(false)
-                    track.dispose()
-                } catch (_: Exception) {}
-                try {
-                    src.dispose()
-                } catch (_: Exception) {}
+                disposeAudioCaptureLocked(track, src)
                 return false
             }
+            hasMicrophoneTrack = true
+            audioSender = sender
             audioSource = src
             audioTrack = track
-            audioSender = sender
+            if (focusSuspended) {
+                detachMicrophoneCaptureLocked()
+            }
             return true
         }
     }
@@ -460,8 +688,10 @@ private class AndroidPeerConnection(
     fun updateVoiceProcessing(settings: VoiceProcessingSettings) {
         if (closed.get()) return
         synchronized(peerLock) {
-            if (closed.get()) return
+            if (closed.get() || focusSuspended) return
             val sender = audioSender ?: return // Listen-only or track not yet attached
+            if (audioTrack == null && audioSource == null) return
+            if (!hasRecordAudioPermission()) return
             val oldTrack = audioTrack
             val oldSource = audioSource
             val newSource = factory.createAudioSource(buildAudioConstraints(settings))
@@ -476,21 +706,9 @@ private class AndroidPeerConnection(
             if (swapped) {
                 audioSource = newSource
                 audioTrack = newTrack
-                try {
-                    oldTrack?.setEnabled(false)
-                    oldTrack?.dispose()
-                } catch (_: Exception) {}
-                try {
-                    oldSource?.dispose()
-                } catch (_: Exception) {}
+                disposeAudioCaptureLocked(oldTrack, oldSource)
             } else {
-                try {
-                    newTrack.setEnabled(false)
-                    newTrack.dispose()
-                } catch (_: Exception) {}
-                try {
-                    newSource.dispose()
-                } catch (_: Exception) {}
+                disposeAudioCaptureLocked(newTrack, newSource)
             }
         }
     }
@@ -625,7 +843,7 @@ private class AndroidPeerConnection(
             }
         }
         synchronized(peerLock) {
-            if (!closed.get()) {
+            if (!closed.get() && !focusSuspended) {
                 audioTrack?.setEnabled(effectiveMicrophoneEnabled())
             }
         }
@@ -648,6 +866,10 @@ private class AndroidPeerConnection(
         onClosed()
         listener = null
         synchronized(peerLock) {
+            for (remoteTrack in remoteAudioTracks) {
+                val _ = runCatching { remoteTrack.removeSink(remoteAudioTrackSink) }
+            }
+            remoteAudioTracks.clear()
             try {
                 dataChannel?.close()
             } catch (_: Exception) {}

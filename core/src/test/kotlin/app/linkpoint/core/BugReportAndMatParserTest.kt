@@ -644,4 +644,46 @@ class BugReportAndMatParserTest {
         }
         assertTrue("Missing include must throw IllegalArgumentException", threw)
     }
+
+    @Test
+    fun matFileParserExtractsVariantFilterEntries() {
+        val filteredSrc = """
+            material {
+                name : terrain,
+                shadingModel : lit,
+                blending : opaque,
+                variantFilter : [ skinning, vsm, stereo ],
+                requires : [ uv0, tangents ],
+                parameters : [
+                    { type : float, name : uTileScale }
+                ]
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+
+        val parsed = MatFileParser.parse(filteredSrc)
+        assertEquals("terrain", parsed.name)
+        assertEquals(listOf("skinning", "vsm", "stereo"), parsed.variantFilter)
+        assertEquals(listOf("uv0", "tangents"), parsed.requires)
+
+        val unfilteredSrc = """
+            material {
+                name : plain,
+                shadingModel : unlit
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+        val unfiltered = MatFileParser.parse(unfilteredSrc)
+        assertEquals(emptyList<String>(), unfiltered.variantFilter)
+    }
 }

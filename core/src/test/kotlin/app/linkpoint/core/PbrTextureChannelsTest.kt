@@ -7,9 +7,9 @@ import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.scene.effectiveBaseColorTexture
 import app.linkpoint.core.scene.effectiveSlotTexture
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Phase 4 PBR end-to-end, step 5 (design §6): the normal / metallic-roughness /
@@ -79,16 +79,19 @@ class PbrTextureChannelsTest {
         val asset = GltfMaterial(emissive = floatArrayOf(0.1f, 0.2f, 0.3f))
         assertArrayEquals(
             floatArrayOf(0.1f, 0.2f, 0.3f),
-            ResolvedPbr.resolve(asset, null).emissive, 0f,
+            ResolvedPbr.resolve(asset, null).emissive,
+            0f,
         )
         val override = MaterialOverride(emissive = floatArrayOf(0.9f, 0.8f, 0.7f))
         assertArrayEquals(
             floatArrayOf(0.9f, 0.8f, 0.7f),
-            ResolvedPbr.resolve(asset, override).emissive, 0f,
+            ResolvedPbr.resolve(asset, override).emissive,
+            0f,
         )
         assertArrayEquals(
             floatArrayOf(0f, 0f, 0f),
-            ResolvedPbr.resolve(null, null).emissive, 0f,
+            ResolvedPbr.resolve(null, null).emissive,
+            0f,
         )
     }
 

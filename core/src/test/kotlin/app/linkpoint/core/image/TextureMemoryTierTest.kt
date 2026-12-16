@@ -1,5 +1,6 @@
 package app.linkpoint.core.image
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.awaitIdle
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
@@ -110,6 +111,17 @@ class TextureMemoryTierTest {
             TextureMemoryTier.STANDARD,
             TextureMemoryTier.classify(isLowRamDevice = false, totalRamBytes = 0L, memoryClassMb = 0),
         )
+        assertEquals(
+            TextureMemoryTier.STANDARD,
+            TextureMemoryTier.classify(isLowRamDevice = false, totalRamBytes = -1L, memoryClassMb = -1),
+        )
+    }
+
+    @Test
+    fun fromDeviceTierMapsConstrainedAndOtherTiersConsistently() {
+        assertEquals(TextureMemoryTier.CONSTRAINED, TextureMemoryTier.fromDeviceTier(DeviceTier.CONSTRAINED))
+        assertEquals(TextureMemoryTier.STANDARD, TextureMemoryTier.fromDeviceTier(DeviceTier.STANDARD))
+        assertEquals(TextureMemoryTier.STANDARD, TextureMemoryTier.fromDeviceTier(DeviceTier.HIGH_END))
     }
 
     @Test
@@ -139,6 +151,8 @@ class TextureMemoryTierTest {
                 scope = scope,
                 capability = { "https://sim.example/GetTexture" },
             )
+            assertEquals(256, TextureMemoryTier.CONSTRAINED.maxAllowedDimension)
+            assertEquals(256, fetcher.tierMaxDimension)
             assertEquals(256, fetcher.maxDimension)
             assertEquals(12L * 1024 * 1024, fetcher.maxDecodedCacheBytes)
             assertEquals(3L * 1024 * 1024, fetcher.maxMipCacheBytes)
@@ -185,6 +199,8 @@ class TextureMemoryTierTest {
                 scope = scope,
                 capability = { "https://sim.example/GetTexture" },
             )
+            assertEquals(TextureFetcher.MAX_SUPPORTED_DIMENSION, TextureMemoryTier.STANDARD.maxAllowedDimension)
+            assertEquals(TextureFetcher.MAX_SUPPORTED_DIMENSION, standard.tierMaxDimension)
             assertEquals(512, standard.maxDimension)
             assertEquals(24L * 1024 * 1024, standard.maxDecodedCacheBytes)
             assertEquals(6L * 1024 * 1024, standard.maxMipCacheBytes)
@@ -204,6 +220,69 @@ class TextureMemoryTierTest {
             assertEquals(defaultFetcher.httpConcurrencyLimit, standard.httpConcurrencyLimit)
             assertEquals(defaultFetcher.maxResponseBytes, standard.maxResponseBytes)
             assertEquals(defaultFetcher.maxSourcePixels, standard.maxSourcePixels)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun constrainedTierClampsInitialOverrideAndRuntimeUpdatesWhileRespectingLowerAndHardwareLimits() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val http = object : Http {
+                override suspend fun get(
+                    url: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = HttpResponse(404, ByteArray(0))
+            }
+            val constrained = TextureFetcher.forMemoryTier(
+                tier = TextureMemoryTier.CONSTRAINED,
+                http = http,
+                scope = scope,
+                capability = { "https://sim.example/GetTexture" },
+                maxDimension = 512,
+            )
+            assertEquals(256, constrained.maxDimension)
+
+            constrained.updateMaxDimension(1024)
+            assertEquals(256, constrained.maxDimension)
+
+            // User on a CONSTRAINED device can still lower the cap to 128px.
+            constrained.updateMaxDimension(128)
+            assertEquals(128, constrained.maxDimension)
+
+            // Raising back up still stops at the 256px CONSTRAINED tier ceiling.
+            constrained.updateMaxDimension(512)
+            assertEquals(256, constrained.maxDimension)
+
+            // Smaller GL_MAX_TEXTURE_SIZE takes precedence over tierMaxDimension.
+            constrained.updateHardwareMaxDimension(128)
+            assertEquals(128, constrained.maxDimension)
+            constrained.updateHardwareMaxDimension(2048)
+            assertEquals(256, constrained.maxDimension)
+
+            // STANDARD tier preserves 512px initial cap and 1024px runtime ceiling.
+            val standard = TextureFetcher.forMemoryTier(
+                tier = TextureMemoryTier.STANDARD,
+                http = http,
+                scope = scope,
+                capability = { "https://sim.example/GetTexture" },
+                maxDimension = 512,
+            )
+            assertEquals(512, standard.maxDimension)
+            standard.updateMaxDimension(1024)
+            assertEquals(1024, standard.maxDimension)
         } finally {
             scope.cancel()
         }

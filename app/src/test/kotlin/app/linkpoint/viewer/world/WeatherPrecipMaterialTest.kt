@@ -102,10 +102,10 @@ class WeatherPrecipMaterialTest {
             reservedActiveWord.containsMatchIn(parsed.fragmentCode),
         )
 
-        // Fragment shader still outputs premultiplied alpha for Filament transparent blending.
+        // Fragment shader still outputs premultiplied exposed alpha for Filament transparent blending.
         assertTrue(
-            "fragment shader must premultiply RGB by finalAlpha",
-            parsed.fragmentCode.contains("material.baseColor = vec4(litTint * finalAlpha, finalAlpha);"),
+            "fragment shader must premultiply exposed RGB by finalAlpha",
+            parsed.fragmentCode.contains("material.baseColor = vec4(litTint * getExposure() * finalAlpha, finalAlpha);"),
         )
     }
 }

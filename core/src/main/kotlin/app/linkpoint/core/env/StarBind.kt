@@ -52,7 +52,10 @@ const val STAR_ALPHA_MIN = 0.001
 
 /** Decide the bloom-texture bind from the two textures' readiness and the star alpha. */
 fun resolveStarBind(
-    currentId: UUID, nextId: UUID, currentReady: Boolean, nextReady: Boolean,
+    currentId: UUID,
+    nextId: UUID,
+    currentReady: Boolean,
+    nextReady: Boolean,
     alpha: Double,
 ): StarBind {
     if (alpha < STAR_ALPHA_MIN || !currentReady) return StarBind(false, null, null, 0.0)

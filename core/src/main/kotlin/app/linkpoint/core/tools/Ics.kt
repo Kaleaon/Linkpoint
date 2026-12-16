@@ -35,8 +35,7 @@ object Ics {
 
     fun date(t: Instant): String = FORMAT.format(t)
 
-    fun escape(text: String): String =
-        text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+    fun escape(text: String): String = text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
 
     /** Fold a content line to 75 octets (not characters); continuation lines start with a space. */
     fun fold(line: String): String {
@@ -49,8 +48,14 @@ object Ics {
             val cp = line.codePointAt(i)
             val ch = String(Character.toChars(cp))
             val bytes = ch.toByteArray(Charsets.UTF_8).size
-            if (size + bytes > 75) { out.add(cur.toString()); cur.setLength(0); cur.append(' '); size = 1 }
-            cur.append(ch); size += bytes
+            if (size + bytes > 75) {
+                out.add(cur.toString())
+                cur.setLength(0)
+                cur.append(' ')
+                size = 1
+            }
+            cur.append(ch)
+            size += bytes
             i += Character.charCount(cp)
         }
         out.add(cur.toString())

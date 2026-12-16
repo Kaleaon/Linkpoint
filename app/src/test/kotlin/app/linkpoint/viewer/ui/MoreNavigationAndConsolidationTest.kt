@@ -35,17 +35,17 @@ class MoreNavigationAndConsolidationTest {
         stack = MoreRouteStack.push(stack, Route.DIAGNOSTICS)
         assertEquals(listOf(Route.SETTINGS, Route.DEVELOPER_SETTINGS, Route.DIAGNOSTICS), stack)
 
-        val step1 = MoreRouteStack.stepBack(stack, returnTab = null)
+        val step1 = MoreRouteStack.stepBack(stack, returnDestination = null)
         assertEquals(listOf(Route.SETTINGS, Route.DEVELOPER_SETTINGS), step1.stack)
-        assertNull(step1.restoredTab)
+        assertNull(step1.restoredDestination)
 
-        val step2 = MoreRouteStack.stepBack(step1.stack, returnTab = null)
+        val step2 = MoreRouteStack.stepBack(step1.stack, returnDestination = null)
         assertEquals(listOf(Route.SETTINGS), step2.stack)
-        assertNull(step2.restoredTab)
+        assertNull(step2.restoredDestination)
 
-        val step3 = MoreRouteStack.stepBack(step2.stack, returnTab = null)
+        val step3 = MoreRouteStack.stepBack(step2.stack, returnDestination = null)
         assertTrue(step3.stack.isEmpty())
-        assertNull(step3.restoredTab)
+        assertNull(step3.restoredDestination)
     }
 
     @Test
@@ -53,13 +53,13 @@ class MoreNavigationAndConsolidationTest {
         var stack = listOf(Route.SETTINGS)
         stack = MoreRouteStack.push(stack, Route.DEVELOPER_SETTINGS)
 
-        val backToSettings = MoreRouteStack.stepBack(stack, returnTab = Tab.WORLD)
+        val backToSettings = MoreRouteStack.stepBack(stack, returnDestination = NavDestination.WORLD)
         assertEquals(listOf(Route.SETTINGS), backToSettings.stack)
-        assertNull("Intermediate Back must stay on Settings, not jump to World", backToSettings.restoredTab)
+        assertNull("Intermediate Back must stay on Settings, not jump to World", backToSettings.restoredDestination)
 
-        val backToWorld = MoreRouteStack.stepBack(backToSettings.stack, returnTab = Tab.WORLD)
+        val backToWorld = MoreRouteStack.stepBack(backToSettings.stack, returnDestination = NavDestination.WORLD)
         assertTrue(backToWorld.stack.isEmpty())
-        assertEquals(Tab.WORLD, backToWorld.restoredTab)
+        assertEquals(NavDestination.WORLD, backToWorld.restoredDestination)
     }
 
     @Test
@@ -74,14 +74,15 @@ class MoreNavigationAndConsolidationTest {
         val decoded = MoreRouteStack.decode(encoded + "UNKNOWN_REMOVED_ROUTE", Route.entries)
         assertEquals(multi, decoded)
 
-        val emptyStep = MoreRouteStack.stepBack(emptyList<Route>(), returnTab = Tab.WORLD)
+        val emptyStep = MoreRouteStack.stepBack(emptyList<Route>(), returnDestination = NavDestination.WORLD)
         assertTrue(emptyStep.stack.isEmpty())
-        assertNull(emptyStep.restoredTab)
+        assertNull(emptyStep.restoredDestination)
     }
 
     @Test
     fun settingsScreenUsesCompactAppearanceLauncherAndRemovesDuplicatedDeveloperToggles() {
-        val moreSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val moreSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt") +
+            "\n" + readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt")
         val pickerSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/AppearancePicker.kt")
         val rootSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/Root.kt")
 
@@ -99,8 +100,8 @@ class MoreNavigationAndConsolidationTest {
         assertTrue("MoreScreen must use saveable backStack instead of single-slot returnScreen", moreSrc.contains("var backStack by rememberSaveable("))
         assertFalse("MoreScreen must not retain single-slot returnScreen", moreSrc.contains("returnScreen"))
         assertTrue("MoreScreen must expose return tab chip", moreSrc.contains("more_return_tab_chip"))
-        assertTrue("Root must track returnTab for World -> Graphics Settings return", rootSrc.contains("var returnTab by rememberSaveable"))
-        assertTrue("Root onOpenGraphicsSettings must store Tab.WORLD", rootSrc.contains("returnTab = Tab.WORLD"))
+        assertTrue("Root must track returnDestination for World -> Graphics Settings return", rootSrc.contains("var returnDestination by rememberSaveable"))
+        assertTrue("Root onOpenGraphicsSettings must store NavDestination.WORLD", rootSrc.contains("returnDestination = NavDestination.WORLD"))
     }
 
     @Test
@@ -174,5 +175,133 @@ class MoreNavigationAndConsolidationTest {
         assertTrue("AreaSearchPanel must support sitOn", areaSrc.contains("session.sitOn(") && areaSrc.contains("area_search_sit_"))
         assertTrue("AreaSearchPanel must support standUp", areaSrc.contains("session.standUp()") && areaSrc.contains("area_search_stand_"))
         assertTrue("AreaSearchPanel must open ObjectDetailsDialog", areaSrc.contains("ObjectDetailsDialog(") && areaSrc.contains("area_search_inspect_"))
+    }
+
+    @Test
+    fun areaSearchResultRowUsesEventSeatForSitStandAndOverflowMenuForSecondaryActions() {
+        val areaSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/AreaSearchPanel.kt")
+        val rowStart = areaSrc.indexOf("private fun AreaSearchResultRow(")
+        assertTrue("AreaSearchResultRow must exist in AreaSearchPanel.kt", rowStart >= 0)
+        val rowSrc = areaSrc.substring(rowStart)
+
+        assertTrue(
+            "AreaSearchResultRow must use Icons.Filled.EventSeat for sit and stand controls",
+            rowSrc.contains("Icons.Filled.EventSeat") &&
+                rowSrc.indexOf("Icons.Filled.EventSeat") != rowSrc.lastIndexOf("Icons.Filled.EventSeat"),
+        )
+        assertTrue(
+            "AreaSearchResultRow must render DropdownMenu with Icons.Filled.MoreVert for secondary actions",
+            rowSrc.contains("Icons.Filled.MoreVert") &&
+                rowSrc.contains("DropdownMenu(") &&
+                rowSrc.contains("DropdownMenuItem(") &&
+                rowSrc.contains("area_search_more_"),
+        )
+        assertTrue(
+            "AreaSearchResultRow must render primary actions as labeled 48dp ThemedHudChip controls",
+            rowSrc.contains("ThemedHudChip(") && rowSrc.contains("minHeight = 48.dp"),
+        )
+        for (tag in listOf(
+            "area_search_row_",
+            "area_search_touch_",
+            "area_search_sit_",
+            "area_search_stand_",
+            "area_search_inspect_",
+            "area_search_profile_btn",
+            "area_search_more_",
+        )) {
+            assertTrue("AreaSearchResultRow must preserve testTag $tag", rowSrc.contains(tag))
+        }
+        assertTrue(
+            "AreaSearchResultRow must hide overflow trigger when no secondary actions exist",
+            rowSrc.contains("hasOverflowActions"),
+        )
+        assertTrue(
+            "AreaSearchPanel must resolve the current seat object from scene parentId per row",
+            areaSrc.contains("resolveSeatedObjectLocalId(") &&
+                rowSrc.contains("isSeatedOnItem"),
+        )
+    }
+
+    @Test
+    fun areaSearchResolveSeatedObjectLocalIdMatchesCurrentSeatAndLinksetRootOnly() {
+        val scene = app.linkpoint.core.scene.SceneStore()
+        val selfId = java.util.UUID.randomUUID()
+        val chairId = java.util.UUID.randomUUID()
+        val sofaRootId = java.util.UUID.randomUUID()
+        val sofaCushionId = java.util.UUID.randomUUID()
+
+        fun sendUpdate(spec: app.linkpoint.core.mock.ObjectSpec) {
+            scene.process(
+                app.linkpoint.core.net.Received(
+                    app.linkpoint.core.net.Msg.ObjectUpdate,
+                    app.linkpoint.core.mock.ObjectPackets.full(spec),
+                ),
+            )
+        }
+
+        sendUpdate(
+            app.linkpoint.core.mock.ObjectSpec(
+                localId = 100L,
+                fullId = chairId,
+                parent = 0L,
+                pcode = app.linkpoint.core.scene.PCode.PRIM,
+                position = app.linkpoint.core.scene.Vec3(128f, 128f, 25f),
+            ),
+        )
+        sendUpdate(
+            app.linkpoint.core.mock.ObjectSpec(
+                localId = 200L,
+                fullId = sofaRootId,
+                parent = 0L,
+                pcode = app.linkpoint.core.scene.PCode.PRIM,
+                position = app.linkpoint.core.scene.Vec3(130f, 128f, 25f),
+            ),
+        )
+        sendUpdate(
+            app.linkpoint.core.mock.ObjectSpec(
+                localId = 201L,
+                fullId = sofaCushionId,
+                parent = 200L,
+                pcode = app.linkpoint.core.scene.PCode.PRIM,
+                position = app.linkpoint.core.scene.Vec3(0f, 0f, 0.5f),
+            ),
+        )
+
+        // Ground-sitting: avatar has parentId == 0 -> no object row matches.
+        sendUpdate(
+            app.linkpoint.core.mock.ObjectSpec(
+                localId = 1L,
+                fullId = selfId,
+                parent = 0L,
+                pcode = app.linkpoint.core.scene.PCode.AVATAR,
+                position = app.linkpoint.core.scene.Vec3(128f, 128f, 25f),
+            ),
+        )
+        org.junit.Assert.assertEquals(null, resolveSeatedObjectLocalId(scene, selfId, isSeated = true))
+
+        // Seated on chair root prim #100 -> matches 100L only.
+        sendUpdate(
+            app.linkpoint.core.mock.ObjectSpec(
+                localId = 1L,
+                fullId = selfId,
+                parent = 100L,
+                pcode = app.linkpoint.core.scene.PCode.AVATAR,
+                position = app.linkpoint.core.scene.Vec3(0f, 0f, 0.5f),
+            ),
+        )
+        org.junit.Assert.assertEquals(100L, resolveSeatedObjectLocalId(scene, selfId, isSeated = true))
+        org.junit.Assert.assertEquals(null, resolveSeatedObjectLocalId(scene, selfId, isSeated = false))
+
+        // Seated on child prim #201 of sofa linkset #200 -> resolves to root prim #200.
+        sendUpdate(
+            app.linkpoint.core.mock.ObjectSpec(
+                localId = 1L,
+                fullId = selfId,
+                parent = 201L,
+                pcode = app.linkpoint.core.scene.PCode.AVATAR,
+                position = app.linkpoint.core.scene.Vec3(0f, 0f, 0.5f),
+            ),
+        )
+        org.junit.Assert.assertEquals(200L, resolveSeatedObjectLocalId(scene, selfId, isSeated = true))
     }
 }

@@ -707,4 +707,122 @@ class SceneDiagnosticsTest {
         assertFalse(SceneDiagnosticLabel.UNLIT_ALPHA_BLEND in untexturedLabels)
         assertTrue(SceneDiagnosticLabel.UNLIT_WHITE_UNTEXTURED in untexturedLabels)
     }
+
+    @Test
+    fun `diagnostic raycast accepts near-camera triangles down to 0_01m and clamps near-zero scale`() {
+        val diagTemplate = SceneObjectDiagnostics(
+            localId = 301L,
+            fullId = "00000000-0000-0000-0000-000000000301",
+            displayName = "Near Blocker #301",
+            rawSimName = null,
+            hoverText = null,
+            category = SceneObjectCategory.WORLD_MESH,
+            renderState = "DRAWN",
+            ownerAvatarId = null,
+            ownerName = null,
+            attachmentPointName = null,
+            worldPos = Vec3(0f, 0.03f, 0f),
+            worldRot = Quat.IDENTITY,
+            scale = Vec3(1f, 1f, 1f),
+            boundingRadius = 1f,
+            distanceMeters = 0.03f,
+            screenFillPercent = 100f,
+            inFrustum = true,
+            cameraInsideBounds = true,
+            geometryKind = "LLMesh",
+            assetId = null,
+            lod = "HIGH",
+            skinningMode = "Static",
+            meshAnomalySummary = null,
+            labels = emptyList(),
+            suspectScore = 100,
+            faces = emptyList(),
+        )
+        val centerQuad = MeshFace(
+            faceIndex = 4,
+            // Quad at local y = 0 spanning [-0.5..0.5] in X and Z.
+            positions = floatArrayOf(
+                -0.5f, 0f, -0.5f,
+                0.5f, 0f, -0.5f,
+                0.5f, 0f, 0.5f,
+                -0.5f, 0f, 0.5f,
+            ),
+            normals = floatArrayOf(
+                0f, -1f, 0f,
+                0f, -1f, 0f,
+                0f, -1f, 0f,
+                0f, -1f, 0f,
+            ),
+            uvs = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f),
+            indices = intArrayOf(0, 1, 2, 0, 2, 3),
+        )
+        val ray = Ray3(origin = Vec3(0f, 0f, 0f), dir = Vec3(0f, 1f, 0f))
+
+        // Triangle at t = 0.03f (closer than WorldPicker's 0.05f, >= diagnostics' 0.01f): must hit as Triangle.
+        val nearHits = SceneDiagnosticsAnalyzer.intersectDiagnosticEntities(
+            ray = ray,
+            entities = listOf(
+                RayTestableEntity(
+                    diagnostics = diagTemplate,
+                    worldCenter = Vec3(0f, 0.03f, 0f),
+                    worldRot = Quat.IDENTITY,
+                    scale = Vec3(2f, 2f, 2f),
+                    boundingHalfExtents = Vec3(1f, 1f, 1f),
+                    faces = listOf(centerQuad),
+                ),
+            ),
+        )
+        assertEquals(1, nearHits.size)
+        assertEquals("Triangle (Inside Bounds)", nearHits[0].hitSource)
+        assertEquals(0.03f, nearHits[0].hitDistanceMeters, 1e-4f)
+        assertEquals(4, nearHits[0].faceIndex)
+
+        // Triangle at t = 0.005f (< 0.01f): triangle test rejects, falling back to Bounds-Enclosing.
+        val tooCloseHits = SceneDiagnosticsAnalyzer.intersectDiagnosticEntities(
+            ray = ray,
+            entities = listOf(
+                RayTestableEntity(
+                    diagnostics = diagTemplate.copy(localId = 302L, worldPos = Vec3(0f, 0.005f, 0f)),
+                    worldCenter = Vec3(0f, 0.005f, 0f),
+                    worldRot = Quat.IDENTITY,
+                    scale = Vec3(2f, 2f, 2f),
+                    boundingHalfExtents = Vec3(1f, 1f, 1f),
+                    faces = listOf(centerQuad),
+                ),
+            ),
+        )
+        assertEquals(1, tooCloseHits.size)
+        assertEquals("Bounds-Enclosing", tooCloseHits[0].hitSource)
+
+        // Near-zero negative scale on Y clamps to -0.001f cleanly without NaN.
+        val offsetQuad = MeshFace(
+            faceIndex = 5,
+            positions = floatArrayOf(
+                -0.5f, 0.5f, -0.5f,
+                0.5f, 0.5f, -0.5f,
+                0.5f, 0.5f, 0.5f,
+                -0.5f, 0.5f, 0.5f,
+            ),
+            normals = centerQuad.normals,
+            uvs = centerQuad.uvs,
+            indices = centerQuad.indices,
+        )
+        val clampedScaleHits = SceneDiagnosticsAnalyzer.intersectDiagnosticEntities(
+            ray = ray,
+            entities = listOf(
+                RayTestableEntity(
+                    diagnostics = diagTemplate.copy(localId = 303L, worldPos = Vec3(0f, 1f, 0f), cameraInsideBounds = false),
+                    worldCenter = Vec3(0f, 1f, 0f),
+                    worldRot = Quat.IDENTITY,
+                    scale = Vec3(2f, -0.0001f, 2f),
+                    boundingHalfExtents = Vec3(1f, 0.05f, 1f),
+                    faces = listOf(offsetQuad),
+                ),
+            ),
+        )
+        assertEquals(1, clampedScaleHits.size)
+        assertEquals("Triangle", clampedScaleHits[0].hitSource)
+        assertEquals(0.9995f, clampedScaleHits[0].hitDistanceMeters, 1e-4f)
+        assertEquals(5, clampedScaleHits[0].faceIndex)
+    }
 }

@@ -41,9 +41,8 @@ fun runFromVersion(version: String?): Int? {
  * versionCode. Plain local builds (versionName `"2.0.0"`, versionCode 1)
  * yield run 0, so every published release counts as newer.
  */
-fun installedRun(versionName: String?, versionCode: Int): Int =
-    runFromVersion(versionName)?.takeIf { versionNameHasRun(versionName) }
-        ?: if (versionCode >= 1000) versionCode - 1000 else 0
+fun installedRun(versionName: String?, versionCode: Int): Int = runFromVersion(versionName)?.takeIf { versionNameHasRun(versionName) }
+    ?: if (versionCode >= 1000) versionCode - 1000 else 0
 
 /**
  * True when [versionName] is a full CI stamp (`2.0.0.<run>`), false for the
@@ -55,8 +54,7 @@ private fun versionNameHasRun(versionName: String?): Boolean {
 }
 
 /** First asset whose name ends in `.apk` (the published installer), or null. */
-fun selectApkAsset(assets: List<ReleaseAsset>): ReleaseAsset? =
-    assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+fun selectApkAsset(assets: List<ReleaseAsset>): ReleaseAsset? = assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
 
 /**
  * An update is offered iff the release run is strictly newer than the

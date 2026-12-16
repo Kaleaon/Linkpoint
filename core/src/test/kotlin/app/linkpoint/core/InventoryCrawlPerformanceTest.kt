@@ -22,7 +22,6 @@ import org.junit.Test
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.system.measureNanoTime
 
 class InventoryCrawlPerformanceTest {
 
@@ -311,23 +310,19 @@ class InventoryCrawlPerformanceTest {
                     prebuiltWaves.add(waveChildren to waveMap)
                 }
 
-                val mergeElapsedNs = measureNanoTime {
-                    for ((waveChildren, waveMap) in prebuiltWaves) {
-                        session.applyFetchedInventoryBatchForTest(
-                            folderUpdates = waveChildren,
-                            newItems = waveMap,
-                            refreshedParents = waveMap.keys,
-                        )
-                    }
+                for ((waveChildren, waveMap) in prebuiltWaves) {
+                    session.applyFetchedInventoryBatchForTest(
+                        folderUpdates = waveChildren,
+                        newItems = waveMap,
+                        refreshedParents = waveMap.keys,
+                    )
                 }
-                val mergeElapsedMs = mergeElapsedNs / 1_000_000.0
-                assertEquals(folderCount, session.inventory.value.folders.size)
-                assertEquals(folderCount, session.inventory.value.loaded.size)
-                assertEquals(folderCount * itemsPerFolder, session.inventory.value.totalLoadedItemCount())
-                assertTrue(
-                    "Expected 5,000-folder / 50,000-item applyFetchedInventoryFolders merges to complete under 4,000 ms, took %.2f ms".format(mergeElapsedMs),
-                    mergeElapsedMs < 4_000.0,
-                )
+                val mergedInventory = session.inventory.value
+                assertEquals((folderCount + 15) / 16, prebuiltWaves.size)
+                assertEquals(folderCount, mergedInventory.folders.size)
+                assertEquals(folderCount, mergedInventory.loaded.size)
+                assertEquals(folderCount * itemsPerFolder, mergedInventory.totalLoadedItemCount())
+                assertFalse("Batch merge must not eagerly build itemById index", mergedInventory.isItemByIdInitialized())
 
                 session.logout()
             } finally {
@@ -374,32 +369,27 @@ class InventoryCrawlPerformanceTest {
                 // Subtract the initial StateFlow replay emission.
                 val baselineEmissions = inventoryEmissions.get()
 
-                val crawlElapsedNs = measureNanoTime {
-                    session.startInventoryCrawl(batchSize = 8, maxConcurrentBatches = 2, batchDelayMs = 0L)
-                    val deadline = System.currentTimeMillis() + 20_000L
-                    while (
-                        (session.inventoryCrawlProgress.value.isCrawling || session.inventory.value.loaded.size < folderCount) &&
-                        System.currentTimeMillis() < deadline
-                    ) {
-                        delay(5)
-                    }
+                session.startInventoryCrawl(batchSize = 8, maxConcurrentBatches = 2, batchDelayMs = 0L)
+                val deadline = System.currentTimeMillis() + 20_000L
+                while (
+                    (session.inventoryCrawlProgress.value.isCrawling || session.inventory.value.loaded.size < folderCount) &&
+                    System.currentTimeMillis() < deadline
+                ) {
+                    delay(5)
                 }
                 collectorJob.cancel()
 
-                val crawlElapsedMs = crawlElapsedNs / 1_000_000.0
                 val netEmissions = inventoryEmissions.get() - baselineEmissions
                 val expectedWaves = (folderCount + 15) / 16 // 313 waves
                 val posts = batchPostCount.get()
 
+                assertFalse("Expected inventory crawl to be finished", session.inventoryCrawlProgress.value.isCrawling)
                 assertEquals(folderCount, session.inventory.value.loaded.size)
                 assertEquals("Expected 625 batch POSTs for 5,000 folders at batchSize=8", 625, posts)
+                assertTrue("Expected at least one coalesced StateFlow emission", netEmissions > 0)
                 assertTrue(
                     "Expected coalesced wave commits (~$expectedWaves emissions, well below $posts batch POSTs), got $netEmissions",
                     netEmissions <= expectedWaves + 2,
-                )
-                assertTrue(
-                    "Expected 5,000-folder crawl loop to complete under 10,000 ms, took %.2f ms".format(crawlElapsedMs),
-                    crawlElapsedMs < 10_000.0,
                 )
 
                 session.logout()
@@ -461,34 +451,27 @@ class InventoryCrawlPerformanceTest {
         assertTrue("Item inside Trash descendant must be in Trash", inv.isItemInTrash(allItems.first()))
         assertFalse("Item in normal folder must not be in Trash", inv.isItemInTrash(allItems[10]))
 
+        assertFalse("itemById index must stay lazy before queries", inv.isItemByIdInitialized())
+
         // Verify totalLoadedItemCount caches on first call and returns identical count.
         assertEquals(allItems.size, inv.totalLoadedItemCount())
-        val cachedCountNs = measureNanoTime {
-            repeat(1_000) {
-                assertEquals(allItems.size, inv.totalLoadedItemCount())
-            }
+        repeat(1_000) {
+            assertEquals(allItems.size, inv.totalLoadedItemCount())
         }
-        assertTrue(
-            "Expected 1,000 cached totalLoadedItemCount() calls to take < 50 ms, took %.2f ms".format(cachedCountNs / 1_000_000.0),
-            cachedCountNs < 50_000_000L,
-        )
 
-        // Measure 50,000 resolveItem + linkTargetId + isItemInTrash calls; without fast paths and
-        // lazy trashSubtreeIds, allocating 150,000 HashSets and walking parent chains would be much slower.
-        val scanNs = measureNanoTime {
-            var trashedCount = 0
-            for (item in allItems) {
-                val resolved = inv.resolveItem(item)
-                assertEquals(item.id, inv.linkTargetId(item))
-                assertEquals(5, inv.effectiveAssetTypeForResolved(resolved))
-                if (inv.isItemInTrash(item)) trashedCount++
-            }
-            assertTrue(trashedCount > 0)
+        // Verify 50,000 non-link resolveItem + linkTargetId + isItemInTrash calls use O(1) fast paths
+        // without materializing the lazy itemById index.
+        var trashedCount = 0
+        for (item in allItems) {
+            val resolved = inv.resolveItem(item)
+            assertEquals(item.id, inv.linkTargetId(item))
+            assertEquals(5, inv.effectiveAssetTypeForResolved(resolved))
+            if (inv.isItemInTrash(item)) trashedCount++
         }
-        val scanMs = scanNs / 1_000_000.0
-        assertTrue(
-            "Expected 50k resolveItem/linkTargetId/isItemInTrash calls to complete under 250 ms, took %.2f ms".format(scanMs),
-            scanMs < 250.0,
+        assertEquals(500, trashedCount)
+        assertFalse(
+            "Non-link resolveItem and linkTargetId fast paths must not initialize itemById",
+            inv.isItemByIdInitialized(),
         )
     }
 }

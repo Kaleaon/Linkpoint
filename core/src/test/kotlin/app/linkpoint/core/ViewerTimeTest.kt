@@ -18,8 +18,11 @@ import kotlin.math.PI
  */
 class ViewerTimeTest {
     private fun body(
-        usec: Long = 1_700_000_000_000_000L, secPerDay: Long = 14400, secPerYear: Long = 31_557_600,
-        sunDir: FloatArray = floatArrayOf(0.1f, 0.2f, 0.9f), phase: Float = (PI / 2).toFloat(),
+        usec: Long = 1_700_000_000_000_000L,
+        secPerDay: Long = 14400,
+        secPerYear: Long = 31_557_600,
+        sunDir: FloatArray = floatArrayOf(0.1f, 0.2f, 0.9f),
+        phase: Float = (PI / 2).toFloat(),
         angVel: FloatArray = floatArrayOf(0f, 0f, 0.001f),
     ) = WireWriter().u64(usec).u32(secPerDay).u32(secPerYear)
         .vec3(sunDir[0], sunDir[1], sunDir[2]).f32(phase).vec3(angVel[0], angVel[1], angVel[2]).toByteArray()

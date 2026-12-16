@@ -3,10 +3,13 @@ package app.linkpoint.viewer.update
 import android.app.Application
 import app.linkpoint.viewer.AppVersion
 import app.linkpoint.viewer.data.Prefs
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /** UI states for the self-update flow, observed by both the popup gate and the Settings row. */
@@ -35,6 +38,12 @@ sealed interface UpdateUiState {
         val percent: Int get() = (fraction * 100).toInt()
     }
 
+    /** The verified APK is downloaded and waiting for a foreground install trigger. */
+    data class ReadyToInstall(
+        val release: ReleaseInfo,
+        val apk: File,
+    ) : UpdateUiState
+
     /** The APK is downloaded but Android still needs this app's per-app install grant. */
     data class NeedsInstallPermission(
         val release: ReleaseInfo,
@@ -58,15 +67,51 @@ class UpdateController(
     private val app: Application,
     private val prefs: Prefs,
     private val scope: CoroutineScope,
+    private val appInForeground: StateFlow<Boolean> = MutableStateFlow(true),
     private val checker: UpdateChecker = UpdateChecker(versionName = AppVersion.read(app).versionName),
+    private val notificationPoster: UpdateNotificationPoster = AndroidUpdateNotificationPoster(app),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val signerVerifier: (File) -> Boolean = { UpdateSigner.apkMatchesInstalledSigner(app, it) },
+    private val canRequestInstall: () -> Boolean = { UpdateInstaller.canRequestInstall(app) },
+    private val launchInstaller: (File) -> Unit = { UpdateInstaller.launchInstall(app, it) },
 ) {
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state
 
+    @Volatile
+    private var pendingInstallFromNotification = false
+
     companion object {
         /** Automatic checks hit the network at most once per 6 hours. */
         const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+
+        /**
+         * Delete stale downloaded APKs (and partial files) in [updatesDir], optionally
+         * preserving [keepFile] when an install-permission flow still references it.
+         */
+        internal fun pruneUpdateApks(
+            updatesDir: File,
+            keepFile: File? = null,
+        ): Int {
+            if (!updatesDir.isDirectory) return 0
+            val keepPath =
+                keepFile?.let { f ->
+                    runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                }
+            var deleted = 0
+            for (file in updatesDir.listFiles().orEmpty()) {
+                if (!file.isFile) continue
+                val path = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+                if (keepPath != null && path == keepPath) continue
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deleted++
+                }
+            }
+            return deleted
+        }
     }
+
+    private fun updatesDir(): File = File(app.cacheDir, "updates")
 
     private fun currentVersion() = AppVersion.read(app)
 
@@ -77,6 +122,15 @@ class UpdateController(
 
     private fun busy(): Boolean = _state.value is UpdateUiState.Checking || _state.value is UpdateUiState.Downloading
 
+    private fun clearNotificationState() {
+        pendingInstallFromNotification = false
+        notificationPoster.cancel()
+    }
+
+    internal fun setStateForTest(state: UpdateUiState) {
+        _state.value = state
+    }
+
     /**
      * Once-per-launch automatic check. Throttled by [Prefs.updateLastCheckMs]
      * and fully silent: offline, rate-limited, or skipped releases change
@@ -84,9 +138,17 @@ class UpdateController(
      */
     fun checkAuto(nowMs: Long = System.currentTimeMillis()) {
         if (busy()) return
+        val current = _state.value
+        if (current is UpdateUiState.NeedsInstallPermission || current is UpdateUiState.ReadyToInstall) {
+            return
+        }
+        val dir = updatesDir()
+        val _ = scope.launch(ioDispatcher) {
+            val _ = pruneUpdateApks(dir)
+        }
         if (nowMs - prefs.updateLastCheckMs < AUTO_CHECK_INTERVAL_MS) return
         prefs.updateLastCheckMs = nowMs
-        scope.launch {
+        val _ = scope.launch {
             val release = checker.fetchLatest() ?: return@launch
             if (isUpdateAvailable(release, currentRun(), prefs.updateSkippedTag)) {
                 _state.value = UpdateUiState.Available(release, currentVersion().versionName)
@@ -126,14 +188,19 @@ class UpdateController(
 
     /** Download the release APK, then hand it to the installer (or the permission detour). */
     fun downloadAndInstall(release: ReleaseInfo) {
+        clearNotificationState()
         val asset =
             release.apk ?: run {
                 _state.value = UpdateUiState.Failed("That release has no APK to install.", release)
                 return
             }
         _state.value = UpdateUiState.Downloading(release, 0L, asset.sizeBytes)
-        scope.launch {
-            val dest = File(File(app.cacheDir, "updates"), asset.name)
+        val _ = scope.launch {
+            val dir = updatesDir()
+            withContext(ioDispatcher) {
+                val _ = pruneUpdateApks(dir)
+            }
+            val dest = File(dir, asset.name)
             var lastPercent = -1
             val result =
                 checker.download(asset, dest) { downloaded, total ->
@@ -148,10 +215,10 @@ class UpdateController(
                     // Signer gate (TeleFlip parity): the downloaded APK must
                     // carry the installed app's signing key before the system
                     // installer ever sees it. A mismatch deletes the file.
-                    if (UpdateSigner.apkMatchesInstalledSigner(app, file)) {
+                    if (signerVerifier(file)) {
                         installOrAskPermission(release, file)
                     } else {
-                        file.delete()
+                        val _ = runCatching { file.delete() }
                         _state.value =
                             UpdateUiState.Failed(
                                 "The downloaded update isn't signed with Linkpoint's key, " +
@@ -175,8 +242,23 @@ class UpdateController(
         release: ReleaseInfo,
         apk: File,
     ) {
-        if (UpdateInstaller.canRequestInstall(app)) {
-            runCatching { UpdateInstaller.launchInstall(app, apk) }
+        if (!apk.isFile) {
+            clearNotificationState()
+            _state.value =
+                UpdateUiState.Failed(
+                    "The downloaded update file is no longer available. Please download it again.",
+                    release,
+                )
+            return
+        }
+        if (!appInForeground.value) {
+            _state.value = UpdateUiState.ReadyToInstall(release, apk)
+            notificationPoster.postReadyToInstall(release)
+            return
+        }
+        clearNotificationState()
+        if (canRequestInstall()) {
+            val _ = runCatching { launchInstaller(apk) }
                 .onSuccess { _state.value = UpdateUiState.Idle }
                 .onFailure { e ->
                     _state.value =
@@ -190,6 +272,40 @@ class UpdateController(
         }
     }
 
+    /** Launch the system installer for a verified APK waiting in [UpdateUiState.ReadyToInstall]. */
+    fun installReady() {
+        val s = _state.value as? UpdateUiState.ReadyToInstall ?: return
+        installOrAskPermission(s.release, s.apk)
+    }
+
+    /**
+     * Triggered when the user taps the update-ready notification. Launches immediately if the app
+     * is already in the foreground; otherwise defers until [onAppForegrounded] runs after
+     * `MainActivity.onStart()`.
+     */
+    fun onInstallNotificationTapped() {
+        notificationPoster.cancel()
+        if (_state.value !is UpdateUiState.ReadyToInstall) {
+            pendingInstallFromNotification = false
+            return
+        }
+        if (appInForeground.value) {
+            pendingInstallFromNotification = false
+            installReady()
+        } else {
+            pendingInstallFromNotification = true
+        }
+    }
+
+    /** Called when the app enters the foreground so a tapped notification can launch immediately. */
+    fun onAppForegrounded() {
+        if (!pendingInstallFromNotification) return
+        pendingInstallFromNotification = false
+        if (appInForeground.value && _state.value is UpdateUiState.ReadyToInstall) {
+            installReady()
+        }
+    }
+
     /** Send the user to the per-app "Install unknown apps" settings screen. */
     fun openInstallSettings() {
         val _ = runCatching { app.startActivity(UpdateInstaller.unknownSourcesSettingsIntent(app)) }
@@ -198,20 +314,43 @@ class UpdateController(
     /** After returning from Settings: install if the grant landed, otherwise keep explaining. */
     fun retryInstall() {
         val s = _state.value as? UpdateUiState.NeedsInstallPermission ?: return
-        if (UpdateInstaller.canRequestInstall(app)) {
+        if (canRequestInstall()) {
             installOrAskPermission(s.release, s.apk)
         }
     }
 
     /** "Skip this version": never pop this tag again (a newer tag still pops). */
     fun skip(release: ReleaseInfo) {
+        val pendingApk =
+            when (val current = _state.value) {
+                is UpdateUiState.NeedsInstallPermission -> current.apk
+                is UpdateUiState.ReadyToInstall -> current.apk
+                else -> null
+            }
+        clearNotificationState()
         prefs.updateSkippedTag = release.tag
         _state.value = UpdateUiState.Idle
+        if (pendingApk != null) {
+            val _ = runCatching { pendingApk.delete() }
+        }
     }
 
     /** "Later" / dismiss: close the popup without recording a skip. */
     fun dismiss() {
-        if (_state.value !is UpdateUiState.Downloading) _state.value = UpdateUiState.Idle
+        val current = _state.value
+        if (current !is UpdateUiState.Downloading) {
+            clearNotificationState()
+            _state.value = UpdateUiState.Idle
+            val pendingApk =
+                when (current) {
+                    is UpdateUiState.NeedsInstallPermission -> current.apk
+                    is UpdateUiState.ReadyToInstall -> current.apk
+                    else -> null
+                }
+            if (pendingApk != null) {
+                val _ = runCatching { pendingApk.delete() }
+            }
+        }
     }
 
     /** Retry from a failure: re-download when the failure had a release, else re-check. */

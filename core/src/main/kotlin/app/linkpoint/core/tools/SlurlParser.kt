@@ -187,12 +187,11 @@ object SlurlParser {
      * Rejects plain region names so external `ACTION_VIEW` intents and WebView link interceptors
      * only trigger on genuine SLurl links.
      */
-    fun parseUrl(rawUrl: String): SlurlDestination? =
-        when (val action = parseAction(rawUrl)) {
-            is ViewerUriAction.Teleport -> action.destination
-            is ViewerUriAction.WorldMap -> action.destination
-            else -> null
-        }
+    fun parseUrl(rawUrl: String): SlurlDestination? = when (val action = parseAction(rawUrl)) {
+        is ViewerUriAction.Teleport -> action.destination
+        is ViewerUriAction.WorldMap -> action.destination
+        else -> null
+    }
 
     /**
      * Parses any SLurl link supported by [parseUrl], `uri:Region&x&y&z` login start URIs,

@@ -114,6 +114,10 @@ data class ResolvedLook(
     val chipShape: Shape,
     val inputShape: Shape,
     val segShape: Shape,
+    val navIndicatorShape: Shape,
+    // Tonal surface roles (M3 surfaceDim / surfaceBright)
+    val recessedSurface: Color,
+    val highlightedSurface: Color,
     // Button colors (WCAG 2.2 AA verified)
     val primaryButtonContainer: Color,
     val primaryButtonContent: Color,
@@ -157,8 +161,13 @@ data class ResolvedLook(
     val avatarClipShape: Shape,
     val loginHeaderStyle: LoginHeaderStyle,
     val previewCardChrome: PreviewCardChrome,
-    // Spacing & typography flags
+    // Spacing, profiles & typography flags
+    val spacingUnit: Dp,
     val listSpacing: Dp,
+    val chipsEnabled: Boolean,
+    val cornerProfile: CornerProfile,
+    val densityProfile: DensityProfile,
+    val motionProfile: MotionProfile,
     val controlBorderWidth: Dp,
     val uppercaseLabels: Boolean,
     val measure: Dp?,
@@ -205,6 +214,24 @@ object LookResolver {
 
     /** Resolves semantic list spacing directly from [LayoutLook.gap]. */
     fun listSpacingFor(layout: LayoutPack): Dp = layout.look.gap.coerceAtLeast(0.dp)
+
+    /**
+     * Resolves the navigation indicator shape from [LayoutPack.navr] (linkpoint-design `s.navr`).
+     * LCARS uses asymmetric outer-end-cap pill rounding (`0 999dp 999dp 0`), Material 3 uses a
+     * symmetric `999.dp` pill, and sharp 0dp packs collapse to [RectangleShape].
+     */
+    fun navIndicatorShapeFor(layout: LayoutPack): Shape = when {
+        layout.look.card == CardStyle.CAP -> RoundedCornerShape(
+            topStart = 0.dp,
+            topEnd = layout.navr,
+            bottomEnd = layout.navr,
+            bottomStart = 0.dp,
+        )
+
+        layout.navr == 0.dp -> RectangleShape
+
+        else -> RoundedCornerShape(layout.navr)
+    }
 
     /** Resolves card shape for the given [LayoutPack] and [LayoutLook]. */
     fun cardShapeFor(layout: LayoutPack): Shape = when (layout.look.card) {
@@ -934,6 +961,9 @@ object LookResolver {
             chipShape = badgeShape,
             inputShape = inputShape,
             segShape = segShape,
+            navIndicatorShape = navIndicatorShapeFor(layout),
+            recessedSurface = colorScheme.surfaceDim,
+            highlightedSurface = colorScheme.surfaceBright,
             primaryButtonContainer = primaryBtnBg,
             primaryButtonContent = primaryBtnFg,
             tonalButtonContainer = tonalBtnBg,
@@ -971,7 +1001,12 @@ object LookResolver {
             avatarClipShape = avatarClipShapeFor(layout),
             loginHeaderStyle = loginHeaderStyleFor(layout),
             previewCardChrome = previewCardChromeFor(layout),
+            spacingUnit = layout.spacingUnit,
             listSpacing = listSpacingFor(layout),
+            chipsEnabled = look.chips,
+            cornerProfile = layout.cornerProfile,
+            densityProfile = layout.densityProfile,
+            motionProfile = layout.motionProfile,
             controlBorderWidth = layout.borderWidth.coerceAtLeast(1.dp),
             uppercaseLabels = layout.uppercaseHeaders,
             measure = look.measure,

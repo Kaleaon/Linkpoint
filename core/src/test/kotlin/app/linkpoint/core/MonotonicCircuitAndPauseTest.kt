@@ -126,10 +126,12 @@ class MonotonicCircuitAndPauseTest {
 
             // Before 10s of silence: no StartPingCheck.
             fakeMono.set(1_000L + 9_999L)
+            circuit.wakeMaintenance()
             assertNoPacket(peer, 120)
 
             // At 10s of silence: probe #1 with oldestUnacked.
             fakeMono.set(1_000L + 10_000L)
+            circuit.wakeMaintenance()
             val ping1 = receiveMatching(peer, Msg.StartPingCheck)
             val r1 = WireReader(ping1.body)
             val pingId1 = r1.u8()
@@ -138,6 +140,7 @@ class MonotonicCircuitAndPauseTest {
 
             // At 15s of silence: probe #2.
             fakeMono.set(1_000L + 15_000L)
+            circuit.wakeMaintenance()
             val ping2 = receiveMatching(peer, Msg.StartPingCheck)
             val pingId2 = WireReader(ping2.body).u8()
             assertNotEquals(pingId1, pingId2)
@@ -146,35 +149,45 @@ class MonotonicCircuitAndPauseTest {
             // Receive a valid reliable packet from peer -> resets silence timer and unanswered ping counter.
             val reply = PacketCodec.encode(1, PacketFlags.RELIABLE, Msg.CompletePingCheck, byteArrayOf(pingId2.toByte()))
             peer.send(DatagramPacket(reply, reply.size, InetAddress.getByName("127.0.0.1"), circuit.localPort))
+            // Advance fakeMono past ackIntervalMs (20ms) so the deadline-driven ack flushes.
+            delay(40)
+            fakeMono.addAndGet(25L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.PacketAck)
             assertEquals(1_000L + 15_000L, circuit.lastReceivedAt)
 
             // 9.999s after reply: still no ping.
             fakeMono.set(1_000L + 15_000L + 9_999L)
+            circuit.wakeMaintenance()
             assertNoPacket(peer, 120)
 
             // Now let 3 full probes go unanswered: +10s, +15s, +20s, then timeout at +25s.
             val base = 1_000L + 15_000L
             fakeMono.set(base + 10_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             assertEquals(0, timeoutEvents.value.size)
 
             fakeMono.set(base + 15_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             assertEquals(0, timeoutEvents.value.size)
 
             fakeMono.set(base + 20_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             assertEquals(0, timeoutEvents.value.size)
 
             // Still waiting for reply to 3rd probe at +24.999s.
             fakeMono.set(base + 24_999L)
+            circuit.wakeMaintenance()
             delay(80)
             assertEquals(0, timeoutEvents.value.size)
             assertFalse(circuit.isTimedOut)
 
             // At +25s, 3rd probe has gone unanswered -> timeout event emitted once.
             fakeMono.set(base + 25_000L)
+            circuit.wakeMaintenance()
             val _ = timeoutEvents.awaitState(what = "circuit timeout emitted") { it.size == 1 }
             assertTrue(circuit.isTimedOut)
             delay(100)
@@ -252,6 +265,7 @@ class MonotonicCircuitAndPauseTest {
 
             // Advance monotonic clock past resendIntervalMs -> resend fires with RESENT flag.
             fakeMono.addAndGet(1_000L)
+            circuit.wakeMaintenance()
             val resent = receiveMatching(peer, Msg.AgentPause)
             assertNotEquals(0, resent.flags and PacketFlags.RESENT)
             assertEquals(first.sequence, resent.sequence)
@@ -316,6 +330,7 @@ class MonotonicCircuitAndPauseTest {
             for (expectedPings in 1..3) {
                 val nextAt = activeCircuit.lastReceivedAt + 10_000L + (expectedPings - 1) * 5_000L
                 if (fakeMono.get() < nextAt) fakeMono.set(nextAt)
+                activeCircuit.wakeMaintenance()
                 val _ = sim.awaitState(what = "StartPingCheck probe #$expectedPings") { f ->
                     (f.pingChecksSeen.size - baselinePings).takeIf { it >= expectedPings }
                 }
@@ -323,6 +338,7 @@ class MonotonicCircuitAndPauseTest {
             assertEquals(ConnectionState.CONNECTED, session.state.value)
 
             fakeMono.set(activeCircuit.lastReceivedAt + 25_000L)
+            activeCircuit.wakeMaintenance()
             assertTrue(
                 "Ping timeout must fire well before the 60s passive silenceTimeoutMs fallback",
                 fakeMono.get() - activeCircuit.lastReceivedAt < 60_000L,
@@ -358,12 +374,16 @@ class MonotonicCircuitAndPauseTest {
         try {
             // Reach full timeout (3 unanswered pings at 10s, 15s, 20s -> timeout at 25s).
             fakeMono.set(11_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             fakeMono.set(16_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             fakeMono.set(21_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             fakeMono.set(26_000L)
+            circuit.wakeMaintenance()
             val _ = timeoutEvents.awaitState(what = "circuit timeout emitted") { it.size == 1 }
             assertTrue(circuit.isTimedOut)
 
@@ -375,9 +395,11 @@ class MonotonicCircuitAndPauseTest {
 
             // Normal keepalive probing resumes at +10s after rebind (not immediately).
             fakeMono.set(26_000L + 9_999L)
+            circuit.wakeMaintenance()
             assertNoPacket(peer, 120)
 
             fakeMono.set(26_000L + 10_000L)
+            circuit.wakeMaintenance()
             receiveMatching(peer, Msg.StartPingCheck)
             assertEquals(1, timeoutEvents.value.size)
         } finally {
@@ -623,20 +645,37 @@ class MonotonicCircuitAndPauseTest {
                 session.connect(login(sim.socket.localPort, sim.agent))
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
 
-                // Ignore the first rebound socket so probeOrReconnectAfterHandover() enters RECONNECTING,
-                // then allow the follow-up rebound socket so it transitions RECONNECTING -> CONNECTED.
-                sim.ignoreFirstClients = 1
+                // Silence FakeSim during handover so probeOrReconnectAfterHandover() deterministically
+                // enters RECONNECTING and remains there while we background the session, then re-enable
+                // replies so the follow-up rebound socket transitions RECONNECTING -> CONNECTED.
+                sim.silent = true
                 val handoverJob = sc.launch { session.probeOrReconnectAfterHandover() }
 
                 val _ = sim.awaitState(what = "2 distinct clients") { f -> f.distinctClients.takeIf { it >= 2 } }
-                // Advance monotonic clock past the first probe deadline so handover enters RECONNECTING.
-                fakeMono.addAndGet(250L)
-                val _ = session.state.awaitState(what = "RECONNECTING") { it == ConnectionState.RECONNECTING }
+                // Advance monotonic clock past the first probe deadline even if probeOrReconnectAfterHandover()
+                // captures its deadline after the rebound socket's initial packet reaches FakeSim.
+                val clockDriver = sc.launch {
+                    while (session.state.value != ConnectionState.RECONNECTING) {
+                        fakeMono.addAndGet(50L)
+                        delay(20)
+                    }
+                }
+                try {
+                    val _ = session.state.awaitState(what = "RECONNECTING") { it == ConnectionState.RECONNECTING }
+                } finally {
+                    clockDriver.cancel()
+                }
 
                 // Background while RECONNECTING (when setForeground does not arm pauseTimerJob).
+                assertEquals(ConnectionState.RECONNECTING, session.state.value)
                 session.setForeground(false)
                 assertFalse(session.inForeground.value)
                 assertFalse(session.agentPaused.value)
+
+                // Wait for the follow-up rebound socket to reach FakeSim, then reply to restore CONNECTED.
+                val _ = sim.awaitState(what = "3 distinct clients") { f -> f.distinctClients.takeIf { it >= 3 } }
+                sim.silent = false
+                sim.inject(Outgoing(Msg.CompletePingCheck, byteArrayOf(0), reliable = false))
 
                 // Wait for the follow-up rebind to succeed and restore CONNECTED.
                 handoverJob.join()

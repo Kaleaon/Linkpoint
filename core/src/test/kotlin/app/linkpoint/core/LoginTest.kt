@@ -1194,4 +1194,39 @@ class LoginTest {
             server.stop(0)
         }
     }
+
+    @Test fun sanitizeOptionalHttpsUrlRejectsNonPublicTargetsAndAllowsPublicHttps() {
+        val blockedTargets = listOf(
+            "https://127.0.0.1:8443/probe",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/admin",
+            "https://localhost:8443/probe",
+            "https://[::1]:8443/probe",
+            "https://10.0.2.2:8443/probe",
+            "https://100.64.0.1/cgnat",
+            "https://172.16.0.1/private",
+            "https://internal.local/status",
+            "https://sub.localhost/probe",
+            "https://[::ffff:127.0.0.1]/probe",
+            "https://[fc00::1]/probe",
+            "https://[fe80::1]/probe",
+            "http://viewer-splash.secondlife.com/",
+            "https://user:pass@viewer-splash.secondlife.com/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        )
+        for (target in blockedTargets) {
+            assertTrue("Expected blocked target to sanitize to empty: $target", LoginClient.sanitizeOptionalHttpsUrl(target).isEmpty())
+        }
+
+        val allowedTargets = listOf(
+            "https://viewer-splash.secondlife.com/",
+            "https://www.osgrid.org/index.php/welcome",
+            "https://status.secondlifegrid.net:8443/api/v2/summary.json",
+            "https://1.1.1.1/public",
+        )
+        for (target in allowedTargets) {
+            assertEquals(target, LoginClient.sanitizeOptionalHttpsUrl(target))
+        }
+    }
 }

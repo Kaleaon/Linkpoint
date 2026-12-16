@@ -68,6 +68,7 @@ import app.linkpoint.core.model.ObjectPropertiesInfo
 import app.linkpoint.core.scene.AssetBlacklistType
 import app.linkpoint.core.scene.AvatarComplexityReport
 import app.linkpoint.core.scene.AvatarRenderOverride
+import app.linkpoint.core.scene.CameraFocusTarget
 import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PickHit
@@ -77,11 +78,13 @@ import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WorldBeacon
 import app.linkpoint.core.scene.WorldPicker
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.UnpackProgressState
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedClickableSurface
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
@@ -90,6 +93,14 @@ import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import java.util.UUID
+
+internal fun worldActionUnpackStatusMessage(progress: UnpackProgressState): String? = when (progress) {
+    is UnpackProgressState.Working -> progress.stepLabel
+    is UnpackProgressState.Done -> progress.summary
+    is UnpackProgressState.Unconfirmed -> progress.reason
+    is UnpackProgressState.Error -> progress.reason
+    UnpackProgressState.Idle -> null
+}
 
 /**
  * Resolve a display label for an in-world object using simulator ObjectProperties, known names,
@@ -150,6 +161,12 @@ internal fun isLocalWornAttachment(
     selfAvatarLocalId: Long?,
 ): Boolean = attachRoot != null && selfAvatarLocalId != null && attachRoot.parentId == selfAvatarLocalId
 
+/** True when [obj] is a non-avatar, non-attachment world object eligible for world derez/delete/unpack actions. */
+internal fun canPerformWorldObjectInventoryActions(
+    obj: SimObject,
+    attachRoot: SimObject?,
+): Boolean = !obj.isAvatar && attachRoot == null
+
 /**
  * Compact contextual 3D object/avatar sheet shown when the resident taps a target in the 3D
  * viewport (or presses Interact via reticle / keyboard / gamepad). Shows object name, owner,
@@ -162,10 +179,11 @@ fun WorldActionSheet(
     host: ViewerHost,
     hit: PickHit,
     avatarComplexity: AvatarComplexityReport?,
-    onFocusCamera: (Vec3) -> Unit,
+    onFocusCamera: (CameraFocusTarget) -> Unit,
     modifier: Modifier = Modifier,
     onOpenBuildStudio: (PickHit, BuildStudioTab) -> Unit = { _, _ -> },
     onOpenSharedMedia: (PickHit, Int) -> Unit = { _, _ -> },
+    onUnpackRezzedObject: (SimObject, String?) -> Unit = { target, name -> host.unpackRezzedObject(target, name) },
     onDismiss: () -> Unit,
 ) {
     val session = host.session
@@ -188,6 +206,16 @@ fun WorldActionSheet(
             if (rlvaEnabled) session.rlva.maxTouchDistanceMeters() else null
         }
     val touchBlockedByRlva = maxTouchDist != null && hit.distance > maxTouchDist
+    val canSitByRlva =
+        remember(rlvaEnabled, rlvaRestrictions) {
+            !rlvaEnabled || session.rlva.canSit()
+        }
+    val maxSitDist =
+        remember(rlvaEnabled, rlvaRestrictions) {
+            if (rlvaEnabled) session.rlva.maxSitDistanceMeters() else null
+        }
+    val sitTooFarByRlva = maxSitDist != null && hit.distance > maxSitDist + 1e-3f
+    val sitBlockedByRlva = !canSitByRlva || sitTooFarByRlva
     val cs = MaterialTheme.colorScheme
 
     val obj = hit.obj
@@ -213,6 +241,14 @@ fun WorldActionSheet(
         }
     val ownerId = props?.ownerId ?: obj.ownerId
     val creatorId = props?.creatorId
+    val attachRoot = if (!hit.isAvatar) session.scene.attachmentRoot(obj) else null
+    val worldActionRoot =
+        if (!hit.isAvatar && attachRoot == null) {
+            session.scene.root(obj)?.takeUnless { it.isAvatar } ?: obj
+        } else {
+            obj
+        }
+    val showWorldInventoryActions = canPerformWorldObjectInventoryActions(obj, attachRoot)
 
     LaunchedEffect(obj.localId, targetId, hit.isAvatar, isConnected) {
         if (!isConnected) return@LaunchedEffect
@@ -263,6 +299,20 @@ fun WorldActionSheet(
     var editDesc by remember(hit, props?.description) { mutableStateOf(props?.description.orEmpty()) }
     var showProfile by remember(hit) { mutableStateOf(false) }
     var statusMsg by remember(hit) { mutableStateOf<String?>(null) }
+    val unpackProgress by host.unpackProgress.collectAsState()
+    val unpackRunning = unpackProgress is UnpackProgressState.Working
+    var trackingUnpack by remember(hit) { mutableStateOf(unpackProgress is UnpackProgressState.Working) }
+
+    LaunchedEffect(unpackProgress, trackingUnpack) {
+        if (unpackProgress is UnpackProgressState.Working) {
+            trackingUnpack = true
+        }
+        if (trackingUnpack) {
+            worldActionUnpackStatusMessage(unpackProgress)?.let { message ->
+                statusMsg = message
+            }
+        }
+    }
 
     DisposableEffect(host.worldInput) {
         onDispose {
@@ -375,7 +425,16 @@ fun WorldActionSheet(
                     ThemedHudChip(
                         label = "Focus",
                         icon = Icons.Filled.CenterFocusStrong,
-                        onClick = { onFocusCamera(hit.worldPoint) },
+                        onClick = {
+                            onFocusCamera(
+                                CameraFocusTarget(
+                                    fallbackPosition = hit.worldPoint,
+                                    localId = obj.localId,
+                                    fullId = targetId,
+                                    displayName = displayName,
+                                ),
+                            )
+                        },
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_focus"),
                     )
                     ThemedHudChip(
@@ -481,12 +540,12 @@ fun WorldActionSheet(
                 }
             } else {
                 val touchLabel = props?.touchName?.takeIf { it.isNotBlank() } ?: "Touch"
-                val sitLabel = props?.sitName?.takeIf { it.isNotBlank() } ?: "Sit"
+                val sitLabel = props?.sitName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.world_world_sit)
 
                 if (mediaFace != null) {
                     val activeMediaUrl = SharedMediaLogic.activeUrlFor(mediaFace.entry, mediaImpl)
                     val stateLabel = SharedMediaLogic.formatPlaybackState(mediaImpl?.state)
-                    Surface(
+                    ThemedClickableSurface(
                         onClick = { onOpenSharedMedia(hit, mediaFace.faceIndex) },
                         color = cs.surfaceContainerHigh,
                         shape = MaterialTheme.shapes.small,
@@ -557,7 +616,7 @@ fun WorldActionSheet(
                             if (touchBlockedByRlva) {
                                 statusMsg = "Touch blocked by RLVa (max %.1f m)".format(maxTouchDist)
                             } else if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                    session.touchObject(obj.localId, hit.faceIndex, hit.worldPoint, hit.uv, hit.st)
+                                    session.touchObject(obj.localId, hit.faceIndex, hit.worldPoint, hit.uv, hit.st, hit.normal, hit.binormal)
                                 }
                             ) {
                                 statusMsg = "Touched face ${hit.faceIndex}"
@@ -567,7 +626,7 @@ fun WorldActionSheet(
                     )
                     if (isSeated) {
                         ThemedHudChip(
-                            label = "Stand",
+                            label = stringResource(R.string.world_world_action_stand),
                             icon = Icons.Filled.EventSeat,
                             active = true,
                             accent = cs.tertiary,
@@ -582,18 +641,29 @@ fun WorldActionSheet(
                             },
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_stand"),
                         )
-                    } else if (targetId != null) {
+                    }
+                    if (targetId != null) {
                         ThemedHudChip(
                             label = sitLabel,
                             icon = Icons.Filled.EventSeat,
+                            enabled = !sitBlockedByRlva,
+                            stateDescription = if (sitBlockedByRlva) stringResource(R.string.world_rlva_locked_state) else null,
                             onClick = {
-                                var ok = false
-                                if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                        val sitOffset = WorldPicker.localSitOffset(hit, session.scene)
-                                        ok = session.sitOn(targetId, sitOffset)
+                                if (sitBlockedByRlva) {
+                                    statusMsg = if (sitTooFarByRlva) {
+                                        "Sit blocked by RLVa (max %.1f m)".format(maxSitDist)
+                                    } else {
+                                        "Sit blocked by RLVa"
                                     }
-                                ) {
-                                    statusMsg = if (ok) "Sitting on $displayName" else "Sit blocked by RLVa"
+                                } else {
+                                    var ok = false
+                                    if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
+                                            val sitOffset = WorldPicker.localSitOffset(hit, session.scene)
+                                            ok = session.sitOn(targetId, sitOffset)
+                                        }
+                                    ) {
+                                        statusMsg = if (ok) "Sitting on $displayName" else "Sit blocked by RLVa"
+                                    }
                                 }
                             },
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_sit"),
@@ -633,7 +703,16 @@ fun WorldActionSheet(
                     ThemedHudChip(
                         label = "Focus",
                         icon = Icons.Filled.CenterFocusStrong,
-                        onClick = { onFocusCamera(hit.worldPoint) },
+                        onClick = {
+                            onFocusCamera(
+                                CameraFocusTarget(
+                                    fallbackPosition = hit.worldPoint,
+                                    localId = obj.localId,
+                                    fullId = targetId,
+                                    displayName = displayName,
+                                ),
+                            )
+                        },
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_focus"),
                     )
                     ThemedHudChip(
@@ -667,10 +746,32 @@ fun WorldActionSheet(
                         )
                     }
                 }
+                if (!isSeated && targetId != null && sitBlockedByRlva) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.testTag("world_action_sit_rlva_notice"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Block,
+                            contentDescription = null,
+                            tint = cs.tertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (sitTooFarByRlva) {
+                                stringResource(R.string.world_action_sit_blocked_rlva_max, maxSitDist)
+                            } else {
+                                stringResource(R.string.world_action_sit_blocked_rlva)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.tertiary,
+                        )
+                    }
+                }
 
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
                 ThemedSectionTitle("Build & Inventory")
-                val attachRoot = session.scene.attachmentRoot(obj)
                 val selfAvatarLocalId = session.selfId?.let { session.scene.findByFullId(it)?.localId }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -727,7 +828,7 @@ fun WorldActionSheet(
                             onClick = {
                                 var ok = false
                                 if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                        ok = session.attachWorldObject(obj.localId, attachmentPt = 0, add = true)
+                                        ok = session.attachWorldObject(worldActionRoot.localId, attachmentPt = 0, add = true)
                                     }
                                 ) {
                                     statusMsg = if (ok) "Attached $displayName" else "Attach blocked by RLVa"
@@ -736,45 +837,58 @@ fun WorldActionSheet(
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_attach"),
                         )
                     }
-                    ThemedHudChip(
-                        label = "Unpack",
-                        icon = Icons.Filled.Unarchive,
-                        onClick = {
-                            if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                    host.unpackRezzedObject(obj, displayName)
+                    if (showWorldInventoryActions) {
+                        ThemedHudChip(
+                            label = "Unpack",
+                            icon = Icons.Filled.Unarchive,
+                            enabled = !unpackRunning,
+                            onClick = {
+                                if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
+                                        trackingUnpack = true
+                                        val unpackDisplayName = if (worldActionRoot.localId != obj.localId) {
+                                            val rootProps = (worldActionRoot.fullId?.let { propsMap[it] })
+                                                ?: session.objectPropertiesFor(worldActionRoot.localId, worldActionRoot.fullId)
+                                            rootProps?.name?.takeIf { it.isNotBlank() } ?: displayName
+                                        } else {
+                                            displayName
+                                        }
+                                        onUnpackRezzedObject(worldActionRoot, unpackDisplayName)
+                                    }
+                                ) {
+                                    worldActionUnpackStatusMessage(host.unpackProgress.value)?.let { message ->
+                                        statusMsg = message
+                                    }
                                 }
-                            ) {
-                                statusMsg = "Unpacking contents of $displayName to Inventory…"
-                            }
-                        },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_unpack"),
-                    )
-                    ThemedHudChip(
-                        label = "Take",
-                        icon = Icons.Filled.Inventory2,
-                        onClick = {
-                            if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                    session.takeObject(obj.localId)
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_unpack"),
+                        )
+                        ThemedHudChip(
+                            label = "Take",
+                            icon = Icons.Filled.Inventory2,
+                            onClick = {
+                                if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
+                                        session.takeObject(worldActionRoot.localId)
+                                    }
+                                ) {
+                                    statusMsg = "Take request sent"
                                 }
-                            ) {
-                                statusMsg = "Take request sent"
-                            }
-                        },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_take"),
-                    )
-                    ThemedHudChip(
-                        label = "Take Copy",
-                        icon = Icons.Filled.ContentCopy,
-                        onClick = {
-                            if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                    session.takeCopyObject(obj.localId)
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_take"),
+                        )
+                        ThemedHudChip(
+                            label = "Take Copy",
+                            icon = Icons.Filled.ContentCopy,
+                            onClick = {
+                                if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
+                                        session.takeCopyObject(worldActionRoot.localId)
+                                    }
+                                ) {
+                                    statusMsg = "Take Copy request sent"
                                 }
-                            ) {
-                                statusMsg = "Take Copy request sent"
-                            }
-                        },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_take_copy"),
-                    )
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_take_copy"),
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
@@ -783,34 +897,36 @@ fun WorldActionSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    ThemedHudChip(
-                        label = "Return",
-                        icon = Icons.AutoMirrored.Filled.Undo,
-                        accent = cs.error,
-                        onClick = {
-                            showDetails = false
-                            showBuyConfirm = false
-                            showDeleteConfirm = false
-                            showEdit = false
-                            showReturnConfirmDialog = true
-                        },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_return"),
-                    )
-                    ThemedHudChip(
-                        label = "Delete",
-                        icon = Icons.Filled.Delete,
-                        checked = showDeleteConfirm,
-                        accent = cs.error,
-                        onClick = {
-                            showDeleteConfirm = !showDeleteConfirm
-                            if (showDeleteConfirm) {
+                    if (showWorldInventoryActions) {
+                        ThemedHudChip(
+                            label = "Return",
+                            icon = Icons.AutoMirrored.Filled.Undo,
+                            accent = cs.error,
+                            onClick = {
                                 showDetails = false
                                 showBuyConfirm = false
+                                showDeleteConfirm = false
                                 showEdit = false
-                            }
-                        },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_delete"),
-                    )
+                                showReturnConfirmDialog = true
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_return"),
+                        )
+                        ThemedHudChip(
+                            label = "Delete",
+                            icon = Icons.Filled.Delete,
+                            checked = showDeleteConfirm,
+                            accent = cs.error,
+                            onClick = {
+                                showDeleteConfirm = !showDeleteConfirm
+                                if (showDeleteConfirm) {
+                                    showDetails = false
+                                    showBuyConfirm = false
+                                    showEdit = false
+                                }
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("world_action_delete"),
+                        )
+                    }
                     if (targetId != null) {
                         val isMuted = targetId in mutedIds
                         ThemedHudChip(
@@ -895,7 +1011,7 @@ fun WorldActionSheet(
             }
 
             // Inline Delete confirmation drawer
-            if (showDeleteConfirm && !hit.isAvatar) {
+            if (showDeleteConfirm && !hit.isAvatar && showWorldInventoryActions) {
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
                 Surface(
                     color = cs.errorContainer.copy(alpha = 0.6f),
@@ -924,7 +1040,7 @@ fun WorldActionSheet(
                                 onClick = {
                                     showDeleteConfirm = false
                                     if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                                            session.trashObject(obj.localId)
+                                            session.trashObject(worldActionRoot.localId)
                                         }
                                     ) {
                                         statusMsg = "Move to Trash request sent"
@@ -1081,17 +1197,21 @@ fun WorldActionSheet(
             }
 
             statusMsg?.let {
+                val isUnpackAlert = trackingUnpack && (
+                    it == (unpackProgress as? UnpackProgressState.Error)?.reason ||
+                        it == (unpackProgress as? UnpackProgressState.Unconfirmed)?.reason
+                    )
                 Text(
                     text = it,
                     style = MaterialTheme.typography.labelMedium,
-                    color = cs.primary,
+                    color = if (isUnpackAlert) cs.error else cs.primary,
                     modifier = Modifier.linkpointPoliteStatus(),
                 )
             }
         }
     }
 
-    if (showPermanentDeleteDialog && !hit.isAvatar) {
+    if (showPermanentDeleteDialog && !hit.isAvatar && showWorldInventoryActions) {
         ConfirmDestructiveDialog(
             title = stringResource(R.string.world_confirm_delete_object_title),
             message = stringResource(R.string.world_confirm_delete_object_message, displayName),
@@ -1099,7 +1219,7 @@ fun WorldActionSheet(
             onConfirm = {
                 showPermanentDeleteDialog = false
                 if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                        session.deleteObject(obj.localId)
+                        session.deleteObject(worldActionRoot.localId)
                     }
                 ) {
                     onDismiss()
@@ -1110,7 +1230,7 @@ fun WorldActionSheet(
         )
     }
 
-    if (showReturnConfirmDialog && !hit.isAvatar) {
+    if (showReturnConfirmDialog && !hit.isAvatar && showWorldInventoryActions) {
         ConfirmDestructiveDialog(
             title = stringResource(R.string.world_confirm_return_object_title),
             message = stringResource(R.string.world_confirm_return_object_message, displayName),
@@ -1118,7 +1238,7 @@ fun WorldActionSheet(
             onConfirm = {
                 showReturnConfirmDialog = false
                 if (runConnectedSessionAction(session, disconnectedMsg, { statusMsg = it }) {
-                        session.returnObject(obj.localId)
+                        session.returnObject(worldActionRoot.localId)
                     }
                 ) {
                     statusMsg = "Return request sent"
@@ -1303,6 +1423,7 @@ fun ObjectDetailsDialog(
                 knownNames[id]?.takeIf { it.isNotBlank() } ?: "—"
             }
         } ?: "—"
+    val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
     var feedback by remember(hit) { mutableStateOf<String?>(null) }
     var showBuySheet by remember(hit) { mutableStateOf(false) }
 
@@ -1332,8 +1453,12 @@ fun ObjectDetailsDialog(
             ) {
                 ThemedButton(
                     onClick = {
-                        session.touchObject(obj.localId, hit.faceIndex, hit.worldPoint, hit.uv, hit.st)
-                        feedback = "Touched $displayName"
+                        if (runConnectedSessionAction(session, disconnectedMsg, { feedback = it }) {
+                                val _ = session.touchObject(obj.localId, hit.faceIndex, hit.worldPoint, hit.uv, hit.st, hit.normal, hit.binormal)
+                            }
+                        ) {
+                            feedback = "Touched $displayName"
+                        }
                     },
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("object_dialog_touch"),
                 ) { Text(props?.touchName?.takeIf { it.isNotBlank() } ?: "Touch") }
@@ -1347,7 +1472,8 @@ fun ObjectDetailsDialog(
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("object_dialog_stand"),
                         variant = ThemedButtonVariant.OUTLINED,
                     ) { Text(stringResource(R.string.world_world_action_stand)) }
-                } else if (targetId != null) {
+                }
+                if (targetId != null) {
                     ThemedButton(
                         onClick = {
                             val sitOffset = WorldPicker.localSitOffset(hit, session.scene)
@@ -1356,7 +1482,7 @@ fun ObjectDetailsDialog(
                         },
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("object_dialog_sit"),
                         variant = ThemedButtonVariant.OUTLINED,
-                    ) { Text(props?.sitName?.takeIf { it.isNotBlank() } ?: "Sit") }
+                    ) { Text(props?.sitName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.world_world_sit)) }
                 }
 
                 if (props?.isForSale == true) {

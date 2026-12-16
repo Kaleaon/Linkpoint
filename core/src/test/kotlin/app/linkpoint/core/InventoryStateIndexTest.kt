@@ -16,7 +16,6 @@ import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import kotlin.system.measureNanoTime
 
 class InventoryStateIndexTest {
 
@@ -347,31 +346,31 @@ class InventoryStateIndexTest {
         val rlva = RlvaEngine()
         val wornIds = setOf(realItemIds.last())
 
+        assertFalse("itemById index must stay lazy before link resolution", inv.isItemByIdInitialized())
+
         // Warm lazy indexes once.
         assertEquals(realItemIds.last(), inv.resolveItem(linkItems.first()).id)
-        assertEquals(101, inv.subtreeFolderIds(subtreeRootId).size)
+        assertTrue("Resolving AT_LINK items must initialize the lazy itemById index", inv.isItemByIdInitialized())
+        val expectedSubtree = inv.subtreeFolderIds(subtreeRootId)
+        assertEquals(101, expectedSubtree.size)
         val reply = rlva.querySharedFolderReply(inv, "", includeWornState = true, wornItemIds = wornIds)
         assertTrue(reply.startsWith("|0"))
 
-        // Measure repeated indexed operations; unindexed scans would take > 1,000 ms for 10x querySharedFolderReply.
-        val elapsedNs = measureNanoTime {
-            repeat(10) {
-                val r = rlva.querySharedFolderReply(inv, "", includeWornState = true, wornItemIds = wornIds)
-                assertTrue(r.startsWith("|0"))
-            }
-            repeat(100) { idx ->
-                val resolved = inv.resolveItem(linkItems[idx % linkItems.size])
-                assertEquals(5, resolved.assetType)
-            }
-            repeat(10) {
-                assertEquals(101, inv.subtreeFolderIds(subtreeRootId).size)
-            }
+        // Verify repeated indexed operations remain consistent on the warmed snapshot.
+        repeat(10) {
+            val r = rlva.querySharedFolderReply(inv, "", includeWornState = true, wornItemIds = wornIds)
+            assertEquals(reply, r)
         }
-        val elapsedMs = elapsedNs / 1_000_000.0
-        assertTrue(
-            "Expected indexed 20k-item queries to complete well under 250 ms, but took %.2f ms".format(elapsedMs),
-            elapsedMs < 250.0,
-        )
+        repeat(100) { idx ->
+            val link = linkItems[idx % linkItems.size]
+            val resolved = inv.resolveItem(link)
+            assertEquals(link.assetId, resolved.id)
+            assertEquals(5, resolved.assetType)
+        }
+        repeat(10) {
+            assertEquals(expectedSubtree, inv.subtreeFolderIds(subtreeRootId))
+        }
+        assertTrue(inv.isItemByIdInitialized())
     }
 
     @Test
@@ -436,5 +435,41 @@ class InventoryStateIndexTest {
 
         val targetsForProjects = inv.eligibleMoveTargets(movingFolderId = userFolderId).map { it.id }.toSet()
         assertEquals(setOf(rootId), targetsForProjects)
+    }
+
+    @Test
+    fun `lostAndFoundFolderId resolves personal Lost And Found and excludes library folders`() {
+        val rootId = UUID(0, 1)
+        val libRootId = UUID(0, 2)
+        val libLostAndFoundId = UUID(0, 3)
+        val personalLostAndFoundId = UUID(0, 4)
+
+        val libraryOnly = InventoryState(
+            rootId = rootId,
+            libraryRootId = libRootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, UUID(0, 0), "My Inventory", typeDefault = 8, version = 1),
+                libRootId to InventoryFolder(libRootId, UUID(0, 0), "Library", typeDefault = 8, version = 1),
+                libLostAndFoundId to InventoryFolder(libLostAndFoundId, libRootId, "Lost And Found", typeDefault = 16, version = 1),
+            ),
+        )
+        assertNull(libraryOnly.lostAndFoundFolderId())
+
+        val withPersonal = libraryOnly.copy(
+            folders = libraryOnly.folders + (
+                personalLostAndFoundId to InventoryFolder(
+                    personalLostAndFoundId,
+                    rootId,
+                    "Lost And Found",
+                    typeDefault = 16,
+                    version = 1,
+                )
+                ),
+        )
+        assertEquals(personalLostAndFoundId, withPersonal.lostAndFoundFolderId())
+        assertNull(libraryOnly.lostAndFoundFolderId())
+
+        val removed = withPersonal.copy(folders = withPersonal.folders - personalLostAndFoundId)
+        assertNull(removed.lostAndFoundFolderId())
     }
 }

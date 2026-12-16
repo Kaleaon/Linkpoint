@@ -81,10 +81,13 @@ internal object GlesOffscreenFormatPolicy {
         listOf(GL_DEPTH_COMPONENT16)
     }
 
-    fun colorTargetCandidates(isEs3: Boolean): List<GlesColorTargetSpec> = if (isEs3) {
-        listOf(SPEC_RGBA16F, SPEC_R11F_G11F_B10F, SPEC_RGBA8)
-    } else {
-        listOf(SPEC_RGBA_ES2)
+    fun colorTargetCandidates(
+        isEs3: Boolean,
+        requireHdr: Boolean = true,
+    ): List<GlesColorTargetSpec> = when {
+        !isEs3 -> listOf(SPEC_RGBA_ES2)
+        requireHdr -> listOf(SPEC_RGBA16F, SPEC_R11F_G11F_B10F, SPEC_RGBA8)
+        else -> listOf(SPEC_RGBA8)
     }
 
     fun selectDepthRenderbufferFormat(
@@ -94,8 +97,9 @@ internal object GlesOffscreenFormatPolicy {
 
     fun selectColorTarget(
         isEs3: Boolean,
+        requireHdr: Boolean = true,
         isSupported: (GlesColorTargetSpec) -> Boolean,
-    ): GlesColorTargetSpec? = colorTargetCandidates(isEs3).firstOrNull(isSupported)
+    ): GlesColorTargetSpec? = colorTargetCandidates(isEs3, requireHdr).firstOrNull(isSupported)
 }
 
 /**
@@ -176,17 +180,51 @@ internal data class GlesPostProcessUniforms(
 }
 
 /**
- * Full-screen post-processing, cinematic color grading, depth-of-field bokeh, and crepuscular
- * god-rays pass for Linkpoint's OpenGL ES renderer.
+ * Pure-Kotlin FBO allocation plan for [GlesPostBloomPass] so JVM unit tests can verify that
+ * Battery Saver, Picture-in-Picture, and scaled-scene-only modes allocate only `sceneFbo` without
+ * creating unused bloom or DoF FBOs, and that ES 2.0 / broken-FBO fallbacks allocate nothing.
+ */
+internal data class GlesOffscreenAllocationPlan(
+    val allocateSceneFbo: Boolean,
+    val allocateBloomFbos: Boolean,
+    val allocateDofFbos: Boolean,
+    val allocateDepthTexture: Boolean,
+    val sceneWidth: Int,
+    val sceneHeight: Int,
+    val preferHdrColorTarget: Boolean = true,
+)
+
+/**
+ * Pure-Kotlin scene color-space routing policy for OpenGL ES 3.0:
+ * - When `usePostComposite` is true, all scene passes write linear HDR radiance (`uLinearOutput = 1`,
+ *   `uToneMapEnabled = 0`) into `sceneFbo` so `POST_BLOOM` performs tone mapping and `linearToSrgb`
+ *   encoding exactly once when compositing to framebuffer `0`.
+ * - When `usePostComposite` is false (direct-to-screen, scaled-blit, stereo, cubemap, or ES 2.0),
+ *   every scene pass outputs display sRGB (`uLinearOutput = 0`, `uToneMapEnabled = 1`).
+ */
+internal data class GlesSceneColorSpaceMode(
+    val linearOutput: Boolean,
+    val directToneMap: Boolean,
+    val linearOutputUniform: Float,
+    val toneMapEnabledUniform: Float,
+)
+
+/**
+ * Full-screen post-processing, scaled-scene FBO upscaling, cinematic color grading,
+ * depth-of-field bokeh, and crepuscular god-rays pass for Linkpoint's OpenGL ES renderer.
  *
- * - On **GLES 3.0** (when bloom or cinematic grading/DoF is active and Battery Saver is off),
- *   renders the 3D world into an offscreen color+depth FBO, runs optional half-resolution bloom
- *   extract+blur and optional depth-driven separable bokeh blur, and composites with selectable
- *   tone mapping, exposure EV, white balance, 3-way grading, contrast, and saturation.
- * - On **GLES 2.0**, Battery Saver mode, or if any GPU rejects the FBO attachment, gracefully skips
- *   offscreen FBO allocation and lets the forward shaders apply direct ACES tone mapping + analytic glow.
+ * - On **GLES 3.0** (when post-processing or dynamic resolution scaling is active), renders the
+ *   3D world into an offscreen color+depth `sceneFbo` at scaled or native scene dimensions.
+ *   Allocates half-resolution `bloomFboA/B` and `dofFboA/B` only when bloom or DoF is active so
+ *   Battery Saver and Picture-in-Picture allocate only `sceneFbo`.
+ * - When post-processing is active, runs optional bloom/DoF and composites onto default
+ *   framebuffer `0` at full native viewport dimensions. When post-processing is inactive and the
+ *   scene is scaled, blits `sceneFbo` linearly to framebuffer `0` via `GLES30.glBlitFramebuffer`.
+ * - On **GLES 2.0** or if any GPU rejects the FBO attachment, gracefully skips offscreen FBO
+ *   allocation and lets the forward shaders render directly into framebuffer `0` with direct
+ *   ACES tone mapping + analytic glow.
  * - If a mobile ES 3.0 GPU rejects sampleable depth-texture FBO attachment, falls back cleanly to a
- *   standard depth renderbuffer and disables DoF while keeping bloom and color grading active.
+ *   standard depth renderbuffer and disables DoF while keeping bloom, scaling, and grading active.
  * - Also drives the additive **Sun & Moon God Rays** screen-space scattering overlay on both ES 3.0 & ES 2.0.
  */
 internal class GlesPostBloomPass(
@@ -208,13 +246,17 @@ internal class GlesPostBloomPass(
     private var fboWidth = 0
     private var fboHeight = 0
     private var fboBroken = false
+    private var bloomFbosAllocated = false
     private var depthTexAllocated = false
     private var depthTexUnsupported = false
     private var activeOffscreen = false
+    private var allocatedHdrRequested = false
     private var activeColorTarget: GlesColorTargetSpec =
         if (isEs3) GlesOffscreenFormatPolicy.SPEC_RGBA8 else GlesOffscreenFormatPolicy.SPEC_RGBA_ES2
 
     val isOffscreenActive: Boolean get() = activeOffscreen
+    val isFboBroken: Boolean get() = fboBroken
+    val isBloomFbosAllocated: Boolean get() = bloomFbosAllocated
     val isHdrColorTargetActive: Boolean get() = activeColorTarget.isHdrFloat
     val isDepthTexReady: Boolean get() = depthTexAllocated && sceneDepthTex != 0 && dofFboA != 0 && dofFboB != 0
 
@@ -254,33 +296,123 @@ internal class GlesPostBloomPass(
     }
 
     /**
-     * Prepare the render target for the 3D world pass.
-     * Returns `true` when rendering into the offscreen ES 3.0 post-processing FBO, or `false` when
-     * rendering directly into the default surface framebuffer.
+     * Prepare the render target for the 3D world pass at [sceneWidth] x [sceneHeight] (which may
+     * be scaled independently of the native display viewport).
+     *
+     * Returns `true` when rendering into the offscreen ES 3.0 `sceneFbo`, or `false` when
+     * rendering directly into the default surface framebuffer (`0`).
      */
     fun beginScenePass(
-        width: Int,
-        height: Int,
-        wantOffscreenPost: Boolean,
+        sceneWidth: Int,
+        sceneHeight: Int,
+        wantOffscreenScene: Boolean,
+        wantBloom: Boolean = false,
         wantDofDepth: Boolean = false,
+        wantHdrColorTarget: Boolean = true,
     ): Boolean {
         activeOffscreen = false
-        if (!isEs3 || !wantOffscreenPost || fboBroken || width < 16 || height < 16 || quadVbo == 0) {
+        val plan =
+            resolveAllocationPlan(
+                isEs3 = isEs3,
+                fboBroken = fboBroken,
+                sceneWidth = sceneWidth,
+                sceneHeight = sceneHeight,
+                wantOffscreenScene = wantOffscreenScene,
+                wantBloom = wantBloom,
+                wantDofDepth = wantDofDepth,
+                depthTexUnsupported = depthTexUnsupported,
+                preferHdrColorTarget = wantHdrColorTarget,
+            )
+        if (!plan.allocateSceneFbo || quadVbo == 0) {
+            destroyFbos()
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             return false
         }
-        val needDepthTex = wantDofDepth && !depthTexUnsupported
-        if (width != fboWidth || height != fboHeight || sceneFbo == 0 || (needDepthTex && !depthTexAllocated)) {
-            if (!allocateFbos(width, height, wantDepthTex = needDepthTex)) {
+        val needSceneRealloc =
+            needsSceneFboReallocation(
+                hasSceneFbo = sceneFbo != 0,
+                allocatedWidth = fboWidth,
+                allocatedHeight = fboHeight,
+                allocatedHdrRequested = allocatedHdrRequested,
+                depthTexAllocated = depthTexAllocated,
+                plan = plan,
+            )
+        if (needSceneRealloc) {
+            if (!allocateFbos(
+                    width = plan.sceneWidth,
+                    height = plan.sceneHeight,
+                    wantBloom = plan.allocateBloomFbos,
+                    wantDepthTex = plan.allocateDepthTexture,
+                    wantHdrColorTarget = plan.preferHdrColorTarget,
+                )
+            ) {
                 destroyFbos()
                 fboBroken = true
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
                 return false
             }
+        } else {
+            val halfW = (fboWidth / 2).coerceAtLeast(1)
+            val halfH = (fboHeight / 2).coerceAtLeast(1)
+            if (plan.allocateBloomFbos && !bloomFbosAllocated) {
+                if (!allocateBloomFbos(halfW, halfH, activeColorTarget)) {
+                    destroyFbos()
+                    fboBroken = true
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                    return false
+                }
+            } else if (!plan.allocateBloomFbos && bloomFbosAllocated) {
+                destroyBloomFbos()
+            }
+            if (plan.allocateDofFbos && depthTexAllocated && (dofFboA == 0 || dofFboB == 0)) {
+                if (!allocateDofFbos(halfW, halfH)) {
+                    destroyDofFbos()
+                    depthTexUnsupported = true
+                    depthTexAllocated = false
+                }
+            } else if (!plan.allocateDofFbos && (dofFboA != 0 || dofFboB != 0)) {
+                destroyDofFbos()
+            }
         }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sceneFbo)
         activeOffscreen = true
         return true
+    }
+
+    /**
+     * Finish the offscreen ES 3.0 scaled-scene pass when post-processing is inactive by linearly
+     * upscaling `sceneFbo` onto default framebuffer `0` at full native [viewportWidth] x
+     * [viewportHeight], then restoring the default framebuffer and native viewport for HUD drawing.
+     */
+    fun finishAndBlitToDefault(
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ) {
+        if (!activeOffscreen) return
+        activeOffscreen = false
+        val dstW = viewportWidth.coerceAtLeast(1)
+        val dstH = viewportHeight.coerceAtLeast(1)
+        if (!isEs3 || sceneFbo == 0 || fboWidth <= 0 || fboHeight <= 0) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, dstW, dstH)
+            return
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, sceneFbo)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+        GLES30.glBlitFramebuffer(
+            0,
+            0,
+            fboWidth,
+            fboHeight,
+            0,
+            0,
+            dstW,
+            dstH,
+            GLES20.GL_COLOR_BUFFER_BIT,
+            GLES20.GL_LINEAR,
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, dstW, dstH)
     }
 
     /**
@@ -292,6 +424,7 @@ internal class GlesPostBloomPass(
         frame: AuroraAtmosphereFrame,
         timeSeconds: Float,
         aspect: Float,
+        linearOutput: Boolean = false,
     ) {
         if (program == null || quadVbo == 0 || frame.godRaysStrength <= 0.004f) return
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
@@ -306,6 +439,10 @@ internal class GlesPostBloomPass(
         GLES20.glUniform1f(program.uniform("uRayStrength"), frame.godRaysStrength)
         GLES20.glUniform1f(program.uniform("uTime"), timeSeconds)
         GLES20.glUniform1f(program.uniform("uAspect"), aspect.coerceIn(0.35f, 4.0f))
+        val linearOutLoc = program.uniform("uLinearOutput")
+        if (linearOutLoc >= 0) {
+            GLES20.glUniform1f(linearOutLoc, if (linearOutput) 1f else 0f)
+        }
 
         drawQuad(program)
 
@@ -365,8 +502,11 @@ internal class GlesPostBloomPass(
         val uStrength = program.uniform("uBloomStrength")
         val uExp = program.uniform("uExposure")
 
+        val bloomReady = bloomFbosAllocated && bloomFboA != 0 && bloomFboB != 0 && bloomTexA != 0 && bloomTexB != 0
+        val runBloom = uniforms.bloomActive && bloomReady
+
         GLES20.glUniform1f(uThresh, uniforms.bloomThreshold)
-        GLES20.glUniform1f(uStrength, uniforms.bloomStrength)
+        GLES20.glUniform1f(uStrength, if (runBloom) uniforms.bloomStrength else 0f)
         GLES20.glUniform1f(uExp, uniforms.baseExposure)
         GLES20.glUniform1i(program.uniform("uToneMapper"), uniforms.toneMapperId)
         GLES20.glUniform1f(program.uniform("uGradeExposureEv"), uniforms.gradeExposureEv)
@@ -382,7 +522,7 @@ internal class GlesPostBloomPass(
         GLES20.glUniform1f(program.uniform("uDofCocScale"), uniforms.dofCocScale)
         GLES20.glUniform2f(program.uniform("uCameraNearFar"), uniforms.cameraNear, uniforms.cameraFar)
 
-        if (uniforms.bloomActive) {
+        if (runBloom) {
             // Pass 0: Bright-pass extract + downsample (sceneColorTex -> bloomFboA)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bloomFboA)
             GLES20.glViewport(0, 0, halfW, halfH)
@@ -446,7 +586,7 @@ internal class GlesPostBloomPass(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneColorTex)
         GLES20.glUniform1i(uScene, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (uniforms.bloomActive) bloomTexA else sceneColorTex)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (runBloom) bloomTexA else sceneColorTex)
         GLES20.glUniform1i(uBloom, 1)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (uniforms.dofActive) sceneDepthTex else sceneColorTex)
@@ -484,21 +624,22 @@ internal class GlesPostBloomPass(
     private fun allocateFbos(
         width: Int,
         height: Int,
+        wantBloom: Boolean,
         wantDepthTex: Boolean,
+        wantHdrColorTarget: Boolean,
     ): Boolean {
         destroyFbos()
         val halfW = (width / 2).coerceAtLeast(1)
         val halfH = (height / 2).coerceAtLeast(1)
 
-        val fbos = IntArray(3)
-        GLES20.glGenFramebuffers(3, fbos, 0)
+        val fbos = IntArray(1)
+        GLES20.glGenFramebuffers(1, fbos, 0)
         sceneFbo = fbos[0]
-        bloomFboA = fbos[1]
-        bloomFboB = fbos[2]
+        if (sceneFbo == 0) return false
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sceneFbo)
         var chosenColorSpec: GlesColorTargetSpec? = null
-        for (spec in GlesOffscreenFormatPolicy.colorTargetCandidates(isEs3)) {
+        for (spec in GlesOffscreenFormatPolicy.colorTargetCandidates(isEs3, requireHdr = wantHdrColorTarget)) {
             val candidateTex = createColorTexture(width, height, spec)
             if (candidateTex == 0) continue
             GLES20.glFramebufferTexture2D(
@@ -592,34 +733,10 @@ internal class GlesPostBloomPass(
             }
         }
 
-        bloomTexA = createColorTexture(halfW, halfH, chosenColorSpec)
-        bloomTexB = createColorTexture(halfW, halfH, chosenColorSpec)
-        if (bloomTexA == 0 || bloomTexB == 0) return false
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bloomFboA)
-        GLES20.glFramebufferTexture2D(
-            GLES20.GL_FRAMEBUFFER,
-            GLES20.GL_COLOR_ATTACHMENT0,
-            GLES20.GL_TEXTURE_2D,
-            bloomTexA,
-            0,
-        )
-        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            return false
-        }
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bloomFboB)
-        GLES20.glFramebufferTexture2D(
-            GLES20.GL_FRAMEBUFFER,
-            GLES20.GL_COLOR_ATTACHMENT0,
-            GLES20.GL_TEXTURE_2D,
-            bloomTexB,
-            0,
-        )
-        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            return false
+        if (wantBloom) {
+            if (!allocateBloomFbos(halfW, halfH, chosenColorSpec)) {
+                return false
+            }
         }
 
         if (depthTexAllocated) {
@@ -633,6 +750,56 @@ internal class GlesPostBloomPass(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         fboWidth = width
         fboHeight = height
+        allocatedHdrRequested = wantHdrColorTarget
+        return true
+    }
+
+    private fun allocateBloomFbos(
+        halfW: Int,
+        halfH: Int,
+        colorSpec: GlesColorTargetSpec,
+    ): Boolean {
+        destroyBloomFbos()
+        val fbos = IntArray(2)
+        GLES20.glGenFramebuffers(2, fbos, 0)
+        bloomFboA = fbos[0]
+        bloomFboB = fbos[1]
+        bloomTexA = createColorTexture(halfW, halfH, colorSpec)
+        bloomTexB = createColorTexture(halfW, halfH, colorSpec)
+        if (bloomFboA == 0 || bloomFboB == 0 || bloomTexA == 0 || bloomTexB == 0) {
+            destroyBloomFbos()
+            return false
+        }
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bloomFboA)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            bloomTexA,
+            0,
+        )
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            destroyBloomFbos()
+            return false
+        }
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, bloomFboB)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            bloomTexB,
+            0,
+        )
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            destroyBloomFbos()
+            return false
+        }
+
+        bloomFbosAllocated = true
         return true
     }
 
@@ -764,6 +931,18 @@ internal class GlesPostBloomPass(
         return tex
     }
 
+    private fun destroyBloomFbos() {
+        val fbos = intArrayOf(bloomFboA, bloomFboB).filter { it != 0 }.toIntArray()
+        if (fbos.isNotEmpty()) GLES20.glDeleteFramebuffers(fbos.size, fbos, 0)
+        val texs = intArrayOf(bloomTexA, bloomTexB).filter { it != 0 }.toIntArray()
+        if (texs.isNotEmpty()) GLES20.glDeleteTextures(texs.size, texs, 0)
+        bloomFboA = 0
+        bloomFboB = 0
+        bloomTexA = 0
+        bloomTexB = 0
+        bloomFbosAllocated = false
+    }
+
     private fun destroyDofFbos() {
         val fbos = intArrayOf(dofFboA, dofFboB).filter { it != 0 }.toIntArray()
         if (fbos.isNotEmpty()) GLES20.glDeleteFramebuffers(fbos.size, fbos, 0)
@@ -775,22 +954,29 @@ internal class GlesPostBloomPass(
         dofTexB = 0
     }
 
+    /**
+     * Release all offscreen scene, bloom, and DoF framebuffers and textures to reclaim VRAM
+     * while keeping [quadVbo] alive for lazy reallocation on the next offscreen [beginScenePass].
+     * Must be called while the EGL context is current.
+     */
+    fun releaseTargets() {
+        destroyFbos()
+    }
+
     private fun destroyFbos() {
+        destroyBloomFbos()
         destroyDofFbos()
-        val fbos = intArrayOf(sceneFbo, bloomFboA, bloomFboB).filter { it != 0 }.toIntArray()
-        if (fbos.isNotEmpty()) GLES20.glDeleteFramebuffers(fbos.size, fbos, 0)
-        val texs = intArrayOf(sceneColorTex, sceneDepthTex, bloomTexA, bloomTexB).filter { it != 0 }.toIntArray()
+        if (sceneFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(sceneFbo), 0)
+        val texs = intArrayOf(sceneColorTex, sceneDepthTex).filter { it != 0 }.toIntArray()
         if (texs.isNotEmpty()) GLES20.glDeleteTextures(texs.size, texs, 0)
         if (sceneDepthRb != 0) GLES20.glDeleteRenderbuffers(1, intArrayOf(sceneDepthRb), 0)
         sceneFbo = 0
-        bloomFboA = 0
-        bloomFboB = 0
         sceneColorTex = 0
         sceneDepthTex = 0
-        bloomTexA = 0
-        bloomTexB = 0
         sceneDepthRb = 0
         depthTexAllocated = false
+        allocatedHdrRequested = false
+        activeOffscreen = false
         fboWidth = 0
         fboHeight = 0
     }
@@ -814,6 +1000,61 @@ internal class GlesPostBloomPass(
             ToneMapperCurve.ACES -> TONE_MAPPER_ACES
             ToneMapperCurve.FILMIC -> TONE_MAPPER_FILMIC
             ToneMapperCurve.LINEAR -> TONE_MAPPER_LINEAR
+        }
+
+        fun resolveSceneColorSpace(usePostComposite: Boolean): GlesSceneColorSpaceMode = GlesSceneColorSpaceMode(
+            linearOutput = usePostComposite,
+            directToneMap = !usePostComposite,
+            linearOutputUniform = if (usePostComposite) 1f else 0f,
+            toneMapEnabledUniform = if (usePostComposite) 0f else 1f,
+        )
+
+        fun needsSceneFboReallocation(
+            hasSceneFbo: Boolean,
+            allocatedWidth: Int,
+            allocatedHeight: Int,
+            allocatedHdrRequested: Boolean,
+            depthTexAllocated: Boolean,
+            plan: GlesOffscreenAllocationPlan,
+        ): Boolean = !hasSceneFbo ||
+            plan.sceneWidth != allocatedWidth ||
+            plan.sceneHeight != allocatedHeight ||
+            plan.preferHdrColorTarget != allocatedHdrRequested ||
+            (plan.allocateDepthTexture && !depthTexAllocated)
+
+        fun resolveAllocationPlan(
+            isEs3: Boolean,
+            fboBroken: Boolean,
+            sceneWidth: Int,
+            sceneHeight: Int,
+            wantOffscreenScene: Boolean,
+            wantBloom: Boolean,
+            wantDofDepth: Boolean,
+            depthTexUnsupported: Boolean = false,
+            preferHdrColorTarget: Boolean = true,
+        ): GlesOffscreenAllocationPlan {
+            val canAllocate = isEs3 && !fboBroken && wantOffscreenScene && sceneWidth >= 16 && sceneHeight >= 16
+            if (!canAllocate) {
+                return GlesOffscreenAllocationPlan(
+                    allocateSceneFbo = false,
+                    allocateBloomFbos = false,
+                    allocateDofFbos = false,
+                    allocateDepthTexture = false,
+                    sceneWidth = sceneWidth.coerceAtLeast(0),
+                    sceneHeight = sceneHeight.coerceAtLeast(0),
+                    preferHdrColorTarget = false,
+                )
+            }
+            val needDepthTex = wantDofDepth && !depthTexUnsupported
+            return GlesOffscreenAllocationPlan(
+                allocateSceneFbo = true,
+                allocateBloomFbos = wantBloom,
+                allocateDofFbos = needDepthTex,
+                allocateDepthTexture = needDepthTex,
+                sceneWidth = sceneWidth,
+                sceneHeight = sceneHeight,
+                preferHdrColorTarget = preferHdrColorTarget || wantBloom || needDepthTex,
+            )
         }
 
         fun resolveUniforms(

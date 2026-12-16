@@ -4,15 +4,18 @@ import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.SpotProjector
 import app.linkpoint.core.scene.StereoConfig
 import app.linkpoint.core.scene.Vec3
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.tan
 
 class StereoHeadTrackingAndFrustumTest {
 
@@ -209,5 +212,91 @@ class StereoHeadTrackingAndFrustumTest {
         // Object directly behind the head-tracked gaze (-Y South) must still be culled.
         val behindHead = monoPose.eye + Vec3(0f, -15f, 0f)
         assertFalse("Stereo frustum should reject objects behind head-tracked gaze", stereoCuller.intersectsSphere(behindHead, 0.5f))
+    }
+
+    private fun testSpotProjector(
+        origin: Vec3 = Vec3(0f, 0f, 2f),
+        axis: Vec3 = Vec3(0f, 1f, 0f),
+        right: Vec3 = Vec3(1f, 0f, 0f),
+        up: Vec3 = Vec3(0f, 0f, 1f),
+        fovDeg: Double = 60.0,
+        aspect: Float = 1f,
+        near: Float = 0.5f,
+        far: Float = 20f,
+        size: Float = 20f,
+    ): SpotProjector = SpotProjector(
+        localId = 77L,
+        texture = UUID(1L, 2L),
+        origin = origin,
+        axis = axis,
+        right = right,
+        up = up,
+        tanHalfFov = tan(Math.toRadians(fovDeg * 0.5)).toFloat(),
+        aspect = aspect,
+        near = near,
+        far = far,
+        range = far - near,
+        focus = 0f,
+        ambiance = 0f,
+        projLod = 8f,
+        colorR = 1f,
+        colorG = 1f,
+        colorB = 1f,
+        falloff = 0.5f,
+        size = size,
+        center = origin + axis * near,
+    )
+
+    @Test
+    fun frustumCullerFromSpotProjector_classifiesInsideOutsideNearFarAndConeExit() {
+        val projector = testSpotProjector(
+            origin = Vec3(0f, 0f, 2f),
+            axis = Vec3(0f, 1f, 0f),
+            right = Vec3(1f, 0f, 0f),
+            up = Vec3(0f, 0f, 1f),
+            fovDeg = 60.0, // tan(30°) ≈ 0.57735
+            aspect = 1.5f,
+            near = 1.0f,
+            far = 20.0f,
+            size = 20.0f,
+        )
+        val culler = FrustumCuller.fromSpotProjector(projector)
+
+        // Points inside the cone (axis center and within horizontal/vertical half-extents).
+        // At y = 10m: halfV ≈ 5.77m, halfH ≈ 8.66m.
+        assertTrue("Center of cone must intersect", culler.intersectsSphere(0f, 10f, 2f, 0.25f))
+        assertTrue("Point within horizontal aspect extent must intersect", culler.intersectsSphere(7.5f, 10f, 2f, 0.25f))
+        assertTrue("Point within vertical extent must intersect", culler.intersectsSphere(0f, 10f, 7.0f, 0.25f))
+
+        // Points outside laterally and vertically.
+        assertFalse("Point well outside right plane must be culled", culler.intersectsSphere(12f, 10f, 2f, 0.5f))
+        assertFalse("Point well outside left plane must be culled", culler.intersectsSphere(-12f, 10f, 2f, 0.5f))
+        assertFalse("Point well above top plane must be culled", culler.intersectsSphere(0f, 10f, 11f, 0.5f))
+        assertFalse("Point well below bottom plane must be culled", culler.intersectsSphere(0f, 10f, -7f, 0.5f))
+
+        // Behind near plane (y < 1.0m, including behind apex at y < 0).
+        assertFalse("Point between apex and near plane must be culled", culler.intersectsSphere(0f, 0.2f, 2f, 0.1f))
+        assertFalse("Point behind projector apex must be culled", culler.intersectsSphere(0f, -5f, 2f, 0.5f))
+
+        // Beyond far plane (y > 20.0m).
+        assertFalse("Point beyond far plane must be culled", culler.intersectsSphere(0f, 22f, 2f, 0.5f))
+
+        // Oversized far is clamped to near + size.
+        val oversizedFarProjector = testSpotProjector(near = 1.0f, far = 100.0f, size = 10.0f)
+        val clampedCuller = FrustumCuller.fromSpotProjector(oversizedFarProjector)
+        assertTrue("Point within near + size must intersect", clampedCuller.intersectsSphere(0f, 10f, 2f, 0.25f))
+        assertFalse("Point beyond near + size must be culled", clampedCuller.intersectsSphere(0f, 15f, 2f, 0.25f))
+
+        // Exiting the cone: previous sphere intersects, new sphere is outside -> prev || new triggers shadow clear.
+        val prevInCone = culler.intersectsSphere(5f, 10f, 2f, 0.5f)
+        val nextOutsideCone = culler.intersectsSphere(15f, 10f, 2f, 0.5f)
+        assertTrue("Previous position inside cone must intersect", prevInCone)
+        assertFalse("Updated position outside cone must not intersect", nextOutsideCone)
+        assertTrue("Cone exit must trigger redraw when checking prev || new", prevInCone || nextOutsideCone)
+
+        // Motion wholly outside the cone must not trigger a redraw.
+        val farPrev = culler.intersectsSphere(30f, 10f, 2f, 0.5f)
+        val farNext = culler.intersectsSphere(31f, 10f, 2f, 0.5f)
+        assertFalse("Out-of-cone motion must not intersect on prev or new", farPrev || farNext)
     }
 }

@@ -304,5 +304,240 @@ class InventoryAsyncQueryAndFilterTest {
             "InventoryScreen must avoid main-thread totalLoadedItemCount during active crawl",
             infoSrc.contains("if (crawlProgress.isCrawling && crawlProgress.indexedItems > 0)"),
         )
+        assertTrue(
+            "InventoryScreen category chips must transition via selectAssetFilter",
+            infoSrc.contains(".selectAssetFilter(assetFilter)"),
+        )
+        assertTrue(
+            "InventoryScreen extra type chips must transition via toggleExtraAssetType",
+            infoSrc.contains(".toggleExtraAssetType(chip.assetType)"),
+        )
+    }
+
+    @Test
+    fun switchingBetweenCategoryAndExtraTypeChipsResetsCompetingGroupAcrossAllFiveTabs() {
+        val cofId = UUID(0, 46)
+        val inboxId = UUID(0, 50)
+        val extraFolderId = UUID(0, 51)
+        val folders = mapOf(
+            rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            extraFolderId to InventoryFolder(extraFolderId, rootId, "Library", 0, 1),
+            cofId to InventoryFolder(cofId, rootId, "Current Outfit", 46, 1),
+            inboxId to InventoryFolder(inboxId, rootId, "Received Items", 50, 1),
+        )
+
+        fun makeItem(
+            id: UUID,
+            parentId: UUID,
+            name: String,
+            assetType: Int,
+            creationDate: Int,
+        ) = InventoryItem(
+            id = id,
+            parentId = parentId,
+            name = name,
+            assetType = assetType,
+            invType = assetType,
+            description = "filter test",
+            assetId = UUID(9, id.leastSignificantBits),
+            ownerMask = InventoryItem.PERM_COPY or InventoryItem.PERM_TRANSFER,
+            creationDate = creationDate,
+        )
+
+        // Populate items of every relevant type in Library (LIBRARY; also excluded from ALL/RECENT),
+        // COF (WORN), and Inbox (INBOX)
+        val allItems = listOf(
+            makeItem(UUID(10, 1), extraFolderId, "Demo Shirt", InventoryActionLogic.ASSET_CLOTHING, 1_700_000_100),
+            makeItem(UUID(10, 2), extraFolderId, "Demo Box", InventoryActionLogic.ASSET_OBJECT, 1_700_000_200),
+            makeItem(UUID(10, 3), extraFolderId, "Demo Wave", InventoryActionLogic.ASSET_GESTURE, 1_700_000_300),
+            makeItem(UUID(10, 4), extraFolderId, "Demo Controller", InventoryActionLogic.ASSET_SCRIPT, 1_700_000_400),
+            makeItem(UUID(10, 5), extraFolderId, "Demo Chime", InventoryActionLogic.ASSET_SOUND, 1_700_000_500),
+        )
+        val wornItems = listOf(
+            makeItem(UUID(20, 1), cofId, "Worn Shirt", InventoryActionLogic.ASSET_CLOTHING, 1_700_000_110),
+            makeItem(UUID(20, 2), cofId, "Worn Box", InventoryActionLogic.ASSET_OBJECT, 1_700_000_210),
+            makeItem(UUID(20, 3), cofId, "Worn Wave", InventoryActionLogic.ASSET_GESTURE, 1_700_000_310),
+            makeItem(UUID(20, 4), cofId, "Worn Controller", InventoryActionLogic.ASSET_SCRIPT, 1_700_000_410),
+            makeItem(UUID(20, 5), cofId, "Worn Chime", InventoryActionLogic.ASSET_SOUND, 1_700_000_510),
+        )
+        val inboxItems = listOf(
+            makeItem(UUID(30, 1), inboxId, "Inbox Shirt", InventoryActionLogic.ASSET_CLOTHING, 1_700_000_120),
+            makeItem(UUID(30, 2), inboxId, "Inbox Box", InventoryActionLogic.ASSET_OBJECT, 1_700_000_220),
+            makeItem(UUID(30, 3), inboxId, "Inbox Wave", InventoryActionLogic.ASSET_GESTURE, 1_700_000_320),
+            makeItem(UUID(30, 4), inboxId, "Inbox Controller", InventoryActionLogic.ASSET_SCRIPT, 1_700_000_420),
+            makeItem(UUID(30, 5), inboxId, "Inbox Chime", InventoryActionLogic.ASSET_SOUND, 1_700_000_520),
+        )
+
+        val state = InventoryState(
+            rootId = rootId,
+            folders = folders,
+            items = mapOf(
+                extraFolderId to allItems,
+                cofId to wornItems,
+                inboxId to inboxItems,
+            ),
+            loaded = folders.keys,
+            libraryRootId = extraFolderId,
+        )
+
+        val extraTypes = listOf(
+            InventoryActionLogic.ASSET_GESTURE to "Wave",
+            InventoryActionLogic.ASSET_SCRIPT to "Controller",
+            InventoryActionLogic.ASSET_SOUND to "Chime",
+        )
+
+        for (tab in InventoryTab.entries) {
+            val basePerms = setOf(InventoryPermissionFilter.COPYABLE)
+            var selection = InventoryChipFilterSelection(
+                filterState = InventoryFilterState(
+                    tab = tab,
+                    permissionFilters = basePerms,
+                    includeTrash = true,
+                ),
+            )
+
+            for ((extraType, expectedToken) in extraTypes) {
+                // Start with a competing category chip (CLOTHING)
+                selection = selection.selectAssetFilter(InventoryAssetFilter.CLOTHING)
+                assertEquals(InventoryAssetFilter.CLOTHING, selection.filterState.assetFilter)
+                assertTrue(selection.selectedAssetTypes.isEmpty())
+                assertEquals(basePerms, selection.filterState.permissionFilters)
+                assertTrue(selection.filterState.includeTrash)
+
+                val clothingVisible = InventoryActionLogic.resolveVisibleEntries(
+                    state = state,
+                    currentFolderId = rootId,
+                    query = "",
+                    filter = selection.filterState,
+                    selectedAssetTypes = selection.selectedAssetTypes,
+                )
+                assertTrue(
+                    "Tab $tab with CLOTHING should return clothing items",
+                    clothingVisible.items.isNotEmpty() && clothingVisible.items.all { it.name.contains("Shirt") },
+                )
+
+                // Switch to Gesture / Script / Sound: must reset assetFilter to ALL
+                selection = selection.toggleExtraAssetType(extraType)
+                assertEquals(InventoryAssetFilter.ALL, selection.filterState.assetFilter)
+                assertEquals(setOf(extraType), selection.selectedAssetTypes)
+                assertEquals(basePerms, selection.filterState.permissionFilters)
+                assertTrue(selection.filterState.includeTrash)
+
+                val extraVisible = InventoryActionLogic.resolveVisibleEntries(
+                    state = state,
+                    currentFolderId = rootId,
+                    query = "",
+                    filter = selection.filterState,
+                    selectedAssetTypes = selection.selectedAssetTypes,
+                )
+                assertTrue(
+                    "Tab $tab switching CLOTHING -> extraType $extraType must return matching items",
+                    extraVisible.items.isNotEmpty() && extraVisible.items.all { it.name.contains(expectedToken) },
+                )
+
+                // Switch from Gesture / Script / Sound to OBJECTS: must clear selectedAssetTypes
+                selection = selection.selectAssetFilter(InventoryAssetFilter.OBJECTS)
+                assertEquals(InventoryAssetFilter.OBJECTS, selection.filterState.assetFilter)
+                assertTrue(selection.selectedAssetTypes.isEmpty())
+                assertEquals(basePerms, selection.filterState.permissionFilters)
+
+                val objectsVisible = InventoryActionLogic.resolveVisibleEntries(
+                    state = state,
+                    currentFolderId = rootId,
+                    query = "",
+                    filter = selection.filterState,
+                    selectedAssetTypes = selection.selectedAssetTypes,
+                )
+                assertTrue(
+                    "Tab $tab switching extraType $extraType -> OBJECTS must return object items",
+                    objectsVisible.items.isNotEmpty() && objectsVisible.items.all { it.name.contains("Box") },
+                )
+            }
+        }
+    }
+
+    @Test
+    fun deselectingLastExtraTypeChipReturnsAllTabToBrowseModeAndSearchQueryKeepsMatches() {
+        val scriptsFolderId = UUID(0, 60)
+        val folders = mapOf(
+            rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            scriptsFolderId to InventoryFolder(scriptsFolderId, rootId, "Scripts", 10, 1),
+        )
+        val scriptItem = InventoryItem(
+            id = UUID(40, 1),
+            parentId = scriptsFolderId,
+            name = "Dance Hud Script",
+            assetType = InventoryActionLogic.ASSET_SCRIPT,
+            invType = 10,
+            description = "auto dance",
+            assetId = UUID(41, 1),
+            creationDate = 1_700_000_600,
+        )
+        val soundItem = InventoryItem(
+            id = UUID(40, 2),
+            parentId = scriptsFolderId,
+            name = "Dance Beat Sound",
+            assetType = InventoryActionLogic.ASSET_SOUND,
+            invType = 1,
+            description = "loop",
+            assetId = UUID(41, 2),
+            creationDate = 1_700_000_650,
+        )
+        val state = InventoryState(
+            rootId = rootId,
+            folders = folders,
+            items = mapOf(scriptsFolderId to listOf(scriptItem, soundItem)),
+            loaded = folders.keys,
+        )
+
+        // Start with CLOTHING active, then activate SCRIPT + SOUND with a non-blank filterQuery
+        var selection = InventoryChipFilterSelection()
+            .selectAssetFilter(InventoryAssetFilter.CLOTHING)
+            .toggleExtraAssetType(InventoryActionLogic.ASSET_SCRIPT)
+        assertEquals(InventoryAssetFilter.ALL, selection.filterState.assetFilter)
+        assertEquals(setOf(InventoryActionLogic.ASSET_SCRIPT), selection.selectedAssetTypes)
+
+        val scriptSearch = InventoryActionLogic.resolveVisibleEntries(
+            state = state,
+            currentFolderId = rootId,
+            query = "Dance",
+            filter = selection.filterState,
+            selectedAssetTypes = selection.selectedAssetTypes,
+        )
+        assertEquals(listOf("Dance Hud Script"), scriptSearch.items.map { it.name })
+
+        // Activate a second extra type (SOUND) while SCRIPT is active
+        selection = selection.toggleExtraAssetType(InventoryActionLogic.ASSET_SOUND)
+        assertEquals(InventoryAssetFilter.ALL, selection.filterState.assetFilter)
+        assertEquals(
+            setOf(InventoryActionLogic.ASSET_SCRIPT, InventoryActionLogic.ASSET_SOUND),
+            selection.selectedAssetTypes,
+        )
+        val multiSearch = InventoryActionLogic.resolveVisibleEntries(
+            state = state,
+            currentFolderId = rootId,
+            query = "Dance",
+            filter = selection.filterState,
+            selectedAssetTypes = selection.selectedAssetTypes,
+        )
+        assertEquals(listOf("Dance Beat Sound", "Dance Hud Script"), multiSearch.items.map { it.name })
+
+        // Deselect SCRIPT then SOUND: assetFilter stays ALL and ALL tab returns to browse mode
+        selection = selection
+            .toggleExtraAssetType(InventoryActionLogic.ASSET_SCRIPT)
+            .toggleExtraAssetType(InventoryActionLogic.ASSET_SOUND)
+        assertEquals(InventoryAssetFilter.ALL, selection.filterState.assetFilter)
+        assertTrue(selection.selectedAssetTypes.isEmpty())
+        assertTrue(InventoryActionLogic.isBrowseMode("", selection.filterState, selection.selectedAssetTypes))
+
+        val browseVisible = InventoryActionLogic.resolveVisibleEntries(
+            state = state,
+            currentFolderId = rootId,
+            query = "",
+            filter = selection.filterState,
+            selectedAssetTypes = selection.selectedAssetTypes,
+        )
+        assertFalse(browseVisible.isGlobalSearch)
+        assertEquals(listOf("Scripts"), browseVisible.folders.map { it.name })
     }
 }

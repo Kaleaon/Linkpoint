@@ -172,16 +172,19 @@ object BvhToAnimCompiler {
                     currentJointName = mapBoneName(tokens[1])
                     currentIsRoot = true
                 }
+
                 "JOINT" -> {
                     require(tokens.size >= 2) { "Malformed JOINT declaration in BVH." }
                     currentJointName = mapBoneName(tokens[1])
                     currentIsRoot = false
                 }
+
                 "END" -> {
                     inEndSite = true
                     endSiteDepth = if (raw.contains("{")) 1 else 0
                     currentJointName = null
                 }
+
                 "CHANNELS" -> {
                     val count = tokens.getOrNull(1)?.toIntOrNull()
                         ?: throw IllegalArgumentException("Malformed CHANNELS count in BVH.")
@@ -325,8 +328,7 @@ object BvhToAnimCompiler {
         )
     }
 
-    private fun mapBoneName(rawName: String): String =
-        POSER_TO_SL_BONE[rawName.lowercase()] ?: rawName
+    private fun mapBoneName(rawName: String): String = POSER_TO_SL_BONE[rawName.lowercase()] ?: rawName
 
     private fun parseChannel(token: String): Channel = when (token.lowercase()) {
         "xposition" -> Channel.XPOS

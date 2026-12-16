@@ -52,7 +52,13 @@ class J2kEncoderTest {
                 pixels[i] = ((x * 4) and 0xFF).toByte()
                 pixels[i + 1] = ((y * 7) and 0xFF).toByte()
                 pixels[i + 2] = (255 - ((x * 3) and 0xFF)).toByte()
-                pixels[i + 3] = if ((x + y) % 3 == 0) 0 else if ((x + y) % 3 == 1) 128.toByte() else 255.toByte()
+                pixels[i + 3] = if ((x + y) % 3 == 0) {
+                    0
+                } else if ((x + y) % 3 == 1) {
+                    128.toByte()
+                } else {
+                    255.toByte()
+                }
             }
         }
 

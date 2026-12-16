@@ -8,14 +8,14 @@ import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.readBoundedBytes
-import java.io.ByteArrayInputStream
-import java.io.IOException
-import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.util.UUID
 
 /**
  * Regression (Erin, Linkpoint 2.0.247 on Agni): login failed with

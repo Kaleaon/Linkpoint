@@ -3,7 +3,7 @@ package app.linkpoint.core.scene
 import app.linkpoint.core.llsd.Llsd
 import java.util.UUID
 
-/**
+/*
  * Live material editor state model (design §6, Phase 4 shell; pinned official
  * viewer cf58687 — indra/newview/llmaterialeditor.cpp, llpanelface.cpp,
  * indra/llprimitive/llgltfmaterial.{h,cpp}, indra/llcommon/indra_constants.cpp).
@@ -38,10 +38,13 @@ val BLANK_MATERIAL_ASSET_ID: UUID = UUID.fromString("968cbad0-4dad-d64e-71b5-72b
 enum class MaterialFaceState {
     /** No material at all — the face's render-material id is null. */
     NO_MATERIAL,
+
     /** The blank-material sentinel id — defaults shown, editing disabled. */
     BLANK,
+
     /** A base material asset, no override yet — editable. */
     BASE_ONLY,
+
     /** A base material asset plus a per-face override — editable. */
     OVERRIDE,
 }
@@ -53,9 +56,17 @@ enum class MaterialFaceState {
  * separate field (the viewer has no D_TRANSPARENCY bit).
  */
 enum class EditorField {
-    BASE_COLOR, BASE_COLOR_TEXTURE, METALLIC_FACTOR, ROUGHNESS_FACTOR,
-    METALLIC_ROUGHNESS_TEXTURE, EMISSIVE_COLOR, EMISSIVE_TEXTURE,
-    NORMAL_TEXTURE, DOUBLE_SIDED, ALPHA_MODE, ALPHA_CUTOFF,
+    BASE_COLOR,
+    BASE_COLOR_TEXTURE,
+    METALLIC_FACTOR,
+    ROUGHNESS_FACTOR,
+    METALLIC_ROUGHNESS_TEXTURE,
+    EMISSIVE_COLOR,
+    EMISSIVE_TEXTURE,
+    NORMAL_TEXTURE,
+    DOUBLE_SIDED,
+    ALPHA_MODE,
+    ALPHA_CUTOFF,
 }
 
 /** One user edit to the live material editor — a single field plus its new value. */
@@ -159,6 +170,9 @@ fun ResolvedPbr.toGltfMaterial(): GltfMaterial = GltfMaterial(
     doubleSided = doubleSided,
     textures = textures.toMap(),
     transforms = transforms.toMap(),
+    normalScale = normalScale,
+    occlusionStrength = occlusionStrength,
+    emissiveStrength = emissiveStrength,
 )
 
 /**
@@ -206,27 +220,40 @@ fun applyEdit(state: MaterialEditorState, edit: MaterialEdit): MaterialEditorSta
         is MaterialEdit.BaseColor -> {
             val rgb = FloatArray(3) { edit.rgb.getOrElse(it) { 1f }.coerceIn(0f, 1f) }
             val bc = m.baseColor.copyOf()
-            bc[0] = rgb[0]; bc[1] = rgb[1]; bc[2] = rgb[2]
+            bc[0] = rgb[0]
+            bc[1] = rgb[1]
+            bc[2] = rgb[2]
             m.copy(baseColor = bc)
         }
+
         is MaterialEdit.Transparency -> {
             val bc = m.baseColor.copyOf()
             bc[3] = alphaFromTransparency(edit.percent)
             m.copy(baseColor = bc)
         }
+
         is MaterialEdit.BaseColorTexture -> m.copy(textures = setTexture(m.textures, TextureSlot.BASE_COLOR, edit.id))
+
         is MaterialEdit.MetallicFactor -> m.copy(metallicFactor = edit.value.coerceIn(0f, 1f))
+
         is MaterialEdit.RoughnessFactor -> m.copy(roughnessFactor = edit.value.coerceIn(0f, 1f))
+
         is MaterialEdit.MetallicRoughnessTexture ->
             m.copy(textures = setTexture(m.textures, TextureSlot.METALLIC_ROUGHNESS, edit.id))
+
         is MaterialEdit.EmissiveColor -> {
             val rgb = FloatArray(3) { edit.rgb.getOrElse(it) { 0f }.coerceIn(0f, 1f) }
             m.copy(emissive = rgb)
         }
+
         is MaterialEdit.EmissiveTexture -> m.copy(textures = setTexture(m.textures, TextureSlot.EMISSIVE, edit.id))
+
         is MaterialEdit.NormalTexture -> m.copy(textures = setTexture(m.textures, TextureSlot.NORMAL, edit.id))
+
         is MaterialEdit.DoubleSided -> m.copy(doubleSided = edit.value)
+
         is MaterialEdit.AlphaMode -> m.copy(alphaMode = edit.mode)
+
         is MaterialEdit.AlphaCutoff -> m.copy(alphaCutoff = edit.value.coerceIn(0f, 1f))
     }
     return state.copy(material = next, dirty = state.dirty + edit.field)

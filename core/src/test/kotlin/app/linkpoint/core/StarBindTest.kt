@@ -4,9 +4,9 @@ import app.linkpoint.core.env.STAR_ALPHA_MIN
 import app.linkpoint.core.env.StarBind
 import app.linkpoint.core.env.resolveStarBind
 import app.linkpoint.core.env.starAlpha
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Bloom-texture fetch + bind for the star field (design §6, stars — W-1,

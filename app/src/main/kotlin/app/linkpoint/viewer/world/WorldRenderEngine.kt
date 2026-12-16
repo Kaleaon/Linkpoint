@@ -22,8 +22,13 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.world.shared.ProjectedWorldLabel
 import com.google.android.filament.Engine
 import com.google.android.filament.filamat.MaterialBuilder
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
+
+private val DefaultUnavailableVideoRecordingState: StateFlow<VideoRecordingSnapshot> =
+    MutableStateFlow(VideoRecordingSnapshot()).asStateFlow()
 
 /**
  * Selectable 3D rendering backend for Linkpoint's World viewport.
@@ -123,7 +128,7 @@ enum class FilamentBackendApi(
  * Shared contract implemented by both Linkpoint's Filament renderer ([WorldRenderer])
  * and the Lumiya-inspired OpenGL ES 3.0/2.0 renderer (`GlesWorldRenderer`).
  */
-interface WorldRenderEngine {
+interface WorldRenderEngine : RenderMemoryTrimmable {
     val backend: RenderEngineBackend
     val cameraRig: CameraRig
     var yaw: Float
@@ -169,15 +174,31 @@ interface WorldRenderEngine {
     var onCameraPoseUpdated: ((eye: Vec3, center: Vec3) -> Unit)?
     var onSpatialPoseUpdated: ((eye: Vec3, center: Vec3, avatarPos: Vec3) -> Unit)?
     var onWorldPick: ((PickHit) -> Unit)?
+    var onHudMediaPick: ((PickHit) -> Unit)?
     var diagnosticPickMode: Boolean
     var onDiagnosticPick: ((List<DiagnosticPickHit>) -> Unit)?
     var renderDebugFilter: RenderDebugFilter
+    var selectedLocalIds: Set<Long>
+        get() = emptySet()
+        set(_) {}
     var showHoverTextLabels: Boolean
     var showAvatarNameplateLabels: Boolean
     var allowAvatarNameplateLabels: Boolean
     val projectedWorldLabels: StateFlow<List<ProjectedWorldLabel>>
 
     val stats: WorldStats
+    val supportsViewportVideoRecording: Boolean
+        get() = false
+    val videoRecordingState: StateFlow<VideoRecordingSnapshot>
+        get() = DefaultUnavailableVideoRecordingState
+
+    fun startVideoRecording(
+        resolution: VideoResolution,
+        metadata: SnapshotMetadata? = null,
+    ): Boolean = false
+
+    fun stopVideoRecording(reason: VideoStopReason = VideoStopReason.USER_STOPPED) = Unit
+
     val wornHuds: List<HudOption>
     val visibleHudIds: List<Long>
     val displayedHudId: Long?
@@ -187,6 +208,7 @@ interface WorldRenderEngine {
     val hudOffsetY: Float
 
     fun setVramBudgetMb(mb: Int)
+    fun updateDeviceTier(tier: app.linkpoint.core.DeviceTier) = Unit
     fun setAvatarComplexitySettings(maxArc: Int, overrides: Map<UUID, AvatarRenderOverride>)
     fun setAssetBlacklist(snapshot: AssetBlacklistSnapshot)
     fun avatarComplexityOf(avatarId: UUID): AvatarComplexityReport?
@@ -200,6 +222,8 @@ interface WorldRenderEngine {
     fun toggleHudVisibility(id: Long)
     fun showAllHuds()
     fun hideAllHuds()
+    fun suppressAllHudsTemporarily(): MultiHudState.HudVisibilitySnapshot = MultiHudState.HudVisibilitySnapshot(emptyList(), null)
+    fun restoreTemporaryHudSuppression(snapshot: MultiHudState.HudVisibilitySnapshot) = Unit
     fun startEditingHud(id: Long)
     fun hudTransformFor(id: Long): HudLayoutTransform
     fun hudLayoutSnapshots(): Map<Long, HudLayoutTransform>
@@ -236,6 +260,7 @@ interface WorldRenderEngine {
     fun start()
     fun stop()
     fun trimMemory(aggressive: Boolean)
-    fun trimMemory(tier: MemoryTrimTier) = trimMemory(tier.isAggressive)
+    override fun trimMemory(tier: MemoryTrimTier) = trimMemory(tier.isAggressive)
+    fun invalidateGpuCaches(flushTextures: Boolean = true, flushGeometry: Boolean = true)
     fun destroy()
 }

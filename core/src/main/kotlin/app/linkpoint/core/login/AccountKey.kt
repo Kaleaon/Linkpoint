@@ -53,12 +53,10 @@ object AccountKey {
         }
     }
 
-    fun passwordCustomPrefix(gridKey: String): String =
-        "$PASSWORD_KEY_PREFIX${sanitizeGridScope(gridKey)}:"
+    fun passwordCustomPrefix(gridKey: String): String = "$PASSWORD_KEY_PREFIX${sanitizeGridScope(gridKey)}:"
 
-    private fun sanitizeGridScope(gridKey: String): String =
-        gridKey.trim().lowercase()
-            .replace(Regex("[^a-z0-9._-]+"), "-")
-            .trim('-')
-            .ifEmpty { "custom" }
+    private fun sanitizeGridScope(gridKey: String): String = gridKey.trim().lowercase()
+        .replace(Regex("[^a-z0-9._-]+"), "-")
+        .trim('-')
+        .ifEmpty { "custom" }
 }

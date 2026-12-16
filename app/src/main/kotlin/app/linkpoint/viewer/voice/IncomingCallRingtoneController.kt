@@ -5,48 +5,49 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
-import android.os.Build
+import androidx.core.net.toUri
 import app.linkpoint.viewer.audio.AppAudioFocusCoordinator
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import app.linkpoint.viewer.audio.SystemAudioPolicyGate
+import app.linkpoint.viewer.data.Prefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 /**
  * Foreground incoming-call ringtone controller backed by Android's [RingtoneManager] using
  * [AudioAttributes.USAGE_NOTIFICATION_RINGTONE].
  *
- * - On API 28+ (`Build.VERSION_CODES.P`), uses native `Ringtone.isLooping = true`.
- * - On API 26–27, uses a coroutine replay fallback that restarts playback whenever the ringtone
- *   finishes a cycle while still active.
+ * - Enforces [SystemAudioPolicyGate] (OS Silent, Vibrate, Do Not Disturb, and active call mode)
+ *   before requesting ringtone focus or starting playback so parcel music is never ducked when
+ *   ringing is suppressed.
+ * - Uses native `Ringtone.isLooping = true` on all supported Android versions (minSdk 29+).
  * - Integrates with [AppAudioFocusCoordinator] so active ringing ducks parcel music/audio streams
  *   and restores them cleanly when ringing stops without accepting the call.
  */
 class IncomingCallRingtoneController internal constructor(
-    private val scope: CoroutineScope,
     private val audioFocusCoordinator: AppAudioFocusCoordinator?,
     private val bridge: RingtonePlayerBridge,
-    private val replayPollIntervalMs: Long = DEFAULT_REPLAY_POLL_INTERVAL_MS,
+    private val policyGate: SystemAudioPolicyGate? = null,
+    private val ringtoneUriProvider: () -> String? = { null },
 ) {
     constructor(
         context: Context,
-        scope: CoroutineScope,
         audioFocusCoordinator: AppAudioFocusCoordinator? = null,
+        policyGate: SystemAudioPolicyGate = SystemAudioPolicyGate(context),
+        ringtoneUriProvider: () -> String? = { null },
     ) : this(
-        scope = scope,
         audioFocusCoordinator = audioFocusCoordinator,
         bridge = AndroidRingtonePlayerBridge(context.applicationContext),
+        policyGate = policyGate,
+        ringtoneUriProvider = ringtoneUriProvider,
     )
 
     private val lock = Any()
-    private val focusOwner = Any()
+    private var ringtoneGeneration: Long = 0L
     private var activeCallId: String? = null
-    private var replayJob: Job? = null
+    private var activeFocusOwner: Any? = null
+    private var activePlaybackToken: Long? = null
+    private var focusAcquired: Boolean = false
 
     private val _isRinging = MutableStateFlow(false)
 
@@ -57,148 +58,227 @@ class IncomingCallRingtoneController internal constructor(
      * Start looping the device ringtone for [callId]. Idempotent if already ringing for [callId].
      */
     fun start(callId: String) {
-        val jobToCancel: Job?
+        val configuredUri = Prefs.normalizeNotificationToneUri(ringtoneUriProvider())
+        if (Prefs.isSilentNotificationTone(configuredUri)) {
+            stop()
+            return
+        }
+        if (policyGate != null && !policyGate.allowsIncomingRingtone()) {
+            stop()
+            return
+        }
+
+        val attemptFocusOwner = Any()
+        val previousTokenToStop: Long?
+        val previousOwnerToAbandon: Any?
+        val gen: Long
         synchronized(lock) {
             if (_isRinging.value && activeCallId == callId) return
-            jobToCancel = replayJob
-            replayJob = null
+            val hadActive = _isRinging.value || activeCallId != null
+            previousTokenToStop = if (hadActive) activePlaybackToken else null
+            previousOwnerToAbandon = if (focusAcquired) activeFocusOwner else null
+            focusAcquired = false
+            _isRinging.value = false
+            gen = ++ringtoneGeneration
             activeCallId = callId
+            activeFocusOwner = attemptFocusOwner
+            activePlaybackToken = gen
         }
-        jobToCancel?.cancel()
+        if (previousTokenToStop != null) {
+            val _ = runCatching { bridge.stop(previousTokenToStop) }
+        }
+        if (previousOwnerToAbandon != null) {
+            audioFocusCoordinator?.abandonRingtoneFocus(previousOwnerToAbandon, externalLoss = false)
+        }
 
-        val _ = audioFocusCoordinator?.requestRingtoneFocus(focusOwner) { change ->
-            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                stop()
+        val focusResult = audioFocusCoordinator?.requestRingtoneFocus(attemptFocusOwner) { change ->
+            when (change) {
+                AudioManager.AUDIOFOCUS_LOSS -> stopIfGeneration(gen, externalLoss = true)
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> stopIfGeneration(gen, externalLoss = false)
             }
         }
-
-        val started = runCatching { bridge.play() }.getOrDefault(false)
-        if (!started) {
-            audioFocusCoordinator?.abandonRingtoneFocus(focusOwner)
+        if (focusResult != null && focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             synchronized(lock) {
-                if (activeCallId == callId) {
+                if (ringtoneGeneration == gen) {
                     activeCallId = null
+                    activeFocusOwner = null
+                    activePlaybackToken = null
+                    focusAcquired = false
                     _isRinging.value = false
                 }
             }
             return
         }
 
-        synchronized(lock) {
-            if (activeCallId != callId) {
-                // Stopped concurrently while starting.
-                val _ = runCatching { bridge.stop() }
-                audioFocusCoordinator?.abandonRingtoneFocus(focusOwner)
-                return
+        val stillCurrentBeforePlay = synchronized(lock) {
+            if (ringtoneGeneration == gen) {
+                focusAcquired = focusResult != null
+                true
+            } else {
+                false
             }
-            _isRinging.value = true
-            if (!bridge.isNativeLoopingSupported) {
-                replayJob = scope.launch {
-                    while (isActive) {
-                        delay(replayPollIntervalMs)
-                        val stillActive = synchronized(lock) { _isRinging.value && activeCallId == callId }
-                        if (!stillActive) break
-                        val playing = try {
-                            bridge.isPlaying()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            false
-                        }
-                        if (!playing) {
-                            try {
-                                val _ = bridge.play()
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                break
-                            }
-                        }
-                    }
+        }
+        if (!stillCurrentBeforePlay) {
+            if (focusResult != null) {
+                audioFocusCoordinator.abandonRingtoneFocus(attemptFocusOwner, externalLoss = false)
+            }
+            return
+        }
+
+        val started = runCatching { bridge.play(gen, configuredUri) }.getOrDefault(false)
+        if (!started) {
+            val shouldAbandon = synchronized(lock) {
+                if (ringtoneGeneration == gen) {
+                    val held = focusAcquired
+                    activeCallId = null
+                    activeFocusOwner = null
+                    activePlaybackToken = null
+                    focusAcquired = false
+                    _isRinging.value = false
+                    held
+                } else {
+                    false
                 }
             }
+            if (shouldAbandon) {
+                audioFocusCoordinator?.abandonRingtoneFocus(attemptFocusOwner, externalLoss = false)
+            }
+            return
+        }
+
+        var stoppedConcurrently = false
+        synchronized(lock) {
+            if (ringtoneGeneration != gen || activeCallId != callId) {
+                stoppedConcurrently = true
+            } else {
+                _isRinging.value = true
+            }
+        }
+        if (stoppedConcurrently) {
+            val _ = runCatching { bridge.stop(gen) }
+            audioFocusCoordinator?.abandonRingtoneFocus(attemptFocusOwner, externalLoss = false)
         }
     }
 
     /** Stop any active foreground ringtone playback and release ringtone audio focus. Idempotent. */
     fun stop() {
-        val jobToCancel: Job?
-        val wasRinging: Boolean
+        val tokenToStop: Long?
+        val ownerToAbandon: Any?
         synchronized(lock) {
-            wasRinging = _isRinging.value || activeCallId != null || replayJob != null
-            jobToCancel = replayJob
-            replayJob = null
+            val wasRinging = _isRinging.value || activeCallId != null
+            tokenToStop = if (wasRinging) activePlaybackToken else null
+            ownerToAbandon = if (wasRinging) activeFocusOwner else null
             activeCallId = null
+            activeFocusOwner = null
+            activePlaybackToken = null
+            focusAcquired = false
+            ringtoneGeneration++
             _isRinging.value = false
         }
-        jobToCancel?.cancel()
-        if (!wasRinging) return
-        val _ = runCatching { bridge.stop() }
-        audioFocusCoordinator?.abandonRingtoneFocus(focusOwner)
+        if (tokenToStop != null) {
+            val _ = runCatching { bridge.stop(tokenToStop) }
+        }
+        if (ownerToAbandon != null) {
+            audioFocusCoordinator?.abandonRingtoneFocus(ownerToAbandon, externalLoss = false)
+        }
     }
 
     /** Cleanly stop playback and release resources on host shutdown. */
     fun release() = stop()
 
+    private fun stopIfGeneration(
+        gen: Long,
+        externalLoss: Boolean = false,
+    ) {
+        val tokenToStop: Long?
+        val ownerToAbandon: Any?
+        synchronized(lock) {
+            if (ringtoneGeneration != gen) return
+            val wasRinging = _isRinging.value || activeCallId != null
+            tokenToStop = if (wasRinging) activePlaybackToken else null
+            ownerToAbandon = if (wasRinging) activeFocusOwner else null
+            activeCallId = null
+            activeFocusOwner = null
+            activePlaybackToken = null
+            focusAcquired = false
+            ringtoneGeneration++
+            _isRinging.value = false
+        }
+        if (tokenToStop != null) {
+            val _ = runCatching { bridge.stop(tokenToStop) }
+        }
+        if (ownerToAbandon != null) {
+            audioFocusCoordinator?.abandonRingtoneFocus(ownerToAbandon, externalLoss = externalLoss)
+        }
+    }
+
     internal interface RingtonePlayerBridge {
-        val isNativeLoopingSupported: Boolean
-        fun play(): Boolean
-        fun stop()
-        fun isPlaying(): Boolean
+        fun play(token: Long, uriString: String? = null): Boolean
+        fun stop(token: Long)
     }
 
     private class AndroidRingtonePlayerBridge(
         private val appContext: Context,
     ) : RingtonePlayerBridge {
         private val bridgeLock = Any()
-        private var currentRingtone: Ringtone? = null
+        private val ringtones = LinkedHashMap<Long, Ringtone>()
 
-        override val isNativeLoopingSupported: Boolean
-            get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-
-        override fun play(): Boolean {
-            val ringtone = synchronized(bridgeLock) {
-                currentRingtone ?: createRingtone()?.also { currentRingtone = it }
-            } ?: return false
+        override fun play(token: Long, uriString: String?): Boolean {
+            val existing = synchronized(bridgeLock) { ringtones[token] }
+            val ringtone = if (existing != null) {
+                existing
+            } else {
+                val created = createRingtone(uriString) ?: return false
+                synchronized(bridgeLock) {
+                    val _ = ringtones.put(token, created)
+                }
+                created
+            }
             if (!ringtone.isPlaying) {
-                ringtone.play()
+                try {
+                    ringtone.play()
+                } catch (t: Throwable) {
+                    synchronized(bridgeLock) {
+                        if (ringtones[token] === ringtone) {
+                            val _ = ringtones.remove(token)
+                        }
+                    }
+                    throw t
+                }
             }
             return true
         }
 
-        override fun stop() {
+        override fun stop(token: Long) {
             val ringtone = synchronized(bridgeLock) {
-                val existing = currentRingtone
-                currentRingtone = null
-                existing
+                ringtones.remove(token)
             } ?: return
             if (ringtone.isPlaying) {
                 ringtone.stop()
             }
         }
 
-        override fun isPlaying(): Boolean {
-            val ringtone = synchronized(bridgeLock) { currentRingtone } ?: return false
-            return ringtone.isPlaying
-        }
-
-        private fun createRingtone(): Ringtone? {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                ?: return null
-            val ringtone = RingtoneManager.getRingtone(appContext, uri) ?: return null
+        private fun createRingtone(uriString: String?): Ringtone? {
+            if (Prefs.isSilentNotificationTone(uriString)) return null
+            val requestedUri = Prefs.normalizeNotificationToneUri(uriString)?.let { raw ->
+                runCatching { raw.toUri() }.getOrNull()
+            }
+            val defaultUri = runCatching {
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            }.getOrNull() ?: runCatching {
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            }.getOrNull()
+            val ringtone = runCatching {
+                requestedUri?.let { RingtoneManager.getRingtone(appContext, it) }
+            }.getOrNull() ?: runCatching {
+                defaultUri?.let { RingtoneManager.getRingtone(appContext, it) }
+            }.getOrNull() ?: return null
             ringtone.audioAttributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                ringtone.isLooping = true
-            }
+            ringtone.isLooping = true
             return ringtone
         }
-    }
-
-    companion object {
-        internal const val DEFAULT_REPLAY_POLL_INTERVAL_MS: Long = 400L
     }
 }

@@ -2,6 +2,7 @@ package app.linkpoint.viewer.ui.components
 
 import app.linkpoint.core.model.GridSearchState
 import app.linkpoint.core.model.GridSearchTab
+import kotlinx.coroutines.CancellationException
 
 /**
  * Shared state contract for asynchronous data loading across viewer screens.
@@ -76,4 +77,45 @@ fun <T> resolveInventoryPickerLoadState(
     is AsyncLoadState.Empty,
     is AsyncLoadState.Loaded,
     -> if (items.isEmpty()) AsyncLoadState.Empty() else AsyncLoadState.Loaded(items)
+}
+
+/**
+ * Runs a nullable async [fetch] and maps the result to [AsyncLoadState.Loaded] or
+ * [AsyncLoadState.Error], always rethrowing [CancellationException].
+ */
+suspend fun <T : Any> loadAsyncOrError(
+    errorMessage: String,
+    fetch: suspend () -> T?,
+): AsyncLoadState<T> = try {
+    val loaded = fetch()
+    if (loaded != null) {
+        AsyncLoadState.Loaded(loaded)
+    } else {
+        AsyncLoadState.Error(errorMessage)
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    AsyncLoadState.Error(errorMessage)
+}
+
+/**
+ * Runs a list async [fetch] and maps the result to [AsyncLoadState.Loaded], [AsyncLoadState.Empty],
+ * or [AsyncLoadState.Error], always rethrowing [CancellationException].
+ */
+suspend fun <T> loadAsyncListOrError(
+    errorMessage: String,
+    emptyMessage: String? = null,
+    fetch: suspend () -> List<T>,
+): AsyncLoadState<List<T>> = try {
+    val loaded = fetch()
+    if (loaded.isEmpty()) {
+        AsyncLoadState.Empty(emptyMessage)
+    } else {
+        AsyncLoadState.Loaded(loaded)
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    AsyncLoadState.Error(errorMessage)
 }

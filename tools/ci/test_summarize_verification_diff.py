@@ -86,6 +86,66 @@ class SummarizeVerificationDiffTest(unittest.TestCase):
             summarize_diff(before, after)
         self.assertIn("verify-signatures", str(ctx.exception))
 
+    def test_rejects_added_unscoped_trusted_key(self) -> None:
+        updated = BASE_XML.replace(
+            '<trusted-key id="AAA111" group="com.example"/>',
+            '<trusted-key id="AAA111" group="com.example"/>\n'
+            '         <trusted-key id="UNSCOPED111"/>',
+        )
+        before, after = self._write_pair(BASE_XML, updated)
+        with self.assertRaises(ValueError) as ctx:
+            summarize_diff(before, after)
+        self.assertIn("unscoped", str(ctx.exception))
+        self.assertIn("UNSCOPED111", str(ctx.exception))
+
+    def test_rejects_added_trusted_key_with_empty_group(self) -> None:
+        for group_val in ("", "   "):
+            with self.subTest(group_val=group_val):
+                updated = BASE_XML.replace(
+                    '<trusted-key id="AAA111" group="com.example"/>',
+                    '<trusted-key id="AAA111" group="com.example"/>\n'
+                    f'         <trusted-key id="EMPTYGRP222" group="{group_val}"/>',
+                )
+                before, after = self._write_pair(BASE_XML, updated)
+                with self.assertRaises(ValueError) as ctx:
+                    summarize_diff(before, after)
+                self.assertIn("unscoped", str(ctx.exception))
+                self.assertIn("EMPTYGRP222", str(ctx.exception))
+
+    def test_rejects_trusting_child_with_empty_or_missing_group(self) -> None:
+        cases = (
+            '<trusted-key id="TRUSTING333"><trusting group=""/></trusted-key>',
+            '<trusted-key id="TRUSTING333"><trusting group="org.example"/><trusting group="   "/></trusted-key>',
+            '<trusted-key id="TRUSTING333"><trusting name="demo"/></trusted-key>',
+        )
+        for snippet in cases:
+            with self.subTest(snippet=snippet):
+                updated = BASE_XML.replace(
+                    '<trusted-key id="AAA111" group="com.example"/>',
+                    '<trusted-key id="AAA111" group="com.example"/>\n'
+                    f"         {snippet}",
+                )
+                before, after = self._write_pair(BASE_XML, updated)
+                with self.assertRaises(ValueError) as ctx:
+                    summarize_diff(before, after)
+                self.assertIn("unscoped", str(ctx.exception))
+                self.assertIn("TRUSTING333", str(ctx.exception))
+
+    def test_accepts_added_trusted_key_with_scoped_trusting_children(self) -> None:
+        updated = BASE_XML.replace(
+            '<trusted-key id="AAA111" group="com.example"/>',
+            '<trusted-key id="AAA111" group="com.example"/>\n'
+            '         <trusted-key id="SCOPED444">\n'
+            '            <trusting group="org.example"/>\n'
+            '            <trusting group="^com[.]example($|([.].*))" regex="true"/>\n'
+            "         </trusted-key>",
+        )
+        before, after = self._write_pair(BASE_XML, updated)
+        md, changed = summarize_diff(before, after)
+        self.assertTrue(changed)
+        self.assertIn("`SCOPED444` -> `org.example`", md)
+        self.assertIn("`SCOPED444` -> `^com[.]example($|([.].*)) (regex)`", md)
+
 
 if __name__ == "__main__":
     unittest.main()

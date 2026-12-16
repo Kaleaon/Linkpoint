@@ -5,7 +5,9 @@ import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSink
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -18,10 +20,19 @@ import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import okhttp3.Cache
+import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
 import okio.Path.Companion.toOkioPath
+import okio.buffer
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import coil3.disk.DiskCache as CoilDiskCache
+import coil3.memory.MemoryCache as CoilMemoryCache
 
 /**
  * Owns Android-native persistent caches for:
@@ -41,7 +52,10 @@ class StreamingCacheController(
     initialDownloadsLimitBytes: Long,
     initialStreamingEnabled: Boolean = true,
     initialDownloadsEnabled: Boolean = true,
+    initialMemoryCacheBytes: Long = DEFAULT_MEMORY_CACHE_BYTES,
     private val isMediaSessionActive: () -> Boolean = { false },
+    private val isDiskPressureActive: () -> Boolean = { false },
+    private val onExternalBytesWritten: (Long) -> Unit = {},
 ) {
     private data class DownloadsReclaimSnapshot(
         val httpCache: Cache?,
@@ -57,6 +71,7 @@ class StreamingCacheController(
     private var downloadsLimitBytes: Long = initialDownloadsLimitBytes.coerceAtLeast(0L)
     private var streamingEnabled: Boolean = initialStreamingEnabled
     private var downloadsEnabled: Boolean = initialDownloadsEnabled
+    private val memoryCacheLimitBytes: Long = initialMemoryCacheBytes.coerceAtLeast(MIN_MEMORY_CACHE_BYTES)
 
     private var simpleCache: SimpleCache? = null
     private var simpleCacheLimit: Long = -1L
@@ -66,8 +81,19 @@ class StreamingCacheController(
     @Volatile
     internal var directorySizeScanner: (File) -> Long = ::directorySizeBytes
 
+    @Volatile
+    internal var coilImageLoaderShutdownAction: (ImageLoader) -> Unit = { loader ->
+        loader.shutdown()
+    }
+
+    @Volatile
+    internal var simpleCacheDeleteAction: (File) -> Unit = { dir ->
+        SimpleCache.delete(dir, dbProvider)
+    }
+
     private var okHttpCache: Cache? = null
     private var coilDiskCache: CoilDiskCache? = null
+    private var activeCoilImageLoader: ImageLoader? = null
     private var coilInstalled: Boolean = false
 
     /** Direct OkHttp client for live audio/video transport (no double HTTP body caching on media chunks). */
@@ -129,20 +155,33 @@ class StreamingCacheController(
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
             .setCacheWriteDataSinkFactory(
-                CacheDataSink.Factory()
-                    .setCache(cache)
-                    .setFragmentSize(2L * 1024L * 1024L),
+                createWriteGatedDataSinkFactory(
+                    CacheDataSink.Factory()
+                        .setCache(cache)
+                        .setFragmentSize(2L * 1024L * 1024L),
+                ),
             )
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    internal fun createWriteGatedDataSinkFactory(delegateFactory: DataSink.Factory): DataSink.Factory = DataSink.Factory {
+        PressureGatedDataSink(
+            delegateFactory = delegateFactory,
+            isDiskPressureActive = isDiskPressureActive,
+            onBytesWritten = onExternalBytesWritten,
+        )
     }
 
     fun installCoilImageLoader() {
         synchronized(lock) {
             coilInstalled = true
+            purgeLegacyCoilDiskCacheLocked()
         }
         SingletonImageLoader.setSafe { appCtx ->
             synchronized(lock) {
-                buildCoilImageLoaderLocked(appCtx)
+                buildCoilImageLoaderLocked(appCtx).also { created ->
+                    activeCoilImageLoader = created
+                }
             }
         }
     }
@@ -154,15 +193,29 @@ class StreamingCacheController(
         }
     }
 
+    internal fun buildImageLoaderForTesting(appCtx: Context): ImageLoader = synchronized(lock) {
+        buildCoilImageLoaderLocked(appCtx)
+    }
+
+    internal fun currentRootDir(): File = synchronized(lock) { rootDir }
+
     private fun buildCoilImageLoaderLocked(appCtx: Context): ImageLoader {
         val disk = coilDiskCache
+        val memBytes = memoryCacheLimitBytes
         return ImageLoader.Builder(appCtx)
+            .memoryCache {
+                CoilMemoryCache.Builder()
+                    .maxSizeBytes(memBytes)
+                    .build()
+            }
             .components {
                 add(OkHttpNetworkFetcherFactory(callFactory = { cachingOkHttpClient }))
             }
             .apply {
                 if (disk != null) {
                     diskCache { disk }
+                } else {
+                    diskCache(null)
                 }
             }
             .build()
@@ -170,13 +223,16 @@ class StreamingCacheController(
 
     @kotlin.OptIn(coil3.annotation.DelicateCoilApi::class)
     private fun refreshCoilImageLoaderLocked() {
-        val appCtx = context.applicationContext
-        val _ = runCatching {
-            SingletonImageLoader.get(appCtx).memoryCache?.clear()
-        }
-        val nextLoader = buildCoilImageLoaderLocked(appCtx)
+        val appCtx = runCatching { context.applicationContext }.getOrNull() ?: context
+        val previousLoader = activeCoilImageLoader
+        val nextLoader = runCatching { buildCoilImageLoaderLocked(appCtx) }.getOrNull() ?: return
+        activeCoilImageLoader = nextLoader
         val _ = runCatching {
             SingletonImageLoader.setUnsafe(nextLoader)
+        }
+        if (previousLoader != null && previousLoader !== nextLoader) {
+            val _ = runCatching { previousLoader.memoryCache?.clear() }
+            val _ = runCatching { coilImageLoaderShutdownAction(previousLoader) }
         }
     }
 
@@ -277,12 +333,41 @@ class StreamingCacheController(
         }
     }
 
+    /**
+     * Drop Media3 SQLite metadata tables and delete files for a streaming cache directory [dir]
+     * (for example an inactive grid's `streaming/` directory before tree deletion). If [dir]
+     * matches the currently open [SimpleCache] directory, releases the active cache first so
+     * Media3 does not reject deletion of an open cache instance.
+     */
+    fun deleteStreamingDirectory(dir: File) {
+        synchronized(lock) {
+            val targetPath = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+            val activeCachePath = simpleCacheDir?.let { active ->
+                runCatching { active.canonicalPath }.getOrElse { active.absolutePath }
+            }
+            val currentStreamingDir = File(rootDir, STREAMING_DIR)
+            val currentStreamingPath = runCatching { currentStreamingDir.canonicalPath }
+                .getOrElse { currentStreamingDir.absolutePath }
+            if (activeCachePath != null && activeCachePath == targetPath) {
+                releaseSimpleCacheLocked(deleteDir = false)
+            }
+            if (currentStreamingPath == targetPath) {
+                cachedStreamingFallbackBytes = null
+            }
+            if (dir.exists()) {
+                val _ = runCatching { simpleCacheDeleteAction(dir) }
+                DiskByteCache.deleteDirectoryContents(dir)
+            }
+        }
+    }
+
     fun clearDownloadsExtraCache() {
         synchronized(lock) {
             val _ = runCatching { okHttpCache?.evictAll() }
             val _ = runCatching { coilDiskCache?.clear() }
             DiskByteCache.deleteDirectoryContents(File(rootDir, HTTP_CACHE_DIR))
             DiskByteCache.deleteDirectoryContents(File(rootDir, COIL_CACHE_DIR))
+            purgeLegacyCoilDiskCacheLocked()
             rebuildDownloadClientsLocked()
             if (coilInstalled) {
                 refreshCoilImageLoaderLocked()
@@ -295,6 +380,24 @@ class StreamingCacheController(
             releaseSimpleCacheLocked(deleteDir = false)
             val _ = runCatching { okHttpCache?.close() }
             okHttpCache = null
+            val loader = activeCoilImageLoader
+            activeCoilImageLoader = null
+            if (loader != null) {
+                val _ = runCatching { loader.memoryCache?.clear() }
+                val _ = runCatching { coilImageLoaderShutdownAction(loader) }
+            }
+            coilDiskCache = null
+        }
+    }
+
+    private fun purgeLegacyCoilDiskCacheLocked() {
+        val _ = runCatching {
+            val appCtx = runCatching { context.applicationContext }.getOrNull() ?: context
+            val cacheDir = appCtx.cacheDir ?: return@runCatching
+            val legacyDir = File(cacheDir, LEGACY_COIL_CACHE_DIR)
+            if (legacyDir.exists()) {
+                val _ = legacyDir.deleteRecursively()
+            }
         }
     }
 
@@ -326,7 +429,8 @@ class StreamingCacheController(
         simpleCache = null
         simpleCacheDir = null
         simpleCacheLimit = -1L
-        if (deleteDir) {
+        if (deleteDir && dir.exists()) {
+            val _ = runCatching { simpleCacheDeleteAction(dir) }
             DiskByteCache.deleteDirectoryContents(dir)
         }
     }
@@ -355,9 +459,118 @@ class StreamingCacheController(
             null
         }
 
-        cachingOkHttpClient = directOkHttpClient.newBuilder()
-            .cache(okHttpCache)
-            .build()
+        val activeHttpCache = okHttpCache
+        val clientBuilder = directOkHttpClient.newBuilder()
+            .cache(activeHttpCache)
+        if (activeHttpCache != null) {
+            val _ = attachOkHttpCacheInterceptors(clientBuilder, activeHttpCache)
+        }
+        cachingOkHttpClient = clientBuilder.build()
+    }
+
+    internal fun attachOkHttpCacheInterceptors(
+        builder: OkHttpClient.Builder,
+        cache: Cache,
+    ): OkHttpClient.Builder {
+        // Network interceptor runs right before OkHttp's CacheInterceptor stores a network response.
+        // Marking the response no-store under disk pressure skips disk writes while still allowing
+        // CacheInterceptor to serve already-cached entries on cache hits.
+        val pressureWriteGateNetworkInterceptor = Interceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (isDiskPressureActive()) {
+                response.newBuilder()
+                    .header("Cache-Control", "no-store")
+                    .build()
+            } else {
+                response
+            }
+        }
+
+        // Application interceptor observes completed network responses and reports committed OkHttp
+        // cache writes to onExternalBytesWritten once the body reaches EOF or closes.
+        val writeReportingInterceptor = Interceptor { chain ->
+            val writesBefore = cache.writeSuccessCount()
+            val response = chain.proceed(chain.request())
+            if (response.networkResponse == null) {
+                return@Interceptor response
+            }
+            val body = response.body
+            val reported = AtomicBoolean(false)
+            val wrappedBody = object : ResponseBody() {
+                private var bytesRead = 0L
+                private val wrappedSource: BufferedSource = object : ForwardingSource(body.source()) {
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        val n = super.read(sink, byteCount)
+                        if (n > 0L) {
+                            bytesRead += n
+                        } else if (n == -1L) {
+                            reportIfCommitted()
+                        }
+                        return n
+                    }
+
+                    override fun close() {
+                        try {
+                            super.close()
+                        } finally {
+                            reportIfCommitted()
+                        }
+                    }
+
+                    private fun reportIfCommitted() {
+                        if (bytesRead <= 0L) return
+                        if (cache.writeSuccessCount() > writesBefore && reported.compareAndSet(false, true)) {
+                            onExternalBytesWritten(bytesRead)
+                        }
+                    }
+                }.buffer()
+
+                override fun contentType(): MediaType? = body.contentType()
+
+                override fun contentLength(): Long = body.contentLength()
+
+                override fun source(): BufferedSource = wrappedSource
+            }
+            response.newBuilder()
+                .body(wrappedBody)
+                .build()
+        }
+
+        return builder
+            .addInterceptor(writeReportingInterceptor)
+            .addNetworkInterceptor(pressureWriteGateNetworkInterceptor)
+    }
+
+    private class PressureGatedDataSink(
+        private val delegateFactory: DataSink.Factory,
+        private val isDiskPressureActive: () -> Boolean,
+        private val onBytesWritten: (Long) -> Unit,
+    ) : DataSink {
+        private var delegate: DataSink? = null
+
+        override fun open(dataSpec: DataSpec) {
+            if (isDiskPressureActive()) {
+                delegate = null
+                return
+            }
+            val sink = delegateFactory.createDataSink()
+            sink.open(dataSpec)
+            delegate = sink
+        }
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int) {
+            val active = delegate ?: return
+            active.write(buffer, offset, length)
+            if (length > 0) {
+                onBytesWritten(length.toLong())
+            }
+        }
+
+        override fun close() {
+            val active = delegate ?: return
+            delegate = null
+            active.close()
+        }
     }
 
     private fun evictOldestFromOkHttpCache(cache: Cache, bytesToFree: Long): PurgeResult {
@@ -459,12 +672,15 @@ class StreamingCacheController(
         return total
     }
 
-    private companion object {
-        const val TAG = "StreamingCacheCtrl"
-        const val STREAMING_DIR = "streaming"
-        const val HTTP_CACHE_DIR = "downloads_http"
-        const val COIL_CACHE_DIR = "downloads_coil"
-        const val MIN_SIMPLE_CACHE_BYTES = 1L * 1024L * 1024L
-        const val MIN_DOWNLOAD_CACHE_BYTES = 1L * 1024L * 1024L
+    companion object {
+        const val DEFAULT_MEMORY_CACHE_BYTES = 32L * 1024L * 1024L
+        private const val MIN_MEMORY_CACHE_BYTES = 1L * 1024L * 1024L
+        private const val TAG = "StreamingCacheCtrl"
+        private const val STREAMING_DIR = "streaming"
+        private const val HTTP_CACHE_DIR = "downloads_http"
+        private const val COIL_CACHE_DIR = "downloads_coil"
+        private const val LEGACY_COIL_CACHE_DIR = "image_cache"
+        private const val MIN_SIMPLE_CACHE_BYTES = 1L * 1024L * 1024L
+        private const val MIN_DOWNLOAD_CACHE_BYTES = 1L * 1024L * 1024L
     }
 }

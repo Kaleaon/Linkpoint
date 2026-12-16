@@ -65,7 +65,7 @@ class GlowFaceMaterialTest {
             }
             assertTrue("$name: glow additive", src.contains(expectedLine))
             val additive = src.indexOf(expectedLine)
-            val assignment = src.indexOf("material.emissive = vec4(emissive, 0.0);")
+            val assignment = src.indexOf("material.emissive = vec4(emissive, 1.0);")
             assertTrue("$name: additive precedes the emissive assignment", additive in 0 until assignment)
         }
     }

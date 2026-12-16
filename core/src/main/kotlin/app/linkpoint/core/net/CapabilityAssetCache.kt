@@ -52,17 +52,25 @@ internal class CapabilityAssetCache<T>(
     maxConcurrent: Int = 4,
     private val headers: Map<String, String> = emptyMap(),
     private val timeoutMs: Int = 60_000,
-    private val maxResponseBytes: Int = Http.DEFAULT_MAX_RESPONSE_BYTES,
+    maxResponseBytes: Int = Http.DEFAULT_MAX_RESPONSE_BYTES,
     private val dispatcher: CoroutineContext = EmptyCoroutineContext,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val diskCache: DiskByteCache? = null,
     private val cacheKeyPrefix: String = queryParam,
-    private val maxCachedBytes: Long = Long.MAX_VALUE,
+    maxCachedBytes: Long = Long.MAX_VALUE,
     private val sizeOf: (T) -> Long = { 0L },
+    maxPriorityConcurrent: Int = (maxConcurrent / 2).coerceAtLeast(2),
     private val decode: (ByteArray) -> T,
 ) {
-    private val gate = Semaphore(maxConcurrent)
-    private val priorityGate = Semaphore((maxConcurrent / 2).coerceAtLeast(2))
+    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
+    val maxPriorityConcurrent: Int = maxPriorityConcurrent.coerceAtLeast(1)
+    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
+
+    @Volatile
+    var maxCachedBytes: Long = maxCachedBytes.coerceAtLeast(0L)
+        private set
+    private val gate = Semaphore(this.maxConcurrent)
+    private val priorityGate = Semaphore(this.maxPriorityConcurrent)
     private val cache = ConcurrentHashMap<UUID, Deferred<Result<T>>>()
     private val completionCounter = AtomicLong(0L)
     private val _completionRevision = MutableStateFlow(0L)
@@ -112,6 +120,45 @@ internal class CapabilityAssetCache<T>(
         }
     }
 
+    /**
+     * Update the in-memory byte ceiling and immediately evict oldest completed entries down to
+     * [newMaxCachedBytes]. In-flight requests are preserved; disk cache retains raw payloads.
+     */
+    fun updateMaxCachedBytes(newMaxCachedBytes: Long) {
+        val clamped = newMaxCachedBytes.coerceAtLeast(0L)
+        val previous = maxCachedBytes
+        maxCachedBytes = clamped
+        if (clamped >= Long.MAX_VALUE) return
+        val evicted = ArrayList<UUID>()
+        synchronized(lruLock) {
+            if (previous >= Long.MAX_VALUE && lruBytes.isEmpty()) {
+                for ((id, deferred) in cache.entries) {
+                    val value = deferred.completedValueOrNull() ?: continue
+                    val bytes = sizeOf(value).coerceAtLeast(0L)
+                    lruBytes[id] = bytes
+                    totalCachedBytes += bytes
+                }
+            }
+            if (totalCachedBytes > clamped) {
+                val it = lruBytes.entries.iterator()
+                while (totalCachedBytes > clamped && it.hasNext()) {
+                    val entry = it.next()
+                    totalCachedBytes = (totalCachedBytes - entry.value).coerceAtLeast(0L)
+                    evicted += entry.key
+                    it.remove()
+                }
+            }
+        }
+        var removedAny = false
+        for (victim in evicted) {
+            val d = cache[victim]
+            if (d != null && d.isCompletedSuccess() && cache.remove(victim, d)) {
+                removedAny = true
+            }
+        }
+        if (removedAny) bumpCompletionVersion()
+    }
+
     /** Drop completed in-memory entries under OS memory pressure (disk cache retains raw payloads). */
     fun trimMemory() {
         val snapshot = cache.entries.toList()
@@ -158,6 +205,7 @@ internal class CapabilityAssetCache<T>(
                             val _ = cache.remove(id, job)
                             throw IOException("No capability for $label $id")
                         }
+                        val expectedDirGen = diskCache?.dirGeneration()
                         val r = http.get(
                             capabilityAssetUrl(activeCap, queryParam, id),
                             headers,
@@ -168,8 +216,13 @@ internal class CapabilityAssetCache<T>(
                             throw CancellationException("CapabilityAssetCache reset for grid switch")
                         }
                         if (!r.ok) throw IOException("$label $id: HTTP ${r.status}")
+                        if (r.body.size > maxResponseBytes) {
+                            throw IOException("$label $id exceeds $maxResponseBytes byte limit (${r.body.size} bytes)")
+                        }
                         diskCache?.takeIf { it.enabled }?.let { dc ->
-                            withContext(ioDispatcher) { dc.put(cacheKey, r.body) }
+                            withContext(ioDispatcher) {
+                                dc.put(cacheKey, r.body, expectedDirGeneration = expectedDirGen)
+                            }
                         }
                         r.body
                     }
@@ -201,19 +254,20 @@ internal class CapabilityAssetCache<T>(
     }
 
     private fun trackCached(id: UUID, value: T) {
-        if (maxCachedBytes >= Long.MAX_VALUE) return
+        val limit = maxCachedBytes
+        if (limit >= Long.MAX_VALUE) return
         val bytes = sizeOf(value).coerceAtLeast(0L)
         val evicted = ArrayList<UUID>()
         synchronized(lruLock) {
-            lruBytes.remove(id)?.let { totalCachedBytes -= it }
+            lruBytes.remove(id)?.let { totalCachedBytes = (totalCachedBytes - it).coerceAtLeast(0L) }
             lruBytes[id] = bytes
             totalCachedBytes += bytes
-            if (totalCachedBytes > maxCachedBytes) {
+            if (totalCachedBytes > limit) {
                 val it = lruBytes.entries.iterator()
-                while (totalCachedBytes > maxCachedBytes && it.hasNext()) {
+                while (totalCachedBytes > limit && it.hasNext()) {
                     val entry = it.next()
                     if (entry.key == id) continue
-                    totalCachedBytes -= entry.value
+                    totalCachedBytes = (totalCachedBytes - entry.value).coerceAtLeast(0L)
                     evicted += entry.key
                     it.remove()
                 }

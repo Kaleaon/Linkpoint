@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.terrain.Heightmap
+import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -119,5 +120,105 @@ class TerrainChunkGridTest {
                 assertTrue("Single patch should dirty at most 4 chunks", actual.count { it } <= 4)
             }
         }
+    }
+
+    @Test
+    fun steppedChunkMeshesPreserveBoundsSeamsAndReduceTriangles() {
+        val n = Heightmap.SIZE
+        val heights = FloatArray(n * n) { idx ->
+            val x = idx % n
+            val y = idx / n
+            22f + 6f * sin(x * 0.07f) + 4f * cos(y * 0.09f)
+        }
+
+        val interiorCounts = HashMap<Int, Int>()
+        val edgeCounts = HashMap<Int, Int>()
+        for (step in listOf(1, 2, 4)) {
+            val expectedSamples = 32 / step + 1
+            for (cy in 0 until TerrainChunkGrid.CHUNKS_PER_EDGE) {
+                for (cx in 0 until TerrainChunkGrid.CHUNKS_PER_EDGE) {
+                    val b = TerrainChunkGrid.chunkBounds(cx, cy)
+                    val mesh = TerrainChunkGrid.buildChunkMesh(heights, cx, cy, step = step)
+                    val expectedW = (b.xEnd - b.xStart + step - 1) / step + 1
+                    val expectedH = (b.yEnd - b.yStart + step - 1) / step + 1
+                    assertEquals(expectedW * expectedH, mesh.vertexCount)
+                    assertEquals((expectedW - 1) * (expectedH - 1) * 6, mesh.indices.size)
+                    assertTrue(mesh.vertexCount <= 65535)
+                    assertTrue(mesh.indices.all { it in 0 until mesh.vertexCount })
+                    assertTrue(mesh.normals.all { it.isFinite() })
+
+                    // First vertex sits at (xStart, yStart) and last vertex reaches exact (xEnd, yEnd).
+                    assertEquals(b.xStart.toFloat(), mesh.positions[0], 1e-6f)
+                    assertEquals(b.yStart.toFloat(), mesh.positions[1], 1e-6f)
+                    val last = (mesh.vertexCount - 1) * 3
+                    assertEquals(b.xEnd.toFloat(), mesh.positions[last], 1e-6f)
+                    assertEquals(b.yEnd.toFloat(), mesh.positions[last + 1], 1e-6f)
+                }
+            }
+
+            // Seam continuity between chunks (2, 3) and (3, 3) holds at every stride.
+            val leftMesh = TerrainChunkGrid.buildChunkMesh(heights, 2, 3, step = step)
+            val rightMesh = TerrainChunkGrid.buildChunkMesh(heights, 3, 3, step = step)
+            for (lj in 0 until expectedSamples) {
+                val leftVert = lj * expectedSamples + (expectedSamples - 1)
+                val rightVert = lj * expectedSamples
+                for (c in 0 until 3) {
+                    assertEquals(leftMesh.positions[leftVert * 3 + c], rightMesh.positions[rightVert * 3 + c], 1e-6f)
+                    assertEquals(leftMesh.normals[leftVert * 3 + c], rightMesh.normals[rightVert * 3 + c], 1e-6f)
+                }
+            }
+            interiorCounts[step] = leftMesh.indices.size / 3
+            edgeCounts[step] = TerrainChunkGrid.buildChunkMesh(heights, 7, 7, step = step).indices.size / 3
+        }
+
+        assertTrue(interiorCounts[4]!! < interiorCounts[2]!!)
+        assertTrue(interiorCounts[2]!! < interiorCounts[1]!!)
+        assertTrue(edgeCounts[4]!! < edgeCounts[2]!!)
+        assertTrue(edgeCounts[2]!! < edgeCounts[1]!!)
+    }
+
+    @Test
+    fun terrainLodPolicySelectsStrideByPresetBudgetAndEs2Floor() {
+        // High-end presets under FULL budget keep full 1m terrain resolution.
+        for (preset in listOf(GraphicsPreset.HIGH, GraphicsPreset.HIGH_ULTRA, GraphicsPreset.ULTRA)) {
+            assertEquals(
+                TerrainLodPolicy.STEP_FULL,
+                TerrainLodPolicy.selectStep(preset.lodFactor, AdaptiveFrameGovernor.BudgetTier.FULL),
+            )
+        }
+
+        // Lower presets step down under FULL budget.
+        assertEquals(
+            TerrainLodPolicy.STEP_MEDIUM,
+            TerrainLodPolicy.selectStep(GraphicsPreset.MID.lodFactor, AdaptiveFrameGovernor.BudgetTier.FULL),
+        )
+        assertEquals(
+            TerrainLodPolicy.STEP_MEDIUM,
+            TerrainLodPolicy.selectStep(GraphicsPreset.LOW_MID.lodFactor, AdaptiveFrameGovernor.BudgetTier.FULL),
+        )
+        assertEquals(
+            TerrainLodPolicy.STEP_COARSE,
+            TerrainLodPolicy.selectStep(GraphicsPreset.LOW.lodFactor, AdaptiveFrameGovernor.BudgetTier.FULL),
+        )
+
+        // Adaptive budget tiers step down even on ULTRA.
+        assertEquals(
+            TerrainLodPolicy.STEP_MEDIUM,
+            TerrainLodPolicy.selectStep(GraphicsPreset.ULTRA.lodFactor * 0.84f, AdaptiveFrameGovernor.BudgetTier.BALANCED),
+        )
+        assertEquals(
+            TerrainLodPolicy.STEP_COARSE,
+            TerrainLodPolicy.selectStep(GraphicsPreset.ULTRA.lodFactor * 0.68f, AdaptiveFrameGovernor.BudgetTier.CONSERVE),
+        )
+
+        // OpenGL ES 2.0 enforces minStep >= 2 even on ULTRA + FULL.
+        assertEquals(
+            TerrainLodPolicy.STEP_MEDIUM,
+            TerrainLodPolicy.selectStep(
+                GraphicsPreset.ULTRA.lodFactor,
+                AdaptiveFrameGovernor.BudgetTier.FULL,
+                minStep = TerrainLodPolicy.STEP_MEDIUM,
+            ),
+        )
     }
 }

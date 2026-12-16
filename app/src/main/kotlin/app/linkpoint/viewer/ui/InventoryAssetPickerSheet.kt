@@ -22,7 +22,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -45,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointHeading
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
@@ -137,7 +137,7 @@ internal fun InventoryAssetPickerSheet(
                         .weight(1f)
                         .linkpointHeading(),
                 )
-                IconButton(
+                ThemedIconButton(
                     onClick = onDismiss,
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -170,7 +170,7 @@ internal fun InventoryAssetPickerSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (parentFolderId != null && activeFolderId != inv.rootId) {
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { currentFolderId = parentFolderId },
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -193,7 +193,7 @@ internal fun InventoryAssetPickerSheet(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(
+                    ThemedIconButton(
                         onClick = { refreshNonce++ },
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)

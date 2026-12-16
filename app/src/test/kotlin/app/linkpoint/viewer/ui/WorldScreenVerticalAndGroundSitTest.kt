@@ -93,10 +93,35 @@ class WorldScreenVerticalAndGroundSitTest {
         assertTrue("world_fly_down test tag must remain stable", src.contains("testTag = \"world_fly_down\""))
         assertTrue("VerticalMovementButton must apply shouldTriggerTapStepPulse", src.contains("VerticalMovementButton("))
 
-        // Requirement 7: Sit FilterChip when !isSeated && !isFlying, SIT_ON_GROUND handler, and SIT_OR_STAND fallback.
-        assertTrue("Sit chip must be gated on !isSeated && !isFlying", src.contains("if (!isSeated && !isFlying) {"))
+        // Requirement 7: Sit chip when !isGroundSitting && !isFlying, SIT_ON_GROUND handler guarded on !isGroundSitting, and seated sit actions unblocked.
+        assertTrue(
+            "WorldScreen must collect host.session.isGroundSitting",
+            src.contains("val isGroundSitting by host.session.isGroundSitting.collectAsState()"),
+        )
+        assertTrue("Sit chip must be gated on !isGroundSitting && !isFlying", src.contains("if (!isGroundSitting && !isFlying) {"))
+        assertTrue("Narrow Sit chip must be gated on !isGroundSitting && !isFlying", src.contains("val showSitChip = !isGroundSitting && !isFlying"))
         assertTrue("Sit chip must expose world_sit_ground_chip tag", src.contains(".testTag(\"world_sit_ground_chip\")"))
         assertTrue("WorldScreen must handle WorldAction.SIT_ON_GROUND", src.contains("WorldAction.SIT_ON_GROUND ->"))
+        assertTrue(
+            "SIT_ON_GROUND must guard on !host.session.isGroundSitting.value instead of !host.session.isSeated.value",
+            src.contains("!host.session.isGroundSitting.value && host.session.sitOnGround()"),
+        )
         assertTrue("WorldScreen must invoke host.session.sitOnGround()", src.contains("host.session.sitOnGround()"))
+
+        val sheetSrc = readAppSource("app/linkpoint/viewer/ui/WorldActionSheet.kt")
+        val sheetStandIdx = sheetSrc.indexOf("testTag(\"world_action_stand\")")
+        val sheetSitIdx = sheetSrc.indexOf("testTag(\"world_action_sit\")")
+        assertTrue("WorldActionSheet must expose both world_action_stand and world_action_sit", sheetStandIdx > 0 && sheetSitIdx > sheetStandIdx)
+        assertFalse(
+            "WorldActionSheet must not hide world_action_sit behind else if when seated",
+            sheetSrc.substring(sheetStandIdx, sheetSitIdx).contains("else if (targetId != null)"),
+        )
+        val dialogStandIdx = sheetSrc.indexOf("testTag(\"object_dialog_stand\")")
+        val dialogSitIdx = sheetSrc.indexOf("testTag(\"object_dialog_sit\")")
+        assertTrue("ObjectDetailsDialog must expose both object_dialog_stand and object_dialog_sit", dialogStandIdx > 0 && dialogSitIdx > dialogStandIdx)
+        assertFalse(
+            "ObjectDetailsDialog must not hide object_dialog_sit behind else if when seated",
+            sheetSrc.substring(dialogStandIdx, dialogSitIdx).contains("else if (targetId != null)"),
+        )
     }
 }

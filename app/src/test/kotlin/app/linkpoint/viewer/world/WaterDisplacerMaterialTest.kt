@@ -54,25 +54,37 @@ class WaterDisplacerMaterialTest {
     private val src get() = mat("water.mat")
 
     @Test fun displacerUniformsDeclared() {
-        assertTrue("uDisplacerCount declared",
-            src.contains("{ type : float,  name : uDisplacerCount }"))
+        assertTrue(
+            "uDisplacerCount declared",
+            src.contains("{ type : float,  name : uDisplacerCount }"),
+        )
         for (i in 0..3) {
-            assertTrue("uDisplacerRect$i declared as float4",
-                src.contains("{ type : float4, name : uDisplacerRect$i }"))
-            assertTrue("uDisplacerWake$i declared",
-                src.contains("{ type : float,  name : uDisplacerWake$i }"))
+            assertTrue(
+                "uDisplacerRect$i declared as float4",
+                src.contains("{ type : float4, name : uDisplacerRect$i }"),
+            )
+            assertTrue(
+                "uDisplacerWake$i declared",
+                src.contains("{ type : float,  name : uDisplacerWake$i }"),
+            )
         }
     }
 
     @Test fun cutDiscardsInsideTheFootprint() {
         // The helper returns true inside the rect (distance to the edge is
         // zero there) and the caller discards; the count gates every slot.
-        assertTrue("helper returns true inside the footprint",
-            src.contains("if (sd <= 0.0) return true;"))
-        assertTrue("slot 0 discards when inside, gated by the count",
-            src.contains("if (materialParams.uDisplacerCount > 0.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect0, materialParams.uDisplacerWake0, materialParams.uTime, wakeSlope)) discard;"))
-        assertTrue("slot 3 discards when inside, gated by the count",
-            src.contains("if (materialParams.uDisplacerCount > 3.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect3, materialParams.uDisplacerWake3, materialParams.uTime, wakeSlope)) discard;"))
+        assertTrue(
+            "helper returns true inside the footprint",
+            src.contains("if (sd <= 0.0) return true;"),
+        )
+        assertTrue(
+            "slot 0 discards when inside, gated by the count",
+            src.contains("if (materialParams.uDisplacerCount > 0.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect0, materialParams.uDisplacerWake0, materialParams.uTime, wakeSlope)) discard;"),
+        )
+        assertTrue(
+            "slot 3 discards when inside, gated by the count",
+            src.contains("if (materialParams.uDisplacerCount > 3.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect3, materialParams.uDisplacerWake3, materialParams.uTime, wakeSlope)) discard;"),
+        )
     }
 
     @Test fun cutHappensBeforeTheNormalFetch() {
@@ -91,22 +103,34 @@ class WaterDisplacerMaterialTest {
         // band, slope up to 0.15 at k = 10, fading to nothing at the band's
         // outer edge — and it perturbs the surface normal AND the IBL
         // normal, so reflection and glint both feel it.
-        assertTrue("wake band is 1 m",
-            src.contains("if (wake > 0.0 && sd < 1.0) {"))
-        assertTrue("wake slope scales with k/10 and tops at 0.15",
-            src.contains("wakeSlope += dir * (wake / 10.0) * 0.15 * falloff * sin(sd * 6.0 - time * 3.0);"))
-        assertTrue("wake perturbs the surface normal",
-            src.contains("normal = normalize(vec3(normal.xy + wakeSlope, normal.z));"))
-        assertTrue("wake perturbs the IBL normal",
-            src.contains("normalIbl = normalize(vec3(normalIbl.xy + wakeSlope, normalIbl.z));"))
+        assertTrue(
+            "wake band is 1 m",
+            src.contains("if (wake > 0.0 && sd < 1.0) {"),
+        )
+        assertTrue(
+            "wake slope scales with k/10 and tops at 0.15",
+            src.contains("wakeSlope += dir * (wake / 10.0) * 0.15 * falloff * sin(sd * 6.0 - time * 3.0);"),
+        )
+        assertTrue(
+            "wake perturbs the surface normal",
+            src.contains("normal = normalize(vec3(normal.xy + wakeSlope, normal.z));"),
+        )
+        assertTrue(
+            "wake perturbs the IBL normal",
+            src.contains("normalIbl = normalize(vec3(normalIbl.xy + wakeSlope, normalIbl.z));"),
+        )
     }
 
     @Test fun noZRangeTestInTheShader() {
         // The Z-range straddle test is CPU-side (cutsForLevel); the shader
         // must not reference a Z range at all.
-        assertFalse("no uDisplacerZ parameter",
-            src.contains("uDisplacerZ"))
-        assertFalse("no zMin/zMax in water.mat",
-            src.contains("zMin") || src.contains("zMax"))
+        assertFalse(
+            "no uDisplacerZ parameter",
+            src.contains("uDisplacerZ"),
+        )
+        assertFalse(
+            "no zMin/zMax in water.mat",
+            src.contains("zMin") || src.contains("zMax"),
+        )
     }
 }

@@ -3,12 +3,17 @@ package app.linkpoint.viewer.world
 /**
  * Coordinates Filament `SwapChain` creation, bounded-flush teardown, and deferred reclamation
  * so `SurfaceHolder.Callback.surfaceDestroyed` never blocks the Android main thread past the
- * 5-second input ANR threshold when the Filament backend thread is temporarily stalled.
+ * 5-second input ANR threshold when the Filament backend thread is temporarily stalled, while
+ * still ensuring the backend destroys the EGL surface before `surfaceDestroyed` returns.
  *
- * Filament's `Engine.destroySwapChain(sc)` internally calls an unbounded `flushAndWait()`.
- * By probing `Engine.flushAndWait(timeoutNanos)` first:
- * - On the normal path, the backend drains within [surfaceDestroyFlushTimeoutNanos] and
- *   [destroySwapChain] executes synchronously before `surfaceDestroyed` returns.
+ * In Filament (1.81.1), `Engine.destroySwapChain(sc)` enqueues destruction asynchronously onto
+ * the backend command stream rather than executing `eglDestroySurface` synchronously on the
+ * calling thread. By probing `Engine.flushAndWait(timeoutNanos)` before `destroySwapChain(sc)`
+ * and issuing a second bounded `Engine.flushAndWait(timeoutNanos)` immediately after:
+ * - On the normal path, in-flight frames finish within [surfaceDestroyFlushTimeoutNanos],
+ *   [destroySwapChain] enqueues teardown, and the post-destroy flush ensures the backend thread
+ *   executes `eglDestroySurface` and releases dequeued buffers before `surfaceDestroyed` returns
+ *   (worst-case combined wait remains well below Android's 5-second input ANR threshold).
  * - If the backend is stalled beyond [surfaceDestroyFlushTimeoutNanos], [windowSwapChain] is
  *   cleared immediately (so no subsequent `doFrame` can submit work to it) and destruction is
  *   deferred to a lightweight main-thread retry loop until a short probe confirms the backend
@@ -108,6 +113,9 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
             destroySwapChain(stale)
             destroyedCount++
         }
+        if (destroyedCount > 0) {
+            val _ = flushAndWait(timeoutNanos)
+        }
         cancelDeferredDrain()
         return destroyedCount
     }
@@ -131,6 +139,7 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
     private fun retireSwapChain(sc: T, flushTimeoutNanos: Long): Boolean {
         if (pendingDestroy.isEmpty() && flushAndWait(flushTimeoutNanos)) {
             destroySwapChain(sc)
+            val _ = flushAndWait(flushTimeoutNanos)
             return true
         }
         pendingDestroy.addLast(sc)

@@ -2,17 +2,6 @@ package app.linkpoint.core.tools
 
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
-import java.io.ByteArrayOutputStream
-import java.net.InetAddress
-import java.net.URI
-import java.net.URL
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,6 +18,17 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+import java.net.URI
+import java.net.URL
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 /**
  * Security policy restricting Lovense Standard API local traffic to loopback and private LAN
@@ -156,7 +156,10 @@ class LovenseStandardApiClient(
     private val http: Http,
     private val localHttpsTransport: (suspend (url: String, body: ByteArray, headers: Map<String, String>, timeoutMs: Int) -> HttpResponse)? = null,
 ) {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
 
     /** Execute a Standard API command against the local companion app. */
     suspend fun sendCommand(
@@ -209,6 +212,7 @@ class LovenseStandardApiClient(
             is LovenseCommand.GetToys -> {
                 put("command", "GetToys")
             }
+
             is LovenseCommand.Function -> {
                 put("command", "Function")
                 put("action", command.action)
@@ -219,6 +223,7 @@ class LovenseStandardApiClient(
                 command.toyId?.takeIf { it.isNotBlank() }?.let { put("toy", it) }
                 put("apiVer", 1)
             }
+
             is LovenseCommand.Preset -> {
                 put("command", "Preset")
                 put("name", command.name)
@@ -226,6 +231,7 @@ class LovenseStandardApiClient(
                 command.toyId?.takeIf { it.isNotBlank() }?.let { put("toy", it) }
                 put("apiVer", 1)
             }
+
             is LovenseCommand.Pattern -> {
                 put("command", "Pattern")
                 put("rule", command.rule)
@@ -234,6 +240,7 @@ class LovenseStandardApiClient(
                 command.toyId?.takeIf { it.isNotBlank() }?.let { put("toy", it) }
                 put("apiVer", 1)
             }
+
             is LovenseCommand.Stop -> {
                 put("command", "Function")
                 put("action", "Stop")
@@ -272,7 +279,9 @@ class LovenseStandardApiClient(
             !ok -> root["message"]?.jsonPrimitive?.contentOrNull
                 ?: root["type"]?.jsonPrimitive?.contentOrNull
                 ?: "Lovense API error $code"
+
             type.isNotBlank() -> type
+
             else -> "OK"
         }
         return LovenseApiResult(
@@ -300,6 +309,7 @@ class LovenseStandardApiClient(
                 if (inner.isEmpty()) return emptyList()
                 runCatching { json.parseToJsonElement(inner) }.getOrNull() ?: return emptyList()
             }
+
             else -> toysElement
         }
         val out = ArrayList<LovenseToy>()
@@ -310,6 +320,7 @@ class LovenseStandardApiClient(
                     out += parseSingleToy(key, obj)
                 }
             }
+
             is JsonArray -> {
                 for (elem in resolved) {
                     val obj = elem as? JsonObject ?: continue
@@ -317,6 +328,7 @@ class LovenseStandardApiClient(
                     if (id.isNotBlank()) out += parseSingleToy(id, obj)
                 }
             }
+
             else -> Unit
         }
         return out.sortedBy { it.displayName.lowercase() }

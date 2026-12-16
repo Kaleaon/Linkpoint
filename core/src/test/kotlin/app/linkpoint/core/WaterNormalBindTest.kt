@@ -2,9 +2,9 @@ package app.linkpoint.core
 
 import app.linkpoint.core.env.WaterNormalBind
 import app.linkpoint.core.env.resolveWaterNormalBind
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Water normal-map fetch + bind (design §6, water normal maps; session 202).

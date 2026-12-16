@@ -103,7 +103,7 @@ enum class PoseBoneGroup(
             PoseJointSpec("mHandIndex1Right", "R Index Finger", "mHandIndex1Left"),
             PoseJointSpec("mHandThumb1Right", "R Thumb", "mHandThumb1Left"),
         ),
-    );
+    ),
 }
 
 /** Named Avatar Poser preset persisted locally or bundled out of the box. */
@@ -131,7 +131,10 @@ data class AvatarPoseState(
 
 /** Pure-Kotlin Black Dragon–inspired Avatar Poser solver, mirroring, and preset serializer. */
 object AvatarPoser {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = false
+    }
 
     private val mirrorPairs: Map<String, String> = PoseBoneGroup.entries
         .flatMap { it.joints }
@@ -215,16 +218,14 @@ object AvatarPoser {
         return state.copy(enabled = true, rotations = next, activePresetName = null)
     }
 
-    fun resetBone(state: AvatarPoseState, boneName: String): AvatarPoseState =
-        withBoneRotation(state, boneName, BoneRotationDeg.ZERO)
+    fun resetBone(state: AvatarPoseState, boneName: String): AvatarPoseState = withBoneRotation(state, boneName, BoneRotationDeg.ZERO)
 
-    fun applyPreset(preset: PosePreset, mirrorSymmetry: Boolean = false): AvatarPoseState =
-        AvatarPoseState(
-            enabled = true,
-            mirrorSymmetry = mirrorSymmetry,
-            rotations = preset.rotations.mapValues { it.value.clamped() },
-            activePresetName = preset.name,
-        )
+    fun applyPreset(preset: PosePreset, mirrorSymmetry: Boolean = false): AvatarPoseState = AvatarPoseState(
+        enabled = true,
+        mirrorSymmetry = mirrorSymmetry,
+        rotations = preset.rotations.mapValues { it.value.clamped() },
+        activePresetName = preset.name,
+    )
 
     fun toQuaternionMap(state: AvatarPoseState): Map<String, Quat> {
         if (!state.enabled || state.rotations.isEmpty()) return emptyMap()
@@ -237,8 +238,7 @@ object AvatarPoser {
         return out
     }
 
-    fun serializePresets(presets: List<PosePreset>): String =
-        runCatching { json.encodeToString(presets.filter { !it.builtIn }) }.getOrDefault("[]")
+    fun serializePresets(presets: List<PosePreset>): String = runCatching { json.encodeToString(presets.filter { !it.builtIn }) }.getOrDefault("[]")
 
     fun parsePresets(raw: String): List<PosePreset> {
         if (raw.isBlank()) return emptyList()

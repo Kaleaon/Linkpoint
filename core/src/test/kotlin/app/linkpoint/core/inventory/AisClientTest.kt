@@ -6,6 +6,8 @@ import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.model.InventoryItemPropertiesUpdate
 import app.linkpoint.core.model.InventoryPermissions
 import app.linkpoint.core.model.InventorySaleType
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -15,10 +17,10 @@ class AisClientTest {
 
     @Test
     fun testTransportThrowsCapabilityUnavailableOn405And501() = runBlocking {
-        val transport405 = OkHttpAisTransport { method, _, _, _ ->
+        val transport405 = FakeAisTransport { method, _, _, _ ->
             AisHttpResponse(405, "Method Not Allowed")
         }
-        val transport501 = OkHttpAisTransport { method, _, _, _ ->
+        val transport501 = FakeAisTransport { method, _, _, _ ->
             AisHttpResponse(501, "Not Implemented")
         }
 
@@ -42,7 +44,7 @@ class AisClientTest {
     @Test
     fun testAisClientThrowsCapabilityUnavailableExceptionOnUnsupportedOperations() = runBlocking {
         var transportCalls = 0
-        val transport = OkHttpAisTransport { _, _, _, _ ->
+        val transport = FakeAisTransport { _, _, _, _ ->
             transportCalls++
             AisHttpResponse(405, "Method Not Allowed")
         }
@@ -84,7 +86,7 @@ class AisClientTest {
         var capturedUrl = ""
         var capturedBody: String? = null
         var capturedHeaders: Map<String, String> = emptyMap()
-        val transport = OkHttpAisTransport { _, url, body, headers ->
+        val transport = FakeAisTransport { _, url, body, headers ->
             capturedUrl = url
             capturedBody = body
             capturedHeaders = headers
@@ -116,7 +118,7 @@ class AisClientTest {
             }
         """.trimIndent()
 
-        val transport = OkHttpAisTransport { _, _, _, _ ->
+        val transport = FakeAisTransport { _, _, _, _ ->
             AisHttpResponse(200, jsonResponseBody)
         }
         val aisClient = AisClient(transport, "http://grid.example/ais")
@@ -139,7 +141,7 @@ class AisClientTest {
             }
         """.trimIndent()
 
-        val transport = OkHttpAisTransport { _, _, _, _ ->
+        val transport = FakeAisTransport { _, _, _, _ ->
             AisHttpResponse(200, jsonResponseBody)
         }
         val aisClient = AisClient(transport, "http://grid.example/ais")
@@ -153,7 +155,7 @@ class AisClientTest {
         val calls = mutableListOf<Triple<String, String, String?>>()
         val headersSeen = mutableListOf<Map<String, String>>()
         val targetFolderUuid = "00000000-0000-4000-8000-000000000009"
-        val transport = OkHttpAisTransport { method, url, body, headers ->
+        val transport = FakeAisTransport { method, url, body, headers ->
             calls += Triple(method, url, body)
             headersSeen += headers
             when {
@@ -256,7 +258,7 @@ class AisClientTest {
             AisHttpResponse(201, """{"category_id":"parent-1"}"""),
         )
         val client = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> responses.removeAt(0) },
+            FakeAisTransport { _, _, _, _ -> responses.removeAt(0) },
             "http://grid.example/ais",
         )
 
@@ -299,7 +301,7 @@ class AisClientTest {
               </map>
             </llsd>
         """.trimIndent()
-        val transport = OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(200, llsdXml) }
+        val transport = FakeAisTransport { _, _, _, _ -> AisHttpResponse(200, llsdXml) }
         val aisClient = AisClient(transport, "https://sim.agni.lindenlab.com:12043/cap/ais")
         val id = aisClient.createFolder(parentId, "SL Subfolder")
         assertEquals(childId, id)
@@ -327,7 +329,7 @@ class AisClientTest {
         var seenUrl = ""
         var seenBody = ""
         var seenHeaders: Map<String, String> = emptyMap()
-        val transport = OkHttpAisTransport { method, url, body, headers ->
+        val transport = FakeAisTransport { method, url, body, headers ->
             seenMethod = method
             seenUrl = url
             seenBody = body.orEmpty()
@@ -391,7 +393,7 @@ class AisClientTest {
 
         val responses = ArrayDeque(listOf(mapCategoryJson, linkJson, itemJson))
         val client = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(200, responses.removeFirst()) },
+            FakeAisTransport { _, _, _, _ -> AisHttpResponse(200, responses.removeFirst()) },
             "http://grid.example/ais",
         )
 
@@ -473,7 +475,7 @@ class AisClientTest {
     @Test
     fun testCopyItemThrows501WithoutCallingTransport() = runBlocking {
         var transportCalls = 0
-        val transport = OkHttpAisTransport { _, _, _, _ ->
+        val transport = FakeAisTransport { _, _, _, _ ->
             transportCalls++
             AisHttpResponse(200, """{"_embedded":{"items":[{"item_id":"copied-item-5555"}]}}""")
         }
@@ -495,7 +497,7 @@ class AisClientTest {
         var seenUrl = ""
         var seenBody = ""
         var seenHeaders: Map<String, String> = emptyMap()
-        val transport = OkHttpAisTransport { method, url, body, headers ->
+        val transport = FakeAisTransport { method, url, body, headers ->
             seenMethod = method
             seenUrl = url
             seenBody = body.orEmpty()
@@ -542,7 +544,7 @@ class AisClientTest {
     @Test
     fun testCreateLinksBatchesIntoSinglePostAndMatchesOutOfOrderJsonLinks() = runBlocking {
         val calls = mutableListOf<Triple<String, String, Pair<String?, Map<String, String>>>>()
-        val transport = OkHttpAisTransport { method, url, body, headers ->
+        val transport = FakeAisTransport { method, url, body, headers ->
             calls += Triple(method, url, body to headers)
             // Return links out of order, mixing target_id and linked_id
             AisHttpResponse(
@@ -612,7 +614,7 @@ class AisClientTest {
               </map>
             </llsd>
         """.trimIndent()
-        val transport = OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(201, llsdXml) }
+        val transport = FakeAisTransport { _, _, _, _ -> AisHttpResponse(201, llsdXml) }
         val aisClient = AisClient(transport, "http://grid.example/ais")
         val ids = aisClient.createLinks(
             "cof-1",
@@ -632,7 +634,7 @@ class AisClientTest {
         )
 
         // Positional fallback when server omits target_id / linked_id
-        val posTransport = OkHttpAisTransport { _, _, _, _ ->
+        val posTransport = FakeAisTransport { _, _, _, _ ->
             AisHttpResponse(201, """{"_embedded":{"links":[{"item_id":"pos-1"},{"item_id":"pos-2"}]}}""")
         }
         val posClient = AisClient(posTransport, "http://grid.example/ais")
@@ -651,7 +653,7 @@ class AisClientTest {
     @Test
     fun testCreateLinksChunksOversizedBatchesAndSkipsEmptyList() = runBlocking {
         var postCount = 0
-        val transport = OkHttpAisTransport { method, _, _, _ ->
+        val transport = FakeAisTransport { method, _, _, _ ->
             assertEquals("POST", method)
             postCount++
             AisHttpResponse(201, "")
@@ -675,7 +677,7 @@ class AisClientTest {
             <?xml version="1.0" encoding="UTF-8"?>
             <llsd><map><key>item_id</key><uuid>11111111-2222-3333-4444-555555555555</uuid></map></llsd>
         """.trimIndent()
-        val transport = OkHttpAisTransport { method, url, _, headers ->
+        val transport = FakeAisTransport { method, url, _, headers ->
             calls += Triple(method, url, headers)
             AisHttpResponse(200, llsdBody)
         }
@@ -691,7 +693,7 @@ class AisClientTest {
 
     @Test
     fun testGetItemThrowsHttpExceptionOn404() = runBlocking {
-        val transport = OkHttpAisTransport { _, _, _, _ ->
+        val transport = FakeAisTransport { _, _, _, _ ->
             AisHttpResponse(404, "Not Found")
         }
         val aisClient = AisClient(transport, "http://grid.example/ais")
@@ -715,7 +717,7 @@ class AisClientTest {
             AisHttpResponse(200, """{"item_id":"$targetId"}"""),
         )
         val client = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> responses.removeAt(0) },
+            FakeAisTransport { _, _, _, _ -> responses.removeAt(0) },
             "http://grid.example/ais",
         )
 
@@ -742,7 +744,7 @@ class AisClientTest {
         var capturedUrl = ""
         var capturedBody: String? = null
         var capturedHeaders: Map<String, String> = emptyMap()
-        val transport = OkHttpAisTransport { method, url, body, headers ->
+        val transport = FakeAisTransport { method, url, body, headers ->
             capturedMethod = method
             capturedUrl = url
             capturedBody = body
@@ -780,5 +782,346 @@ class AisClientTest {
         val saleInfo = parsed["sale_info"].asLlsdMap()!!
         assertEquals(2, saleInfo["sale_type"])
         assertEquals(250, saleInfo["sale_price"])
+    }
+
+    @Test
+    fun testRetryAfterDeltaSecondsAndRfc1123DateOnHttp429() = runBlocking {
+        // 1. Delta-seconds Retry-After + header preservation through HttpAisTransport
+        var nowMs = 1_700_000_000_000L
+        val delays = mutableListOf<Long>()
+        var calls = 0
+        val fakeHttp = object : app.linkpoint.core.net.Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): app.linkpoint.core.net.HttpResponse = request("GET", url, null, null, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): app.linkpoint.core.net.HttpResponse = request("POST", url, body, contentType, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): app.linkpoint.core.net.HttpResponse {
+                calls++
+                return when (calls) {
+                    1 -> app.linkpoint.core.net.HttpResponse(
+                        status = 429,
+                        body = "Too Many Requests".toByteArray(),
+                        headers = mapOf("Retry-After" to "2"),
+                    )
+
+                    2 -> {
+                        val rfc1123 = java.time.ZonedDateTime.ofInstant(
+                            java.time.Instant.ofEpochMilli(nowMs + 3_000L),
+                            java.time.ZoneOffset.UTC,
+                        ).format(java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                        app.linkpoint.core.net.HttpResponse(
+                            status = 429,
+                            body = "Too Many Requests".toByteArray(),
+                            headers = mapOf("retry-after" to rfc1123),
+                        )
+                    }
+
+                    else -> app.linkpoint.core.net.HttpResponse(
+                        status = 200,
+                        body = """{"item_id":"item-42"}""".toByteArray(),
+                        headers = mapOf("X-Test" to "preserved"),
+                    )
+                }
+            }
+        }
+        val client = AisClient(
+            transport = HttpAisTransport(fakeHttp),
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 3,
+            baseBackoffMs = 250L,
+            maxRetryDelayMs = 10_000L,
+            maxTotalRetryDurationMs = 20_000L,
+            clockMs = { nowMs },
+            delayFn = { ms ->
+                delays += ms
+                nowMs += ms
+            },
+            jitterFraction = { 0.0 },
+        )
+
+        val renamed = client.renameItem("item-42", "Retried Name")
+        assertEquals("item-42", renamed)
+        assertEquals(3, calls)
+        assertEquals(listOf(2_000L, 3_000L), delays)
+
+        // 2. Verify Retry-After header and retryAfterMs are preserved on AisHttpException when retries are exhausted
+        val exhaustedTransport = FakeAisTransport { _, _, _, _ ->
+            AisHttpResponse(429, "Still throttled", headers = mapOf("Retry-After" to "4"))
+        }
+        val exhaustedDelays = mutableListOf<Long>()
+        val exhaustedClient = AisClient(
+            transport = exhaustedTransport,
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 1,
+            baseBackoffMs = 250L,
+            maxRetryDelayMs = 1_500L, // caps 4_000L down to 1_500L
+            maxTotalRetryDurationMs = 5_000L,
+            clockMs = { nowMs },
+            delayFn = { ms ->
+                exhaustedDelays += ms
+                nowMs += ms
+            },
+            jitterFraction = { 0.0 },
+        )
+        try {
+            exhaustedClient.renameItem("item-42", "Fail")
+            fail("Expected AisHttpException(429) after exhausting retries")
+        } catch (e: AisHttpException) {
+            assertEquals(429, e.statusCode)
+            assertEquals("4", e.header("Retry-After"))
+            assertEquals(4_000L, e.retryAfterMs)
+        }
+        assertEquals(listOf(1_500L), exhaustedDelays)
+    }
+
+    @Test
+    fun testHttp408RetriesReuseExactSameTidForPostMutations() = runBlocking {
+        var nowMs = 1_000L
+        val delays = mutableListOf<Long>()
+
+        // 1. postLinkChunk (createLinks)
+        val linkUrls = mutableListOf<String>()
+        val linkClient = AisClient(
+            transport = FakeAisTransport { _, url, _, _ ->
+                linkUrls += url
+                if (linkUrls.size < 3) {
+                    AisHttpResponse(408, "Request Timeout")
+                } else {
+                    AisHttpResponse(201, """{"_embedded":{"links":[{"item_id":"link-ok","target_id":"target-1"}]}}""")
+                }
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 3,
+            baseBackoffMs = 100L,
+            maxRetryDelayMs = 5_000L,
+            maxTotalRetryDurationMs = 10_000L,
+            clockMs = { nowMs },
+            delayFn = { ms ->
+                delays += ms
+                nowMs += ms
+            },
+            jitterFraction = { 0.0 },
+        )
+        val createdLinks = linkClient.createLinks("cof-1", listOf(AisLinkRequest("target-1", name = "Coat")))
+        assertEquals(listOf("link-ok"), createdLinks)
+        assertEquals(3, linkUrls.size)
+        assertEquals("All retries of postLinkChunk must reuse exact same tid URL", 1, linkUrls.toSet().size)
+        assertEquals(listOf(100L, 200L), delays)
+
+        // 2. createFolder
+        val folderUrls = mutableListOf<String>()
+        val folderClient = AisClient(
+            transport = FakeAisTransport { _, url, _, _ ->
+                folderUrls += url
+                if (folderUrls.size == 1) {
+                    AisHttpResponse(408, "Request Timeout")
+                } else {
+                    AisHttpResponse(201, """{"_embedded":{"categories":[{"category_id":"new-folder-1"}]}}""")
+                }
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 2,
+            baseBackoffMs = 50L,
+            clockMs = { nowMs },
+            delayFn = { nowMs += it },
+            jitterFraction = { 0.0 },
+        )
+        assertEquals("new-folder-1", folderClient.createFolder("parent-1", "Outfits"))
+        assertEquals(2, folderUrls.size)
+        assertEquals("Retries of createFolder must reuse exact same tid URL", folderUrls[0], folderUrls[1])
+
+        // 3. postInventory
+        val postUrls = mutableListOf<String>()
+        val postClient = AisClient(
+            transport = FakeAisTransport { _, url, _, _ ->
+                postUrls += url
+                if (postUrls.size == 1) {
+                    AisHttpResponse(408, "Request Timeout")
+                } else {
+                    AisHttpResponse(201, """{"_embedded":{"items":[{"item_id":"posted-item-1"}]}}""")
+                }
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 2,
+            baseBackoffMs = 50L,
+            clockMs = { nowMs },
+            delayFn = { nowMs += it },
+            jitterFraction = { 0.0 },
+        )
+        assertEquals("posted-item-1", postClient.postInventory("parent-1", """{"name":"Note"}"""))
+        assertEquals(2, postUrls.size)
+        assertEquals("Retries of postInventory must reuse exact same tid URL", postUrls[0], postUrls[1])
+    }
+
+    @Test
+    fun testRetriedDeleteReturning404After408IsTreatedAsSuccess() = runBlocking {
+        var nowMs = 1_000L
+        var calls = 0
+        val client = AisClient(
+            transport = FakeAisTransport { method, _, _, _ ->
+                assertEquals("DELETE", method)
+                calls++
+                if (calls == 1) {
+                    AisHttpResponse(408, "Request Timeout")
+                } else {
+                    AisHttpResponse(404, "Not Found")
+                }
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 2,
+            baseBackoffMs = 50L,
+            clockMs = { nowMs },
+            delayFn = { nowMs += it },
+            jitterFraction = { 0.0 },
+        )
+
+        val result = client.deleteItemWithVersions("item-123")
+        assertTrue("404 on retried DELETE after 408 must be treated as deleted", result.value)
+        assertEquals(2, calls)
+
+        // First-attempt 404 (without prior 408) must still throw AisHttpException(404) without retrying.
+        var initial404Calls = 0
+        val initial404Client = AisClient(
+            transport = FakeAisTransport { _, _, _, _ ->
+                initial404Calls++
+                AisHttpResponse(404, "Not Found")
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 3,
+            baseBackoffMs = 50L,
+            clockMs = { nowMs },
+            delayFn = { nowMs += it },
+        )
+        try {
+            val _ = initial404Client.deleteItemWithVersions("missing-item")
+            fail("Initial HTTP 404 on DELETE must still throw AisHttpException")
+        } catch (e: AisHttpException) {
+            assertEquals(404, e.statusCode)
+        }
+        assertEquals(1, initial404Calls)
+    }
+
+    @Test
+    fun testSharedThrottleWindowDelaysConcurrentDeletesDuring429RetryAfter() = runBlocking {
+        val nowMs = java.util.concurrent.atomic.AtomicLong(10_000L)
+        val firstGot429 = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseWindow = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val requestTimestamps = java.util.concurrent.ConcurrentHashMap<String, MutableList<Long>>()
+        val recordedDelays = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val item1Attempts = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val transport = object : AisTransport {
+            override suspend fun execute(
+                method: String,
+                url: String,
+                body: String?,
+                headers: Map<String, String>,
+            ): AisHttpResponse {
+                val itemId = url.substringAfterLast('/')
+                requestTimestamps.computeIfAbsent(itemId) { java.util.concurrent.CopyOnWriteArrayList() } += nowMs.get()
+                if (itemId == "item-1" && item1Attempts.incrementAndGet() == 1) {
+                    throw AisHttpException(
+                        statusCode = 429,
+                        message = "Rate limited",
+                        headers = mapOf("Retry-After" to "3"),
+                        retryAfterMs = 3_000L,
+                    )
+                }
+                return AisHttpResponse(200, "")
+            }
+        }
+
+        val client = AisClient(
+            transport = transport,
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 2,
+            baseBackoffMs = 250L,
+            maxRetryDelayMs = 10_000L,
+            maxTotalRetryDurationMs = 20_000L,
+            clockMs = { nowMs.get() },
+            delayFn = { ms ->
+                recordedDelays += ms
+                val _ = firstGot429.complete(Unit)
+                releaseWindow.await()
+            },
+            jitterFraction = { 0.0 },
+        )
+
+        val job1 = async { client.deleteItemWithVersions("item-1") }
+        firstGot429.await()
+
+        // Sibling request starts while 429 throttle window (10_000..13_000) is active
+        val job2 = async { client.deleteItemWithVersions("item-2") }
+        // Yield to let job2 hit awaitSharedThrottle
+        repeat(5) { kotlinx.coroutines.yield() }
+        assertNull(
+            "Sibling DELETE must not fire while 429 Retry-After window is active",
+            requestTimestamps["item-2"],
+        )
+
+        // Advance clock past the 3s Retry-After window and release both coroutines
+        nowMs.set(13_000L)
+        val _ = releaseWindow.complete(Unit)
+
+        assertTrue(job1.await().value)
+        assertTrue(job2.await().value)
+        assertEquals(listOf(10_000L, 13_000L), requestTimestamps["item-1"])
+        assertEquals(listOf(13_000L), requestTimestamps["item-2"])
+        assertEquals(listOf(3_000L, 3_000L), recordedDelays.toList())
+    }
+
+    @Test
+    fun testPermanent4xxErrorsAreNotRetriedAndCancellationAbortsImmediately() = runBlocking {
+        for (status in listOf(400, 401, 403, 405, 415)) {
+            var calls = 0
+            val client = AisClient(
+                transport = FakeAisTransport { _, _, _, _ ->
+                    calls++
+                    AisHttpResponse(status, "Client Error $status")
+                },
+                capabilityUrl = "http://grid.example/ais",
+                maxRetryAttempts = 3,
+                delayFn = { fail("Permanent HTTP $status must not trigger retry delay") },
+            )
+            try {
+                val _ = client.renameItem("item-1", "Name")
+                fail("Expected HTTP $status to throw")
+            } catch (e: AisHttpException) {
+                assertEquals(status, e.statusCode)
+            }
+            assertEquals("Permanent HTTP $status must not be retried", 1, calls)
+        }
+
+        // Coroutine cancellation during retry delay aborts immediately
+        val enteredDelay = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var cancelCalls = 0
+        val cancelClient = AisClient(
+            transport = FakeAisTransport { _, _, _, _ ->
+                cancelCalls++
+                AisHttpResponse(429, "Rate limited", headers = mapOf("Retry-After" to "5"))
+            },
+            capabilityUrl = "http://grid.example/ais",
+            maxRetryAttempts = 3,
+            delayFn = {
+                val _ = enteredDelay.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            },
+        )
+        val job = launch {
+            val _ = cancelClient.deleteItemWithVersions("item-cancel")
+        }
+        enteredDelay.await()
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals("Cancelled retry must not issue additional transport calls", 1, cancelCalls)
     }
 }

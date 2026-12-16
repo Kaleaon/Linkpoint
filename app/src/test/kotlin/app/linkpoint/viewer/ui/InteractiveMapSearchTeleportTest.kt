@@ -304,6 +304,77 @@ class InteractiveMapSearchTeleportTest {
         assertEquals(64f, MapScreenAccessibility.parseCoordinateOverride("abc", 64f, isZ = false), 0.001f)
         assertEquals(30f, MapScreenAccessibility.parseCoordinateOverride("NaN", 30f, isZ = true), 0.001f)
         assertEquals(30f, MapScreenAccessibility.parseCoordinateOverride("Infinity", 30f, isZ = true), 0.001f)
+        assertEquals(64f, MapScreenAccessibility.parseCoordinateOverride("1,2,3", 64f, isZ = false), 0.001f)
+        assertEquals(64f, MapScreenAccessibility.parseCoordinateOverride("1.2,3", 64f, isZ = false), 0.001f)
+
+        // Localized comma, Arabic-Indic digits, Arabic decimal separator, Unicode minus, and directional marks
+        assertEquals(128.5f, MapScreenAccessibility.parseCoordinateOverride("128,5", 64f, isZ = false), 0.001f)
+        assertEquals(250.25f, MapScreenAccessibility.parseCoordinateOverride("  250,25  ", 64f, isZ = false), 0.001f)
+        assertEquals(128.5f, MapScreenAccessibility.parseCoordinateOverride("١٢٨٫٥", 64f, isZ = false), 0.001f)
+        assertEquals(512.75f, MapScreenAccessibility.parseCoordinateOverride("\u200F٥١٢٫٧٥\u200E", 30f, isZ = true), 0.001f)
+        assertEquals(0f, MapScreenAccessibility.parseCoordinateOverride("−15,5", 64f, isZ = false), 0.001f)
+        assertEquals(255f, MapScreenAccessibility.parseCoordinateOverride("٣٠٠٫٥", 64f, isZ = false), 0.001f)
+    }
+
+    @Test
+    fun parseCoordinateOverrideSupportsCommaAndDotDecimalsAcrossLocales() {
+        val locales = listOf(
+            java.util.Locale.US,
+            java.util.Locale.GERMANY,
+            java.util.Locale.FRANCE,
+            java.util.Locale.forLanguageTag("pt-BR"),
+        )
+        for (locale in locales) {
+            assertEquals(
+                128.5f,
+                MapScreenAccessibility.parseCoordinateOverride("128,5", 64f, isZ = false, locale = locale),
+                0.001f,
+            )
+            assertEquals(
+                128.5f,
+                MapScreenAccessibility.parseCoordinateOverride("128.5", 64f, isZ = false, locale = locale),
+                0.001f,
+            )
+            assertEquals(
+                64.25f,
+                MapScreenAccessibility.parseCoordinateOverride("  +64,25  ", 10f, isZ = false, locale = locale),
+                0.001f,
+            )
+            assertEquals(
+                0f,
+                MapScreenAccessibility.parseCoordinateOverride("-12,5", 10f, isZ = false, locale = locale),
+                0.001f,
+            )
+            assertEquals(
+                255f,
+                MapScreenAccessibility.parseCoordinateOverride("310,75", 10f, isZ = false, locale = locale),
+                0.001f,
+            )
+            assertEquals(
+                1200.5f,
+                MapScreenAccessibility.parseCoordinateOverride("1200,5", 30f, isZ = true, locale = locale),
+                0.001f,
+            )
+
+            assertEquals(
+                128.5f,
+                MapScreenAccessibility.parseCoordinateOverrideOrNull("128,5", isZ = false, locale = locale)!!,
+                0.001f,
+            )
+            assertEquals(
+                128.5f,
+                MapScreenAccessibility.parseCoordinateOverrideOrNull("128.5", isZ = false, locale = locale)!!,
+                0.001f,
+            )
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("", isZ = false, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("   ", isZ = true, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("12,,5", isZ = false, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("12.3,4", isZ = false, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("12,5m", isZ = true, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("abc", isZ = false, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("NaN", isZ = true, locale = locale))
+            assertNull(MapScreenAccessibility.parseCoordinateOverrideOrNull("Infinity", isZ = true, locale = locale))
+        }
     }
 
     @Test

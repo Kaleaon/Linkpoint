@@ -424,7 +424,10 @@ class RlvaEngine(
 
     // ---- High-level enforcement gates ----
     fun canSit(): Boolean = !isRestricted("sit")
+    fun canSitGround(): Boolean = !isRestricted("sitground")
     fun canUnsit(): Boolean = !isRestricted("unsit")
+    fun canAlwaysRun(): Boolean = !isRestricted("alwaysrun")
+    fun canTempRun(): Boolean = !isRestricted("temprun")
     fun canTeleportLandmark(): Boolean = !isRestricted("tplm")
     fun canTeleportLocation(): Boolean = !isRestricted("tploc")
     fun canAcceptTeleportLure(senderId: UUID? = null): Boolean = !isRestricted("tplure") || (senderId != null && hasException("tplure", senderId.toString()))
@@ -439,7 +442,99 @@ class RlvaEngine(
     fun canShowNames(): Boolean = !isRestricted("shownames") && !isRestricted("shownametags")
     fun canShowLocation(): Boolean = !isRestricted("showloc")
     fun canSetEnvironment(): Boolean = !isRestricted("setenv")
-    fun canDetach(attachPointName: String = ""): Boolean = !isRestricted("detach") && (attachPointName.isEmpty() || !isRestricted("detach", attachPointName))
+
+    /** True if [objectId] holds a bare `@detach=n` self-lock while RLVa is enabled. */
+    fun isObjectDetachLocked(objectId: UUID): Boolean = enabled && byObject[objectId]?.contains("detach") == true
+
+    /** True if any UUID in [objectIds] holds a bare `@detach=n` self-lock while RLVa is enabled. */
+    fun isAnyObjectDetachLocked(objectIds: Collection<UUID>): Boolean {
+        if (!enabled || objectIds.isEmpty()) return false
+        for (id in objectIds) {
+            if (byObject[id]?.contains("detach") == true) return true
+        }
+        return false
+    }
+
+    /** True if any object currently holds a bare `@detach=n` self-lock while RLVa is enabled. */
+    fun hasAnySelfDetachLock(): Boolean {
+        if (!enabled) return false
+        return byObject.values.any { "detach" in it }
+    }
+
+    /** Snapshot of object UUIDs currently holding a bare `@detach=n` self-lock. */
+    fun selfDetachLockedObjectIds(): Set<UUID> {
+        if (!enabled) return emptySet()
+        val out = LinkedHashSet<UUID>()
+        for ((id, set) in byObject) {
+            if ("detach" in set) out += id
+        }
+        return out
+    }
+
+    /**
+     * True if any active `@remattach:<point>=n` or `@detach:<point>=n` restriction targets a
+     * recognized attachment point (distinguishing point locks from `#RLV` folder locks).
+     */
+    fun hasAnyPointDetachLock(isKnownPointName: (String) -> Boolean): Boolean {
+        if (!enabled) return false
+        for (set in byObject.values) {
+            for (key in set) {
+                val option = when {
+                    key.startsWith("remattach:") -> key.substringAfter(':')
+                    key.startsWith("detach:") -> key.substringAfter(':')
+                    else -> continue
+                }
+                if (option.isNotEmpty() && isKnownPointName(option)) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * True if detaching is permitted by global `@remattach=n`, per-object `@detach=n` self-locks
+     * matching [objectIds], and per-point `@remattach:<point>=n` / `@detach:<point>=n` locks.
+     */
+    fun canDetach(
+        attachPointName: String = "",
+        objectIds: Collection<UUID> = emptyList(),
+    ): Boolean {
+        if (!enabled) return true
+        if (isRestricted("remattach")) return false
+        if (isAnyObjectDetachLocked(objectIds)) return false
+        if (attachPointName.isNotBlank() && !canDetachPoint(attachPointName)) return false
+        return true
+    }
+
+    /** True if global `@remattach=n` and optional per-point `@remattach:<point>=n` / `@detach:<point>=n` allow detaching. */
+    fun canRemoveAttach(attachPointName: String = ""): Boolean {
+        if (!enabled) return true
+        if (isRestricted("remattach")) return false
+        if (attachPointName.isNotBlank() && !canDetachPoint(attachPointName)) return false
+        return true
+    }
+
+    /** True if [attachPointName] has no per-point `@remattach:<point>=n` or `@detach:<point>=n` lock. */
+    fun canDetachPoint(attachPointName: String): Boolean {
+        if (!enabled) return true
+        if (attachPointName.isBlank()) return true
+        return !isRestrictedExact("remattach", attachPointName) && !isRestrictedExact("detach", attachPointName)
+    }
+
+    /** True if attaching/adding attachments is permitted by `@addattach=n`, `@addattach:<point>=n`, and `@attach:<point>=n`. */
+    fun canAddAttach(attachPointName: String = ""): Boolean {
+        if (!enabled) return true
+        if (isRestricted("addattach")) return false
+        if (attachPointName.isNotBlank()) {
+            if (isRestrictedExact("addattach", attachPointName) || isRestrictedExact("attach", attachPointName)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** True if wearing/attaching to default attachment point `0` is permitted (`@defaultwear=n`). */
+    fun canDefaultWear(): Boolean = !isRestricted("defaultwear")
+
     fun canAddOutfit(layerName: String = ""): Boolean = !isRestricted("addoutfit") && (layerName.isEmpty() || !isRestricted("addoutfit", layerName))
     fun canRemoveOutfit(layerName: String = ""): Boolean = !isRestricted("remoutfit") && (layerName.isEmpty() || !isRestricted("remoutfit", layerName))
     fun canModifyOutfit(): Boolean = canAddOutfit() && canRemoveOutfit()
@@ -572,6 +667,25 @@ class RlvaEngine(
                 if (k == "fartouch") {
                     limit = minOf(limit ?: 1.5f, 1.5f)
                 } else if (k.startsWith("fartouch:")) {
+                    val d = k.substringAfter(':').toFloatOrNull()
+                    if (d != null && d >= 0f) {
+                        limit = minOf(limit ?: d, d)
+                    }
+                }
+            }
+        }
+        return limit
+    }
+
+    /** Maximum sit-teleport distance in meters (`@sittp` / `@sittp:<dist>`), or null if unrestricted. */
+    fun maxSitDistanceMeters(): Float? {
+        if (!enabled) return null
+        var limit: Float? = null
+        for (set in byObject.values) {
+            for (k in set) {
+                if (k == "sittp") {
+                    limit = minOf(limit ?: 1.5f, 1.5f)
+                } else if (k.startsWith("sittp:")) {
                     val d = k.substringAfter(':').toFloatOrNull()
                     if (d != null && d >= 0f) {
                         limit = minOf(limit ?: d, d)

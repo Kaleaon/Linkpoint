@@ -51,10 +51,14 @@ class WaterGlintTest {
         val sun = doubleArrayOf(0.7342, 0.7815, 0.8999)
         assertArrayEquals(
             doubleArrayOf(0.78672, 0.83740, 0.96427),
-            WaterGlint.waterSpecular(sun, doubleArrayOf(0.0, 0.0, 1.0)), 1e-4)
+            WaterGlint.waterSpecular(sun, doubleArrayOf(0.0, 0.0, 1.0)),
+            1e-4,
+        )
         assertArrayEquals(
             doubleArrayOf(3.93360, 4.18702, 4.82137),
-            WaterGlint.waterSpecular(sun, doubleArrayOf(1.0, 0.0, 0.0)), 1e-4)
+            WaterGlint.waterSpecular(sun, doubleArrayOf(1.0, 0.0, 0.0)),
+            1e-4,
+        )
     }
 
     @Test fun zeroLightStaysZero() {
@@ -62,7 +66,9 @@ class WaterGlintTest {
         // viewer skips the scaling entirely.
         assertArrayEquals(
             doubleArrayOf(0.0, 0.0, 0.0),
-            WaterGlint.waterSpecular(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(0.0, 0.0, 1.0)), 0.0)
+            WaterGlint.waterSpecular(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(0.0, 0.0, 1.0)),
+            0.0,
+        )
     }
 
     @Test fun punctualNormalFlattensWithDistanceAtGrazing() {
@@ -70,22 +76,30 @@ class WaterGlintTest {
         // (viewDirZ 0) at 64 m: factor 2 on a tilted normal.
         assertArrayEquals(
             doubleArrayOf(0.20953, 0.0, 0.97780),
-            WaterGlint.punctualNormal(doubleArrayOf(0.6, 0.0, 0.8), 64.0, 0.0), 1e-4)
+            WaterGlint.punctualNormal(doubleArrayOf(0.6, 0.0, 0.8), 64.0, 0.0),
+            1e-4,
+        )
     }
 
     @Test fun punctualNormalIsUnchangedOverhead() {
         // Overhead vdu = 1, so (1-vdu) = 0 and the normal is untouched.
         assertArrayEquals(
             doubleArrayOf(0.6, 0.0, 0.8),
-            WaterGlint.punctualNormal(doubleArrayOf(0.6, 0.0, 0.8), 10.0, 1.0), 1e-12)
+            WaterGlint.punctualNormal(doubleArrayOf(0.6, 0.0, 0.8), 10.0, 1.0),
+            1e-12,
+        )
     }
 
     @Test fun ggxSpecOverheadSmooth() {
         // n = v = l = +Z, roughness 0.08, white specular: the GGX peak.
         // D = 1/(pi*alpha^4)... precisely 7771.24, spec = D/4 = 1942.81.
         val p = WaterGlint.pbrPunctualSpec(
-            doubleArrayOf(1.0, 1.0, 1.0), 0.08,
-            doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0))
+            doubleArrayOf(1.0, 1.0, 1.0),
+            0.08,
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
         assertEquals(1.0, p.nl, 1e-12)
         assertArrayEquals(doubleArrayOf(1942.8094, 1942.8094, 1942.8094), p.spec, 0.01)
     }
@@ -93,8 +107,12 @@ class WaterGlintTest {
     @Test fun ggxSpecRough() {
         // Roughness 1.0, mid-grey specular: D = 1/pi, F = 0.5, G = 1.
         val p = WaterGlint.pbrPunctualSpec(
-            doubleArrayOf(0.5, 0.5, 0.5), 1.0,
-            doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0))
+            doubleArrayOf(0.5, 0.5, 0.5),
+            1.0,
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
         assertEquals(1.0, p.nl, 1e-12)
         assertArrayEquals(doubleArrayOf(0.039789, 0.039789, 0.039789), p.spec, 1e-6)
     }
@@ -103,8 +121,12 @@ class WaterGlintTest {
         // Non-trivial angles: view 30 degrees off the normal, light
         // overhead, roughness 0.08 — the lobe is far off-peak.
         val p = WaterGlint.pbrPunctualSpec(
-            doubleArrayOf(0.8, 0.7, 0.6), 0.08,
-            doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.5, 0.0, 0.8660254), doubleArrayOf(0.0, 0.0, 1.0))
+            doubleArrayOf(0.8, 0.7, 0.6),
+            0.08,
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.5, 0.0, 0.8660254),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
         assertEquals(1.0, p.nl, 1e-12)
         assertArrayEquals(doubleArrayOf(0.000670, 0.000586, 0.000503), p.spec, 1e-6)
     }
@@ -113,11 +135,19 @@ class WaterGlintTest {
         // deferredUtil.glsl:468 — perceptualRoughness is floored at 8/255
         // so highlights never fall off polished surfaces entirely.
         val floored = WaterGlint.pbrPunctualSpec(
-            doubleArrayOf(1.0, 1.0, 1.0), 0.0,
-            doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0))
+            doubleArrayOf(1.0, 1.0, 1.0),
+            0.0,
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
         val atFloor = WaterGlint.pbrPunctualSpec(
-            doubleArrayOf(1.0, 1.0, 1.0), 8.0 / 255.0,
-            doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0), doubleArrayOf(0.0, 0.0, 1.0))
+            doubleArrayOf(1.0, 1.0, 1.0),
+            8.0 / 255.0,
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
         assertArrayEquals(atFloor.spec, floored.spec, 1e-12)
     }
 }

@@ -178,7 +178,8 @@ class DeveloperSettingsTest {
     fun `developer settings screen, navigation wiring, and overlay follow theme and accessibility guardrails`() {
         val devScreenSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/DeveloperSettingsScreen.kt").readText()
         val perfOverlaySrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/WorldPerformanceOverlay.kt").readText()
-        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt").readText()
+        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt").readText() +
+            "\n" + resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt").readText()
         val loginSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt").readText()
         val worldSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt").readText()
 

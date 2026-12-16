@@ -109,6 +109,45 @@ class AdaptiveOptimizationPipelineTest {
         assertEquals(2, saver.sunCascadeReduction)
         assertFalse(saver.allowSpotShadows)
         assertFalse(saver.allowWaterRefraction)
+        assertEquals(0.25f, saver.localLightScale, 0.001f)
+        assertFalse(saver.allowProjectorPrefetch)
+        assertEquals(0.0f, saver.weatherDropScale, 0.001f)
+        assertEquals(4.0f, saver.weatherShelterCheckIntervalScale, 0.001f)
+        assertFalse(saver.allowOptionalPostFx)
+        assertFalse(saver.allowDynamicIblRebuilds)
+
+        val saverPolicy = saver.toFilamentPowerLoadPolicy(batterySaverEnabled = true)
+        assertTrue(saverPolicy.isConstrained)
+        assertFalse(saverPolicy.allowOptionalPostFx)
+        assertFalse(saverPolicy.allowWaterRefraction)
+        assertFalse(saverPolicy.allowDynamicIblRebuilds)
+        assertFalse(saverPolicy.allowHighViewQuality)
+
+        // Restoring normal headroom recovers FULL budget and unconstrained power policy.
+        repeat(24) {
+            val _ = gov.recordFrameTimeNanos(8_000_000L, targetFps = 60f, batterySaverEnabled = false)
+        }
+        val recovered = gov.currentSnapshot
+        assertEquals(BudgetTier.FULL, recovered.tier)
+        assertTrue(recovered.allowOptionalPostFx)
+        assertTrue(recovered.allowDynamicIblRebuilds)
+        assertTrue(recovered.allowWaterRefraction)
+        val recoveredPolicy = recovered.toFilamentPowerLoadPolicy()
+        assertFalse(recoveredPolicy.isConstrained)
+        assertTrue(recoveredPolicy.allowOptionalPostFx)
+        assertTrue(recoveredPolicy.allowWaterRefraction)
+        assertTrue(recoveredPolicy.allowDynamicIblRebuilds)
+
+        // GPU overload or non-normal thermal throttling constrains even a FULL budget snapshot.
+        val gpuConstrained = recovered.toFilamentPowerLoadPolicy(gpuOverloaded = true)
+        assertFalse(gpuConstrained.allowOptionalPostFx)
+        assertFalse(gpuConstrained.allowWaterRefraction)
+        assertFalse(gpuConstrained.allowDynamicIblRebuilds)
+
+        val thermalConstrained = recovered.toFilamentPowerLoadPolicy(thermalThrottling = true)
+        assertFalse(thermalConstrained.allowOptionalPostFx)
+        assertFalse(thermalConstrained.allowWaterRefraction)
+        assertFalse(thermalConstrained.allowDynamicIblRebuilds)
     }
 
     @Test
@@ -121,6 +160,10 @@ class AdaptiveOptimizationPipelineTest {
         assertEquals(0, full.sunCascadeReduction)
         assertTrue(full.allowSpotShadows)
         assertTrue(full.allowWaterRefraction)
+        assertEquals(1.0f, full.localLightScale, 0.001f)
+        assertTrue(full.allowProjectorPrefetch)
+        assertEquals(1.0f, full.weatherDropScale, 0.001f)
+        assertEquals(1.0f, full.weatherShelterCheckIntervalScale, 0.001f)
 
         // ELEVATED thermal pressure immediately caps FULL -> BALANCED and holds there on fast frames.
         val elevated = gov.recordFrameTimeNanos(
@@ -136,6 +179,10 @@ class AdaptiveOptimizationPipelineTest {
         assertEquals(1, elevated.sunCascadeReduction)
         assertFalse(elevated.allowSpotShadows)
         assertFalse(elevated.allowWaterRefraction)
+        assertEquals(0.5f, elevated.localLightScale, 0.001f)
+        assertTrue(elevated.allowProjectorPrefetch)
+        assertEquals(0.5f, elevated.weatherDropScale, 0.001f)
+        assertEquals(2.0f, elevated.weatherShelterCheckIntervalScale, 0.001f)
 
         repeat(10) {
             val _ = gov.recordFrameTimeNanos(
@@ -234,6 +281,138 @@ class AdaptiveOptimizationPipelineTest {
         assertTrue(filamentSource.contains("currentBudget.allowWaterRefraction"))
         assertTrue(filamentSource.contains("currentBudget.allowSpotShadows"))
         assertTrue(filamentSource.contains("sunCascadeReduction"))
+    }
+
+    @Test
+    fun `adaptive frame governor steps FULL to BALANCED to CONSERVE under skipped frames and long presented intervals with fast CPU`() {
+        val gov = AdaptiveFrameGovernor(stepDownThresholdFrames = 4, stepUpThresholdFrames = 6)
+        val cpuWorkNs = 6_000_000L // 6 ms CPU work (< 8 ms)
+        val onTarget60Ns = 16_666_667L
+        val dropped60Ns = 33_333_334L
+
+        // Verify effectiveFrameDurationNanos returns CPU work on-target and presented interval on missed V-Sync.
+        assertEquals(
+            cpuWorkNs,
+            AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, onTarget60Ns, targetFps = 60f),
+        )
+        assertEquals(
+            dropped60Ns,
+            AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, dropped60Ns, targetFps = 60f),
+        )
+        assertEquals(
+            cpuWorkNs,
+            AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, presentedIntervalNanos = 0L, targetFps = 60f),
+        )
+
+        // Isolated single skipped frame + single 33.33ms presented interval must not drop FULL tier.
+        repeat(10) {
+            val effective = AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, onTarget60Ns, targetFps = 60f)
+            val _ = gov.recordFrameTimeNanos(effective, targetFps = 60f, batterySaverEnabled = false)
+        }
+        val _ = gov.recordFrameTimeNanos(0L, targetFps = 60f, batterySaverEnabled = false, frameSkipped = true)
+        val _ = gov.recordFrameTimeNanos(
+            AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, dropped60Ns, targetFps = 60f),
+            targetFps = 60f,
+            batterySaverEnabled = false,
+        )
+        assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+
+        // Alternating GPU-bound skips (0L + frameSkipped=true) and 33.33ms presented intervals with 6ms CPU work
+        // must step FULL -> BALANCED -> CONSERVE.
+        var sawBalanced = false
+        for (tick in 1..40) {
+            val snap = if (tick % 2 == 1) {
+                gov.recordFrameTimeNanos(
+                    frameDurationNanos = 0L,
+                    targetFps = 60f,
+                    batterySaverEnabled = false,
+                    frameSkipped = true,
+                )
+            } else {
+                val effective = AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, dropped60Ns, targetFps = 60f)
+                gov.recordFrameTimeNanos(
+                    frameDurationNanos = effective,
+                    targetFps = 60f,
+                    batterySaverEnabled = false,
+                )
+            }
+            if (snap.tier == BudgetTier.BALANCED) {
+                sawBalanced = true
+            }
+        }
+        assertTrue("Expected governor to pass through BALANCED during GPU stutter", sawBalanced)
+        assertEquals(BudgetTier.CONSERVE, gov.currentSnapshot.tier)
+
+        // Skipped frames must never increment healthyFrames even if EMA was previously low.
+        val skipOnlyGov = AdaptiveFrameGovernor(stepDownThresholdFrames = 3, stepUpThresholdFrames = 4)
+        repeat(3) {
+            val _ = skipOnlyGov.recordFrameTimeNanos(
+                frameDurationNanos = 0L,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+                frameSkipped = true,
+            )
+        }
+        assertEquals(BudgetTier.BALANCED, skipOnlyGov.currentSnapshot.tier)
+        // Non-skipped 0L thermal sync must not increment healthyFrames either.
+        repeat(10) {
+            val _ = skipOnlyGov.recordFrameTimeNanos(
+                frameDurationNanos = 0L,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+                frameSkipped = false,
+            )
+        }
+        assertEquals(BudgetTier.BALANCED, skipOnlyGov.currentSnapshot.tier)
+
+        // Once drops stop and on-target 16.67ms presented intervals resume with 6ms CPU work,
+        // governor recovers cleanly CONSERVE -> BALANCED -> FULL.
+        var recoveredThroughBalanced = false
+        for (tick in 1..60) {
+            val effective = AdaptiveFrameGovernor.effectiveFrameDurationNanos(cpuWorkNs, onTarget60Ns, targetFps = 60f)
+            val snap = gov.recordFrameTimeNanos(
+                frameDurationNanos = effective,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+            )
+            if (snap.tier == BudgetTier.BALANCED) {
+                recoveredThroughBalanced = true
+            }
+        }
+        assertTrue("Expected recovery to step through BALANCED", recoveredThroughBalanced)
+        assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+    }
+
+    @Test
+    fun `world renderer feeds presented intervals and skipped frames to governor while keeping ADPF CPU-only`() {
+        val src = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt")
+
+        // Presented-frame interval tracking and baseline resets across start(), stop(), and V-Sync target changes.
+        assertTrue(src.contains("SharedFramePacingCoordinator(deviceTier = deviceTier)"))
+        val startIdx = src.indexOf("override fun start()")
+        val stopIdx = src.indexOf("override fun stop()")
+        val surfaceCreatedIdx = src.indexOf("override fun surfaceCreated(")
+        assertTrue(startIdx in 0 until stopIdx && stopIdx < surfaceCreatedIdx)
+        assertTrue(src.substring(startIdx, stopIdx).contains("framePacing.resetOnLifecycleTransition("))
+        assertTrue(src.substring(stopIdx, surfaceCreatedIdx).contains("framePacing.resetOnLifecycleTransition("))
+
+        val syncVsyncStart = src.indexOf("private fun syncVSyncAndDisplayInfo()")
+        val applySurfaceStart = src.indexOf("private fun applySurfaceFrameRate(")
+        assertTrue(syncVsyncStart in 0 until applySurfaceStart)
+        assertTrue(src.substring(syncVsyncStart, applySurfaceStart).contains("framePacing.syncDisplayTelemetry("))
+
+        // doFrame delegates rendered and skipped frames to SharedFramePacingCoordinator,
+        // marks sunShadowsDirty and qualityPostDirty when frame health or budget transitions,
+        // and reports FrameCompletionResult timings to performanceHintController.
+        val doFrameStart = src.indexOf("override fun doFrame(")
+        val doFrameEnd = src.indexOf("// ---- per-frame update", startIndex = doFrameStart)
+        assertTrue(doFrameStart in 0 until doFrameEnd)
+        val doFrameBody = src.substring(doFrameStart, doFrameEnd)
+        assertTrue(doFrameBody.contains("framePacing.recordRenderedFrame("))
+        assertTrue(doFrameBody.contains("framePacing.recordSkippedFrame("))
+        assertTrue(doFrameBody.contains("performanceHintController.reportActualWorkDuration("))
+        assertTrue(doFrameBody.contains("sunShadowsDirty = true"))
+        assertTrue(doFrameBody.contains("qualityPostDirty = true"))
     }
 
     @Test
@@ -578,7 +757,7 @@ class AdaptiveOptimizationPipelineTest {
             glesSource.contains("predictivePreloader.tick("),
         )
         assertTrue(glesSource.contains("SharedPredictivePreloadCoordinator("))
-        assertTrue(glesSource.contains("AdaptiveFrameGovernor("))
+        assertTrue(glesSource.contains("SharedFramePacingCoordinator("))
         assertTrue(glesSource.contains("RetainedGlesDrawCache"))
         assertTrue(glesSource.contains("GlesUniformBuffers("))
 
@@ -592,7 +771,7 @@ class AdaptiveOptimizationPipelineTest {
             filamentSource.contains("predictivePreloader.tick("),
         )
         assertTrue(filamentSource.contains("SharedPredictivePreloadCoordinator("))
-        assertTrue(filamentSource.contains("AdaptiveFrameGovernor("))
+        assertTrue(filamentSource.contains("SharedFramePacingCoordinator("))
         assertTrue(filamentSource.contains("BackgroundFramePrepWorker("))
 
         val preloadCoordinatorSource =
@@ -1381,5 +1560,311 @@ class AdaptiveOptimizationPipelineTest {
         assertFalse(StaticInstancingPolicy.hasAnyReferencedTexture(referenced, setOf(unrelatedTex)))
         assertTrue(StaticInstancingPolicy.hasAnyReferencedTexture(referenced, setOf(unrelatedTex, batchTexB)))
         assertTrue(StaticInstancingPolicy.hasAnyReferencedTexture(referenced, setOf(batchTexA)))
+    }
+
+    @Test
+    fun `drawn retention policy keeps existing meshes when maxCreatePerSync cap overflows`() {
+        val drawn = HashMap<Long, String>()
+        val keep = HashSet<Long>()
+        val destroyed = ArrayList<String>()
+        drawn[1L] = "mesh_high_1"
+        drawn[2L] = "mesh_high_2"
+        var created = 1
+        val maxCreatePerSync = 1
+        var forceSync = false
+        var buildCalls = 0
+
+        // Existing object with signature mismatch under cap overflow must stay rendered without teardown.
+        val retained =
+            DrawnRetentionPolicy.resolveDrawn(
+                existing = drawn[1L],
+                signatureMatches = false,
+                created = created,
+                maxCreatePerSync = maxCreatePerSync,
+                onCapDeferred = { forceSync = true },
+                buildReplacement = {
+                    buildCalls++
+                    "mesh_medium_1"
+                },
+                onReplace = { old, replacement ->
+                    if (old != null) destroyed += old
+                    drawn[1L] = replacement
+                    created++
+                },
+            )
+        assertEquals("mesh_high_1", retained)
+        assertEquals("mesh_high_1", drawn[1L])
+        assertTrue("Cap overflow must schedule a follow-up sync pass", forceSync)
+        assertEquals(0, buildCalls)
+        assertTrue("Cap overflow must never destroy the existing drawn object", destroyed.isEmpty())
+        if (retained != null) keep += 1L
+        assertTrue(1L in keep)
+
+        // First-time creation (existing == null) still respects maxCreatePerSync and returns null.
+        forceSync = false
+        val firstTime =
+            DrawnRetentionPolicy.resolveDrawn(
+                existing = drawn[3L],
+                signatureMatches = false,
+                created = created,
+                maxCreatePerSync = maxCreatePerSync,
+                onCapDeferred = { forceSync = true },
+                buildReplacement = {
+                    buildCalls++
+                    "mesh_medium_3"
+                },
+                onReplace = { old, replacement ->
+                    if (old != null) destroyed += old
+                    drawn[3L] = replacement
+                    created++
+                },
+            )
+        assertNull(firstTime)
+        assertNull(drawn[3L])
+        assertTrue(forceSync)
+        assertEquals(0, buildCalls)
+        assertTrue(destroyed.isEmpty())
+    }
+
+    @Test
+    fun `drawn retention policy retains existing mesh while async LOD decode is pending`() {
+        val drawn = HashMap<Long, String>()
+        val keep = HashSet<Long>()
+        val destroyed = ArrayList<String>()
+        drawn[10L] = "mesh_high_10"
+        var created = 0
+        var pending = 0
+        var mutated = false
+
+        val active =
+            DrawnRetentionPolicy.resolveDrawn(
+                existing = drawn[10L],
+                signatureMatches = false,
+                created = created,
+                maxCreatePerSync = 8,
+                onCapDeferred = { error("Should not cap-defer when created < maxCreatePerSync") },
+                buildReplacement = {
+                    pending++
+                    null
+                },
+                onReplace = { old, replacement ->
+                    if (old != null) destroyed += old
+                    drawn[10L] = replacement
+                    created++
+                    mutated = true
+                },
+            )
+
+        assertEquals("mesh_high_10", active)
+        assertEquals("mesh_high_10", drawn[10L])
+        assertEquals(1, pending)
+        assertEquals(0, created)
+        assertFalse(mutated)
+        assertTrue("Pending async decode must not destroy the active mesh", destroyed.isEmpty())
+        if (active != null) keep += 10L
+        assertTrue(10L in keep)
+    }
+
+    @Test
+    fun `drawn retention policy destroys old mesh exactly once after replacement builds`() {
+        val drawn = HashMap<Long, String>()
+        val destroyed = ArrayList<String>()
+        val indexOps = ArrayList<String>()
+        drawn[20L] = "mesh_high_20"
+        var created = 0
+        var mutated = false
+
+        val swapped =
+            DrawnRetentionPolicy.resolveDrawn(
+                existing = drawn[20L],
+                signatureMatches = false,
+                created = created,
+                maxCreatePerSync = 8,
+                onCapDeferred = { error("Should not cap-defer when created < maxCreatePerSync") },
+                buildReplacement = { "mesh_medium_20" },
+                onReplace = { old, replacement ->
+                    drawn[20L] = replacement
+                    if (old != null) {
+                        destroyed += old
+                        indexOps += "remove:$old"
+                    }
+                    indexOps += "register:$replacement"
+                    created++
+                    mutated = true
+                },
+            )
+
+        assertEquals("mesh_medium_20", swapped)
+        assertEquals("mesh_medium_20", drawn[20L])
+        assertEquals(listOf("mesh_high_20"), destroyed)
+        assertEquals(listOf("remove:mesh_high_20", "register:mesh_medium_20"), indexOps)
+        assertEquals(1, created)
+        assertTrue(mutated)
+
+        // Subsequent matching signature reuses replacement with zero builds and zero teardowns.
+        val reused =
+            DrawnRetentionPolicy.resolveDrawn(
+                existing = drawn[20L],
+                signatureMatches = true,
+                created = created,
+                maxCreatePerSync = 8,
+                onCapDeferred = { error("Should not cap-defer when signature matches") },
+                buildReplacement = { error("Should not rebuild when signature matches") },
+                onReplace = { _, _ -> error("Should not replace when signature matches") },
+            )
+        assertEquals("mesh_medium_20", reused)
+        assertEquals(listOf("mesh_high_20"), destroyed)
+    }
+
+    @Test
+    fun `static instancing LOD fallback preserves active LOD and keeps existing drawn object when cache misses`() {
+        var pending = 0
+        var resolvedLod = "medium_lod"
+        var keptExisting = false
+
+        // Case 1: requested medium_lod is pending decode, but current high_lod faces are cached.
+        val fallbackFaces =
+            DrawnRetentionPolicy.resolveStaticInstancingFaces(
+                requestedFaces = null,
+                requestedMeshLod = "medium_lod",
+                currentMeshLod = "high_lod",
+                hasExistingDrawn = false,
+                onRequestedMissing = { pending++ },
+                facesForFallbackLod = { lod -> if (lod == "high_lod") listOf("high_face_0") else null },
+                onFallbackResolved = { lod -> resolvedLod = lod },
+                onKeepExistingDrawn = { keptExisting = true },
+            )
+        assertEquals(listOf("high_face_0"), fallbackFaces)
+        assertEquals("high_lod", resolvedLod)
+        assertEquals(1, pending)
+        assertFalse(keptExisting)
+
+        // Case 2: both requested and fallback faces are unavailable, but drawn[localId] exists -> keep it.
+        val unavailableWithDrawn =
+            DrawnRetentionPolicy.resolveStaticInstancingFaces<List<String>>(
+                requestedFaces = null,
+                requestedMeshLod = "medium_lod",
+                currentMeshLod = "high_lod",
+                hasExistingDrawn = true,
+                onRequestedMissing = { pending++ },
+                facesForFallbackLod = { null },
+                onFallbackResolved = { error("Should not resolve fallback when faces are unavailable") },
+                onKeepExistingDrawn = { keptExisting = true },
+            )
+        assertNull(unavailableWithDrawn)
+        assertEquals(2, pending)
+        assertTrue("Existing drawn entity must be added to keep when fallback faces are unavailable", keptExisting)
+
+        // Case 3: verify both renderers wire object swaps through DrawnRetentionPolicy.
+        val filamentSource = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt")
+        assertTrue(filamentSource.contains("DrawnRetentionPolicy.resolveStaticInstancingFaces("))
+        assertTrue(filamentSource.contains("DrawnRetentionPolicy.resolveDrawn("))
+        assertFalse(
+            "WorldRenderer must not tear down drawn objects before checking maxCreatePerSync",
+            filamentSource.contains("if (d != null && d.signature != sig) {\n                destroyDrawn(d)"),
+        )
+        assertFalse(
+            "WorldRenderer staticSingletons must not tear down drawn objects before checking maxCreatePerSync",
+            filamentSource.contains("if (d != null && d.signature != item.sig) {\n                destroyDrawn(d)"),
+        )
+
+        val glesSource = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
+        assertTrue(glesSource.contains("DrawnRetentionPolicy.resolveDrawn("))
+        assertFalse(
+            "GlesWorldRenderer must not tear down drawn objects before checking maxCreatePerSync",
+            glesSource.contains("if (d != null && d.signature != sig) {\n                d.destroy()"),
+        )
+    }
+
+    @Test
+    fun `static instancing policy excludes prims with non-zero kinematics`() {
+        val staticPrim =
+            SimObject(
+                localId = 42L,
+                fullId = UUID.randomUUID(),
+                pcode = PCode.PRIM,
+                position = Vec3(128f, 128f, 25f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(1f, 1f, 1f),
+            )
+        assertTrue(
+            StaticInstancingPolicy.isEligibleForStaticInstancing(
+                o = staticPrim,
+                hasOwnerAvatar = false,
+                hasAttachRoot = false,
+                isWaterHidden = false,
+            ),
+        )
+        assertFalse(
+            StaticInstancingPolicy.isEligibleForStaticInstancing(
+                o = staticPrim.copy(velocity = Vec3(1.5f, 0f, 0f)),
+                hasOwnerAvatar = false,
+                hasAttachRoot = false,
+                isWaterHidden = false,
+            ),
+        )
+        assertFalse(
+            StaticInstancingPolicy.isEligibleForStaticInstancing(
+                o = staticPrim.copy(acceleration = Vec3(0f, -9.8f, 0f)),
+                hasOwnerAvatar = false,
+                hasAttachRoot = false,
+                isWaterHidden = false,
+            ),
+        )
+        assertFalse(
+            StaticInstancingPolicy.isEligibleForStaticInstancing(
+                o = staticPrim.copy(angularVelocity = Vec3(0f, 0f, 0.5f)),
+                hasOwnerAvatar = false,
+                hasAttachRoot = false,
+                isWaterHidden = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `static instancing recomputes union bounding boxes and marks shadow motion dirty on transform updates`() {
+        val localHalf = Vec3(0.5f, 0.5f, 0.5f)
+        val radii = floatArrayOf(
+            StaticInstancingPolicy.computeBoundRadius(1f, 1f, 1f, localHalf),
+            StaticInstancingPolicy.computeBoundRadius(2f, 2f, 2f, localHalf),
+        )
+        val transforms = FloatArray(2 * 16)
+        Geometry.transform(10f, 20f, 30f, 0f, 0f, 0f, 1f, 1f, 1f, 1f, out = FloatArray(16)).copyInto(transforms, 0)
+        Geometry.transform(14f, 20f, 30f, 0f, 0f, 0f, 1f, 2f, 2f, 2f, out = FloatArray(16)).copyInto(transforms, 16)
+
+        val initial = StaticInstancingPolicy.computeUnionBounds(transforms, radii, count = 2)
+        // Member 0: x in [10 - r0, 10 + r0], member 1: x in [14 - r1, 14 + r1]
+        val expectedMinX = minOf(10f - radii[0], 14f - radii[1])
+        val expectedMaxX = maxOf(10f + radii[0], 14f + radii[1])
+        assertEquals((expectedMinX + expectedMaxX) * 0.5f, initial[0], 1e-4f)
+        assertEquals((expectedMaxX - expectedMinX) * 0.5f, initial[3], 1e-4f)
+
+        // Move member 1 far away and verify union bounds expand to enclose its new position.
+        Geometry.transform(110f, 20f, 30f, 0f, 0f, 0f, 1f, 2f, 2f, 2f, out = FloatArray(16)).copyInto(transforms, 16)
+        val moved = StaticInstancingPolicy.computeUnionBounds(transforms, radii, count = 2)
+        val movedMinX = minOf(10f - radii[0], 110f - radii[1])
+        val movedMaxX = maxOf(10f + radii[0], 110f + radii[1])
+        assertEquals((movedMinX + movedMaxX) * 0.5f, moved[0], 1e-4f)
+        assertEquals((movedMaxX - movedMinX) * 0.5f, moved[3], 1e-4f)
+        assertTrue(moved[0] + moved[3] >= 110f + radii[1] - 1e-4f)
+
+        val filamentSource = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt")
+        assertTrue(filamentSource.contains("if (o.hasNonZeroKinematics()) return false"))
+        assertTrue(filamentSource.contains("val memberBoundRadii: FloatArray"))
+        assertTrue(filamentSource.contains("var boundsDirty: Boolean = false"))
+        assertTrue(filamentSource.contains("if (transformsChanged || existing.boundsDirty)"))
+        assertTrue(
+            filamentSource.contains("if (staticInstancePool.updateMemberTransform(localId, o, wt.first, wt.second))"),
+        )
+        assertTrue(
+            filamentSource.contains(
+                "projFrustum.intersectsSphere(pos.x, pos.y, pos.z, newR)\n                    )\n            ) {\n                projectorShadowSceneMotionDirty = true",
+            ),
+        )
+        assertTrue(
+            filamentSource.contains(
+                "existing.boundsDirty = true\n                        if (batchIntersectsProjector) {\n                            projectorShadowSceneMotionDirty = true",
+            ),
+        )
     }
 }

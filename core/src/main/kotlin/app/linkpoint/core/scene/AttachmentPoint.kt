@@ -67,10 +67,10 @@ data class AttachmentPoint(
 
         fun isHud(id: Int): Boolean = byId[id]?.isHud == true
 
-        /** Decode the attachment point from an ObjectUpdate State byte (nibble swap, Lumiya's rule). */
+        /** Decode the attachment point from an ObjectUpdate State byte (nibble swap + 0x7F mask). */
         fun fromState(state: Int): Int {
             val s = state and 0xFF
-            return ((s and 0xF0) shr 4) or ((s and 0x0F) shl 4)
+            return (((s and 0xF0) shr 4) or ((s and 0x0F) shl 4)) and 0x7F
         }
     }
 }

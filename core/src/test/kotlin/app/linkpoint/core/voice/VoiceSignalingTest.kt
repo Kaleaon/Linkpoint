@@ -8,6 +8,7 @@ import app.linkpoint.core.net.HttpResponse
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 import java.util.UUID
 
 /** The voice caps' wire shapes, the SimulatorFeatures gate, SDP munging and SLData framing. */
@@ -80,6 +81,39 @@ class VoiceSignalingTest {
     @Test fun provisionIsNullWithoutJsep() = runBlocking {
         val http = FakeHttp { _, _ -> ok(mapOf("viewer_session" to "vs-1")) }
         assertNull(VoiceSignaling(http).provision("https://sim/provision", emptyMap(), "OFFER"))
+    }
+
+    @Test fun provisionResultClassifiesTransientAndPermanentOutcomes() = runBlocking {
+        for (transientCode in listOf(408, 429, 500, 502, 503, 504)) {
+            val http = FakeHttp { _, _ -> HttpResponse(transientCode, ByteArray(0)) }
+            val result = VoiceSignaling(http).provisionResult("https://sim/provision", emptyMap(), "OFFER")
+            assertTrue("HTTP $transientCode should be Failure", result is VoiceSignaling.ProvisionResult.Failure)
+            val failure = result as VoiceSignaling.ProvisionResult.Failure
+            assertEquals(transientCode, failure.httpCode)
+            assertTrue("HTTP $transientCode should be retryable", failure.retryable)
+        }
+
+        for (permanentCode in listOf(400, 401, 403, 404)) {
+            val http = FakeHttp { _, _ -> HttpResponse(permanentCode, ByteArray(0)) }
+            val result = VoiceSignaling(http).provisionResult("https://sim/provision", emptyMap(), "OFFER")
+            assertTrue("HTTP $permanentCode should be Failure", result is VoiceSignaling.ProvisionResult.Failure)
+            val failure = result as VoiceSignaling.ProvisionResult.Failure
+            assertEquals(permanentCode, failure.httpCode)
+            assertFalse("HTTP $permanentCode should be permanent", failure.retryable)
+        }
+
+        val missingJsep = FakeHttp { _, _ -> ok(mapOf("viewer_session" to "vs-1")) }
+        val malformedResult = VoiceSignaling(missingJsep).provisionResult("https://sim/provision", emptyMap(), "OFFER")
+        assertTrue(malformedResult is VoiceSignaling.ProvisionResult.Failure)
+        assertFalse((malformedResult as VoiceSignaling.ProvisionResult.Failure).retryable)
+
+        val transportHttp = FakeHttp { _, _ -> throw IOException("connection reset") }
+        try {
+            val _ = VoiceSignaling(transportHttp).provisionResult("https://sim/provision", emptyMap(), "OFFER")
+            fail("Expected IOException to propagate")
+        } catch (e: IOException) {
+            assertEquals("connection reset", e.message)
+        }
     }
 
     @Test fun trickleSendsCandidatesXorCompletedNeverBoth() = runBlocking {

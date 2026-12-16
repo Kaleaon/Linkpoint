@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.math.abs
 import kotlin.math.exp
 
 /**
@@ -94,11 +95,18 @@ class SceneStore(
         }
     }
 
+    private data class AttachItemKey(
+        val parentLocalId: Long,
+        val attachItemId: java.util.UUID,
+    )
+
     private val objects = ConcurrentHashMap<Long, SimObject>()
     private val fullIdToLocalId = ConcurrentHashMap<java.util.UUID, Long>()
-    private val attachItemIdToLocalId = ConcurrentHashMap<java.util.UUID, Long>()
+    private val attachItemToLocalId = ConcurrentHashMap<AttachItemKey, Long>()
     private val avatarIds = ConcurrentHashMap.newKeySet<Long>()
     private val lightIds = ConcurrentHashMap.newKeySet<Long>()
+
+    @PublishedApi internal val reflectionProbeIds = ConcurrentHashMap.newKeySet<Long>()
     private val particleIds = ConcurrentHashMap.newKeySet<Long>()
     private val animeshIds = ConcurrentHashMap.newKeySet<Long>()
     private val soundIds = ConcurrentHashMap.newKeySet<Long>()
@@ -158,10 +166,27 @@ class SceneStore(
         return objects[localId]?.takeIf { it.fullId == id }
     }
 
-    /** The attached object carrying this inventory [itemId] (`NameValue` `AttachItemID`), in O(1). */
-    fun findByAttachItemId(itemId: java.util.UUID): SimObject? {
-        val localId = attachItemIdToLocalId[itemId] ?: return null
-        return objects[localId]?.takeIf { it.attachItemId == itemId }
+    /**
+     * The attached object carrying this inventory [itemId] (`NameValue` `AttachItemID`).
+     * When [ownerLocalId] is provided, the lookup is O(1) and scoped to that avatar so
+     * attachments worn by other avatars with the same inventory UUID never collide.
+     */
+    fun findByAttachItemId(
+        itemId: java.util.UUID,
+        ownerLocalId: Long? = null,
+    ): SimObject? {
+        if (ownerLocalId != null) {
+            val localId = attachItemToLocalId[AttachItemKey(ownerLocalId, itemId)] ?: return null
+            return objects[localId]?.takeIf { it.attachItemId == itemId && it.parentId == ownerLocalId }
+        }
+        for ((key, localId) in attachItemToLocalId) {
+            if (key.attachItemId != itemId) continue
+            val obj = objects[localId]
+            if (obj != null && obj.attachItemId == itemId && obj.parentId == key.parentLocalId) {
+                return obj
+            }
+        }
+        return null
     }
 
     /** Live avatars in the current region ($O(\text{avatars})$). */
@@ -170,11 +195,28 @@ class SceneStore(
     /** Live punctual light emitters in the current region ($O(\text{lights})$). */
     fun lightObjects(): List<SimObject> = collectBucket(lightIds)
 
+    /** True when the current region has at least one decoded reflection probe. */
+    val hasReflectionProbes: Boolean get() = reflectionProbeIds.isNotEmpty()
+
+    /** Live reflection probe volumes in the current region ($O(\text{probes})$). */
+    fun reflectionProbeObjects(): List<SimObject> = collectBucket(reflectionProbeIds)
+
+    /** Iterates live reflection probe objects without allocating a snapshot list. */
+    inline fun forEachReflectionProbe(action: (SimObject) -> Unit) {
+        for (id in reflectionProbeIds) {
+            val obj = get(id) ?: continue
+            if (obj.reflectionProbe != null) action(obj)
+        }
+    }
+
     /** Live particle emitters in the current region ($O(\text{emitters})$). */
     fun particleObjects(): List<SimObject> = collectBucket(particleIds)
 
-    /** Live non-attachment Animesh objects ($O(\text{animesh})$). */
+    /** Live rezzed and non-HUD attached Animesh linkset roots ($O(\text{animesh})$). */
     fun animeshObjects(): List<SimObject> = collectBucket(animeshIds)
+
+    /** True when [localId] is an active rezzed or non-HUD attached Animesh linkset root containing at least one mesh prim. */
+    fun isIndexedAnimeshRoot(localId: Long): Boolean = animeshIds.contains(localId)
 
     /** Live non-avatar objects with visible hover text ($O(\text{hoverText})$). */
     fun hoverTextObjects(): List<SimObject> = collectBucket(hoverTextIds)
@@ -190,6 +232,39 @@ class SceneStore(
         return out
     }
 
+    /**
+     * Returns worn HUD attachment roots whose root or linked child prims currently appear in
+     * [AvatarAppearanceState.animationSources] for [avatarFullId]. Non-HUD body attachments and
+     * in-world furniture objects are excluded so furniture sit poses are never flagged as HUD AO
+     * conflicts.
+     */
+    fun activeHudAnimationSources(avatarFullId: java.util.UUID?): List<SimObject> {
+        if (avatarFullId == null) return emptyList()
+        val sources = avatarAppearance(avatarFullId)?.animationSources
+        if (sources.isNullOrEmpty()) return emptyList()
+        val avatarObj = findByFullId(avatarFullId) ?: return emptyList()
+        val hudRoots = wornHudCandidates(avatarObj.localId)
+        if (hudRoots.isEmpty()) return emptyList()
+        val hudRootsByFullId = HashMap<java.util.UUID, SimObject>(hudRoots.size * 2)
+        for (root in hudRoots) {
+            root.fullId?.let { hudRootsByFullId[it] = root }
+        }
+        val matched = LinkedHashMap<Long, SimObject>()
+        for (sourceId in sources) {
+            val direct = hudRootsByFullId[sourceId]
+            if (direct != null) {
+                matched[direct.localId] = direct
+                continue
+            }
+            val obj = findByFullId(sourceId) ?: continue
+            val root = attachmentRoot(obj) ?: continue
+            if (root.parentId == avatarObj.localId && AttachmentPoint.isHud(root.attachmentPoint)) {
+                matched[root.localId] = root
+            }
+        }
+        return matched.values.toList()
+    }
+
     /** Non-HUD body attachments (roots and linked child prims) worn by [avatarLocalId] ($O(\text{attachments})$). */
     fun bodyAttachmentsOf(avatarLocalId: Long): List<SimObject> {
         val roots = childrenByParent[avatarLocalId] ?: return emptyList()
@@ -198,6 +273,43 @@ class SceneStore(
             val root = objects[rid] ?: continue
             if (AttachmentPoint.isHud(root.attachmentPoint)) continue
             collectLinksetSubtree(root, out)
+        }
+        return out
+    }
+
+    /**
+     * Collect ray-picking candidates along [ray] over `[minDistance, maxDistance]`:
+     * octree-indexed world objects whose bounding spheres intersect the ray, plus non-ignored
+     * avatars and their non-HUD body attachments.
+     */
+    fun queryPickCandidates(
+        ray: Ray3,
+        minDistance: Float,
+        maxDistance: Float,
+        ignoreLocalId: Long? = null,
+    ): List<SimObject> {
+        val hitIds = ArrayList<Long>(64)
+        worldSpatialIndex.queryRay(
+            originX = ray.origin.x,
+            originY = ray.origin.y,
+            originZ = ray.origin.z,
+            dirX = ray.dir.x,
+            dirY = ray.dir.y,
+            dirZ = ray.dir.z,
+            minDist = minDistance,
+            maxDist = maxDistance,
+            outIds = hitIds,
+        )
+        val out = ArrayList<SimObject>(hitIds.size + avatarIds.size * 2)
+        for (i in 0 until hitIds.size) {
+            val id = hitIds[i]
+            if (id == ignoreLocalId) continue
+            objects[id]?.let { out += it }
+        }
+        for (avatar in avatars()) {
+            if (avatar.localId == ignoreLocalId) continue
+            out += avatar
+            out.addAll(bodyAttachmentsOf(avatar.localId))
         }
         return out
     }
@@ -339,9 +451,10 @@ class SceneStore(
     fun clear() {
         objects.clear()
         fullIdToLocalId.clear()
-        attachItemIdToLocalId.clear()
+        attachItemToLocalId.clear()
         avatarIds.clear()
         lightIds.clear()
+        reflectionProbeIds.clear()
         particleIds.clear()
         animeshIds.clear()
         soundIds.clear()
@@ -358,6 +471,9 @@ class SceneStore(
         overrides.clear()
         pendingMedia.clear()
         avatarStates.clear()
+        serverAvatarAnimations.clear()
+        localPreviewAnimations.clear()
+        objectAnimations.clear()
         _appearanceRevision.update { it + 1L }
         bumpStructuralVersion()
         version++
@@ -413,6 +529,7 @@ class SceneStore(
         hoverHeight: Vec3,
         authoritative: Boolean = true,
         enforceMonotonicCofVersion: Boolean = false,
+        attachments: List<Pair<java.util.UUID, Int>>? = null,
     ): Boolean {
         val parsedTe = runCatching { TextureEntry.parse(textureEntryBytes) }.getOrNull()
         var applied = false
@@ -443,6 +560,7 @@ class SceneStore(
                 appearanceVersion = appearanceVersion,
                 cofVersion = cofVersion,
                 hoverHeight = hoverHeight,
+                attachments = attachments?.toList() ?: (prev?.attachments ?: emptyList()),
                 revision = nextRev,
                 serverVisualParamsReceived = hasServerParams,
                 authoritativeTexturesReceived = hasAuthTextures,
@@ -490,22 +608,90 @@ class SceneStore(
         version++
     }
 
-    /** Apply one `AvatarAnimation` (High 20) update and bump [version] when the active animations or sources change. */
+    private data class ServerAvatarAnimState(
+        val animations: List<java.util.UUID>,
+        val animationSources: List<java.util.UUID>,
+        val animationSequences: List<Pair<java.util.UUID, Int>>,
+    )
+
+    private val serverAvatarAnimations = ConcurrentHashMap<java.util.UUID, ServerAvatarAnimState>()
+    private val localPreviewAnimations = ConcurrentHashMap<java.util.UUID, java.util.UUID>()
+
+    /** Apply one `AvatarAnimation` (High 20) update and bump [version] when the active animations, sequences, or sources change. */
     fun applyAvatarAnimation(
         avatarId: java.util.UUID,
         animations: List<java.util.UUID>,
         animationSources: List<java.util.UUID> = emptyList(),
+        animationSequences: List<Pair<java.util.UUID, Int>> = emptyList(),
     ) {
         val cleanSources = animationSources.filter { it != app.linkpoint.core.net.Messages.NULL_UUID }.distinct()
+        val resolvedSequences = if (animationSequences.isNotEmpty() || animations.isEmpty()) {
+            animationSequences.toList()
+        } else {
+            animations.mapIndexed { index, id -> id to index }
+        }
+        val serverState = ServerAvatarAnimState(
+            animations = animations.toList(),
+            animationSources = cleanSources,
+            animationSequences = resolvedSequences,
+        )
+        serverAvatarAnimations[avatarId] = serverState
+        recomputeAvatarAnimationState(avatarId, serverState)
+    }
+
+    /**
+     * Overlay a local-only animation preview on [avatarId] without emitting any simulator packet.
+     * The overlay stays active across incoming server `AvatarAnimation` packets until cleared via
+     * [clearLocalPreviewAnimation] or [clear].
+     */
+    fun setLocalPreviewAnimation(avatarId: java.util.UUID, animId: java.util.UUID) {
+        if (animId == app.linkpoint.core.net.Messages.NULL_UUID) return
+        localPreviewAnimations[avatarId] = animId
+        recomputeAvatarAnimationState(avatarId, serverAvatarAnimations[avatarId])
+    }
+
+    /** Clear any active local-only animation preview overlay for [avatarId], restoring server animations. */
+    fun clearLocalPreviewAnimation(avatarId: java.util.UUID) {
+        val removed = localPreviewAnimations.remove(avatarId) ?: return
+        val _ = removed
+        recomputeAvatarAnimationState(avatarId, serverAvatarAnimations[avatarId])
+    }
+
+    /** Active local-only preview animation UUID for [avatarId], or `null` if none is active. */
+    fun localPreviewAnimation(avatarId: java.util.UUID): java.util.UUID? = localPreviewAnimations[avatarId]
+
+    private fun recomputeAvatarAnimationState(
+        avatarId: java.util.UUID,
+        serverState: ServerAvatarAnimState?,
+    ) {
+        val baseAnims = serverState?.animations ?: emptyList()
+        val baseSources = serverState?.animationSources ?: emptyList()
+        val baseSequences = serverState?.animationSequences ?: emptyList()
+        val previewId = localPreviewAnimations[avatarId]
+        val effectiveAnims: List<java.util.UUID>
+        val effectiveSequences: List<Pair<java.util.UUID, Int>>
+        if (previewId != null) {
+            effectiveAnims = if (previewId in baseAnims) baseAnims else baseAnims + previewId
+            val nextSeq = (baseSequences.maxOfOrNull { it.second } ?: -1) + 1
+            effectiveSequences = baseSequences.filterNot { it.first == previewId } + (previewId to nextSeq)
+        } else {
+            effectiveAnims = baseAnims
+            effectiveSequences = baseSequences
+        }
         var changed = false
         avatarStates.compute(avatarId) { _, prev ->
-            if (prev != null && prev.animations == animations && prev.animationSources == cleanSources) {
+            if (prev != null &&
+                prev.animations == effectiveAnims &&
+                prev.animationSequences == effectiveSequences &&
+                prev.animationSources == baseSources
+            ) {
                 prev
             } else {
                 changed = true
                 (prev ?: AvatarAppearanceState(avatarId)).copy(
-                    animations = animations.toList(),
-                    animationSources = cleanSources,
+                    animations = effectiveAnims,
+                    animationSources = baseSources,
+                    animationSequences = effectiveSequences,
                     revision = (prev?.revision ?: 0L) + 1L,
                 )
             }
@@ -513,6 +699,52 @@ class SceneStore(
         if (changed) {
             _appearanceRevision.update { it + 1L }
             bumpStructuralVersion()
+            version++
+        }
+    }
+
+    /** Per-object animation state received via `ObjectAnimation` (High 30), keyed by object full UUID. */
+    data class ObjectAnimationState(
+        val objectId: java.util.UUID,
+        val animations: List<java.util.UUID> = emptyList(),
+        val animationSequences: List<Pair<java.util.UUID, Int>> = emptyList(),
+        val revision: Long = 0L,
+    )
+
+    private val objectAnimations = ConcurrentHashMap<java.util.UUID, ObjectAnimationState>()
+
+    /** The latest `ObjectAnimation` state for [objectId], or null when none has arrived. */
+    fun objectAnimation(objectId: java.util.UUID?): ObjectAnimationState? = if (objectId == null) null else objectAnimations[objectId]
+
+    /** Apply one `ObjectAnimation` (High 30) update and bump [version] when the active animations or sequences change. */
+    fun applyObjectAnimation(
+        objectId: java.util.UUID,
+        animations: List<java.util.UUID>,
+        animationSequences: List<Pair<java.util.UUID, Int>> = emptyList(),
+    ) {
+        val resolvedSequences = if (animationSequences.isNotEmpty() || animations.isEmpty()) {
+            animationSequences.toList()
+        } else {
+            animations.mapIndexed { index, id -> id to index }
+        }
+        var changed = false
+        objectAnimations.compute(objectId) { _, prev ->
+            if (prev != null &&
+                prev.animations == animations &&
+                prev.animationSequences == resolvedSequences
+            ) {
+                prev
+            } else {
+                changed = true
+                ObjectAnimationState(
+                    objectId = objectId,
+                    animations = animations.toList(),
+                    animationSequences = resolvedSequences,
+                    revision = (prev?.revision ?: 0L) + 1L,
+                )
+            }
+        }
+        if (changed) {
             version++
         }
     }
@@ -596,8 +828,7 @@ class SceneStore(
                     val baseIncoming = if (
                         c.obj.attachItemId == null &&
                         prev?.attachItemId != null &&
-                        prev.parentId == c.obj.parentId &&
-                        prev.attachmentPoint == c.obj.attachmentPoint
+                        prev.parentId == c.obj.parentId
                     ) {
                         c.obj.copy(attachItemId = prev.attachItemId, motionTimestampNanos = now)
                     } else {
@@ -620,10 +851,14 @@ class SceneStore(
                     val prevAttachItemId = prev?.attachItemId
                     if (
                         prev != null &&
-                        prevAttachItemId != null &&
+                        (prevAttachItemId != null || prev.isTemporaryOnRez) &&
                         prev.parentId != 0L &&
                         prev.attachmentPoint > 0 &&
-                        (incoming.attachItemId != prevAttachItemId || incoming.parentId != prev.parentId)
+                        (
+                            incoming.attachmentPoint == 0 ||
+                                incoming.attachItemId != prevAttachItemId ||
+                                incoming.parentId != prev.parentId
+                            )
                     ) {
                         enqueueAttachmentLifecycleEvent(
                             AttachmentLifecycleEvent.Detached(
@@ -632,19 +867,21 @@ class SceneStore(
                                 parentId = prev.parentId,
                                 attachmentPoint = prev.attachmentPoint,
                                 attachItemId = prevAttachItemId,
+                                isTemporary = prev.isTemporaryOnRez,
                             ),
                         )
                     }
                     val incomingAttachItemId = incoming.attachItemId
                     if (
-                        incomingAttachItemId != null &&
+                        (incomingAttachItemId != null || incoming.isTemporaryOnRez) &&
                         incoming.parentId != 0L &&
                         incoming.attachmentPoint > 0 &&
                         (
                             prev == null ||
                                 prev.attachItemId != incomingAttachItemId ||
                                 prev.parentId != incoming.parentId ||
-                                prev.attachmentPoint != incoming.attachmentPoint
+                                prev.attachmentPoint != incoming.attachmentPoint ||
+                                prev.isTemporaryOnRez != incoming.isTemporaryOnRez
                             )
                     ) {
                         enqueueAttachmentLifecycleEvent(
@@ -654,6 +891,7 @@ class SceneStore(
                                 parentId = incoming.parentId,
                                 attachmentPoint = incoming.attachmentPoint,
                                 attachItemId = incomingAttachItemId,
+                                isTemporary = incoming.isTemporaryOnRez,
                             ),
                         )
                     }
@@ -741,36 +979,21 @@ class SceneStore(
                 }
 
                 is ObjectChange.Killed -> {
+                    val rootWorldTransform = objects[c.localId]?.let(::worldTransform)
                     val removed = objects.remove(c.localId)
                     motionStates.remove(c.localId)
                     activeMovingIds.remove(c.localId)
                     overrides.remove(c.localId)
                     if (removed != null) {
                         structuralChanged = true
-                        onObjectRemoved(removed)
-                        dirtyMediaLocalIds.remove(removed.localId)
-                        dirtyWaterLocalIds.remove(removed.localId)
-                        removed.fullId?.let { fullId ->
-                            pendingMedia.remove(fullId)
-                            killedFullIds.add(fullId)
+                        if (removeObjectAndDescendants(removed, rootWorldTransform, now)) {
+                            appearanceChanged = true
                         }
-                        val removedAttachItemId = removed.attachItemId
-                        if (removedAttachItemId != null && removed.parentId != 0L && removed.attachmentPoint > 0) {
-                            enqueueAttachmentLifecycleEvent(
-                                AttachmentLifecycleEvent.Detached(
-                                    localId = removed.localId,
-                                    fullId = removed.fullId,
-                                    parentId = removed.parentId,
-                                    attachmentPoint = removed.attachmentPoint,
-                                    attachItemId = removedAttachItemId,
-                                ),
-                            )
-                        }
-                        if (removed.isAvatar && removed.fullId != null) {
-                            if (avatarStates.remove(removed.fullId) != null) {
-                                appearanceChanged = true
-                            }
-                        }
+                    } else {
+                        // Clean up any orphaned child entries if the root was already removed.
+                        val cleanup = removeOrphanedDescendants(c.localId, rootWorldTransform = null, nowNanos = now)
+                        if (cleanup.structuralChanged) structuralChanged = true
+                        if (cleanup.appearanceChanged) appearanceChanged = true
                     }
                 }
 
@@ -959,6 +1182,64 @@ class SceneStore(
         return pos to rot
     }
 
+    /**
+     * Resolves the non-avatar linkset root for [o]: for worn attachments returns the attachment
+     * root (never the avatar), for world objects returns [root] when non-avatar, and returns
+     * null for avatars themselves or when the parent chain is broken.
+     */
+    fun linksetRoot(o: SimObject): SimObject? {
+        if (o.isAvatar) return null
+        val resolved = attachmentRoot(o) ?: root(o) ?: return null
+        return if (resolved.isAvatar) null else resolved
+    }
+
+    /**
+     * Deterministic linkset membership for [o]: resolves the non-avatar linkset root via
+     * [linksetRoot] (`attachmentRoot(o) ?: root(o)`) and returns the root first followed by
+     * all non-avatar descendants sorted by [SimObject.localId] ascending.
+     *
+     * Seated avatars (and their worn attachments) are excluded from the returned list. Returns
+     * `emptyList()` when [o] is an avatar, or `listOf(o)` if the parent chain is broken.
+     */
+    fun linksetMembers(o: SimObject): List<SimObject> {
+        if (o.isAvatar) return emptyList()
+        val rootObj = linksetRoot(o) ?: return listOf(o)
+        val visited = HashSet<Long>()
+        visited.add(rootObj.localId)
+        val descendants = ArrayList<SimObject>()
+        var frontier = ArrayList<Long>()
+        childrenByParent[rootObj.localId]?.forEach { cid ->
+            if (!visited.add(cid)) return@forEach
+            val child = objects[cid] ?: return@forEach
+            if (child.isAvatar) return@forEach
+            descendants += child
+            frontier += child.localId
+        }
+        var depth = 1
+        while (frontier.isNotEmpty() && depth++ <= 8) {
+            var next: ArrayList<Long>? = null
+            for (i in 0 until frontier.size) {
+                val children = childrenByParent[frontier[i]] ?: continue
+                for (cid in children) {
+                    if (!visited.add(cid)) continue
+                    val child = objects[cid] ?: continue
+                    if (child.isAvatar) continue
+                    descendants += child
+                    val n = next ?: ArrayList<Long>().also { next = it }
+                    n += child.localId
+                }
+            }
+            frontier = next ?: break
+        }
+        if (descendants.size > 1) {
+            descendants.sortBy { it.localId }
+        }
+        val out = ArrayList<SimObject>(1 + descendants.size)
+        out += rootObj
+        out.addAll(descendants)
+        return out
+    }
+
     /** Every object in [root]'s linkset: the root itself plus all descendants, root first ($O(\text{members})$). */
     fun members(root: SimObject): List<SimObject> {
         val out = ArrayList<SimObject>()
@@ -1017,6 +1298,28 @@ class SceneStore(
         return null
     }
 
+    /**
+     * If [o] belongs to a rezzed or non-HUD attached Animesh linkset whose root (or an
+     * ancestor prim, or [o] itself) carries [SimObject.isAnimesh], returns the highest
+     * non-avatar Animesh prim in its hierarchy. Returns null for avatars, HUD attachments,
+     * and non-Animesh objects.
+     */
+    fun animeshRoot(o: SimObject): SimObject? {
+        if (o.isAvatar) return null
+        val attachRoot = attachmentRoot(o)
+        if (attachRoot != null && AttachmentPoint.isHud(attachRoot.attachmentPoint)) return null
+        var cur: SimObject? = o
+        var highestAnimesh: SimObject? = null
+        var hops = 0
+        while (cur != null && hops++ < 8) {
+            if (cur.isAvatar) break
+            if (cur.isAnimesh) highestAnimesh = cur
+            if (cur.parentId == 0L) break
+            cur = objects[cur.parentId]
+        }
+        return highestAnimesh
+    }
+
     private fun collectBucket(ids: Set<Long>): List<SimObject> {
         if (ids.isEmpty()) return emptyList()
         val out = ArrayList<SimObject>(ids.size)
@@ -1072,53 +1375,173 @@ class SceneStore(
                 if (next.fullId != oldUuid) fullIdToLocalId.remove(oldUuid, prev.localId)
             }
             prev.attachItemId?.let { oldAttachId ->
-                if (next.attachItemId != oldAttachId) attachItemIdToLocalId.remove(oldAttachId, prev.localId)
+                if (next.attachItemId != oldAttachId || next.parentId != prev.parentId) {
+                    attachItemToLocalId.remove(AttachItemKey(prev.parentId, oldAttachId), prev.localId)
+                }
             }
             if (prev.parentId != 0L && prev.parentId != next.parentId) {
                 removeChildLink(prev.parentId, prev.localId)
             }
         }
         next.fullId?.let { fullIdToLocalId[it] = next.localId }
-        next.attachItemId?.let { attachItemIdToLocalId[it] = next.localId }
+        next.attachItemId?.let { attachItemToLocalId[AttachItemKey(next.parentId, it)] = next.localId }
         if (next.parentId != 0L) {
             childrenByParent.computeIfAbsent(next.parentId) { ConcurrentHashMap.newKeySet() }.add(next.localId)
         }
         if (next.isAvatar) avatarIds += next.localId else avatarIds.remove(next.localId)
         if (next.light != null) lightIds += next.localId else lightIds.remove(next.localId)
+        if (next.reflectionProbe != null) reflectionProbeIds += next.localId else reflectionProbeIds.remove(next.localId)
         if (next.particles != null) particleIds += next.localId else particleIds.remove(next.localId)
         if (next.sound != null) soundIds += next.localId else soundIds.remove(next.localId)
         if (!next.isAvatar && next.hasVisibleHoverText) hoverTextIds += next.localId else hoverTextIds.remove(next.localId)
         reindexSingleAndDescendants(next)
     }
 
-    private fun onObjectRemoved(removed: SimObject) {
-        removed.fullId?.let { fullIdToLocalId.remove(it, removed.localId) }
-        removed.attachItemId?.let { attachItemIdToLocalId.remove(it, removed.localId) }
+    private data class DescendantCleanupResult(
+        val structuralChanged: Boolean,
+        val appearanceChanged: Boolean,
+    )
+
+    private data class DescendantFrontierEntry(
+        val localId: Long,
+        val parentWorldTransform: Pair<Vec3, Quat>?,
+    )
+
+    private fun removeObjectAndDescendants(
+        removed: SimObject,
+        rootWorldTransform: Pair<Vec3, Quat>?,
+        nowNanos: Long,
+    ): Boolean {
+        var appearanceChanged = cleanUpRemovedObject(removed)
+        if (removed.parentId != 0L) {
+            removeChildLink(removed.parentId, removed.localId)
+        }
+        val descendants = removeOrphanedDescendants(removed.localId, rootWorldTransform, nowNanos)
+        if (descendants.appearanceChanged) {
+            appearanceChanged = true
+        }
+        return appearanceChanged
+    }
+
+    private fun removeOrphanedDescendants(
+        rootLocalId: Long,
+        rootWorldTransform: Pair<Vec3, Quat>?,
+        nowNanos: Long,
+    ): DescendantCleanupResult {
+        val initialChildren = childrenByParent.remove(rootLocalId)?.toList().orEmpty()
+        if (initialChildren.isEmpty()) {
+            return DescendantCleanupResult(structuralChanged = false, appearanceChanged = false)
+        }
+        var structuralChanged = false
+        var appearanceChanged = false
+        val visited = HashSet<Long>()
+        var frontier = initialChildren.map { DescendantFrontierEntry(it, rootWorldTransform) }
+        var depth = 0
+        while (frontier.isNotEmpty() && depth++ <= 8) {
+            val next = ArrayList<DescendantFrontierEntry>()
+            for (entry in frontier) {
+                val cid = entry.localId
+                if (!visited.add(cid)) continue
+                val existing = objects[cid]
+                if (existing != null && existing.isAvatar) {
+                    val parentWorld = entry.parentWorldTransform
+                    val (bakedPos, bakedRot) = if (parentWorld != null) {
+                        val (pPos, pRot) = parentWorld
+                        (pPos + pRot.rotate(existing.position)) to (pRot * existing.rotation).normalized()
+                    } else {
+                        existing.position to existing.rotation
+                    }
+                    objects[cid] = existing.copy(
+                        parentId = 0L,
+                        position = bakedPos,
+                        rotation = bakedRot,
+                        velocity = Vec3.ZERO,
+                        acceleration = Vec3.ZERO,
+                        angularVelocity = Vec3.ZERO,
+                        motionTimestampNanos = nowNanos,
+                    )
+                    motionStates.remove(cid)
+                    activeMovingIds.remove(cid)
+                    structuralChanged = true
+                    continue
+                }
+                val childWorldTransform = if (entry.parentWorldTransform != null && existing != null) {
+                    val (pPos, pRot) = entry.parentWorldTransform
+                    (pPos + pRot.rotate(existing.position)) to (pRot * existing.rotation).normalized()
+                } else {
+                    null
+                }
+                val childObj = objects.remove(cid)
+                motionStates.remove(cid)
+                activeMovingIds.remove(cid)
+                overrides.remove(cid)
+                dirtyMediaLocalIds.remove(cid)
+                dirtyWaterLocalIds.remove(cid)
+                avatarIds.remove(cid)
+                lightIds.remove(cid)
+                reflectionProbeIds.remove(cid)
+                particleIds.remove(cid)
+                animeshIds.remove(cid)
+                soundIds.remove(cid)
+                hoverTextIds.remove(cid)
+                worldSpatialIndex.remove(cid)
+                structuralChanged = true
+                if (childObj != null) {
+                    if (cleanUpRemovedObject(childObj)) {
+                        appearanceChanged = true
+                    }
+                }
+                childrenByParent.remove(cid)?.forEach { grandChildId ->
+                    next.add(DescendantFrontierEntry(grandChildId, childWorldTransform))
+                }
+            }
+            frontier = next
+        }
+        return DescendantCleanupResult(
+            structuralChanged = structuralChanged,
+            appearanceChanged = appearanceChanged,
+        )
+    }
+
+    private fun cleanUpRemovedObject(removed: SimObject): Boolean {
+        removed.fullId?.let { fullId ->
+            fullIdToLocalId.remove(fullId, removed.localId)
+            pendingMedia.remove(fullId)
+            objectAnimations.remove(fullId)
+            killedFullIds.add(fullId)
+        }
+        removed.attachItemId?.let { attachId ->
+            attachItemToLocalId.remove(AttachItemKey(removed.parentId, attachId), removed.localId)
+        }
         avatarIds.remove(removed.localId)
         lightIds.remove(removed.localId)
+        reflectionProbeIds.remove(removed.localId)
         particleIds.remove(removed.localId)
         animeshIds.remove(removed.localId)
         soundIds.remove(removed.localId)
         hoverTextIds.remove(removed.localId)
-        if (removed.parentId != 0L) {
-            removeChildLink(removed.parentId, removed.localId)
-        }
+        dirtyMediaLocalIds.remove(removed.localId)
+        dirtyWaterLocalIds.remove(removed.localId)
         worldSpatialIndex.remove(removed.localId)
-        val initialChildren = childrenByParent.remove(removed.localId)?.toList().orEmpty()
-        if (initialChildren.isEmpty()) return
-        val visited = HashSet<Long>()
-        var frontier = initialChildren
-        var depth = 0
-        while (frontier.isNotEmpty() && depth++ <= 8) {
-            val next = ArrayList<Long>()
-            for (cid in frontier) {
-                if (!visited.add(cid)) continue
-                worldSpatialIndex.remove(cid)
-                animeshIds.remove(cid)
-                childrenByParent[cid]?.let { next.addAll(it) }
-            }
-            frontier = next
+        val removedAttachItemId = removed.attachItemId
+        if ((removedAttachItemId != null || removed.isTemporaryOnRez) && removed.parentId != 0L && removed.attachmentPoint > 0) {
+            enqueueAttachmentLifecycleEvent(
+                AttachmentLifecycleEvent.Detached(
+                    localId = removed.localId,
+                    fullId = removed.fullId,
+                    parentId = removed.parentId,
+                    attachmentPoint = removed.attachmentPoint,
+                    attachItemId = removedAttachItemId,
+                    isTemporary = removed.isTemporaryOnRez,
+                ),
+            )
         }
+        if (removed.isAvatar && removed.fullId != null) {
+            serverAvatarAnimations.remove(removed.fullId)
+            localPreviewAnimations.remove(removed.fullId)
+            return avatarStates.remove(removed.fullId) != null
+        }
+        return false
     }
 
     private fun reindexSingleAndDescendants(rootObj: SimObject) {
@@ -1177,12 +1600,26 @@ class SceneStore(
         }
     }
 
+    private fun spatialBoundingRadius(obj: SimObject): Float {
+        val pad = if (
+            abs(obj.params.shearX) > 1e-4f ||
+            abs(obj.params.shearY) > 1e-4f ||
+            abs(obj.params.radiusOffset) > 1e-4f
+        ) {
+            0.65f
+        } else {
+            0.5f
+        }
+        val minRadius = if (obj.isAnimesh) ANIMESH_MIN_SPATIAL_RADIUS else 1f
+        return (pad * obj.scale.length()).coerceAtLeast(minRadius)
+    }
+
     private fun updateSpatialSubtree(rootObj: SimObject, movedIdsOut: MutableList<Long>) {
         movedIdsOut += rootObj.localId
         if (!rootObj.isAvatar && attachmentRoot(rootObj) == null) {
             val wt = worldTransform(rootObj)
             if (wt != null) {
-                val radius = (0.5f * rootObj.scale.length()).coerceAtLeast(1f)
+                val radius = spatialBoundingRadius(rootObj)
                 worldSpatialIndex.upsert(rootObj.localId, wt.first.x, wt.first.y, wt.first.z, radius)
             }
         }
@@ -1197,7 +1634,7 @@ class SceneStore(
                 if (!child.isAvatar && attachmentRoot(child) == null) {
                     val wt = worldTransform(child)
                     if (wt != null) {
-                        val radius = (0.5f * child.scale.length()).coerceAtLeast(1f)
+                        val radius = spatialBoundingRadius(child)
                         worldSpatialIndex.upsert(child.localId, wt.first.x, wt.first.y, wt.first.z, radius)
                     }
                 }
@@ -1207,6 +1644,22 @@ class SceneStore(
         }
     }
 
+    private fun hasMeshInLinkset(root: SimObject): Boolean {
+        if (root.sculpt?.kind == SculptKind.MESH) return true
+        var frontier = childrenByParent[root.localId]?.toList().orEmpty()
+        var depth = 0
+        while (frontier.isNotEmpty() && depth++ < 8) {
+            val next = ArrayList<Long>()
+            for (cid in frontier) {
+                val child = objects[cid] ?: continue
+                if (child.sculpt?.kind == SculptKind.MESH) return true
+                childrenByParent[cid]?.let { next.addAll(it) }
+            }
+            frontier = next
+        }
+        return false
+    }
+
     private fun updateSingleSpatialAndAnimesh(obj: SimObject) {
         if (obj.isAvatar) {
             worldSpatialIndex.remove(obj.localId)
@@ -1214,19 +1667,26 @@ class SceneStore(
             return
         }
         val attachRoot = attachmentRoot(obj)
-        if (attachRoot != null) {
-            worldSpatialIndex.remove(obj.localId)
-            animeshIds.remove(obj.localId)
-            return
-        }
-        if (obj.isAnimesh && obj.sculpt?.kind == SculptKind.MESH) {
+        val root = animeshRoot(obj)
+        if (root != null && root.localId == obj.localId && hasMeshInLinkset(obj)) {
             animeshIds += obj.localId
         } else {
             animeshIds.remove(obj.localId)
+            if (root != null && root.localId != obj.localId) {
+                if (hasMeshInLinkset(root)) {
+                    animeshIds += root.localId
+                } else {
+                    animeshIds.remove(root.localId)
+                }
+            }
+        }
+        if (attachRoot != null) {
+            worldSpatialIndex.remove(obj.localId)
+            return
         }
         val wt = worldTransform(obj)
         if (wt != null) {
-            val radius = (0.5f * obj.scale.length()).coerceAtLeast(1f)
+            val radius = spatialBoundingRadius(obj)
             worldSpatialIndex.upsert(obj.localId, wt.first.x, wt.first.y, wt.first.z, radius)
         } else {
             worldSpatialIndex.remove(obj.localId)
@@ -1239,14 +1699,16 @@ class SceneStore(
         val fullId: java.util.UUID?
         val parentId: Long
         val attachmentPoint: Int
-        val attachItemId: java.util.UUID
+        val attachItemId: java.util.UUID?
+        val isTemporary: Boolean
 
         data class Attached(
             override val localId: Long,
             override val fullId: java.util.UUID?,
             override val parentId: Long,
             override val attachmentPoint: Int,
-            override val attachItemId: java.util.UUID,
+            override val attachItemId: java.util.UUID?,
+            override val isTemporary: Boolean = false,
         ) : AttachmentLifecycleEvent
 
         data class Detached(
@@ -1254,7 +1716,8 @@ class SceneStore(
             override val fullId: java.util.UUID?,
             override val parentId: Long,
             override val attachmentPoint: Int,
-            override val attachItemId: java.util.UUID,
+            override val attachItemId: java.util.UUID?,
+            override val isTemporary: Boolean = false,
         ) : AttachmentLifecycleEvent
     }
 
@@ -1268,6 +1731,7 @@ class SceneStore(
         private const val POS_ERROR_EPS = 1e-4f
         private const val ROT_ERROR_EPS = 1e-6f
         private const val KINEMATICS_EPS_SQ = 1e-6f
+        private const val ANIMESH_MIN_SPATIAL_RADIUS = 2.8f
         private val EMPTY_LONG_ARRAY = LongArray(0)
     }
 }

@@ -45,7 +45,12 @@ class PrimVolumeTest {
             PrimParams(profileCurve = 0),
             PrimParams(profileCurve = 0, profileHollow = 0.5f, profileBegin = 0.2f),
             PrimParams(pathCurve = 0x20, profileCurve = 5), // Sphere
-            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f, profileHollow = 0.4f), // Hollow cut sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileEnd = 0.5f), // Solid bottom hemisphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.5f), // Solid top hemisphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f), // Solid double-dimpled sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f, profileHollow = 0.4f), // Hollow dimpled sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f, profileHollow = 0.4f, pathBegin = 0.25f, pathEnd = 0.75f), // Hollow dimpled path-cut sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, pathBegin = 0.25f, pathEnd = 0.75f, profileHollow = 0.4f), // Hollow path-cut sphere
             PrimParams(pathCurve = 0x20, profileCurve = 0, pathScaleX = 1f, pathScaleY = 0.25f), // Torus
             PrimParams(pathCurve = 0x20, profileCurve = 0, pathScaleX = 1f, pathScaleY = 0.25f, pathBegin = 0.25f, pathEnd = 0.75f, profileHollow = 0.4f), // Cut hollow torus
         )
@@ -80,8 +85,8 @@ class PrimVolumeTest {
         // Bottom hemisphere (profileBegin=0, profileEnd=0.5) must lie in z <= 0; top hemisphere in z >= 0.
         val bottomHemi = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0f, profileEnd = 0.5f))
         val topHemi = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.5f, profileEnd = 1f))
-        val bottomSide = bottomHemi.faces.first { it.faceIndex == 1 }
-        val topSide = topHemi.faces.first { it.faceIndex == 1 }
+        val bottomSide = bottomHemi.faces.first { it.faceIndex == 0 }
+        val topSide = topHemi.faces.first { it.faceIndex == 0 }
         for (i in 0 until bottomSide.vertexCount) {
             assertTrue("bottom hemisphere z=${bottomSide.positions[i * 3 + 2]} should be <= 0", bottomSide.positions[i * 3 + 2] <= 1e-3f)
         }
@@ -90,7 +95,7 @@ class PrimVolumeTest {
         }
         // Full sphere: V near 0 sits at bottom pole (z < 0) and V near 1 sits at top pole (z > 0).
         val sphere = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5))
-        val side = sphere.faces.first { it.faceIndex == 1 }
+        val side = sphere.faces.first { it.faceIndex == 0 }
         var avgZLowV = 0f
         var countLow = 0
         var avgZHighV = 0f
@@ -175,11 +180,11 @@ class PrimVolumeTest {
     }
 
     @Test fun circularPathAppliesRadiusOffsetAndSkew() {
-        val baseline = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0)).faces.first { it.faceIndex == 1 }
-        val offset = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0, radiusOffset = 0.5f)).faces.first { it.faceIndex == 1 }
+        val baseline = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0)).faces.first { it.faceIndex == 0 }
+        val offset = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0, radiusOffset = 0.5f)).faces.first { it.faceIndex == 0 }
         val unskewedBounds = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0)).bounds()!!
         val skew = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0, skew = 0.4f)).bounds()!!
-        val shear = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0, shearX = 0.4f, shearY = -0.3f)).faces.first { it.faceIndex == 1 }
+        val shear = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0, shearX = 0.4f, shearY = -0.3f)).faces.first { it.faceIndex == 0 }
         assertFalse("radius offset should change the path radius over its length", baseline.positions.contentEquals(offset.positions))
         assertFalse("circular-path shear should change path vertices", baseline.positions.contentEquals(shear.positions))
         near(skew[2], unskewedBounds[2] - 0.2f)
@@ -188,8 +193,8 @@ class PrimVolumeTest {
 
     @Test fun cutSpherePathGetsEndCaps() {
         val mesh = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, pathBegin = 0.25f, pathEnd = 0.75f))
-        assertTrue(mesh.faces.any { it.faceIndex == 0 && it.indices.isNotEmpty() })
-        assertTrue(mesh.faces.any { it.faceIndex == 2 && it.indices.isNotEmpty() })
+        assertEquals(listOf(0, 1, 2), mesh.faces.map { it.faceIndex })
+        assertTrue(mesh.faces.all { it.indices.isNotEmpty() })
     }
 
     @Test fun pathCutShortensTheBox() {
@@ -285,8 +290,182 @@ class PrimVolumeTest {
 
     @Test fun profileCutLeavesFlatCutFaces() {
         val m = PrimVolume.build(PrimParams(profileBegin = 0f, profileEnd = 0.5f, profileCurve = 0))
-        val idx = m.faces.map { it.faceIndex }
-        assertTrue(4 in idx && 5 in idx) // cut faces are numbered m + 3 and m + 4; a circle has m = 1
+        assertEquals(listOf(0, 1, 2, 3, 4), m.faces.map { it.faceIndex })
+    }
+
+    @Test fun circularAndLinearPrimFaceIndicesMatchLLVolume() {
+        val closedSphere = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5))
+        assertEquals(listOf(0), closedSphere.faces.map { it.faceIndex })
+
+        val hollowSphere = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = 0.5f))
+        assertEquals(listOf(0, 1), hollowSphere.faces.map { it.faceIndex })
+
+        val cutHollowSphere = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = 0.5f, pathBegin = 0.25f, pathEnd = 0.75f),
+        )
+        assertEquals(listOf(0, 1, 2, 3), cutHollowSphere.faces.map { it.faceIndex })
+
+        val closedTorus = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 0, pathScaleX = 1f, pathScaleY = 0.25f))
+        assertEquals(listOf(0), closedTorus.faces.map { it.faceIndex })
+
+        val hollowTorus = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 0, pathScaleX = 1f, pathScaleY = 0.25f, profileHollow = 0.4f),
+        )
+        assertEquals(listOf(0, 1), hollowTorus.faces.map { it.faceIndex })
+
+        val closedTube = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 1, pathScaleX = 1f, pathScaleY = 0.25f))
+        assertEquals(listOf(0, 1, 2, 3), closedTube.faces.map { it.faceIndex })
+
+        val closedRing = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 2, pathScaleX = 1f, pathScaleY = 0.25f))
+        assertEquals(listOf(0, 1, 2), closedRing.faces.map { it.faceIndex })
+
+        val prism = PrimVolume.build(PrimParams(profileCurve = 2))
+        assertEquals(listOf(0, 1, 2, 3, 4), prism.faces.map { it.faceIndex })
+
+        val hollowPrism = PrimVolume.build(PrimParams(profileCurve = 2, profileHollow = 0.4f))
+        assertEquals(listOf(0, 1, 2, 3, 4, 5), hollowPrism.faces.map { it.faceIndex })
+    }
+
+    @Test fun hollowSphereHasInwardInnerShellAndValidAnnulusCaps() {
+        val hollowAmt = 0.5f
+        val sphere = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = hollowAmt))
+        assertEquals(listOf(0, 1), sphere.faces.map { it.faceIndex })
+        val inner = sphere.faces[1]
+        assertTrue(inner.indices.isNotEmpty())
+        val expectedRadius = 0.5f * hollowAmt
+        for (i in 0 until inner.vertexCount) {
+            val x = inner.positions[i * 3]
+            val y = inner.positions[i * 3 + 1]
+            val z = inner.positions[i * 3 + 2]
+            val nx = inner.normals[i * 3]
+            val ny = inner.normals[i * 3 + 1]
+            val nz = inner.normals[i * 3 + 2]
+            assertTrue(nx.isFinite() && ny.isFinite() && nz.isFinite())
+            near(sqrt(x * x + y * y + z * z), expectedRadius, 0.01f)
+            if (sqrt(x * x + y * y) > 0.02f) {
+                val dot = (x * nx + y * ny + z * nz) / expectedRadius
+                assertTrue("hollow sphere inner normal should point inward ($dot)", dot < -0.9f)
+            }
+        }
+
+        val cutSphere = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = hollowAmt, pathBegin = 0.25f, pathEnd = 0.75f),
+        )
+        assertEquals(listOf(0, 1, 2, 3), cutSphere.faces.map { it.faceIndex })
+        for (capIdx in listOf(2, 3)) {
+            val cap = cutSphere.faces[capIdx]
+            assertTrue("cap $capIdx should have annulus triangles", cap.indices.isNotEmpty())
+            for (i in 0 until cap.vertexCount) {
+                val x = cap.positions[i * 3]
+                val y = cap.positions[i * 3 + 1]
+                val z = cap.positions[i * 3 + 2]
+                val r = sqrt(x * x + y * y + z * z)
+                assertTrue("cap vertex radius $r outside [$expectedRadius, 0.5]", r >= expectedRadius - 0.01f && r <= 0.51f)
+            }
+        }
+    }
+
+    @Test fun dimpledSphereEmitsCutFacesWithOutwardNormalsAndLLVolumeIndices() {
+        fun assertCapNormalsAlongZ(face: MeshFace, expectedSign: Float, label: String) {
+            assertTrue("$label should have triangles", face.indices.isNotEmpty())
+            assertTrue("$label positions finite", face.positions.all { it.isFinite() })
+            assertTrue("$label normals finite", face.normals.all { it.isFinite() })
+            assertTrue("$label uvs finite", face.uvs.all { it.isFinite() })
+            var nonDegenerate = 0
+            var i = 0
+            while (i < face.indices.size) {
+                val ia = face.indices[i]
+                val ib = face.indices[i + 1]
+                val ic = face.indices[i + 2]
+                val a = ia * 3
+                val b = ib * 3
+                val c = ic * 3
+                val ux = face.positions[b] - face.positions[a]
+                val uy = face.positions[b + 1] - face.positions[a + 1]
+                val uz = face.positions[b + 2] - face.positions[a + 2]
+                val vx = face.positions[c] - face.positions[a]
+                val vy = face.positions[c + 1] - face.positions[a + 1]
+                val vz = face.positions[c + 2] - face.positions[a + 2]
+                val gx = uy * vz - uz * vy
+                val gy = uz * vx - ux * vz
+                val gz = ux * vy - uy * vx
+                val areaSq = gx * gx + gy * gy + gz * gz
+                if (areaSq > 1e-10f) {
+                    nonDegenerate++
+                    val len = sqrt(areaSq)
+                    near(gx / len, 0f, 1e-2f)
+                    near(gy / len, 0f, 1e-2f)
+                    near(gz / len, expectedSign, 1e-2f)
+                    for (vi in listOf(ia, ib, ic)) {
+                        near(face.positions[vi * 3 + 2], 0f, 1e-3f)
+                        near(face.normals[vi * 3], 0f, 1e-2f)
+                        near(face.normals[vi * 3 + 1], 0f, 1e-2f)
+                        near(face.normals[vi * 3 + 2], expectedSign, 1e-2f)
+                    }
+                }
+                i += 3
+            }
+            assertTrue("$label should have non-degenerate triangles", nonDegenerate > 0)
+        }
+
+        // Full undimpled sphere and threshold boundary emit no cut faces.
+        val fullSolid = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5))
+        assertEquals(listOf(0), fullSolid.faces.map { it.faceIndex })
+        val fullHollow = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = 0.4f))
+        assertEquals(listOf(0, 1), fullHollow.faces.map { it.faceIndex })
+        val epsSolid = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 1e-4f, profileEnd = 0.9999f))
+        assertEquals(listOf(0), epsSolid.faces.map { it.faceIndex })
+        val epsHollow = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 1e-4f, profileEnd = 0.9999f, profileHollow = 0.4f),
+        )
+        assertEquals(listOf(0, 1), epsHollow.faces.map { it.faceIndex })
+
+        // Bottom hemisphere (b=0, e=0.5): cap normal points +Z.
+        val bottomSolid = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0f, profileEnd = 0.5f))
+        assertEquals(listOf(0, 1), bottomSolid.faces.map { it.faceIndex })
+        assertCapNormalsAlongZ(bottomSolid.faces[1], 1f, "solid bottom hemisphere cap")
+
+        val bottomHollow = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0f, profileEnd = 0.5f, profileHollow = 0.4f),
+        )
+        assertEquals(listOf(0, 1, 2), bottomHollow.faces.map { it.faceIndex })
+        assertCapNormalsAlongZ(bottomHollow.faces[2], 1f, "hollow bottom hemisphere cap")
+
+        // Top hemisphere (b=0.5, e=1): cap normal points -Z.
+        val topSolid = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.5f, profileEnd = 1f))
+        assertEquals(listOf(0, 1), topSolid.faces.map { it.faceIndex })
+        assertCapNormalsAlongZ(topSolid.faces[1], -1f, "solid top hemisphere cap")
+
+        val topHollow = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.5f, profileEnd = 1f, profileHollow = 0.4f),
+        )
+        assertEquals(listOf(0, 1, 2), topHollow.faces.map { it.faceIndex })
+        assertCapNormalsAlongZ(topHollow.faces[2], -1f, "hollow top hemisphere cap")
+
+        // Double-dimpled sphere (b=0.2, e=0.8): solid [0,1,2], hollow [0,1,2,3], hollow+path-cut [0,1,2,3,4,5].
+        val doubleSolid = PrimVolume.build(PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f))
+        assertEquals(listOf(0, 1, 2), doubleSolid.faces.map { it.faceIndex })
+        assertTrue(doubleSolid.faces.all { it.indices.isNotEmpty() && it.positions.all(Float::isFinite) && it.normals.all(Float::isFinite) })
+
+        val doubleHollow = PrimVolume.build(
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f, profileHollow = 0.4f),
+        )
+        assertEquals(listOf(0, 1, 2, 3), doubleHollow.faces.map { it.faceIndex })
+        assertTrue(doubleHollow.faces.all { it.indices.isNotEmpty() && it.positions.all(Float::isFinite) && it.normals.all(Float::isFinite) })
+
+        val doubleHollowPathCut = PrimVolume.build(
+            PrimParams(
+                pathCurve = 0x20,
+                profileCurve = 5,
+                profileBegin = 0.2f,
+                profileEnd = 0.8f,
+                profileHollow = 0.4f,
+                pathBegin = 0.25f,
+                pathEnd = 0.75f,
+            ),
+        )
+        assertEquals(listOf(0, 1, 2, 3, 4, 5), doubleHollowPathCut.faces.map { it.faceIndex })
+        assertTrue(doubleHollowPathCut.faces.all { it.indices.isNotEmpty() && it.positions.all(Float::isFinite) && it.normals.all(Float::isFinite) })
     }
 
     @Test fun everyProfileAndPathBuildsFiniteGeometry() {
@@ -303,6 +482,50 @@ class PrimVolumeTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test fun detailLevelsPreserveFaceIndicesAndReduceCurvedTriangles() {
+        val details = listOf(4, 6, 10, 16, 24)
+        val curvedShapes = listOf(
+            PrimParams(profileCurve = 0), // Cylinder
+            PrimParams(profileCurve = 0, profileHollow = 0.4f, profileBegin = 0.2f), // Hollow cut cylinder
+            PrimParams(pathCurve = 0x20, profileCurve = 5), // Sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileEnd = 0.5f), // Bottom hemisphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.5f), // Top hemisphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = 0.5f), // Hollow sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileHollow = 0.5f, pathBegin = 0.25f, pathEnd = 0.75f), // Path-cut hollow sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 5, profileBegin = 0.2f, profileEnd = 0.8f, profileHollow = 0.4f, pathBegin = 0.25f, pathEnd = 0.75f), // Double-dimpled path-cut hollow sphere
+            PrimParams(pathCurve = 0x20, profileCurve = 0, pathScaleX = 1f, pathScaleY = 0.25f), // Torus
+        )
+        for (shape in curvedShapes) {
+            val fullMesh = PrimVolume.build(shape, detail = 24)
+            val expectedFaceIds = fullMesh.faces.map { it.faceIndex }
+            var prevTriangles = 0
+            for (d in details) {
+                val mesh = PrimVolume.build(shape, detail = d)
+                assertEquals("face indices must remain stable at detail=$d for $shape", expectedFaceIds, mesh.faces.map { it.faceIndex })
+                for (f in mesh.faces) {
+                    assertTrue(f.vertexCount > 0)
+                    assertTrue(f.indices.isNotEmpty())
+                    assertTrue(f.positions.all { it.isFinite() })
+                    assertTrue(f.normals.all { it.isFinite() })
+                    assertTrue(f.uvs.all { it.isFinite() })
+                    assertTrue(f.indices.all { it in 0 until f.vertexCount })
+                }
+                val tris = mesh.faces.sumOf { it.indices.size / 3 }
+                assertTrue("curved prim triangles should increase with detail ($prevTriangles < $tris at d=$d)", tris > prevTriangles)
+                prevTriangles = tris
+            }
+        }
+
+        // Flat polygon box keeps exact 6 faces and identical triangle count across all detail tiers.
+        val boxParams = PrimParams()
+        val fullBox = PrimVolume.build(boxParams, detail = 24)
+        for (d in details) {
+            val box = PrimVolume.build(boxParams, detail = d)
+            assertEquals(listOf(0, 1, 2, 3, 4, 5), box.faces.map { it.faceIndex })
+            assertEquals(fullBox.faces.sumOf { it.indices.size / 3 }, box.faces.sumOf { it.indices.size / 3 })
         }
     }
 }

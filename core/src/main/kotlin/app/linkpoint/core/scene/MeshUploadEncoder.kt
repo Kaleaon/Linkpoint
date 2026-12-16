@@ -1,6 +1,12 @@
 package app.linkpoint.core.scene
 
 import app.linkpoint.core.llsd.LlsdBinary
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -10,12 +16,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Parses Collada (`.dae`) and binary glTF 2.0 (`.glb`) 3D models into submeshes and encodes them
@@ -165,78 +165,95 @@ object MeshUploadEncoder {
         )
     }
 
-    private fun encodeSubmeshList(submeshes: List<SubmeshInput>): List<Map<String, Any?>> =
-        submeshes.map { sm ->
-            val vertCount = sm.positions.size / 3
-            require(vertCount > 0 && vertCount <= 65535) { "Submesh vertex count $vertCount out of bounds (1..65535)" }
-            require(sm.indices.size >= 3) { "Submesh has no triangles" }
+    private fun encodeSubmeshList(submeshes: List<SubmeshInput>): List<Map<String, Any?>> = submeshes.map { sm ->
+        val vertCount = sm.positions.size / 3
+        require(vertCount > 0 && vertCount <= 65535) { "Submesh vertex count $vertCount out of bounds (1..65535)" }
+        require(sm.indices.size >= 3) { "Submesh has no triangles" }
 
-            var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
-            var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
-            for (i in 0 until vertCount) {
-                val x = sm.positions[i * 3]; val y = sm.positions[i * 3 + 1]; val z = sm.positions[i * 3 + 2]
-                if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z
-                if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z
-            }
-            if (maxX - minX < 1e-6f) maxX = minX + 1e-4f
-            if (maxY - minY < 1e-6f) maxY = minY + 1e-4f
-            if (maxZ - minZ < 1e-6f) maxZ = minZ + 1e-4f
-
-            var minU = 0f; var minV = 0f; var maxU = 1f; var maxV = 1f
-            if (sm.uvs.size >= vertCount * 2) {
-                minU = Float.POSITIVE_INFINITY; minV = Float.POSITIVE_INFINITY
-                maxU = Float.NEGATIVE_INFINITY; maxV = Float.NEGATIVE_INFINITY
-                for (i in 0 until vertCount) {
-                    val u = sm.uvs[i * 2]; val v = sm.uvs[i * 2 + 1]
-                    if (u < minU) minU = u; if (v < minV) minV = v
-                    if (u > maxU) maxU = u; if (v > maxV) maxV = v
-                }
-            }
-            if (maxU - minU < 1e-6f) maxU = minU + 1f
-            if (maxV - minV < 1e-6f) maxV = minV + 1f
-
-            val posBytes = ByteArray(vertCount * 6)
-            val normBytes = ByteArray(vertCount * 6)
-            val uvBytes = ByteArray(vertCount * 4)
-            for (i in 0 until vertCount) {
-                putU16(posBytes, i * 6, quantize(sm.positions[i * 3], minX, maxX))
-                putU16(posBytes, i * 6 + 2, quantize(sm.positions[i * 3 + 1], minY, maxY))
-                putU16(posBytes, i * 6 + 4, quantize(sm.positions[i * 3 + 2], minZ, maxZ))
-
-                val nx = sm.normals.getOrElse(i * 3) { 0f }
-                val ny = sm.normals.getOrElse(i * 3 + 1) { 0f }
-                val nz = sm.normals.getOrElse(i * 3 + 2) { 1f }
-                putU16(normBytes, i * 6, quantize(nx.coerceIn(-1f, 1f), -1f, 1f))
-                putU16(normBytes, i * 6 + 2, quantize(ny.coerceIn(-1f, 1f), -1f, 1f))
-                putU16(normBytes, i * 6 + 4, quantize(nz.coerceIn(-1f, 1f), -1f, 1f))
-
-                val u = sm.uvs.getOrElse(i * 2) { 0f }
-                val v = sm.uvs.getOrElse(i * 2 + 1) { 0f }
-                putU16(uvBytes, i * 4, quantize(u, minU, maxU))
-                putU16(uvBytes, i * 4 + 2, quantize(v, minV, maxV))
-            }
-
-            val triCountAligned = sm.indices.size - (sm.indices.size % 3)
-            val triBytes = ByteArray(triCountAligned * 2)
-            for (i in 0 until triCountAligned) {
-                putU16(triBytes, i * 2, sm.indices[i].coerceIn(0, vertCount - 1))
-            }
-
-            linkedMapOf<String, Any?>(
-                "PositionDomain" to linkedMapOf(
-                    "Min" to listOf(minX.toDouble(), minY.toDouble(), minZ.toDouble()),
-                    "Max" to listOf(maxX.toDouble(), maxY.toDouble(), maxZ.toDouble()),
-                ),
-                "Position" to posBytes,
-                "Normal" to normBytes,
-                "TexCoord0Domain" to linkedMapOf(
-                    "Min" to listOf(minU.toDouble(), minV.toDouble()),
-                    "Max" to listOf(maxU.toDouble(), maxV.toDouble()),
-                ),
-                "TexCoord0" to uvBytes,
-                "TriangleList" to triBytes,
-            )
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
+        for (i in 0 until vertCount) {
+            val x = sm.positions[i * 3]
+            val y = sm.positions[i * 3 + 1]
+            val z = sm.positions[i * 3 + 2]
+            if (x < minX) minX = x
+            if (y < minY) minY = y
+            if (z < minZ) minZ = z
+            if (x > maxX) maxX = x
+            if (y > maxY) maxY = y
+            if (z > maxZ) maxZ = z
         }
+        if (maxX - minX < 1e-6f) maxX = minX + 1e-4f
+        if (maxY - minY < 1e-6f) maxY = minY + 1e-4f
+        if (maxZ - minZ < 1e-6f) maxZ = minZ + 1e-4f
+
+        var minU = 0f
+        var minV = 0f
+        var maxU = 1f
+        var maxV = 1f
+        if (sm.uvs.size >= vertCount * 2) {
+            minU = Float.POSITIVE_INFINITY
+            minV = Float.POSITIVE_INFINITY
+            maxU = Float.NEGATIVE_INFINITY
+            maxV = Float.NEGATIVE_INFINITY
+            for (i in 0 until vertCount) {
+                val u = sm.uvs[i * 2]
+                val v = sm.uvs[i * 2 + 1]
+                if (u < minU) minU = u
+                if (v < minV) minV = v
+                if (u > maxU) maxU = u
+                if (v > maxV) maxV = v
+            }
+        }
+        if (maxU - minU < 1e-6f) maxU = minU + 1f
+        if (maxV - minV < 1e-6f) maxV = minV + 1f
+
+        val posBytes = ByteArray(vertCount * 6)
+        val normBytes = ByteArray(vertCount * 6)
+        val uvBytes = ByteArray(vertCount * 4)
+        for (i in 0 until vertCount) {
+            putU16(posBytes, i * 6, quantize(sm.positions[i * 3], minX, maxX))
+            putU16(posBytes, i * 6 + 2, quantize(sm.positions[i * 3 + 1], minY, maxY))
+            putU16(posBytes, i * 6 + 4, quantize(sm.positions[i * 3 + 2], minZ, maxZ))
+
+            val nx = sm.normals.getOrElse(i * 3) { 0f }
+            val ny = sm.normals.getOrElse(i * 3 + 1) { 0f }
+            val nz = sm.normals.getOrElse(i * 3 + 2) { 1f }
+            putU16(normBytes, i * 6, quantize(nx.coerceIn(-1f, 1f), -1f, 1f))
+            putU16(normBytes, i * 6 + 2, quantize(ny.coerceIn(-1f, 1f), -1f, 1f))
+            putU16(normBytes, i * 6 + 4, quantize(nz.coerceIn(-1f, 1f), -1f, 1f))
+
+            val u = sm.uvs.getOrElse(i * 2) { 0f }
+            val v = sm.uvs.getOrElse(i * 2 + 1) { 0f }
+            putU16(uvBytes, i * 4, quantize(u, minU, maxU))
+            putU16(uvBytes, i * 4 + 2, quantize(v, minV, maxV))
+        }
+
+        val triCountAligned = sm.indices.size - (sm.indices.size % 3)
+        val triBytes = ByteArray(triCountAligned * 2)
+        for (i in 0 until triCountAligned) {
+            putU16(triBytes, i * 2, sm.indices[i].coerceIn(0, vertCount - 1))
+        }
+
+        linkedMapOf<String, Any?>(
+            "PositionDomain" to linkedMapOf(
+                "Min" to listOf(minX.toDouble(), minY.toDouble(), minZ.toDouble()),
+                "Max" to listOf(maxX.toDouble(), maxY.toDouble(), maxZ.toDouble()),
+            ),
+            "Position" to posBytes,
+            "Normal" to normBytes,
+            "TexCoord0Domain" to linkedMapOf(
+                "Min" to listOf(minU.toDouble(), minV.toDouble()),
+                "Max" to listOf(maxU.toDouble(), maxV.toDouble()),
+            ),
+            "TexCoord0" to uvBytes,
+            "TriangleList" to triBytes,
+        )
+    }
 
     /**
      * Clean-room spatial vertex-clustering LOD decimation.
@@ -249,12 +266,22 @@ object MeshUploadEncoder {
         val targetTris = max(1, (triCount * targetRatio).roundToInt())
         val vertCount = sm.positions.size / 3
 
-        var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
         for (i in 0 until vertCount) {
-            val x = sm.positions[i * 3]; val y = sm.positions[i * 3 + 1]; val z = sm.positions[i * 3 + 2]
-            if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z
-            if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z
+            val x = sm.positions[i * 3]
+            val y = sm.positions[i * 3 + 1]
+            val z = sm.positions[i * 3 + 2]
+            if (x < minX) minX = x
+            if (y < minY) minY = y
+            if (z < minZ) minZ = z
+            if (x > maxX) maxX = x
+            if (y > maxY) maxY = y
+            if (z > maxZ) maxZ = z
         }
         val spanX = max(maxX - minX, 1e-4f)
         val spanY = max(maxY - minY, 1e-4f)
@@ -277,14 +304,21 @@ object MeshUploadEncoder {
             val key = (gx.toLong() shl 40) or (gy.toLong() shl 20) or gz.toLong()
             val cid = cellToCluster.getOrPut(key) {
                 val id = counts.size
-                sumPos += 0f; sumPos += 0f; sumPos += 0f
-                sumNorm += 0f; sumNorm += 0f; sumNorm += 0f
-                sumUv += 0f; sumUv += 0f
+                sumPos += 0f
+                sumPos += 0f
+                sumPos += 0f
+                sumNorm += 0f
+                sumNorm += 0f
+                sumNorm += 0f
+                sumUv += 0f
+                sumUv += 0f
                 counts += 0
                 id
             }
             vertToCluster[i] = cid
-            sumPos[cid * 3] += x; sumPos[cid * 3 + 1] += y; sumPos[cid * 3 + 2] += z
+            sumPos[cid * 3] += x
+            sumPos[cid * 3 + 1] += y
+            sumPos[cid * 3 + 2] += z
             sumNorm[cid * 3] += sm.normals.getOrElse(i * 3) { 0f }
             sumNorm[cid * 3 + 1] += sm.normals.getOrElse(i * 3 + 1) { 0f }
             sumNorm[cid * 3 + 2] += sm.normals.getOrElse(i * 3 + 2) { 1f }
@@ -303,7 +337,9 @@ object MeshUploadEncoder {
             if (a != b && b != c && a != c) {
                 val triKey = (min(a, min(b, c)).toLong() shl 32) or (max(a, max(b, c)).toLong() shl 16) or (a + b + c).toLong()
                 if (seenTris.add(triKey)) {
-                    keptIndices += a; keptIndices += b; keptIndices += c
+                    keptIndices += a
+                    keptIndices += b
+                    keptIndices += c
                 }
             }
             t += 3
@@ -376,15 +412,25 @@ object MeshUploadEncoder {
      * by collecting extremal vertices along 26 cardinal/diagonal directions (plus AABB corners if needed).
      */
     private fun buildPhysicsConvexBlock(submeshes: List<SubmeshInput>): Triple<ByteArray, Int, FloatArray> {
-        var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
         val allVerts = ArrayList<FloatArray>()
         for (sm in submeshes) {
             val count = sm.positions.size / 3
             for (i in 0 until count) {
-                val x = sm.positions[i * 3]; val y = sm.positions[i * 3 + 1]; val z = sm.positions[i * 3 + 2]
-                if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z
-                if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z
+                val x = sm.positions[i * 3]
+                val y = sm.positions[i * 3 + 1]
+                val z = sm.positions[i * 3 + 2]
+                if (x < minX) minX = x
+                if (y < minY) minY = y
+                if (z < minZ) minZ = z
+                if (x > maxX) maxX = x
+                if (y > maxY) maxY = y
+                if (z > maxZ) maxZ = z
                 allVerts += floatArrayOf(x, y, z)
             }
         }
@@ -397,22 +443,26 @@ object MeshUploadEncoder {
 
         // Collect unique extremal hull vertices along 26 unit directions (all combinations of -1, 0, +1).
         val hullSet = LinkedHashMap<String, FloatArray>()
-        for (dx in -1..1) for (dy in -1..1) for (dz in -1..1) {
-            if (dx == 0 && dy == 0 && dz == 0) continue
-            var bestDot = Float.NEGATIVE_INFINITY
-            var best: FloatArray? = null
-            for (v in allVerts) {
-                val dot = v[0] * dx + v[1] * dy + v[2] * dz
-                if (dot > bestDot) {
-                    bestDot = dot
-                    best = v
+        for (dx in -1..1) {
+            for (dy in -1..1) {
+                for (dz in -1..1) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue
+                    var bestDot = Float.NEGATIVE_INFINITY
+                    var best: FloatArray? = null
+                    for (v in allVerts) {
+                        val dot = v[0] * dx + v[1] * dy + v[2] * dz
+                        if (dot > bestDot) {
+                            bestDot = dot
+                            best = v
+                        }
+                    }
+                    if (best != null) {
+                        val qx = quantize(best[0], minX, maxX)
+                        val qy = quantize(best[1], minY, maxY)
+                        val qz = quantize(best[2], minZ, maxZ)
+                        hullSet.putIfAbsent("$qx:$qy:$qz", best)
+                    }
                 }
-            }
-            if (best != null) {
-                val qx = quantize(best[0], minX, maxX)
-                val qy = quantize(best[1], minY, maxY)
-                val qz = quantize(best[2], minZ, maxZ)
-                hullSet.putIfAbsent("$qx:$qy:$qz", best)
             }
         }
 
@@ -553,10 +603,12 @@ object MeshUploadEncoder {
             for (i in 0 until count) {
                 when (compType) {
                     5121 -> out[i] = bin.getOrElse(viewOffset + accOffset + i) { 0 }.toInt() and 0xFF
+
                     5123 -> {
                         val pos = viewOffset + accOffset + i * 2
                         if (pos + 2 <= bin.size) out[i] = bBuf.getShort(pos).toInt() and 0xFFFF
                     }
+
                     5125 -> {
                         val pos = viewOffset + accOffset + i * 4
                         if (pos + 4 <= bin.size) out[i] = bBuf.getInt(pos)

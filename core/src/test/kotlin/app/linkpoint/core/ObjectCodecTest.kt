@@ -2,10 +2,11 @@ package app.linkpoint.core
 
 import app.linkpoint.core.mock.*
 import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.Received
 import app.linkpoint.core.scene.*
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /** Encode an object with the fixture encoders, decode it with the viewer's decoders, compare. */
 class ObjectCodecTest {
@@ -16,14 +17,23 @@ class ObjectCodecTest {
     )
 
     private fun check(o: SimObject, spec: ObjectSpec) {
-        assertEquals(spec.localId, o.localId); assertEquals(spec.fullId, o.fullId); assertEquals(spec.pcode, o.pcode)
-        assertEquals(spec.position.x, o.position.x, 1e-4f); assertEquals(spec.scale.z, o.scale.z, 1e-4f)
-        val p = o.params; val e = spec.params
-        assertEquals(e.pathCurve, p.pathCurve); assertEquals(e.profileCurve, p.profileCurve)
-        for ((a, b) in listOf(e.pathBegin to p.pathBegin, e.pathEnd to p.pathEnd, e.pathScaleX to p.pathScaleX, e.pathScaleY to p.pathScaleY,
+        assertEquals(spec.localId, o.localId)
+        assertEquals(spec.fullId, o.fullId)
+        assertEquals(spec.pcode, o.pcode)
+        assertEquals(spec.position.x, o.position.x, 1e-4f)
+        assertEquals(spec.scale.z, o.scale.z, 1e-4f)
+        val p = o.params
+        val e = spec.params
+        assertEquals(e.pathCurve, p.pathCurve)
+        assertEquals(e.profileCurve, p.profileCurve)
+        for ((a, b) in listOf(
+            e.pathBegin to p.pathBegin, e.pathEnd to p.pathEnd, e.pathScaleX to p.pathScaleX, e.pathScaleY to p.pathScaleY,
             e.shearX to p.shearX, e.shearY to p.shearY, e.twist to p.twist, e.twistBegin to p.twistBegin, e.radiusOffset to p.radiusOffset,
             e.taperX to p.taperX, e.taperY to p.taperY, e.revolutions to p.revolutions, e.skew to p.skew,
-            e.profileBegin to p.profileBegin, e.profileEnd to p.profileEnd, e.profileHollow to p.profileHollow)) assertEquals(a, b, 0.011f)
+            e.profileBegin to p.profileBegin, e.profileEnd to p.profileEnd, e.profileHollow to p.profileHollow,
+        )) {
+            assertEquals(a, b, 0.011f)
+        }
     }
 
     private fun spec(extra: ObjectSpec.() -> Unit = {}) = ObjectSpec(
@@ -38,11 +48,15 @@ class ObjectCodecTest {
             val o = (ObjectDecoder.decode(id, body).single() as ObjectChange.Full).obj
             check(o, s)
             assertEquals("label", o.text)
-            assertEquals(UUID(8, 8), o.sculpt!!.assetId); assertEquals(SculptKind.MESH, o.sculpt.kind)
+            assertEquals(UUID(8, 8), o.sculpt!!.assetId)
+            assertEquals(SculptKind.MESH, o.sculpt.kind)
             assertEquals(UUID(9, 9), o.particles!!.textureId)
             val te = o.textures!!
-            assertEquals(UUID(1, 2), te.face(0).textureId); assertEquals(2f, te.face(0).repeatU, 1e-4f)
-            assertEquals(0.5f, te.face(2).color[3], 0.01f); assertTrue(te.face(2).fullbright); assertFalse(te.face(0).fullbright)
+            assertEquals(UUID(1, 2), te.face(0).textureId)
+            assertEquals(2f, te.face(0).repeatU, 1e-4f)
+            assertEquals(0.5f, te.face(2).color[3], 0.01f)
+            assertTrue(te.face(2).fullbright)
+            assertFalse(te.face(0).fullbright)
             assertEquals(0.5f, te.face(2).glow, 0.01f)
             // Rotation about Z by 0.8 rad survives the packed-quaternion encoding.
             assertEquals(0.8, 2 * Math.asin(o.rotation.z.toDouble()), 1e-3)
@@ -57,12 +71,45 @@ class ObjectCodecTest {
         assertEquals(3L, (ObjectDecoder.decode(Msg.ObjectUpdate, ObjectPackets.full(linked)).single() as ObjectChange.Full).obj.parentId)
         val av = ObjectSpec(9, pcode = PCode.AVATAR, position = Vec3(4f, 5f, 6f))
         val o = (ObjectDecoder.decode(Msg.ObjectUpdate, ObjectPackets.full(av)).single() as ObjectChange.Full).obj
-        assertTrue(o.isAvatar); assertEquals(5f, o.position.y, 1e-4f)
+        assertTrue(o.isAvatar)
+        assertEquals(5f, o.position.y, 1e-4f)
     }
 
     @Test fun textureEntryFaceBitfieldsSpanBytes() {
         // Faces beyond 7 need a two-byte bitfield.
         val te = TextureEntry.parse(Wire.textureEntry(FaceSpec(), mapOf(9 to FaceSpec(color = floatArrayOf(0f, 1f, 0f, 1f)), 3 to FaceSpec(color = floatArrayOf(0f, 1f, 0f, 1f)))))!!
-        assertEquals(1f, te.face(9).color[1], 0.01f); assertEquals(1f, te.face(3).color[1], 0.01f); assertEquals(1f, te.face(4).color[0], 0.01f)
+        assertEquals(1f, te.face(9).color[1], 0.01f)
+        assertEquals(1f, te.face(3).color[1], 0.01f)
+        assertEquals(1f, te.face(4).color[0], 0.01f)
+    }
+
+    @Test fun clickActionDecodesInFullAndCompressedUpdatesAndSurvivesTerseUpdate() {
+        val sitSpec = ObjectSpec(
+            localId = 101L,
+            fullId = UUID(7, 101L),
+            clickAction = ClickAction.SIT,
+            position = Vec3(12f, 24f, 36f),
+        )
+        val fullObj = (ObjectDecoder.decode(Msg.ObjectUpdate, ObjectPackets.full(sitSpec)).single() as ObjectChange.Full).obj
+        assertEquals(ClickAction.SIT, fullObj.clickAction)
+
+        val compressedObj = (ObjectDecoder.decode(Msg.ObjectUpdateCompressed, ObjectPackets.compressed(sitSpec)).single() as ObjectChange.Full).obj
+        assertEquals(ClickAction.SIT, compressedObj.clickAction)
+
+        val scene = SceneStore()
+        assertTrue(scene.process(Received(Msg.ObjectUpdateCompressed, ObjectPackets.compressed(sitSpec))).isEmpty())
+        assertEquals(ClickAction.SIT, scene.get(101L)?.clickAction)
+
+        assertTrue(
+            scene.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(localId = 101L, pos = Vec3(13f, 25f, 37f)),
+                ),
+            ).isEmpty(),
+        )
+        val afterTerse = scene.get(101L)!!
+        assertEquals(ClickAction.SIT, afterTerse.clickAction)
+        assertEquals(13f, afterTerse.position.x, 1e-3f)
     }
 }

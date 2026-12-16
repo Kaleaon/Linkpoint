@@ -125,8 +125,7 @@ internal object BuildStudioTextureLogic {
     }
 
     /** True when the current region advertises the `ModifyMaterialParams` capability. */
-    fun hasModifyMaterialCapability(capabilities: Map<String, String>): Boolean =
-        !capabilities[MODIFY_MATERIAL_PARAMS_CAP].isNullOrBlank()
+    fun hasModifyMaterialCapability(capabilities: Map<String, String>): Boolean = !capabilities[MODIFY_MATERIAL_PARAMS_CAP].isNullOrBlank()
 
     /** True when PBR override controls should accept edits. */
     fun canCommitPbrEdit(
@@ -172,28 +171,25 @@ internal object BuildStudioTextureLogic {
         MaterialFaceState.OVERRIDE -> R.string.world_build_studio_pbr_state_override
     }
 
-    fun formatTargetFaceLabel(faceIdx: Int, faceCount: Int? = null): String =
-        if (faceIdx < 0) {
-            if (faceCount != null && faceCount > 0) {
-                val noun = if (faceCount == 1) "face" else "faces"
-                "All Faces ($faceCount $noun)"
-            } else {
-                "All Faces"
-            }
+    fun formatTargetFaceLabel(faceIdx: Int, faceCount: Int? = null): String = if (faceIdx < 0) {
+        if (faceCount != null && faceCount > 0) {
+            val noun = if (faceCount == 1) "face" else "faces"
+            "All Faces ($faceCount $noun)"
         } else {
-            "Face F$faceIdx"
+            "All Faces"
         }
+    } else {
+        "Face F$faceIdx"
+    }
 
-    fun channelTo255(value: Float): Int =
-        (value.coerceIn(0f, 1f) * 255f).roundToInt()
+    fun channelTo255(value: Float): Int = (value.coerceIn(0f, 1f) * 255f).roundToInt()
 
     /**
      * Picks the best initial inventory folder for [assetType]: prefers the system folder
      * whose `typeDefault == assetType` (e.g., `0` Textures, `57` Materials), falling back
      * to [InventoryState.rootId].
      */
-    fun defaultFolderIdForAssetType(state: InventoryState, assetType: Int): UUID? =
-        state.folders.values.firstOrNull { it.typeDefault == assetType }?.id ?: state.rootId
+    fun defaultFolderIdForAssetType(state: InventoryState, assetType: Int): UUID? = state.folders.values.firstOrNull { it.typeDefault == assetType }?.id ?: state.rootId
 
     /** Resolves the real asset UUID for [item], unwrapping loaded `AT_LINK` items. */
     fun resolvePickerAssetId(state: InventoryState, item: InventoryItem): UUID? {

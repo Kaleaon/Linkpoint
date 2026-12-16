@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.update
 
 import app.linkpoint.viewer.BuildConfig
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -18,6 +19,7 @@ class UpdateChecker(
     private val client: OkHttpClient = OkHttpClient(),
     private val latestUrl: String = LATEST_RELEASE_URL,
     private val versionName: String = BuildConfig.VERSION_NAME,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val userAgent: String =
         "Linkpoint-Android/$versionName (self-update check)"
@@ -28,7 +30,7 @@ class UpdateChecker(
     }
 
     /** The latest published release, or null when unreachable / unparsable. */
-    suspend fun fetchLatest(): ReleaseInfo? = withContext(Dispatchers.IO) {
+    suspend fun fetchLatest(): ReleaseInfo? = withContext(ioDispatcher) {
         runCatching {
             val request =
                 Request
@@ -56,7 +58,7 @@ class UpdateChecker(
         asset: ReleaseAsset,
         destFile: File,
         onProgress: (downloaded: Long, total: Long) -> Unit,
-    ): Result<File> = withContext(Dispatchers.IO) {
+    ): Result<File> = withContext(ioDispatcher) {
         runCatching {
             val request =
                 Request

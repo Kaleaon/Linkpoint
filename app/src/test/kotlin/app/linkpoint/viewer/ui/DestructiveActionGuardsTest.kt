@@ -188,7 +188,7 @@ class DestructiveActionGuardsTest {
             undoComponent.contains("minHeight = 48.dp") && undoComponent.contains("undo_snackbar_action"),
         )
 
-        val moreScreens = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val moreScreens = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/ContactsScreen.kt")
         assertTrue(
             "ContactsScreen deleteContact must use showUndoSnackbar",
             moreScreens.contains("showUndoSnackbar") && moreScreens.contains("saveContact(removed)"),
@@ -210,7 +210,7 @@ class DestructiveActionGuardsTest {
         val outfits = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt")
         assertTrue(
             "OutfitsAppearanceScreen shape reset must use showUndoSnackbar",
-            outfits.contains("showUndoSnackbar") && outfits.contains("VisualParams.defaultParams()"),
+            outfits.contains("showUndoSnackbar") && outfits.contains("onResetNeutral("),
         )
 
         val poser = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/PoserDrawer.kt")

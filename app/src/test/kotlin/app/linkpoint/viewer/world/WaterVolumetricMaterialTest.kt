@@ -57,18 +57,24 @@ class WaterVolumetricMaterialTest {
     private val src get() = mat("underwater.mat")
 
     @Test fun volumetricUniformDeclared() {
-        assertTrue("uVolumetric declared as float with default 0.0",
-            src.contains("{ type : float,  name : uVolumetric, default : 0.0 }"))
-        assertTrue("uLightDir declared as float3",
-            src.contains("{ type : float3, name : uLightDir }"))
+        assertTrue(
+            "uVolumetric declared as float with default 0.0",
+            src.contains("{ type : float,  name : uVolumetric, default : 0.0 }"),
+        )
+        assertTrue(
+            "uLightDir declared as float3",
+            src.contains("{ type : float3, name : uLightDir }"),
+        )
     }
 
     @Test fun volumetricTermFromSunDirection() {
         // The shaft term comes from the eye-to-fragment ray (`view`) and
         // the sun direction: 1 looking straight at the sun, 0 at 90° and
         // beyond, squared for a soft falloff.
-        assertTrue("volumetric term from the sun direction",
-            src.contains("volumetric = pow(max(dot(view, normalize(materialParams.uLightDir)), 0.0), 2.0);"))
+        assertTrue(
+            "volumetric term from the sun direction",
+            src.contains("volumetric = pow(max(dot(view, normalize(materialParams.uLightDir)), 0.0), 2.0);"),
+        )
     }
 
     @Test fun fogModulatedByVolumetric() {
@@ -76,8 +82,10 @@ class WaterVolumetricMaterialTest {
         // terms are computed — so V = 0 reproduces today's fog exactly
         // (the factor is 1.0) and V = 1 doubles the fog contribution
         // when looking straight at the sun.
-        assertTrue("fog modulated by uVolumetric",
-            src.contains("color = color * fogD + fogLinear * fogL * (1.0 + materialParams.uVolumetric * volumetric);"))
+        assertTrue(
+            "fog modulated by uVolumetric",
+            src.contains("color = color * fogD + fogLinear * fogL * (1.0 + materialParams.uVolumetric * volumetric);"),
+        )
         val fogAt = src.indexOf("float fogL = pow(clamp(t1 / t2 * t3, 0.0, 1.0), 1.0 / 1.7);")
         val gateAt = src.indexOf("if (materialParams.uVolumetric > 0.5) {")
         val termAt = src.indexOf("volumetric = pow(max(dot(view, normalize(materialParams.uLightDir)), 0.0), 2.0);")
@@ -102,18 +110,28 @@ class WaterVolumetricMaterialTest {
     @Test fun primRendererSetsVolumetricFromResolvedParams() {
         // WaterMaterialDriver sets uVolumetric and uLightDir on underwaterMi
         // every sync, and WaterPrimRenderer forwards p.volumetricLighting == true.
-        val driver = File(materialsDir().parentFile,
-            "app/src/main/kotlin/app/linkpoint/viewer/world/WaterMaterialDriver.kt")
+        val driver = File(
+            materialsDir().parentFile,
+            "app/src/main/kotlin/app/linkpoint/viewer/world/WaterMaterialDriver.kt",
+        )
         assertTrue("WaterMaterialDriver.kt found under ${materialsDir().parentFile}", driver.isFile)
         val driverText = driver.readText()
-        assertTrue("shared driver sets uVolumetric from params.volumetricLighting",
-            driverText.contains("underwaterMi.setParameter(\"uVolumetric\", if (params.volumetricLighting) 1f else 0f)"))
-        assertTrue("shared driver sets uLightDir on the underwater instance",
-            driverText.contains("underwaterMi.setParameter(\"uLightDir\""))
-        val renderer = File(materialsDir().parentFile,
-            "app/src/main/kotlin/app/linkpoint/viewer/world/WaterPrimRenderer.kt")
+        assertTrue(
+            "shared driver sets uVolumetric from params.volumetricLighting",
+            driverText.contains("underwaterMi.setParameter(\"uVolumetric\", if (params.volumetricLighting) 1f else 0f)"),
+        )
+        assertTrue(
+            "shared driver sets uLightDir on the underwater instance",
+            driverText.contains("underwaterMi.setParameter(\"uLightDir\""),
+        )
+        val renderer = File(
+            materialsDir().parentFile,
+            "app/src/main/kotlin/app/linkpoint/viewer/world/WaterPrimRenderer.kt",
+        )
         assertTrue("WaterPrimRenderer.kt found under ${materialsDir().parentFile}", renderer.isFile)
-        assertTrue("prim renderer forwards p.volumetricLighting to WaterMaterialDriver",
-            renderer.readText().contains("volumetricLighting = p.volumetricLighting == true"))
+        assertTrue(
+            "prim renderer forwards p.volumetricLighting to WaterMaterialDriver",
+            renderer.readText().contains("volumetricLighting = p.volumetricLighting == true"),
+        )
     }
 }

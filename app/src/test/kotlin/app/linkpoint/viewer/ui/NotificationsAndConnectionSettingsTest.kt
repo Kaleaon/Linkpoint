@@ -20,6 +20,15 @@ class NotificationsAndConnectionSettingsTest {
             "src/main/kotlin/app/linkpoint/viewer/ui/NotificationsAndConnectionSettingsSection.kt",
         )
         val requiredTags = listOf(
+            "settings_keyword_alerts_panel",
+            "settings_keyword_alerts_enabled_toggle",
+            "settings_keyword_alerts_input",
+            "settings_keyword_alerts_avatar_name_toggle",
+            "settings_keyword_alerts_whole_words_toggle",
+            "settings_keyword_scope_local",
+            "settings_keyword_scope_private_im",
+            "settings_keyword_scope_group",
+            "settings_keyword_alerts_preview_bubble",
             "settings_notifications_panel",
             "settings_open_sound_notifications_button",
             "settings_connection_panel",
@@ -27,13 +36,20 @@ class NotificationsAndConnectionSettingsTest {
             "settings_notify_incoming_voice_calls_toggle",
             "settings_notify_incoming_voice_calls_channel_button",
             "settings_notify_chat_bubbles_toggle",
+            "settings_radar_alert_chat_range_toggle",
+            "settings_radar_alert_draw_distance_toggle",
+            "settings_radar_alert_region_toggle",
+            "settings_radar_alert_local_chat_toggle",
+            "settings_radar_alert_toast_toggle",
+            "settings_radar_alert_sound_toggle",
+            "settings_radar_alert_background_toggle",
             "settings_keep_wifi_on_toggle",
             "settings_battery_optimization_row",
         )
         for (tag in requiredTags) {
             assertTrue("Expected testTag '$tag' in NotificationsAndConnectionSettingsSection.kt", src.contains(tag))
         }
-        assertTrue(src.contains("TOTAL_NOTIFICATION_CHANNELS = 5"))
+        assertTrue(src.contains("TOTAL_NOTIFICATION_CHANNELS = 7"))
         assertTrue(src.contains("VoiceCallNotifications.ensureChannels"))
         assertTrue(src.contains("VoiceCallNotifications.buildIncomingChannelSettingsIntent"))
         assertTrue(src.contains("SOUND_NOTIFICATIONS_PANEL_KEY"))
@@ -63,6 +79,8 @@ class NotificationsAndConnectionSettingsTest {
         assertTrue(soundSrc.contains("BackgroundNotificationChannel.INVENTORY_OFFERS"))
         assertTrue(soundSrc.contains("BackgroundNotificationChannel.WORLD_ALERTS"))
         assertTrue(soundSrc.contains("BackgroundNotificationChannel.LOCAL_CHAT"))
+        assertTrue(soundSrc.contains("BackgroundNotificationChannel.RADAR_ALERTS"))
+        assertTrue(soundSrc.contains("BackgroundNotificationChannel.KEYWORD_ALERTS"))
         assertTrue(soundSrc.contains("sound_notif_\${spec.channel.channelId}_switch"))
         assertTrue(soundSrc.contains("sound_notif_\${spec.channel.channelId}_choose_tone"))
         assertTrue(soundSrc.contains("sound_notif_\${spec.channel.channelId}_preview"))
@@ -135,7 +153,7 @@ class NotificationsAndConnectionSettingsTest {
         assertTrue(rootSrc.contains("host.openSettingsTargetKey.value = SETTINGS_NOTIFICATIONS_PANEL_KEY"))
         assertTrue(rootSrc.contains("host.openSettingsRequested.value = true"))
 
-        val moreSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val moreSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt")
         assertTrue(moreSrc.contains("item(key = SETTINGS_NOTIFICATIONS_PANEL_KEY)"))
         assertTrue(moreSrc.contains("NotificationsSettingsPanel("))
         assertTrue(moreSrc.contains("item(key = SETTINGS_CONNECTION_PANEL_KEY)"))

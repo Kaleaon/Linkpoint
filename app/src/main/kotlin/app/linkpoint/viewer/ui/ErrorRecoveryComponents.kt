@@ -17,7 +17,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.AutoReconnectState
 import app.linkpoint.viewer.R
@@ -30,6 +29,7 @@ import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
+import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import kotlinx.coroutines.launch
@@ -108,7 +108,7 @@ fun ErrorRecoveryBanner(host: ViewerHost, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun ErrorRecoveryModal(host: ViewerHost, onNavigateFallback: (Tab) -> Unit) {
+fun ErrorRecoveryModal(host: ViewerHost, onNavigateFallback: (NavDestination) -> Unit) {
     val activeError by host.errorRecoveryManager.activeError.collectAsState()
     val telemetryLogs by host.errorRecoveryManager.telemetryLogs.collectAsState()
     val endpoint by host.bugReporter.uploadEndpoint.collectAsState()
@@ -123,214 +123,189 @@ fun ErrorRecoveryModal(host: ViewerHost, onNavigateFallback: (Tab) -> Unit) {
     val extra = LocalLinkpoint.current
     val look = LocalLinkpointLook.current
 
-    Dialog(onDismissRequest = { host.errorRecoveryManager.clearActiveError() }) {
-        ThemedCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 480.dp)
-                .padding(16.dp),
-            shape = look.panelShape,
-            containerColor = cs.surfaceContainerHigh,
+    ThemedDialog(
+        title = stringResource(R.string.shell_error_recovery_connection_recovery),
+        subtitle = stringResource(R.string.shell_error_recovery_issue, err.code, err.category),
+        accentColor = cs.error,
+        onDismissRequest = { host.errorRecoveryManager.clearActiveError() },
+        maxWidth = 480.dp,
+    ) {
+        Surface(
+            color = cs.surfaceContainerLowest,
             contentColor = cs.onSurface,
+            shape = look.cardShape,
+            border = BorderStroke(1.dp, cs.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    text = err.message,
+                    style = MaterialTheme.typography.bodyMedium.copy(color = cs.onSurface),
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.shell_error_recovery_tried_of_3_times, err.attempts),
+                    style = MaterialTheme.typography.labelSmall.copy(color = cs.onSurfaceVariant),
+                )
+            }
+        }
+
+        ThemedButton(
+            onClick = { showTelemetry = !showTelemetry },
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            variant = ThemedButtonVariant.TEXT,
+        ) {
+            Text(
+                text = if (showTelemetry) "Hide technical details" else "Show technical details",
+                color = cs.primary,
+                fontSize = 12.sp,
+            )
+        }
+
+        if (showTelemetry) {
+            Surface(
+                color = cs.background,
+                contentColor = extra.ok,
+                shape = look.cardShape,
+                border = BorderStroke(1.dp, cs.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    text = stringResource(R.string.shell_error_recovery_connection_recovery),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        color = cs.onSurface,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                )
-
-                Text(
-                    text = stringResource(R.string.shell_error_recovery_issue, err.code, err.category),
-                    style = MaterialTheme.typography.labelMedium.copy(color = cs.error),
-                )
-
-                Surface(
-                    color = cs.surfaceContainerLowest,
-                    contentColor = cs.onSurface,
-                    shape = look.cardShape,
-                    border = BorderStroke(1.dp, cs.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    for (log in telemetryLogs.takeLast(50)) {
                         Text(
-                            text = err.message,
-                            style = MaterialTheme.typography.bodyMedium.copy(color = cs.onSurface),
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = stringResource(R.string.shell_error_recovery_tried_of_3_times, err.attempts),
-                            style = MaterialTheme.typography.labelSmall.copy(color = cs.onSurfaceVariant),
+                            text = "[${log.code}] ${log.message}${log.details?.let { " $it" } ?: ""}",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = extra.ok,
+                                fontFamily = FontFamily.Monospace,
+                            ),
                         )
                     }
-                }
-
-                ThemedButton(
-                    onClick = { showTelemetry = !showTelemetry },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                    variant = ThemedButtonVariant.TEXT,
-                ) {
-                    Text(
-                        text = if (showTelemetry) "Hide technical details" else "Show technical details",
-                        color = cs.primary,
-                        fontSize = 12.sp,
-                    )
-                }
-
-                if (showTelemetry) {
-                    Surface(
-                        color = cs.background,
-                        contentColor = extra.ok,
-                        shape = look.cardShape,
-                        border = BorderStroke(1.dp, cs.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            for (log in telemetryLogs.takeLast(50)) {
-                                Text(
-                                    text = "[${log.code}] ${log.message}${log.details?.let { " $it" } ?: ""}",
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        color = extra.ok,
-                                        fontFamily = FontFamily.Monospace,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                ThemedFlowActionRow(
-                    horizontalSpacing = 8.dp,
-                    verticalSpacing = 8.dp,
-                ) {
-                    ThemedButton(
-                        onClick = { host.retryActiveRecovery() },
-                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = cs.primary,
-                            contentColor = cs.onPrimary,
-                        ),
-                    ) {
-                        Text(stringResource(R.string.shell_error_recovery_retry))
-                    }
-
-                    ThemedButton(
-                        onClick = {
-                            host.errorRecoveryManager.clearActiveError()
-                            if (host.session.state.value == ConnectionState.CONNECTED) {
-                                val _ = runCatching { host.session.teleportHome() }
-                            } else {
-                                onNavigateFallback(Tab.CHAT)
-                            }
-                        },
-                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = extra.ok,
-                            contentColor = extra.onOk,
-                        ),
-                    ) {
-                        Text(stringResource(R.string.shell_error_recovery_safe_home))
-                    }
-                }
-
-                ThemedButton(
-                    onClick = {
-                        host.errorRecoveryManager.clearActiveError()
-                        onNavigateFallback(Tab.CHAT)
-                    },
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
-                    variant = ThemedButtonVariant.OUTLINED,
-                ) {
-                    Text(stringResource(R.string.shell_error_recovery_view_chat), color = cs.onSurface)
-                }
-
-                val ctx = androidx.compose.ui.platform.LocalContext.current
-                if (AutoBugReporter.isValidEndpoint(endpoint)) {
-                    ThemedButton(
-                        enabled = !sendingToEndpoint && !uploadingReports,
-                        onClick = {
-                            sendingToEndpoint = true
-                            val captured = host.bugReporter.captureEvent(
-                                severity = app.linkpoint.core.diagnostics.BugReportSeverity.NETWORK_ERROR,
-                                title = "[${err.code}] ${err.category}",
-                                message = err.message,
-                                details = "attempts=${err.attempts}; details=${err.details ?: emptyMap<String, String>()}",
-                            )
-                            scope.launch {
-                                try {
-                                    reportNotice = if (captured != null) {
-                                        host.bugReporter.uploadReportByIdNow(captured.id).message
-                                    } else {
-                                        "Could not capture diagnostic bug report."
-                                    }
-                                } finally {
-                                    sendingToEndpoint = false
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = cs.secondary,
-                            contentColor = cs.onSecondary,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Send recovery error bug report to reporting endpoint" }
-                            .testTag("error_recovery_send_endpoint_button"),
-                    ) {
-                        Icon(Icons.Filled.CloudUpload, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (sendingToEndpoint || uploadingReports) "Sending to Endpoint..." else "Send to Reporting Endpoint")
-                    }
-                }
-                reportNotice?.let { notice ->
-                    Text(
-                        text = notice,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = extra.ok,
-                        modifier = Modifier.linkpointPoliteStatus(),
-                    )
-                }
-                ThemedButton(
-                    onClick = {
-                        val captured = host.bugReporter.captureEvent(
-                            severity = app.linkpoint.core.diagnostics.BugReportSeverity.NETWORK_ERROR,
-                            title = "[${err.code}] ${err.category}",
-                            message = err.message,
-                            details = "attempts=${err.attempts}; details=${err.details ?: emptyMap<String, String>()}",
-                        )
-                        if (captured != null) {
-                            host.bugReporter.shareReport(ctx, captured)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
-                    variant = ThemedButtonVariant.OUTLINED,
-                ) {
-                    Text(stringResource(R.string.shell_error_recovery_share_bug_report), color = cs.primary)
-                }
-
-                ThemedButton(
-                    onClick = {
-                        host.errorRecoveryManager.clearActiveError()
-                        host.logout()
-                    },
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
-                    variant = ThemedButtonVariant.OUTLINED,
-                ) {
-                    Text(stringResource(R.string.shell_error_recovery_return_to_login), color = cs.onSurface)
                 }
             }
+        }
+
+        ThemedFlowActionRow(
+            horizontalSpacing = 8.dp,
+            verticalSpacing = 8.dp,
+        ) {
+            ThemedButton(
+                onClick = { host.retryActiveRecovery() },
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.primary,
+                    contentColor = cs.onPrimary,
+                ),
+            ) {
+                Text(stringResource(R.string.shell_error_recovery_retry))
+            }
+
+            ThemedButton(
+                onClick = {
+                    host.errorRecoveryManager.clearActiveError()
+                    if (host.session.state.value == ConnectionState.CONNECTED) {
+                        val _ = runCatching { host.session.teleportHome() }
+                    } else {
+                        onNavigateFallback(NavDestination.CHAT)
+                    }
+                },
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = extra.ok,
+                    contentColor = extra.onOk,
+                ),
+            ) {
+                Text(stringResource(R.string.shell_error_recovery_safe_home))
+            }
+        }
+
+        ThemedButton(
+            onClick = {
+                host.errorRecoveryManager.clearActiveError()
+                onNavigateFallback(NavDestination.CHAT)
+            },
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Text(stringResource(R.string.shell_error_recovery_view_chat), color = cs.onSurface)
+        }
+
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        if (AutoBugReporter.isValidEndpoint(endpoint)) {
+            ThemedButton(
+                enabled = !sendingToEndpoint && !uploadingReports,
+                onClick = {
+                    sendingToEndpoint = true
+                    val captured = host.bugReporter.captureEvent(
+                        severity = app.linkpoint.core.diagnostics.BugReportSeverity.NETWORK_ERROR,
+                        title = "[${err.code}] ${err.category}",
+                        message = err.message,
+                        details = "attempts=${err.attempts}; details=${err.details ?: emptyMap<String, String>()}",
+                    )
+                    scope.launch {
+                        try {
+                            reportNotice = if (captured != null) {
+                                host.bugReporter.uploadReportByIdNow(captured.id).message
+                            } else {
+                                "Could not capture diagnostic bug report."
+                            }
+                        } finally {
+                            sendingToEndpoint = false
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.secondary,
+                    contentColor = cs.onSecondary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = "Send recovery error bug report to reporting endpoint" }
+                    .testTag("error_recovery_send_endpoint_button"),
+            ) {
+                Icon(Icons.Filled.CloudUpload, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(if (sendingToEndpoint || uploadingReports) "Sending to Endpoint..." else "Send to Reporting Endpoint")
+            }
+        }
+        reportNotice?.let { notice ->
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.labelSmall,
+                color = extra.ok,
+                modifier = Modifier.linkpointPoliteStatus(),
+            )
+        }
+        ThemedButton(
+            onClick = {
+                val captured = host.bugReporter.captureEvent(
+                    severity = app.linkpoint.core.diagnostics.BugReportSeverity.NETWORK_ERROR,
+                    title = "[${err.code}] ${err.category}",
+                    message = err.message,
+                    details = "attempts=${err.attempts}; details=${err.details ?: emptyMap<String, String>()}",
+                )
+                if (captured != null) {
+                    host.bugReporter.shareReport(ctx, captured)
+                }
+            },
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Text(stringResource(R.string.shell_error_recovery_share_bug_report), color = cs.primary)
+        }
+
+        ThemedButton(
+            onClick = {
+                host.errorRecoveryManager.clearActiveError()
+                host.logout()
+            },
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+            variant = ThemedButtonVariant.OUTLINED,
+        ) {
+            Text(stringResource(R.string.shell_error_recovery_return_to_login), color = cs.onSurface)
         }
     }
 }

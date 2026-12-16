@@ -1,0 +1,266 @@
+package app.linkpoint.viewer.ui
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryState
+import app.linkpoint.viewer.ScreenSubViewRegistry
+import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.theme.LinkpointTheme
+import app.linkpoint.viewer.theme.Palettes
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.UUID
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class)
+class InventoryLibraryUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val rootId = UUID.fromString("00000000-0000-4000-8000-000000000001")
+    private val objectsId = UUID.fromString("00000000-0000-4000-8000-000000000002")
+    private val libRootId = UUID.fromString("00000000-0000-4000-8000-000000000100")
+    private val libClothingId = UUID.fromString("00000000-0000-4000-8000-000000000105")
+    private val libOwnerId = UUID.fromString("11111111-1111-0000-0000-000100bba000")
+
+    private val personalItem = InventoryItem(
+        id = UUID.fromString("10000000-0000-4000-8000-000000000001"),
+        parentId = objectsId,
+        name = "Personal Box",
+        assetType = 6,
+        invType = 6,
+        description = "",
+        assetId = null,
+    )
+    private val libraryItem = InventoryItem(
+        id = UUID.fromString("20000000-0000-4000-8000-000000000001"),
+        parentId = libClothingId,
+        name = "Starter Outfit Jacket",
+        assetType = 5,
+        invType = 5,
+        description = "",
+        assetId = null,
+        ownerId = libOwnerId,
+    )
+
+    private fun sampleState(withLibrary: Boolean = true): InventoryState {
+        val baseFolders = linkedMapOf(
+            rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            objectsId to InventoryFolder(objectsId, rootId, "My Builds", 6, 1),
+        )
+        val baseItems = linkedMapOf(
+            objectsId to listOf(personalItem),
+        )
+        val loaded = linkedSetOf(rootId, objectsId)
+        if (withLibrary) {
+            baseFolders[libRootId] = InventoryFolder(libRootId, null, "Library", 8, 1)
+            baseFolders[libClothingId] = InventoryFolder(libClothingId, libRootId, "Starter Outfits", 5, 1)
+            baseItems[libClothingId] = listOf(libraryItem)
+            loaded += libRootId
+            loaded += libClothingId
+        }
+        return InventoryState(
+            rootId = rootId,
+            libraryRootId = if (withLibrary) libRootId else null,
+            libraryOwnerId = if (withLibrary) libOwnerId else null,
+            folders = baseFolders,
+            items = baseItems,
+            loaded = loaded,
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setSessionInventory(session: ViewerSession, state: InventoryState) {
+        val field = ViewerSession::class.java.getDeclaredField("_inventory").apply { isAccessible = true }
+        (field.get(session) as MutableStateFlow<InventoryState>).value = state
+    }
+
+    @Test
+    fun capabilitiesForMarksLibraryFoldersAndItemsReadOnlyWhileAllowingItemCopy() {
+        val state = sampleState(withLibrary = true)
+        val libFolder = requireNotNull(state.folders[libClothingId])
+        val folderCaps = InventoryActionLogic.capabilitiesFor(state, InventoryTarget.Folder(libFolder))
+        assertTrue(folderCaps.isProtectedSystemFolder)
+        assertFalse(folderCaps.canCreateSubfolder)
+        assertFalse(folderCaps.canRename)
+        assertFalse(folderCaps.canMove)
+        assertFalse(folderCaps.canCopy)
+        assertFalse(folderCaps.canMoveToTrash)
+        assertFalse(folderCaps.canDeletePermanentlyWithConfirm)
+        assertFalse(folderCaps.canShare)
+        assertTrue(InventoryActionLogic.isProtectedForBulkDelete(state, libFolder))
+
+        val itemCaps = InventoryActionLogic.capabilitiesFor(state, InventoryTarget.Item(libraryItem))
+        assertFalse(itemCaps.canCreateSubfolder)
+        assertFalse(itemCaps.canRename)
+        assertFalse(itemCaps.canMove)
+        assertTrue(itemCaps.canCopy)
+        assertFalse(itemCaps.canCreateLink)
+        assertFalse(itemCaps.canMoveToTrash)
+        assertFalse(itemCaps.canDeletePermanentlyWithConfirm)
+        assertFalse(itemCaps.canShare)
+        assertTrue(itemCaps.canViewProperties)
+        assertTrue(itemCaps.canUseItemActions)
+
+        val bulk = InventoryActionLogic.bulkCapabilitiesFor(state, listOf(InventoryTarget.Item(libraryItem)))
+        assertTrue(bulk.hasProtectedSelection)
+        assertFalse(bulk.canMove)
+        assertFalse(bulk.canMoveToTrash)
+        assertFalse(bulk.canDeletePermanently)
+        assertFalse(bulk.canShare)
+    }
+
+    @Test
+    fun resolveVisibleEntriesAndNavigationReconciliationHandleLibraryTab() {
+        val state = sampleState(withLibrary = true)
+        val filter = InventoryFilterState(tab = InventoryTab.LIBRARY)
+
+        val rootEntries = InventoryActionLogic.resolveVisibleEntries(state, libRootId, "", filter)
+        assertEquals(listOf(libClothingId), rootEntries.folders.map { it.id })
+        assertTrue(rootEntries.items.isEmpty())
+
+        val subEntries = InventoryActionLogic.resolveVisibleEntries(state, libClothingId, "", filter)
+        assertEquals(listOf(libraryItem), subEntries.items)
+
+        val searchEntries = InventoryActionLogic.resolveVisibleEntries(state, libRootId, "Starter", filter)
+        assertEquals(listOf(libraryItem), searchEntries.items)
+        assertFalse(searchEntries.items.any { it.id == personalItem.id })
+
+        assertEquals(
+            listOf(libClothingId),
+            InventoryActionLogic.reconcileNavigationPath(state, listOf(libClothingId), rootId = state.libraryRootId),
+        )
+
+        val noLibState = sampleState(withLibrary = false)
+        val emptyLib = InventoryActionLogic.resolveVisibleEntries(noLibState, rootId, "", filter)
+        assertTrue(emptyLib.folders.isEmpty())
+        assertTrue(emptyLib.items.isEmpty())
+        assertTrue(InventoryActionLogic.reconcileNavigationPath(noLibState, listOf(libClothingId), rootId = noLibState.libraryRootId).isEmpty())
+    }
+
+    @Test
+    fun inventoryScreenLibraryTabBrowsesSubfoldersHidesWriteControlsAndOffersCopyToMyInventory() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        setSessionInventory(host.session, sampleState(withLibrary = true))
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "library")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Write controls and multi-select must be hidden in Library.
+        composeRule.onNodeWithTag("inventory_new_folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_upload_asset").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_new_notecard").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_multi_select_toggle").assertDoesNotExist()
+
+        // Library subfolder is visible; personal folder is not.
+        composeRule.onNodeWithText("Starter Outfits").assertIsDisplayed()
+        composeRule.onNodeWithText("My Builds").assertDoesNotExist()
+
+        // Open Library subfolder -> item appears with breadcrumbs and folder Replace/Add outfit chips.
+        composeRule.onNodeWithText("Starter Outfits").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_breadcrumb_$libRootId").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_breadcrumb_$libClothingId").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_wear_current_folder").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_add_current_folder").assertIsDisplayed()
+        composeRule.onNodeWithText("Starter Outfit Jacket").assertIsDisplayed()
+
+        // Open item action sheet -> Wear/Add Layer and Copy to My Inventory are shown; write controls are absent.
+        composeRule.onNodeWithText("Starter Outfit Jacket").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_sheet_wear_item").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_sheet_add_layer").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_sheet_copy_item").assertIsDisplayed()
+        composeRule.onNodeWithText("Copy to My Inventory…").assertIsDisplayed()
+        composeRule.onNodeWithText("Rename").assertDoesNotExist()
+        composeRule.onNodeWithText("Move to Folder…").assertDoesNotExist()
+        composeRule.onNodeWithText("Move to Trash").assertDoesNotExist()
+    }
+
+    @Test
+    fun inventoryScreenShowsEmptyStateWhenLibraryAbsentAndKeepsPersonalInventoryFunctional() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        setSessionInventory(host.session, sampleState(withLibrary = false))
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "library")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("This grid did not provide a Library.").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_new_folder").assertDoesNotExist()
+
+        // Switching back to personal inventory works normally.
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("My Builds").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_new_folder").assertIsDisplayed()
+    }
+
+    @Test
+    fun inventoryScreenLibrarySearchShowsUnloadedBannerUntilLibrarySubfoldersLoad() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val baseState = sampleState(withLibrary = true)
+        val unloadedState = baseState.copy(loaded = setOf(rootId, objectsId, libRootId))
+        setSessionInventory(host.session, unloadedState)
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "library")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // In browse mode, the unloaded-folders search banner stays hidden.
+        composeRule.onNodeWithTag("inventory_unloaded_refresh").assertDoesNotExist()
+
+        // Typing a search query on the Library tab surfaces the unloaded-folders banner and Refresh button.
+        composeRule.onNodeWithTag("inventory_search_input").performTextInput("Starter")
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule
+                .onAllNodes(androidx.compose.ui.test.hasTestTag("inventory_unloaded_refresh"))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        composeRule.onNodeWithTag("inventory_unloaded_refresh").assertIsDisplayed()
+
+        // Once all Library folders are loaded, the banner disappears.
+        setSessionInventory(host.session, baseState)
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule
+                .onAllNodes(androidx.compose.ui.test.hasTestTag("inventory_unloaded_refresh"))
+                .fetchSemanticsNodes()
+                .isEmpty()
+        }
+        composeRule.onNodeWithTag("inventory_unloaded_refresh").assertDoesNotExist()
+    }
+}

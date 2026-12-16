@@ -1,8 +1,8 @@
 package app.linkpoint.core.tools
 
-import java.net.URI
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.net.URI
 
 enum class LinkService { TELEGRAM, DISCORD, WEB }
 
@@ -47,6 +47,7 @@ object Contacts {
                 if (!TELEGRAM_USER.matches(user)) return LinkResult.Error("Telegram usernames are 5-32 letters, digits or underscores, starting with a letter.")
                 return LinkResult.Ok(ContactLink(service, "@$user", "https://t.me/$user"))
             }
+
             LinkService.DISCORD -> {
                 val value = DISCORD_URL.find(text)?.groupValues?.get(1) ?: text.removePrefix("@")
                 if (DISCORD_ID.matches(value)) return LinkResult.Ok(ContactLink(service, value, "https://discord.com/users/$value"))
@@ -54,10 +55,13 @@ object Contacts {
                 if (DISCORD_NAME.matches(value.lowercase()) && !value.all { it.isDigit() }) return LinkResult.Ok(ContactLink(service, value, null))
                 return LinkResult.Error("Enter a Discord user id (17-20 digits), a profile link, or a username.")
             }
+
             LinkService.WEB -> {
                 val uri = try {
                     URI(if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(text)) text else "https://$text")
-                } catch (_: Exception) { return LinkResult.Error("That is not a valid web address.") }
+                } catch (_: Exception) {
+                    return LinkResult.Error("That is not a valid web address.")
+                }
                 if (uri.scheme != "https" && uri.scheme != "http") return LinkResult.Error("Only http and https links are allowed.")
                 if (uri.userInfo != null) return LinkResult.Error("Links with a username or password are not allowed.")
                 val host = uri.host ?: return LinkResult.Error("That is not a valid web address.")
@@ -68,17 +72,25 @@ object Contacts {
         }
     }
 
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     fun encode(list: Collection<Contact>): String = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(Contact.serializer()), list.toList())
 
     /** Stored data is not trusted: unusable records are dropped, fields are clamped, links re-validated. */
     fun decode(text: String?, now: Long = System.currentTimeMillis()): List<Contact> {
         if (text.isNullOrBlank()) return emptyList()
-        val raw = try { json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Contact.serializer()), text) } catch (_: Exception) { return emptyList() }
+        val raw = try {
+            json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Contact.serializer()), text)
+        } catch (_: Exception) {
+            return emptyList()
+        }
         val seen = HashSet<String>()
         return raw.mapNotNull { c ->
-            val id = c.id.trim(); val name = c.name.trim()
+            val id = c.id.trim()
+            val name = c.name.trim()
             if (id.isEmpty() || name.isEmpty() || !seen.add(id)) return@mapNotNull null
             val links = c.links.filter { l -> l.url == null || Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(l.url) }
                 .distinctBy { it.service }.map { it.copy(label = it.label.take(80)) }

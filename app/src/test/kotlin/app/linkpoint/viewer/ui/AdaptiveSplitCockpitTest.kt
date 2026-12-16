@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.ui.unit.dp
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,8 +37,19 @@ class AdaptiveSplitCockpitTest {
             SplitCockpitPane.entries,
         )
         assertEquals(
-            listOf("Chat", "People", "Inventory", "Map", "Search", "Outfits", "Voice", "Objects", "Parcel", "Sound"),
-            SplitCockpitPane.entries.map { it.label },
+            listOf(
+                R.string.tab_chat,
+                R.string.tab_people,
+                R.string.tab_inventory,
+                R.string.tab_map,
+                R.string.shell_split_cockpit_pane_search,
+                R.string.tab_outfits,
+                R.string.shell_split_cockpit_pane_voice,
+                R.string.tab_objects,
+                R.string.tab_parcel,
+                R.string.shell_split_cockpit_pane_sound,
+            ),
+            SplitCockpitPane.entries.map { it.labelRes },
         )
         assertEquals(
             listOf(
@@ -75,24 +87,25 @@ class AdaptiveSplitCockpitTest {
 
     @Test
     fun splitCockpitPaneSubViewMappingCoversAllEightSubViewBackedPanes() {
-        assertEquals(ScreenSubViewRegistry.SCREEN_CHAT, SplitCockpitPane.CHAT.toSubViewScreenKey())
-        assertEquals(ScreenSubViewRegistry.SCREEN_PEOPLE, SplitCockpitPane.PEOPLE.toSubViewScreenKey())
+        assertEquals(ScreenSubViewRegistry.SCREEN_CHAT, resolveSplitCockpitSubViewKey(SplitCockpitPane.CHAT))
+        assertEquals(ScreenSubViewRegistry.SCREEN_PEOPLE, resolveSplitCockpitSubViewKey(SplitCockpitPane.PEOPLE))
         assertEquals(
             ScreenSubViewRegistry.SCREEN_RADAR,
-            SplitCockpitPane.PEOPLE.toSubViewScreenKey(PeopleHubTab.NEARBY.name),
+            resolveSplitCockpitSubViewKey(SplitCockpitPane.PEOPLE, PeopleHubTab.NEARBY.name),
         )
         assertEquals(
             ScreenSubViewRegistry.SCREEN_GROUPS,
-            SplitCockpitPane.PEOPLE.toSubViewScreenKey(PeopleHubTab.GROUPS.name),
+            resolveSplitCockpitSubViewKey(SplitCockpitPane.PEOPLE, PeopleHubTab.GROUPS.name),
         )
-        assertEquals(ScreenSubViewRegistry.SCREEN_INVENTORY, SplitCockpitPane.INVENTORY.toSubViewScreenKey())
-        assertEquals(ScreenSubViewRegistry.SCREEN_MAP, SplitCockpitPane.MAP.toSubViewScreenKey())
-        assertEquals(ScreenSubViewRegistry.SCREEN_SEARCH, SplitCockpitPane.SEARCH.toSubViewScreenKey())
-        assertEquals(ScreenSubViewRegistry.SCREEN_OUTFITS, SplitCockpitPane.OUTFITS.toSubViewScreenKey())
-        assertEquals(ScreenSubViewRegistry.SCREEN_OBJECTS, SplitCockpitPane.OBJECTS.toSubViewScreenKey())
-        assertEquals(ScreenSubViewRegistry.SCREEN_PARCEL, SplitCockpitPane.PARCEL.toSubViewScreenKey())
-        assertNull(SplitCockpitPane.VOICE.toSubViewScreenKey())
-        assertNull(SplitCockpitPane.SOUND.toSubViewScreenKey())
+        assertNull(resolveSplitCockpitSubViewKey(SplitCockpitPane.PEOPLE, PeopleHubTab.CONTACTS.name))
+        assertEquals(ScreenSubViewRegistry.SCREEN_INVENTORY, resolveSplitCockpitSubViewKey(SplitCockpitPane.INVENTORY))
+        assertEquals(ScreenSubViewRegistry.SCREEN_MAP, resolveSplitCockpitSubViewKey(SplitCockpitPane.MAP))
+        assertEquals(ScreenSubViewRegistry.SCREEN_SEARCH, resolveSplitCockpitSubViewKey(SplitCockpitPane.SEARCH))
+        assertEquals(ScreenSubViewRegistry.SCREEN_OUTFITS, resolveSplitCockpitSubViewKey(SplitCockpitPane.OUTFITS))
+        assertEquals(ScreenSubViewRegistry.SCREEN_OBJECTS, resolveSplitCockpitSubViewKey(SplitCockpitPane.OBJECTS))
+        assertEquals(ScreenSubViewRegistry.SCREEN_PARCEL, resolveSplitCockpitSubViewKey(SplitCockpitPane.PARCEL))
+        assertNull(resolveSplitCockpitSubViewKey(SplitCockpitPane.VOICE))
+        assertNull(resolveSplitCockpitSubViewKey(SplitCockpitPane.SOUND))
     }
 
     @Test
@@ -154,23 +167,23 @@ class AdaptiveSplitCockpitTest {
 
     @Test
     fun chatTriggerRoutingStaysDockedOnlyOnWorldTabWithLargeScreen() {
-        assertTrue(shouldRouteChatTriggerToDockedCockpit(Tab.WORLD, splitCockpitAvailable = true))
-        assertFalse(shouldRouteChatTriggerToDockedCockpit(Tab.WORLD, splitCockpitAvailable = false))
-        for (otherTab in Tab.entries.filter { it != Tab.WORLD }) {
+        assertTrue(shouldRouteChatTriggerToDockedCockpit(NavDestination.WORLD, splitCockpitAvailable = true))
+        assertFalse(shouldRouteChatTriggerToDockedCockpit(NavDestination.WORLD, splitCockpitAvailable = false))
+        for (otherDest in NavDestination.entries.filter { it != NavDestination.WORLD }) {
             assertFalse(
-                "Non-world tab $otherTab should route IM/group triggers to full-screen Tab.CHAT",
-                shouldRouteChatTriggerToDockedCockpit(otherTab, splitCockpitAvailable = true),
+                "Non-world destination $otherDest should route IM/group triggers to full-screen NavDestination.CHAT",
+                shouldRouteChatTriggerToDockedCockpit(otherDest, splitCockpitAvailable = true),
             )
             assertFalse(
-                "Non-world tab $otherTab on narrow screen should route IM/group triggers to Tab.CHAT",
-                shouldRouteChatTriggerToDockedCockpit(otherTab, splitCockpitAvailable = false),
+                "Non-world destination $otherDest on narrow screen should route IM/group triggers to NavDestination.CHAT",
+                shouldRouteChatTriggerToDockedCockpit(otherDest, splitCockpitAvailable = false),
             )
         }
     }
 
     @Test
     fun splitCockpitPaneBadgeCountMapsChatAndPeopleTabs() {
-        val badges = mapOf(Tab.CHAT to 3, Tab.PEOPLE to 1)
+        val badges = mapOf(NavDestination.CHAT to 3, NavDestination.FRIENDS to 1)
         assertEquals(3, SplitCockpitPane.CHAT.badgeCount(badges))
         assertEquals(1, SplitCockpitPane.PEOPLE.badgeCount(badges))
         assertEquals(0, SplitCockpitPane.SEARCH.badgeCount(badges))
@@ -208,14 +221,14 @@ class AdaptiveSplitCockpitTest {
         val rootSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/Root.kt")
 
         val imEffect = rootSrc.substringAfter("LaunchedEffect(imTarget)").substringBefore("val groupTarget")
-        assertTrue(imEffect.contains("shouldRouteChatTriggerToDockedCockpit(tab, splitCockpitAvailable)"))
+        assertTrue(imEffect.contains("shouldRouteChatTriggerToDockedCockpit(destination, splitCockpitAvailable)"))
         assertTrue(imEffect.contains("resolveDeepLinkNavigation("))
         assertTrue(imEffect.contains("splitCockpitEnabled = true"))
         assertTrue(imEffect.contains("SplitCockpitPane.CHAT"))
         assertTrue(imEffect.contains("destination = nav.destination"))
 
         val groupEffect = rootSrc.substringAfter("LaunchedEffect(groupTarget)").substringBefore("val debugTab")
-        assertTrue(groupEffect.contains("shouldRouteChatTriggerToDockedCockpit(tab, splitCockpitAvailable)"))
+        assertTrue(groupEffect.contains("shouldRouteChatTriggerToDockedCockpit(destination, splitCockpitAvailable)"))
         assertTrue(groupEffect.contains("resolveDeepLinkNavigation("))
         assertTrue(groupEffect.contains("splitCockpitEnabled = true"))
         assertTrue(groupEffect.contains("SplitCockpitPane.CHAT"))

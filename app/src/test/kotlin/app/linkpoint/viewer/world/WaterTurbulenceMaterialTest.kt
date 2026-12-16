@@ -55,24 +55,32 @@ class WaterTurbulenceMaterialTest {
     private val src get() = mat("water.mat")
 
     @Test fun turbulenceUniformDeclared() {
-        assertTrue("uTurbulence declared as float",
-            src.contains("{ type : float,  name : uTurbulence }"))
+        assertTrue(
+            "uTurbulence declared as float",
+            src.contains("{ type : float,  name : uTurbulence }"),
+        )
     }
 
     @Test fun normalPathBoostsSmallWavesRelatively() {
         // The small-wave weights carry (1 + T); the big wave does not, so
         // the boost is relative — a uniform scale would normalise away.
-        assertTrue("small-wave weights scale with (1 + uTurbulence)",
-            src.contains("vec3 wavef = (wave1 + wave2 * 0.4 * (1.0 + materialParams.uTurbulence) + wave3 * 0.6 * (1.0 + materialParams.uTurbulence)) * 0.5;"))
-        assertTrue("the un-boosted wavef line is gone",
-            !src.contains("vec3 wavef = (wave1 + wave2 * 0.4 + wave3 * 0.6) * 0.5;"))
+        assertTrue(
+            "small-wave weights scale with (1 + uTurbulence)",
+            src.contains("vec3 wavef = (wave1 + wave2 * 0.4 * (1.0 + materialParams.uTurbulence) + wave3 * 0.6 * (1.0 + materialParams.uTurbulence)) * 0.5;"),
+        )
+        assertTrue(
+            "the un-boosted wavef line is gone",
+            !src.contains("vec3 wavef = (wave1 + wave2 * 0.4 + wave3 * 0.6) * 0.5;"),
+        )
     }
 
     @Test fun analyticPathScalesSlope() {
         // The slope scales by (1 + T) after the wave loop, before the
         // normal is built from it.
-        assertTrue("analytic slope scales with (1 + uTurbulence)",
-            src.contains("slope *= 1.0 + materialParams.uTurbulence;"))
+        assertTrue(
+            "analytic slope scales with (1 + uTurbulence)",
+            src.contains("slope *= 1.0 + materialParams.uTurbulence;"),
+        )
         val scaleAt = src.indexOf("slope *= 1.0 + materialParams.uTurbulence;")
         val normalAt = src.indexOf("normal = normalize(vec3(-slope * materialParams.uNormalScale, 1.0));")
         assertTrue("slope scale present", scaleAt >= 0)

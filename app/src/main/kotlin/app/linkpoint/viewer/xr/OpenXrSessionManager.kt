@@ -184,7 +184,7 @@ class OpenXrSessionManager internal constructor(
     }
 
     companion object {
-        private val KNOWN_XR_PACKAGES = listOf(
+        internal val KNOWN_XR_PACKAGES = listOf(
             "com.google.android.xr.runtime",
             "com.oculus.vrruntimeservice",
             "com.meta.xr.runtime",

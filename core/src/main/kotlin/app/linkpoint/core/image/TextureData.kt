@@ -24,14 +24,17 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.floor
 import kotlin.math.log2
 import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * A texture ready for the GPU: mip levels (level 0 first).
  *
- * Uncompressed [TexturePixelFormat.RGBA8] levels store rows bottom-up (SL `v = 0` at row 0).
- * Hardware block-compressed levels ([TexturePixelFormat.ASTC_4X4], [TexturePixelFormat.ETC2_EAC_RGBA8],
- * [TexturePixelFormat.ETC2_RGB8]) store top-down 4x4 blocks matching Filament's `flipUV: true`
- * texture sampling orientation.
+ * Uncompressed [TexturePixelFormat.RGBA8] levels normally store rows bottom-up (SL `v = 0` at row 0),
+ * unless [isTopDown] is `true` (pre-renormalized tangent-space normal mip chains).
+ * [TexturePixelFormat.RG8] and hardware block-compressed levels ([TexturePixelFormat.ASTC_4X4],
+ * [TexturePixelFormat.ETC2_EAC_RGBA8], [TexturePixelFormat.ETC2_RGB8]) store top-down rows/blocks
+ * matching Filament's `flipUV: true` texture sampling orientation.
  */
 class TextureData(
     val width: Int,
@@ -46,6 +49,10 @@ class TextureData(
     val targetMaxDimension: Int = max(width, height),
     /** Pixel/block storage format of [levels]. */
     val pixelFormat: TexturePixelFormat = TexturePixelFormat.RGBA8,
+    /** Semantic usage controlling mipmap filtering and cache isolation. */
+    val usage: TextureUsage = TextureUsage.LINEAR_DATA,
+    /** True when [levels] are already stored top-row-first for direct multi-level GPU upload. */
+    val isTopDown: Boolean = pixelFormat.isCompressed || pixelFormat == TexturePixelFormat.RG8,
 ) {
     fun levelWidth(l: Int) = max(1, width shr l)
     fun levelHeight(l: Int) = max(1, height shr l)
@@ -68,6 +75,7 @@ object TextureOps {
         isPreviewMip: Boolean = false,
         generateCpuMipChain: Boolean = true,
         targetMaxDimension: Int = max(img.width, img.height),
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
     ): TextureData {
         val w = img.width
         val h = img.height
@@ -120,7 +128,7 @@ object TextureOps {
         }
         val fullyTransparent = (c == 2 || c == 4) && w > 0 && h > 0 && !hasOpaque
         val levels = if (generateCpuMipChain) mipChain(rgba, w, h) else listOf(rgba)
-        return TextureData(w, h, hasAlpha, levels, fullyTransparent, isPreviewMip, targetMaxDimension)
+        return TextureData(w, h, hasAlpha, levels, fullyTransparent, isPreviewMip, targetMaxDimension, usage = usage)
     }
 
     /** Expanded top-down RGBA8 level-0 buffer ready for native ASTC/ETC2 block compression. */
@@ -236,6 +244,87 @@ object TextureOps {
         }
         return out
     }
+
+    /**
+     * Pure-Kotlin fallback for building a pre-renormalized top-down tangent-space normal mip chain
+     * down to 1x1 when the native C++ library is unavailable (e.g. host JVM unit tests).
+     *
+     * Opaque normal maps (`!hasAlpha`) pack into 2-channel [TexturePixelFormat.RG8] (2 B/px);
+     * normal maps with alpha glossiness (`hasAlpha`) keep 4-channel [TexturePixelFormat.RGBA8]
+     * with linearly averaged alpha.
+     */
+    fun buildNormalMipChain(
+        rgbaTopDown: ByteArray,
+        w: Int,
+        h: Int,
+        hasAlpha: Boolean,
+    ): List<ByteArray> {
+        val out = ArrayList<ByteArray>()
+        var cw = w.coerceAtLeast(1)
+        var ch = h.coerceAtLeast(1)
+        var cur = rgbaTopDown
+        while (true) {
+            if (hasAlpha) {
+                out += cur
+            } else {
+                val pixels = cw * ch
+                val rg = ByteArray(pixels * 2)
+                for (i in 0 until pixels) {
+                    rg[i * 2] = cur[i * 4]
+                    rg[i * 2 + 1] = cur[i * 4 + 1]
+                }
+                out += rg
+            }
+            if (cw <= 1 && ch <= 1) break
+            val nw = max(1, cw / 2)
+            val nh = max(1, ch / 2)
+            val next = ByteArray(nw * nh * 4)
+            val scaleToSigned = 2.0f / 255.0f
+            for (y in 0 until nh) {
+                val y0 = minOf(2 * y, ch - 1)
+                val y1 = minOf(2 * y + 1, ch - 1)
+                for (x in 0 until nw) {
+                    val x0 = minOf(2 * x, cw - 1)
+                    val x1 = minOf(2 * x + 1, cw - 1)
+                    val i00 = (y0 * cw + x0) * 4
+                    val i10 = (y0 * cw + x1) * 4
+                    val i01 = (y1 * cw + x0) * 4
+                    val i11 = (y1 * cw + x1) * 4
+                    val rSum = (cur[i00].toInt() and 0xFF) + (cur[i10].toInt() and 0xFF) +
+                        (cur[i01].toInt() and 0xFF) + (cur[i11].toInt() and 0xFF)
+                    val gSum = (cur[i00 + 1].toInt() and 0xFF) + (cur[i10 + 1].toInt() and 0xFF) +
+                        (cur[i01 + 1].toInt() and 0xFF) + (cur[i11 + 1].toInt() and 0xFF)
+                    val bSum = (cur[i00 + 2].toInt() and 0xFF) + (cur[i10 + 2].toInt() and 0xFF) +
+                        (cur[i01 + 2].toInt() and 0xFF) + (cur[i11 + 2].toInt() and 0xFF)
+                    val aSum = (cur[i00 + 3].toInt() and 0xFF) + (cur[i10 + 3].toInt() and 0xFF) +
+                        (cur[i01 + 3].toInt() and 0xFF) + (cur[i11 + 3].toInt() and 0xFF)
+                    var nx = (rSum * scaleToSigned - 4.0f) * 0.25f
+                    var ny = (gSum * scaleToSigned - 4.0f) * 0.25f
+                    var nz = (bSum * scaleToSigned - 4.0f) * 0.25f
+                    val lenSq = nx * nx + ny * ny + nz * nz
+                    if (lenSq < 1e-4f) {
+                        nx = 0.0f
+                        ny = 0.0f
+                        nz = 1.0f
+                    } else {
+                        val invLen = 1.0f / sqrt(lenSq)
+                        nx *= invLen
+                        ny *= invLen
+                        nz *= invLen
+                    }
+                    val d = (y * nw + x) * 4
+                    next[d] = ((nx * 0.5f + 0.5f) * 255.0f).roundToInt().coerceIn(0, 255).toByte()
+                    next[d + 1] = ((ny * 0.5f + 0.5f) * 255.0f).roundToInt().coerceIn(0, 255).toByte()
+                    next[d + 2] = ((nz * 0.5f + 0.5f) * 255.0f).roundToInt().coerceIn(0, 255).toByte()
+                    next[d + 3] = ((aSum + 2) shr 2).coerceIn(0, 255).toByte()
+                }
+            }
+            cur = next
+            cw = nw
+            ch = nh
+        }
+        return out
+    }
 }
 
 /**
@@ -252,20 +341,239 @@ class TextureFetcher(
     private val http: Http,
     private val scope: CoroutineScope,
     private val capability: () -> String?,
-    val maxDimension: Int = DEFAULT_MAX_DIMENSION,
+    maxDimension: Int = DEFAULT_MAX_DIMENSION,
     val maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     private val diskCache: DiskByteCache? = null,
     val maxPreloadConcurrent: Int = DEFAULT_MAX_PRELOAD_CONCURRENT,
-    val maxDecodedCacheBytes: Long = DEFAULT_MAX_DECODED_CACHE_BYTES,
-    val maxMipCacheBytes: Long = DEFAULT_MAX_MIP_CACHE_BYTES,
+    maxDecodedCacheBytes: Long = DEFAULT_MAX_DECODED_CACHE_BYTES,
+    maxMipCacheBytes: Long = DEFAULT_MAX_MIP_CACHE_BYTES,
     val maxAvatarConcurrent: Int = DEFAULT_MAX_AVATAR_CONCURRENT,
     private val generateCpuMipChain: Boolean = true,
     blockCompressor: TextureBlockCompressor? = null,
     initialCompressionProfile: TextureCompressionProfile = TextureCompressionProfile.UNCOMPRESSED,
+    maxStagedRawBytes: Long = DEFAULT_MAX_STAGED_RAW_BYTES,
     maxHttpConcurrent: Int = DEFAULT_HTTP_CONCURRENCY,
-    val maxResponseBytes: Int = MAX_TEXTURE_RESPONSE_BYTES,
-    val maxSourcePixels: Long = J2kDecoder.DEFAULT_MAX_SOURCE_PIXELS,
+    maxResponseBytes: Int = MAX_TEXTURE_RESPONSE_BYTES,
+    maxSourcePixels: Long = J2kDecoder.DEFAULT_MAX_SOURCE_PIXELS,
+    tierMaxDimension: Int = MAX_SUPPORTED_DIMENSION,
 ) {
+    private val capLock = Any()
+
+    @Volatile
+    private var _tierMaxDimension: Int = tierMaxDimension.coerceIn(1, MAX_SUPPORTED_DIMENSION)
+
+    /** Active memory-tier texture dimension ceiling (clamped to 1..1024px). */
+    val tierMaxDimension: Int get() = _tierMaxDimension
+
+    @Volatile
+    private var _maxDecodedCacheBytes: Long = maxDecodedCacheBytes.coerceAtLeast(0L)
+
+    /** Active decoded full-texture RAM cache budget in bytes. */
+    val maxDecodedCacheBytes: Long get() = _maxDecodedCacheBytes
+
+    @Volatile
+    private var _maxMipCacheBytes: Long = maxMipCacheBytes.coerceAtLeast(0L)
+
+    /** Active decoded preview-mip RAM cache budget in bytes. */
+    val maxMipCacheBytes: Long get() = _maxMipCacheBytes
+
+    @Volatile
+    private var _maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
+
+    /** Active HTTP texture response size ceiling in bytes. */
+    val maxResponseBytes: Int get() = _maxResponseBytes
+
+    @Volatile
+    private var _maxSourcePixels: Long = maxSourcePixels.coerceAtLeast(1L)
+
+    /** Active JPEG 2000 source pixel ceiling. */
+    val maxSourcePixels: Long get() = _maxSourcePixels
+
+    @Volatile
+    private var requestedMaxDimension: Int = maxDimension.coerceIn(1, MAX_SUPPORTED_DIMENSION)
+
+    @Volatile
+    private var _hardwareMaxDimension: Int = MAX_SUPPORTED_DIMENSION
+
+    @Volatile
+    private var _maxDimension: Int = computeEffectiveMaxDimensionLocked()
+
+    /** Currently active effective texture decode dimension ceiling (clamped to tier, hardware, and 1024px limits). */
+    val maxDimension: Int get() = _maxDimension
+
+    /** Active GPU hardware texture dimension ceiling (e.g. `GL_MAX_TEXTURE_SIZE`). */
+    val hardwareMaxDimension: Int get() = _hardwareMaxDimension
+
+    /**
+     * Update the user/preset texture resolution cap safely across threads.
+     *
+     * Clamps the effective cap to `[MIN_PRELOAD_MIP_DIM, min(MAX_SUPPORTED_DIMENSION, hardwareMaxDimension)]`.
+     * - When lowered, evicts in-memory `fullCache` and `mipCache` entries exceeding the new cap.
+     * - When raised, clears `requestedTargets` for entries below the new cap so close surfaces
+     *   re-decode from cached raw J2K bytes without extra HTTP fetches.
+     */
+    fun updateMaxDimension(dimension: Int) {
+        val oldCap: Int
+        val newCap: Int
+        synchronized(capLock) {
+            oldCap = _maxDimension
+            val clampedRequested = dimension.coerceIn(MIN_PRELOAD_MIP_DIM, MAX_SUPPORTED_DIMENSION)
+            requestedMaxDimension = clampedRequested
+            newCap = computeEffectiveMaxDimensionLocked()
+            _maxDimension = newCap
+        }
+        reconcileCachesForCapChange(oldCap, newCap)
+    }
+
+    /**
+     * Apply the active GPU hardware texture size ceiling (such as `GL_MAX_TEXTURE_SIZE`).
+     * Non-positive values are ignored. Effective [maxDimension] never exceeds `min(1024, hardwareMaxDimension)`.
+     */
+    fun updateHardwareMaxDimension(maxTextureSize: Int) {
+        if (maxTextureSize <= 0) return
+        val oldCap: Int
+        val newCap: Int
+        synchronized(capLock) {
+            oldCap = _maxDimension
+            _hardwareMaxDimension = maxTextureSize.coerceAtLeast(MIN_PRELOAD_MIP_DIM)
+            newCap = computeEffectiveMaxDimensionLocked()
+            _maxDimension = newCap
+        }
+        reconcileCachesForCapChange(oldCap, newCap)
+    }
+
+    /**
+     * Update memory-tier decode dimension, HTTP response size, and J2K source pixel ceilings
+     * safely across threads after runtime device-tier reclassification.
+     *
+     * Evicts oversized in-memory `fullCache` and `mipCache` entries when the effective
+     * [maxDimension] drops without clearing on-disk raw J2K caches.
+     */
+    fun updateTierLimits(tier: TextureMemoryTier) {
+        val oldCap: Int
+        val newCap: Int
+        synchronized(capLock) {
+            oldCap = _maxDimension
+            _tierMaxDimension = tier.maxAllowedDimension.coerceIn(1, MAX_SUPPORTED_DIMENSION)
+            _maxResponseBytes = tier.maxResponseBytes.coerceAtLeast(1)
+            _maxSourcePixels = tier.maxSourcePixels.coerceAtLeast(1L)
+            newCap = computeEffectiveMaxDimensionLocked()
+            _maxDimension = newCap
+        }
+        reconcileCachesForCapChange(oldCap, newCap)
+    }
+
+    /**
+     * Update in-memory decoded texture, mip, and staged raw byte budgets safely across threads,
+     * immediately evicting excess oldest LRU entries from `fullCache` and `mipCache` without
+     * touching on-disk caches.
+     */
+    fun updateCacheLimits(
+        maxDecodedCacheBytes: Long = this.maxDecodedCacheBytes,
+        maxMipCacheBytes: Long = this.maxMipCacheBytes,
+        maxStagedRawBytes: Long = this.maxStagedRawBytesLimit,
+    ) {
+        val evictedFull = ArrayList<UsageCacheKey>()
+        val evictedMip = ArrayList<UsageCacheKey>()
+        synchronized(decodedLock) {
+            val nextDecodedCap = maxDecodedCacheBytes.coerceAtLeast(0L)
+            val nextMipCap = maxMipCacheBytes.coerceAtLeast(0L)
+            _maxDecodedCacheBytes = nextDecodedCap
+            _maxMipCacheBytes = nextMipCap
+            _maxStagedRawBytesLimit = maxStagedRawBytes.coerceAtLeast(0L)
+            if (nextDecodedCap > 0L && fullDecodedBytes > nextDecodedCap) {
+                val it = fullDecodedLru.entries.iterator()
+                while (fullDecodedBytes > nextDecodedCap && it.hasNext()) {
+                    val entry = it.next()
+                    fullDecodedBytes -= entry.value
+                    evictedFull += entry.key
+                    it.remove()
+                }
+            }
+            if (nextMipCap > 0L && mipDecodedBytes > nextMipCap) {
+                val it = mipDecodedLru.entries.iterator()
+                while (mipDecodedBytes > nextMipCap && it.hasNext()) {
+                    val entry = it.next()
+                    mipDecodedBytes -= entry.value
+                    evictedMip += entry.key
+                    it.remove()
+                }
+            }
+        }
+        for (victim in evictedFull) {
+            val d = fullCache[victim]
+            if (d != null && d.isCompletedSuccess()) {
+                val _ = fullCache.remove(victim, d)
+            }
+        }
+        for (victim in evictedMip) {
+            val m = mipCache[victim]
+            if (m != null && m.isCompletedSuccess()) {
+                val _ = mipCache.remove(victim, m)
+            }
+        }
+    }
+
+    private fun computeEffectiveMaxDimensionLocked(): Int {
+        val ceiling = minOf(MAX_SUPPORTED_DIMENSION, _tierMaxDimension, _hardwareMaxDimension)
+        return requestedMaxDimension.coerceAtMost(ceiling).coerceAtLeast(1)
+    }
+
+    private data class UsageCacheKey(
+        val id: UUID,
+        val usage: TextureUsage,
+    )
+
+    private fun expectedPixelFormatFor(
+        hasAlpha: Boolean,
+        usage: TextureUsage,
+        profile: TextureCompressionProfile,
+    ): TexturePixelFormat = if (usage == TextureUsage.TANGENT_NORMAL) {
+        if (hasAlpha) TexturePixelFormat.RGBA8 else TexturePixelFormat.RG8
+    } else {
+        profile.formatFor(hasAlpha)
+    }
+
+    private fun reconcileCachesForCapChange(oldCap: Int, newCap: Int) {
+        if (newCap == oldCap) return
+        if (newCap < oldCap) {
+            for ((key, deferred) in fullCache.entries.toList()) {
+                val data = deferred.completedValueOrNull() ?: continue
+                if (maxOf(data.width, data.height) > newCap || data.targetMaxDimension > newCap) {
+                    if (fullCache.remove(key, deferred)) {
+                        untrackFullDecoded(key)
+                        val _ = requestedTargets.remove(key)
+                    }
+                }
+            }
+            for ((key, deferred) in mipCache.entries.toList()) {
+                val data = deferred.completedValueOrNull() ?: continue
+                if (maxOf(data.width, data.height) > newCap || data.targetMaxDimension > newCap) {
+                    if (mipCache.remove(key, deferred)) {
+                        untrackMipDecoded(key)
+                    }
+                }
+            }
+            for ((key, target) in requestedTargets.entries.toList()) {
+                if (target > newCap) {
+                    val _ = requestedTargets.remove(key, target)
+                }
+            }
+        } else {
+            for ((key, target) in requestedTargets.entries.toList()) {
+                if (target < newCap) {
+                    val _ = requestedTargets.remove(key, target)
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var _maxStagedRawBytesLimit: Long = maxStagedRawBytes.coerceAtLeast(0L)
+
+    /** Active limit on in-flight staged raw J2K bytes held in memory. */
+    val maxStagedRawBytesLimit: Long get() = _maxStagedRawBytesLimit
+
     @Volatile
     private var compressionProfile: TextureCompressionProfile = initialCompressionProfile
 
@@ -286,20 +594,20 @@ class TextureFetcher(
         compressionProfile = profile
         activeBlockCompressor = compressor
         val effectiveProfile = if (compressor != null) profile else TextureCompressionProfile.UNCOMPRESSED
-        for ((id, deferred) in fullCache.entries.toList()) {
+        for ((key, deferred) in fullCache.entries.toList()) {
             val data = deferred.completedValueOrNull() ?: continue
-            if (data.pixelFormat != effectiveProfile.formatFor(data.hasAlpha)) {
-                if (fullCache.remove(id, deferred)) {
-                    untrackFullDecoded(id)
-                    val _ = requestedTargets.remove(id)
+            if (data.pixelFormat != expectedPixelFormatFor(data.hasAlpha, data.usage, effectiveProfile)) {
+                if (fullCache.remove(key, deferred)) {
+                    untrackFullDecoded(key)
+                    val _ = requestedTargets.remove(key)
                 }
             }
         }
-        for ((id, deferred) in mipCache.entries.toList()) {
+        for ((key, deferred) in mipCache.entries.toList()) {
             val data = deferred.completedValueOrNull() ?: continue
-            if (data.pixelFormat != effectiveProfile.formatFor(data.hasAlpha)) {
-                if (mipCache.remove(id, deferred)) {
-                    untrackMipDecoded(id)
+            if (data.pixelFormat != expectedPixelFormatFor(data.hasAlpha, data.usage, effectiveProfile)) {
+                if (mipCache.remove(key, deferred)) {
+                    untrackMipDecoded(key)
                 }
             }
         }
@@ -308,7 +616,7 @@ class TextureFetcher(
         (maxConcurrent + maxPreloadConcurrent + maxAvatarConcurrent)
             .coerceAtLeast(maxHttpConcurrent)
             .coerceAtLeast(1)
-    private val effectiveMaxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
+    private val effectiveMaxResponseBytes: Int get() = _maxResponseBytes.coerceAtLeast(1)
     private val diskGate = Semaphore(DISK_CONCURRENCY)
     private val httpGate = Semaphore(httpConcurrencyLimit)
     private val preloadHttpGate = Semaphore(maxPreloadConcurrent.coerceAtLeast(1))
@@ -317,17 +625,17 @@ class TextureFetcher(
     private val preloadDecodeGate = Semaphore(PRELOAD_DECODE_CONCURRENCY)
     private val stagedRawBytes = AtomicLong(0L)
 
-    private val fullCache = ConcurrentHashMap<UUID, Deferred<Result<TextureData>>>()
-    private val mipCache = ConcurrentHashMap<UUID, Deferred<Result<TextureData>>>()
-    private val requestedTargets = ConcurrentHashMap<UUID, Int>()
+    private val fullCache = ConcurrentHashMap<UsageCacheKey, Deferred<Result<TextureData>>>()
+    private val mipCache = ConcurrentHashMap<UsageCacheKey, Deferred<Result<TextureData>>>()
+    private val requestedTargets = ConcurrentHashMap<UsageCacheKey, Int>()
     private val inFlightRaw = ConcurrentHashMap<UUID, Deferred<Result<ByteArray>>>()
     private val generation = AtomicLong(0L)
 
     /** Bounded LRU accounting for completed decoded pixels still awaiting GPU upload. */
     private val decodedLock = Any()
-    private val fullDecodedLru = LinkedHashMap<UUID, Long>(32, 0.75f, true)
+    private val fullDecodedLru = LinkedHashMap<UsageCacheKey, Long>(32, 0.75f, true)
     private var fullDecodedBytes = 0L
-    private val mipDecodedLru = LinkedHashMap<UUID, Long>(32, 0.75f, true)
+    private val mipDecodedLru = LinkedHashMap<UsageCacheKey, Long>(32, 0.75f, true)
     private var mipDecodedBytes = 0L
 
     /** Small bounded in-memory raw J2K ring for preview->full promotion when [diskCache] is null. */
@@ -352,47 +660,79 @@ class TextureFetcher(
     val decodedMipBytes: Long get() = synchronized(decodedLock) { mipDecodedBytes }
 
     /** Full-resolution decoded texture, or null while downloading/decoding or failed. */
-    fun peek(id: UUID): TextureData? {
-        val value = fullCache[id]?.completedValueOrNull() ?: return null
-        synchronized(decodedLock) { val _ = fullDecodedLru[id] }
+    fun peek(id: UUID, usage: TextureUsage = TextureUsage.LINEAR_DATA): TextureData? {
+        val key = UsageCacheKey(id, usage)
+        val value = fullCache[key]?.completedValueOrNull() ?: return null
+        synchronized(decodedLock) { val _ = fullDecodedLru[key] }
         return value
     }
 
     /** Predictive low-resolution preview mipmap if decoded (and not yet released). */
-    fun peekMip(id: UUID): TextureData? {
-        val value = mipCache[id]?.completedValueOrNull() ?: return null
-        synchronized(decodedLock) { val _ = mipDecodedLru[id] }
+    fun peekMip(id: UUID, usage: TextureUsage = TextureUsage.LINEAR_DATA): TextureData? {
+        val key = UsageCacheKey(id, usage)
+        val value = mipCache[key]?.completedValueOrNull() ?: return null
+        synchronized(decodedLock) { val _ = mipDecodedLru[key] }
         return value
     }
 
     /** Returns full-resolution [TextureData] if ready, otherwise the predictive preview mipmap if ready. */
-    fun peekBest(id: UUID): TextureData? = peek(id) ?: peekMip(id)
+    fun peekBest(id: UUID, usage: TextureUsage = TextureUsage.LINEAR_DATA): TextureData? = peek(id, usage) ?: peekMip(id, usage)
 
     /** True when either a full-resolution fetch or a predictive preview mip fetch is active or decoded. */
-    fun hasAny(id: UUID): Boolean = fullCache.containsKey(id) || mipCache.containsKey(id)
+    fun hasAny(id: UUID, usage: TextureUsage? = null): Boolean {
+        if (usage != null) {
+            val key = UsageCacheKey(id, usage)
+            return fullCache.containsKey(key) || mipCache.containsKey(key)
+        }
+        return TextureUsage.entries.any { u ->
+            val key = UsageCacheKey(id, u)
+            fullCache.containsKey(key) || mipCache.containsKey(key)
+        }
+    }
 
-    fun failure(id: UUID): Throwable? = fullCache[id]?.completedFailureOrNull() ?: mipCache[id]?.completedFailureOrNull()
+    fun failure(id: UUID, usage: TextureUsage? = null): Throwable? {
+        if (usage != null) {
+            val key = UsageCacheKey(id, usage)
+            return fullCache[key]?.completedFailureOrNull() ?: mipCache[key]?.completedFailureOrNull()
+        }
+        for (u in TextureUsage.entries) {
+            val key = UsageCacheKey(id, u)
+            fullCache[key]?.completedFailureOrNull()?.let { return it }
+            mipCache[key]?.completedFailureOrNull()?.let { return it }
+        }
+        return null
+    }
 
     /**
      * Drop the decoded pixels of a finished full-resolution texture once uploaded to the GPU, so
      * they do not pile up on the heap. Failures are kept so bad textures are not re-requested.
      */
-    fun release(id: UUID) {
-        val d = fullCache[id]
-        if (d != null && d.isCompletedSuccess()) {
-            fullCache.remove(id, d)
-            untrackFullDecoded(id)
+    fun release(id: UUID, usage: TextureUsage? = null) {
+        val usages = if (usage != null) listOf(usage) else TextureUsage.entries
+        for (u in usages) {
+            val key = UsageCacheKey(id, u)
+            val d = fullCache[key]
+            if (d != null && d.isCompletedSuccess()) {
+                fullCache.remove(key, d)
+                untrackFullDecoded(key)
+            }
+            releaseMip(id, u)
         }
-        releaseMip(id)
-        synchronized(rawMemLock) { rawMemLru.remove(id) }
+        if (usage == null || !hasAny(id)) {
+            synchronized(rawMemLock) { rawMemLru.remove(id) }
+        }
     }
 
     /** Drop decoded pixels of a completed predictive preview mipmap (e.g., after GPU upload). */
-    fun releaseMip(id: UUID) {
-        val m = mipCache[id]
-        if (m != null && m.isCompletedSuccess()) {
-            mipCache.remove(id, m)
-            untrackMipDecoded(id)
+    fun releaseMip(id: UUID, usage: TextureUsage? = null) {
+        val usages = if (usage != null) listOf(usage) else TextureUsage.entries
+        for (u in usages) {
+            val key = UsageCacheKey(id, u)
+            val m = mipCache[key]
+            if (m != null && m.isCompletedSuccess()) {
+                mipCache.remove(key, m)
+                untrackMipDecoded(key)
+            }
         }
     }
 
@@ -401,23 +741,23 @@ class TextureFetcher(
      * in [diskCache], so any visible texture still needed can re-decode without hitting the network.
      */
     fun trimMemory() {
-        val fullIds: List<UUID>
-        val mipIds: List<UUID>
+        val fullKeys: List<UsageCacheKey>
+        val mipKeys: List<UsageCacheKey>
         synchronized(decodedLock) {
-            fullIds = fullDecodedLru.keys.toList()
-            mipIds = mipDecodedLru.keys.toList()
+            fullKeys = fullDecodedLru.keys.toList()
+            mipKeys = mipDecodedLru.keys.toList()
             fullDecodedLru.clear()
             fullDecodedBytes = 0L
             mipDecodedLru.clear()
             mipDecodedBytes = 0L
         }
-        for (id in fullIds) {
-            val d = fullCache[id]
-            if (d != null && d.isCompletedSuccess()) fullCache.remove(id, d)
+        for (key in fullKeys) {
+            val d = fullCache[key]
+            if (d != null && d.isCompletedSuccess()) fullCache.remove(key, d)
         }
-        for (id in mipIds) {
-            val m = mipCache[id]
-            if (m != null && m.isCompletedSuccess()) mipCache.remove(id, m)
+        for (key in mipKeys) {
+            val m = mipCache[key]
+            if (m != null && m.isCompletedSuccess()) mipCache.remove(key, m)
         }
         synchronized(rawMemLock) { rawMemLru.clear() }
     }
@@ -435,7 +775,11 @@ class TextureFetcher(
      * the dedicated [avatarDecodeGate] so avatars never stall behind distant scenery textures.
      * Returns false while no capability is known yet and nothing is cached.
      */
-    fun request(id: UUID, highPriority: Boolean = false): Boolean = requestForDistance(id, targetMaxDimension = maxDimension, highPriority = highPriority)
+    fun request(
+        id: UUID,
+        highPriority: Boolean = false,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
+    ): Boolean = requestForDistance(id, targetMaxDimension = maxDimension, highPriority = highPriority, usage = usage)
 
     /**
      * Lumiya-inspired distance/screen-size targeted JPEG 2000 decode: decodes up to
@@ -447,24 +791,33 @@ class TextureFetcher(
         id: UUID,
         targetMaxDimension: Int,
         highPriority: Boolean = false,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
     ): Boolean {
         val safeMax = maxDimension.coerceAtLeast(1)
         val minTarget = minOf(MIN_PRELOAD_MIP_DIM, safeMax)
         val clampedTarget = targetMaxDimension.coerceIn(minTarget, safeMax)
-        val prevTarget = requestedTargets[id]
-        val existing = fullCache[id]
+        val usageKey = UsageCacheKey(id, usage)
+        val prevTarget = requestedTargets[usageKey]
+        val existing = fullCache[usageKey]
         if (existing != null) {
             if (existing.completedFailureOrNull() != null) return true
+            val existingData = existing.completedValueOrNull()
+            if (existingData != null && !existingData.isPreviewMip && existingData.targetMaxDimension >= clampedTarget) {
+                if (prevTarget == null || clampedTarget > prevTarget) {
+                    requestedTargets[usageKey] = clampedTarget
+                }
+                return true
+            }
             if (prevTarget != null && prevTarget >= clampedTarget) {
                 existing.start()
                 return true
             }
             // Only replace an existing decode when significantly higher detail is needed (e.g. >= 2x).
-            if (prevTarget != null && clampedTarget < prevTarget * 2 && clampedTarget < maxDimension) {
+            if (prevTarget != null && clampedTarget < prevTarget * 2 && clampedTarget < safeMax) {
                 existing.start()
                 return true
             }
-            if (prevTarget != null && prevTarget == maxDimension) {
+            if (prevTarget != null && prevTarget == safeMax) {
                 existing.start()
                 return true
             }
@@ -473,8 +826,8 @@ class TextureFetcher(
         val profile = compressionProfile
         val compressor = activeBlockCompressor
         val compCacheKey =
-            if (profile.isEnabled && compressor != null) {
-                compressedCacheKeyFor(id, clampedTarget, isPreview = false, profile = profile)
+            if ((profile.isEnabled && compressor != null) || usage == TextureUsage.TANGENT_NORMAL) {
+                compressedCacheKeyFor(id, clampedTarget, isPreview = false, profile = profile, usage = usage)
             } else {
                 null
             }
@@ -484,14 +837,22 @@ class TextureFetcher(
         }
 
         val reqGen = generation.get()
-        val hadPreview = mipCache.containsKey(id)
+        val expectedDirGen = diskCache?.dirGeneration()
+        val existingMipJob = mipCache[usageKey]
+        val completedMipData = existingMipJob?.completedValueOrNull()
+        val existingCompleted = existing?.completedValueOrNull() ?: completedMipData
+        // Cancel any still-in-flight preview mip job superseded by this full-resolution request.
+        if (existingMipJob != null && !existingMipJob.isCompleted && mipCache.remove(usageKey, existingMipJob)) {
+            existingMipJob.cancel()
+        }
+        val hadPreview = completedMipData != null || mipCache.containsKey(usageKey)
         val decodeGate = if (highPriority) avatarDecodeGate else worldDecodeGate
         val job = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
             runCatching {
                 if (generation.get() != reqGen) throw CancellationException("TextureFetcher reset for grid switch")
                 val cachedCompressed =
                     if (compCacheKey != null) {
-                        readCompressedDiskCache(compCacheKey, clampedTarget, profile)
+                        readCompressedDiskCache(compCacheKey, clampedTarget, profile, usage)
                     } else {
                         null
                     }
@@ -518,9 +879,11 @@ class TextureFetcher(
                                 ?: readDiskCachedRaw(cacheKey)
                                 ?: fetchRawBytes(id, cacheKey, cap, reqGen, isPreload = false)
                             rawBytes = null
-                            val discard = J2kHeader.discardLevelsFor(bytesToDecode, clampedTarget)
-                            val fullDiscard = J2kHeader.discardLevelsFor(bytesToDecode, maxDimension)
-                            isPartialTarget = clampedTarget < maxDimension && discard > fullDiscard
+                            val effectiveMax = maxDimension.coerceAtLeast(1)
+                            val effectiveTarget = clampedTarget.coerceAtMost(effectiveMax)
+                            val discard = J2kHeader.discardLevelsFor(bytesToDecode, effectiveTarget)
+                            val fullDiscard = J2kHeader.discardLevelsFor(bytesToDecode, effectiveMax)
+                            isPartialTarget = effectiveTarget < effectiveMax && discard > fullDiscard
                             val img = J2kDecoder.decode(
                                 bytesToDecode,
                                 discardLevels = discard,
@@ -532,9 +895,12 @@ class TextureFetcher(
                             buildTextureData(
                                 img = img,
                                 isPreviewMip = isPartialTarget,
-                                targetMaxDimension = clampedTarget,
+                                targetMaxDimension = effectiveTarget,
                                 profile = profile,
                                 compressor = compressor,
+                                usage = usage,
+                                existingCompressed = existingCompleted,
+                                isSuperseded = { (requestedTargets[usageKey] ?: 0) > clampedTarget },
                             )
                         }
                     } finally {
@@ -542,8 +908,8 @@ class TextureFetcher(
                             stagedRawBytes.addAndGet(-stagedBytes)
                         }
                     }.also { built ->
-                        if (compCacheKey != null && built.pixelFormat.isCompressed) {
-                            writeCompressedDiskCache(compCacheKey, built)
+                        if (compCacheKey != null && CompressedTextureCacheCodec.isCacheableMipChain(built)) {
+                            writeCompressedDiskCache(compCacheKey, built, expectedDirGeneration = expectedDirGen)
                         }
                     }
                 }
@@ -551,46 +917,48 @@ class TextureFetcher(
                 retainedForMemPromotion?.let { bytes ->
                     synchronized(rawMemLock) { rawMemLru[id] = bytes }
                 }
-                val removedMip = mipCache.remove(id)
-                if (removedMip != null) untrackMipDecoded(id)
+                val removedMip = mipCache.remove(usageKey)
+                if (removedMip != null) untrackMipDecoded(usageKey)
                 if (hadPreview || removedMip != null) {
                     _upgradedToFullCount.incrementAndGet()
                 }
                 if (!isPartialTarget) {
                     synchronized(rawMemLock) { rawMemLru.remove(id) }
                 }
-                trackFullDecoded(id, TextureEviction.gpuBytes(data))
+                trackFullDecoded(usageKey, TextureEviction.gpuBytes(data))
                 data
             }
         }
         if (existing != null) {
-            requestedTargets[id] = clampedTarget
-            fullCache[id] = job
+            requestedTargets[usageKey] = clampedTarget
+            fullCache[usageKey] = job
+            if (!existing.isCompleted) {
+                existing.cancel()
+            }
             job.start()
             return true
         }
-        val prior = fullCache.putIfAbsent(id, job)
+        val prior = fullCache.putIfAbsent(usageKey, job)
         if (prior != null) {
             job.cancel()
             prior.start()
             return true
         }
-        requestedTargets[id] = clampedTarget
+        requestedTargets[usageKey] = clampedTarget
         job.start()
         return true
     }
 
     /**
-     * Aurora-style progressive avatar texture request: queues a fast low-res preview mip so the
-     * avatar appears cleanly right away, while immediately scheduling full-resolution decode on
-     * the dedicated avatar priority lane.
+     * Progressive avatar texture request coalesced onto the dedicated high-priority avatar decode
+     * lane. Avoids launching a redundant low-resolution preview decode alongside an immediate
+     * full-resolution request for the same texture UUID.
      */
-    fun requestAvatarProgressive(id: UUID): Boolean {
-        if (!fullCache.containsKey(id) && !mipCache.containsKey(id)) {
-            requestMip(id, AVATAR_PRELOAD_MIP_DIM)
-        }
-        return request(id, highPriority = true)
-    }
+    fun requestAvatarProgressive(
+        id: UUID,
+        targetMaxDimension: Int = maxDimension,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
+    ): Boolean = requestForDistance(id, targetMaxDimension = targetMaxDimension, highPriority = true, usage = usage)
 
     /**
      * Suspends until the texture for [id] is downloaded and decoded as uncompressed RGBA8
@@ -598,7 +966,7 @@ class TextureFetcher(
      * lightweight 2D UI previews such as resident profile portraits and pick/classified snapshots.
      */
     suspend fun awaitTexture(id: UUID): TextureData? {
-        peek(id)?.takeUnless { it.pixelFormat.isCompressed }?.let { return it }
+        peek(id)?.takeUnless { it.pixelFormat.isCompressed || it.pixelFormat == TexturePixelFormat.RG8 }?.let { return it }
         if (compressionProfile.isEnabled && activeBlockCompressor != null) {
             val cacheKey = cacheKeyFor(id)
             val cap = capability()
@@ -607,7 +975,8 @@ class TextureFetcher(
             return runCatching {
                 val rawBytes = fetchRawBytes(id, cacheKey, cap, reqGen, isPreload = false)
                 withContext(Dispatchers.Default) {
-                    val discard = J2kHeader.discardLevelsFor(rawBytes, maxDimension)
+                    val activeMax = maxDimension.coerceAtLeast(1)
+                    val discard = J2kHeader.discardLevelsFor(rawBytes, activeMax)
                     val img = J2kDecoder.decode(
                         rawBytes,
                         discardLevels = discard,
@@ -617,17 +986,17 @@ class TextureFetcher(
                         img = img,
                         isPreviewMip = false,
                         generateCpuMipChain = false,
-                        targetMaxDimension = maxDimension,
+                        targetMaxDimension = activeMax,
                     )
                 }
             }.getOrNull()
         }
         if (!request(id)) return null
-        return runCatching { fullCache[id]?.await()?.getOrNull() }.getOrNull()
+        return runCatching { fullCache[UsageCacheKey(id, TextureUsage.LINEAR_DATA)]?.await()?.getOrNull() }.getOrNull()
     }
 
     /** Currently requested target max dimension for [id], or null if not yet requested. */
-    fun requestedTargetDimension(id: UUID): Int? = requestedTargets[id]
+    fun requestedTargetDimension(id: UUID, usage: TextureUsage = TextureUsage.LINEAR_DATA): Int? = requestedTargets[UsageCacheKey(id, usage)]
 
     /**
      * Start (or join) a distance-targeted full-resolution async stream for [id] and invoke
@@ -638,11 +1007,12 @@ class TextureFetcher(
         id: UUID,
         targetMaxDimension: Int = maxDimension,
         highPriority: Boolean = false,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
         onReady: (TextureData) -> Unit,
         onFailed: (Throwable) -> Unit = {},
     ): Boolean {
-        if (!requestForDistance(id, targetMaxDimension, highPriority)) return false
-        val deferred = fullCache[id] ?: return false
+        if (!requestForDistance(id, targetMaxDimension, highPriority, usage = usage)) return false
+        val deferred = fullCache[UsageCacheKey(id, usage)] ?: return false
         deferred.invokeOnCompletion { cause ->
             if (cause != null) {
                 onFailed(cause)
@@ -666,11 +1036,13 @@ class TextureFetcher(
     fun observeMipAsync(
         id: UUID,
         targetMaxDimension: Int = DEFAULT_PRELOAD_MIP_DIM,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
         onReady: (TextureData) -> Unit,
         onFailed: (Throwable) -> Unit = {},
     ): Boolean {
-        requestMip(id, targetMaxDimension)
-        val deferred = mipCache[id] ?: fullCache[id] ?: return false
+        requestMip(id, targetMaxDimension, usage = usage)
+        val usageKey = UsageCacheKey(id, usage)
+        val deferred = mipCache[usageKey] ?: fullCache[usageKey] ?: return false
         deferred.invokeOnCompletion { cause ->
             if (cause != null) {
                 onFailed(cause)
@@ -696,8 +1068,13 @@ class TextureFetcher(
      * Returns `true` if a new predictive mip preload was queued, or `false` if already present,
      * failed, or no capability is available.
      */
-    fun requestMip(id: UUID, targetMaxDimension: Int = DEFAULT_PRELOAD_MIP_DIM): Boolean {
-        if (fullCache.containsKey(id) || mipCache.containsKey(id)) return false
+    fun requestMip(
+        id: UUID,
+        targetMaxDimension: Int = DEFAULT_PRELOAD_MIP_DIM,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
+    ): Boolean {
+        val usageKey = UsageCacheKey(id, usage)
+        if (fullCache.containsKey(usageKey) || mipCache.containsKey(usageKey)) return false
         val cacheKey = cacheKeyFor(id)
         val safeMax = maxDimension.coerceAtLeast(1)
         val minTarget = minOf(MIN_PRELOAD_MIP_DIM, safeMax)
@@ -705,8 +1082,8 @@ class TextureFetcher(
         val profile = compressionProfile
         val compressor = activeBlockCompressor
         val compCacheKey =
-            if (profile.isEnabled && compressor != null) {
-                compressedCacheKeyFor(id, clampedTarget, isPreview = true, profile = profile)
+            if ((profile.isEnabled && compressor != null) || usage == TextureUsage.TANGENT_NORMAL) {
+                compressedCacheKeyFor(id, clampedTarget, isPreview = true, profile = profile, usage = usage)
             } else {
                 null
             }
@@ -716,12 +1093,13 @@ class TextureFetcher(
         }
 
         val reqGen = generation.get()
+        val expectedDirGen = diskCache?.dirGeneration()
         val job = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
             runCatching {
                 if (generation.get() != reqGen) throw CancellationException("TextureFetcher reset for grid switch")
                 val cachedCompressed =
                     if (compCacheKey != null) {
-                        readCompressedDiskCache(compCacheKey, clampedTarget, profile)
+                        readCompressedDiskCache(compCacheKey, clampedTarget, profile, usage)
                     } else {
                         null
                     }
@@ -744,12 +1122,17 @@ class TextureFetcher(
                     try {
                         preloadDecodeGate.withPermit {
                             if (generation.get() != reqGen) throw CancellationException("TextureFetcher reset for grid switch")
+                            if (fullCache.containsKey(usageKey)) {
+                                throw CancellationException("Preview mip superseded by full-resolution request")
+                            }
                             val bytesToDecode = rawBytes
                                 ?: readDiskCachedRaw(cacheKey)
                                 ?: fetchRawBytes(id, cacheKey, cap, reqGen, isPreload = true)
                             rawBytes = null
-                            val mipDiscard = J2kHeader.discardLevelsFor(bytesToDecode, clampedTarget)
-                            val fullDiscard = J2kHeader.discardLevelsFor(bytesToDecode, maxDimension)
+                            val effectiveMax = maxDimension.coerceAtLeast(1)
+                            val effectiveTarget = clampedTarget.coerceAtMost(effectiveMax)
+                            val mipDiscard = J2kHeader.discardLevelsFor(bytesToDecode, effectiveTarget)
+                            val fullDiscard = J2kHeader.discardLevelsFor(bytesToDecode, effectiveMax)
                             isPreview = mipDiscard > fullDiscard
                             val img = J2kDecoder.decode(
                                 bytesToDecode,
@@ -762,9 +1145,11 @@ class TextureFetcher(
                             buildTextureData(
                                 img = img,
                                 isPreviewMip = isPreview,
-                                targetMaxDimension = clampedTarget,
+                                targetMaxDimension = effectiveTarget,
                                 profile = profile,
                                 compressor = compressor,
+                                usage = usage,
+                                isSuperseded = { fullCache.containsKey(usageKey) },
                             )
                         }
                     } finally {
@@ -772,8 +1157,8 @@ class TextureFetcher(
                             stagedRawBytes.addAndGet(-stagedBytes)
                         }
                     }.also { built ->
-                        if (compCacheKey != null && built.pixelFormat.isCompressed) {
-                            writeCompressedDiskCache(compCacheKey, built)
+                        if (compCacheKey != null && CompressedTextureCacheCodec.isCacheableMipChain(built)) {
+                            writeCompressedDiskCache(compCacheKey, built, expectedDirGeneration = expectedDirGen)
                         }
                     }
                 }
@@ -784,21 +1169,21 @@ class TextureFetcher(
                     retainedForMemPromotion?.let { bytes ->
                         synchronized(rawMemLock) { rawMemLru[id] = bytes }
                     }
-                    trackMipDecoded(id, byteCount)
+                    trackMipDecoded(usageKey, byteCount)
                 } else {
                     // Source texture is already <= targetMaxDimension: promote directly to fullCache
                     // so entering the viewport never triggers a redundant second decode.
-                    if (fullCache.putIfAbsent(id, kotlinx.coroutines.CompletableDeferred(Result.success(data))) == null) {
-                        requestedTargets[id] = clampedTarget
-                        trackFullDecoded(id, byteCount)
+                    if (fullCache.putIfAbsent(usageKey, kotlinx.coroutines.CompletableDeferred(Result.success(data))) == null) {
+                        requestedTargets[usageKey] = clampedTarget
+                        trackFullDecoded(usageKey, byteCount)
                     }
-                    trackMipDecoded(id, byteCount)
+                    trackMipDecoded(usageKey, byteCount)
                     _preloadedMipCount.incrementAndGet()
                 }
                 data
             }
         }
-        val prior = mipCache.putIfAbsent(id, job)
+        val prior = mipCache.putIfAbsent(usageKey, job)
         if (prior != null) {
             job.cancel()
             return false
@@ -828,17 +1213,17 @@ class TextureFetcher(
         synchronized(rawMemLock) { rawMemLru.clear() }
     }
 
-    private fun trackFullDecoded(id: UUID, byteCount: Long) {
-        val evicted = ArrayList<UUID>()
+    private fun trackFullDecoded(key: UsageCacheKey, byteCount: Long) {
+        val evicted = ArrayList<UsageCacheKey>()
         synchronized(decodedLock) {
-            fullDecodedLru.remove(id)?.let { fullDecodedBytes -= it }
-            fullDecodedLru[id] = byteCount
+            fullDecodedLru.remove(key)?.let { fullDecodedBytes -= it }
+            fullDecodedLru[key] = byteCount
             fullDecodedBytes += byteCount
             if (maxDecodedCacheBytes > 0L && fullDecodedBytes > maxDecodedCacheBytes) {
                 val it = fullDecodedLru.entries.iterator()
                 while (fullDecodedBytes > maxDecodedCacheBytes && it.hasNext()) {
                     val entry = it.next()
-                    if (entry.key == id) continue
+                    if (entry.key == key) continue
                     fullDecodedBytes -= entry.value
                     evicted += entry.key
                     it.remove()
@@ -851,17 +1236,17 @@ class TextureFetcher(
         }
     }
 
-    private fun trackMipDecoded(id: UUID, byteCount: Long) {
-        val evicted = ArrayList<UUID>()
+    private fun trackMipDecoded(key: UsageCacheKey, byteCount: Long) {
+        val evicted = ArrayList<UsageCacheKey>()
         synchronized(decodedLock) {
-            mipDecodedLru.remove(id)?.let { mipDecodedBytes -= it }
-            mipDecodedLru[id] = byteCount
+            mipDecodedLru.remove(key)?.let { mipDecodedBytes -= it }
+            mipDecodedLru[key] = byteCount
             mipDecodedBytes += byteCount
             if (maxMipCacheBytes > 0L && mipDecodedBytes > maxMipCacheBytes) {
                 val it = mipDecodedLru.entries.iterator()
                 while (mipDecodedBytes > maxMipCacheBytes && it.hasNext()) {
                     val entry = it.next()
-                    if (entry.key == id) continue
+                    if (entry.key == key) continue
                     mipDecodedBytes -= entry.value
                     evicted += entry.key
                     it.remove()
@@ -874,28 +1259,29 @@ class TextureFetcher(
         }
     }
 
-    private fun untrackFullDecoded(id: UUID) {
+    private fun untrackFullDecoded(key: UsageCacheKey) {
         synchronized(decodedLock) {
-            fullDecodedLru.remove(id)?.let { fullDecodedBytes = (fullDecodedBytes - it).coerceAtLeast(0L) }
+            fullDecodedLru.remove(key)?.let { fullDecodedBytes = (fullDecodedBytes - it).coerceAtLeast(0L) }
         }
     }
 
-    private fun untrackMipDecoded(id: UUID) {
+    private fun untrackMipDecoded(key: UsageCacheKey) {
         synchronized(decodedLock) {
-            mipDecodedLru.remove(id)?.let { mipDecodedBytes = (mipDecodedBytes - it).coerceAtLeast(0L) }
+            mipDecodedLru.remove(key)?.let { mipDecodedBytes = (mipDecodedBytes - it).coerceAtLeast(0L) }
         }
     }
 
     private fun cacheKeyFor(id: UUID): String = "tex_$id"
 
-    private fun compressedCacheKeyFor(
+    internal fun compressedCacheKeyFor(
         id: UUID,
         targetMaxDimension: Int,
         isPreview: Boolean,
         profile: TextureCompressionProfile,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
     ): String {
         val kind = if (isPreview) "texcm" else "texc"
-        return "${kind}_${CompressedTextureCacheCodec.CACHE_VERSION_TAG}_${id}_${targetMaxDimension}_${profile.cacheKeySuffix}"
+        return "${kind}_${CompressedTextureCacheCodec.CACHE_VERSION_TAG}_${usage.cacheTag}_${id}_${targetMaxDimension}_${profile.cacheKeySuffix}"
     }
 
     private fun buildTextureData(
@@ -904,16 +1290,100 @@ class TextureFetcher(
         targetMaxDimension: Int,
         profile: TextureCompressionProfile,
         compressor: TextureBlockCompressor?,
+        usage: TextureUsage,
+        existingCompressed: TextureData? = null,
+        isSuperseded: () -> Boolean = { false },
     ): TextureData {
+        if (img.width > 0 && img.height > 0 && usage == TextureUsage.TANGENT_NORMAL) {
+            val topDown = TextureOps.toTopDownRgba(img)
+            val targetFormat = if (topDown.hasAlpha) TexturePixelFormat.RGBA8 else TexturePixelFormat.RG8
+            if (existingCompressed != null &&
+                existingCompressed.pixelFormat == targetFormat &&
+                existingCompressed.usage == TextureUsage.TANGENT_NORMAL &&
+                existingCompressed.isTopDown &&
+                existingCompressed.width == img.width &&
+                existingCompressed.height == img.height &&
+                existingCompressed.hasAlpha == topDown.hasAlpha &&
+                existingCompressed.isFullyTransparent == topDown.isFullyTransparent &&
+                existingCompressed.levels.isNotEmpty()
+            ) {
+                return TextureData(
+                    width = img.width,
+                    height = img.height,
+                    hasAlpha = topDown.hasAlpha,
+                    levels = existingCompressed.levels,
+                    isFullyTransparent = topDown.isFullyTransparent,
+                    isPreviewMip = isPreviewMip,
+                    targetMaxDimension = targetMaxDimension,
+                    pixelFormat = targetFormat,
+                    usage = TextureUsage.TANGENT_NORMAL,
+                    isTopDown = true,
+                )
+            }
+            if (isSuperseded()) {
+                throw CancellationException("Texture compression superseded by higher-resolution request")
+            }
+            val levels = compressor?.compressMipChain(
+                rgbaTopDown = topDown.rgba,
+                width = img.width,
+                height = img.height,
+                format = targetFormat,
+                usage = TextureUsage.TANGENT_NORMAL,
+            )?.takeIf { it.isNotEmpty() }
+                ?: TextureOps.buildNormalMipChain(
+                    rgbaTopDown = topDown.rgba,
+                    w = img.width,
+                    h = img.height,
+                    hasAlpha = topDown.hasAlpha,
+                )
+            return TextureData(
+                width = img.width,
+                height = img.height,
+                hasAlpha = topDown.hasAlpha,
+                levels = levels,
+                isFullyTransparent = topDown.isFullyTransparent,
+                isPreviewMip = isPreviewMip,
+                targetMaxDimension = targetMaxDimension,
+                pixelFormat = targetFormat,
+                usage = TextureUsage.TANGENT_NORMAL,
+                isTopDown = true,
+            )
+        }
         if (profile.isEnabled && compressor != null && img.width > 0 && img.height > 0) {
             val topDown = TextureOps.toTopDownRgba(img)
             val targetFormat = profile.formatFor(topDown.hasAlpha)
             if (targetFormat.isCompressed) {
+                if (existingCompressed != null &&
+                    existingCompressed.pixelFormat == targetFormat &&
+                    existingCompressed.usage == usage &&
+                    existingCompressed.width == img.width &&
+                    existingCompressed.height == img.height &&
+                    existingCompressed.hasAlpha == topDown.hasAlpha &&
+                    existingCompressed.isFullyTransparent == topDown.isFullyTransparent &&
+                    existingCompressed.levels.isNotEmpty()
+                ) {
+                    return TextureData(
+                        width = img.width,
+                        height = img.height,
+                        hasAlpha = topDown.hasAlpha,
+                        levels = existingCompressed.levels,
+                        isFullyTransparent = topDown.isFullyTransparent,
+                        isPreviewMip = isPreviewMip,
+                        targetMaxDimension = targetMaxDimension,
+                        pixelFormat = targetFormat,
+                        usage = usage,
+                        isTopDown = true,
+                    )
+                }
+                if (isSuperseded()) {
+                    throw CancellationException("Texture compression superseded by higher-resolution request")
+                }
                 val compressedLevels = compressor.compressMipChain(
                     rgbaTopDown = topDown.rgba,
                     width = img.width,
                     height = img.height,
                     format = targetFormat,
+                    usage = usage,
                 )
                 if (!compressedLevels.isNullOrEmpty()) {
                     return TextureData(
@@ -925,6 +1395,8 @@ class TextureFetcher(
                         isPreviewMip = isPreviewMip,
                         targetMaxDimension = targetMaxDimension,
                         pixelFormat = targetFormat,
+                        usage = usage,
+                        isTopDown = true,
                     )
                 }
             }
@@ -934,6 +1406,7 @@ class TextureFetcher(
             isPreviewMip = isPreviewMip,
             generateCpuMipChain = generateCpuMipChain,
             targetMaxDimension = targetMaxDimension,
+            usage = usage,
         )
     }
 
@@ -941,16 +1414,22 @@ class TextureFetcher(
         compCacheKey: String,
         targetMaxDimension: Int,
         profile: TextureCompressionProfile,
+        usage: TextureUsage,
     ): TextureData? {
         val blob = readDiskCachedRaw(compCacheKey) ?: return null
         val decoded = CompressedTextureCacheCodec.decode(blob, targetMaxDimension) ?: return null
-        if (decoded.pixelFormat != profile.formatFor(decoded.hasAlpha)) return null
+        if (decoded.usage != usage) return null
+        if (decoded.pixelFormat != expectedPixelFormatFor(decoded.hasAlpha, usage, profile)) return null
         return decoded
     }
 
-    private suspend fun writeCompressedDiskCache(compCacheKey: String, data: TextureData) {
+    private suspend fun writeCompressedDiskCache(
+        compCacheKey: String,
+        data: TextureData,
+        expectedDirGeneration: Long? = null,
+    ) {
         val blob = CompressedTextureCacheCodec.encode(data) ?: return
-        writeDiskCachedRaw(compCacheKey, blob)
+        writeDiskCachedRaw(compCacheKey, blob, expectedDirGeneration = expectedDirGeneration)
     }
 
     private fun hasLocalRaw(id: UUID, cacheKey: String): Boolean {
@@ -963,7 +1442,7 @@ class TextureFetcher(
         if (bytes <= 0L) return true
         while (true) {
             val current = stagedRawBytes.get()
-            if (current + bytes > MAX_STAGED_RAW_BYTES) return false
+            if (current + bytes > maxStagedRawBytesLimit) return false
             if (stagedRawBytes.compareAndSet(current, current + bytes)) return true
         }
     }
@@ -978,12 +1457,16 @@ class TextureFetcher(
         }
     }
 
-    private suspend fun writeDiskCachedRaw(cacheKey: String, data: ByteArray) {
+    private suspend fun writeDiskCachedRaw(
+        cacheKey: String,
+        data: ByteArray,
+        expectedDirGeneration: Long? = null,
+    ) {
         val cache = diskCache ?: return
         if (!cache.enabled || data.isEmpty()) return
         withContext(Dispatchers.IO) {
             diskGate.withPermit {
-                cache.put(cacheKey, data)
+                cache.put(cacheKey, data, expectedDirGeneration = expectedDirGeneration)
             }
         }
     }
@@ -1048,10 +1531,11 @@ class TextureFetcher(
                 if (generation.get() != reqGen) throw CancellationException("TextureFetcher reset for grid switch")
                 val activeCap = capturedCap ?: capability()
                     ?: throw IOException("No capability for Texture $id")
+                val expectedDirGen = diskCache?.dirGeneration()
                 val url = capabilityAssetUrl(activeCap, "texture_id", id)
                 val body = fetchFromHttpWithRetry(id, url, isPreload)
                 if (generation.get() != reqGen) throw CancellationException("TextureFetcher reset for grid switch")
-                writeDiskCachedRaw(cacheKey, body)
+                writeDiskCachedRaw(cacheKey, body, expectedDirGeneration = expectedDirGen)
                 body
             }
         }
@@ -1070,6 +1554,7 @@ class TextureFetcher(
         const val DEFAULT_PRELOAD_MIP_DIM: Int = 64
         const val AVATAR_PRELOAD_MIP_DIM: Int = 128
         const val DEFAULT_MAX_DIMENSION: Int = 512
+        const val MAX_SUPPORTED_DIMENSION: Int = 1024
         const val DEFAULT_MAX_CONCURRENT: Int = 3
         const val DEFAULT_MAX_PRELOAD_CONCURRENT: Int = 2
         const val DEFAULT_MAX_AVATAR_CONCURRENT: Int = 3
@@ -1079,7 +1564,7 @@ class TextureFetcher(
         private const val DISK_CONCURRENCY: Int = 4
         const val DEFAULT_HTTP_CONCURRENCY: Int = 8
         private const val PRELOAD_DECODE_CONCURRENCY: Int = 1
-        private const val MAX_STAGED_RAW_BYTES: Long = 8L * 1024 * 1024
+        const val DEFAULT_MAX_STAGED_RAW_BYTES: Long = 8L * 1024 * 1024
         private const val MAX_IN_MEMORY_RAW_PROMOTION: Int = 32
         private const val TIMEOUT_MS: Int = 15_000
         private const val MAX_HTTP_ATTEMPTS: Int = 2
@@ -1093,26 +1578,32 @@ class TextureFetcher(
             scope: CoroutineScope,
             capability: () -> String?,
             diskCache: DiskByteCache? = null,
+            maxDecodedCacheBytes: Long = tier.maxDecodedCacheBytes,
+            maxMipCacheBytes: Long = tier.maxMipCacheBytes,
             generateCpuMipChain: Boolean = true,
             blockCompressor: TextureBlockCompressor? = null,
             initialCompressionProfile: TextureCompressionProfile = TextureCompressionProfile.UNCOMPRESSED,
+            maxDimension: Int = tier.maxDimension,
+            maxStagedRawBytes: Long = DEFAULT_MAX_STAGED_RAW_BYTES,
         ): TextureFetcher = TextureFetcher(
             http = http,
             scope = scope,
             capability = capability,
-            maxDimension = tier.maxDimension,
+            maxDimension = maxDimension,
             maxConcurrent = tier.maxConcurrent,
             diskCache = diskCache,
             maxPreloadConcurrent = tier.maxPreloadConcurrent,
-            maxDecodedCacheBytes = tier.maxDecodedCacheBytes,
-            maxMipCacheBytes = tier.maxMipCacheBytes,
+            maxDecodedCacheBytes = maxDecodedCacheBytes,
+            maxMipCacheBytes = maxMipCacheBytes,
             maxAvatarConcurrent = tier.maxAvatarConcurrent,
             generateCpuMipChain = generateCpuMipChain,
             blockCompressor = blockCompressor,
             initialCompressionProfile = initialCompressionProfile,
+            maxStagedRawBytes = maxStagedRawBytes,
             maxHttpConcurrent = tier.maxHttpConcurrent,
             maxResponseBytes = tier.maxResponseBytes,
             maxSourcePixels = tier.maxSourcePixels,
+            tierMaxDimension = tier.maxAllowedDimension,
         )
     }
 }

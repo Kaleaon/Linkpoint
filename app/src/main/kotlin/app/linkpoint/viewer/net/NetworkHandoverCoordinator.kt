@@ -3,10 +3,10 @@ package app.linkpoint.viewer.net
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.NetworkMonitor
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 
@@ -25,6 +25,7 @@ internal class NetworkHandoverCoordinator(
     private val connectionStateProvider: () -> ConnectionState,
     private val onHandoverBreadcrumb: (gen: Long, state: ConnectionState) -> Unit = { _, _ -> },
     private val withWakeLock: suspend (reason: String, block: suspend () -> Unit) -> Unit,
+    private val onEvictHttpConnections: () -> Unit = {},
     private val probeOrReconnect: suspend () -> Unit,
     private val rebindTransport: suspend () -> Unit,
     private val onVoiceHandover: () -> Unit,
@@ -38,9 +39,8 @@ internal class NetworkHandoverCoordinator(
             if (collectorJob?.isActive == true) return
             val initialGeneration = networkMonitor.networkGeneration.value
             collectorJob =
-                scope.launch {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     networkMonitor.networkGeneration
-                        .drop(1)
                         .filter { gen -> gen > initialGeneration }
                         .collectLatest { gen ->
                             if (debounceMs > 0L) {
@@ -66,6 +66,7 @@ internal class NetworkHandoverCoordinator(
             ConnectionState.CONNECTED -> {
                 onHandoverBreadcrumb(gen, st)
                 withWakeLock("network_handover") {
+                    onEvictHttpConnections()
                     probeOrReconnect()
                     onVoiceHandover()
                     onParcelAudioReconnect()
@@ -75,6 +76,7 @@ internal class NetworkHandoverCoordinator(
             ConnectionState.RECONNECTING -> {
                 onHandoverBreadcrumb(gen, st)
                 withWakeLock("network_rebind") {
+                    onEvictHttpConnections()
                     rebindTransport()
                     onVoiceHandover()
                     onParcelAudioReconnect()

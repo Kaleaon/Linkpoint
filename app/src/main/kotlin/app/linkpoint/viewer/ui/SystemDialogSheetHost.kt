@@ -20,9 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
@@ -40,10 +37,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,11 +55,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.linkpoint.core.model.AutoPilotState
+import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.ExperiencePermissionDecision
+import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.MuteType
 import app.linkpoint.core.model.NotificationKind
 import app.linkpoint.core.model.NotificationRecord
@@ -70,14 +71,15 @@ import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
-import app.linkpoint.viewer.theme.LocalLinkpointLayout
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
-import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.ThemedDockedSheetSurface
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 import app.linkpoint.viewer.ui.components.linkpointHeading
-import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
@@ -136,6 +138,9 @@ sealed class SystemDialogMoment(val priority: Int) {
     /** Priority 5: Standard script runtime permission (`llRequestPermissions`). */
     data class ScriptPermission(val prompt: ScriptPermissionPrompt) : SystemDialogMoment(5)
 
+    /** Priority 5: Second Life Experience permission request (`ExperiencePermissionRequest`). */
+    data class ExperiencePermission(val prompt: ExperiencePermissionPrompt) : SystemDialogMoment(5)
+
     /** Priority 6: General simulator / estate alert (`NotificationKind.SIMULATOR_ALERT`). */
     data class SimulatorAlert(val record: NotificationRecord) : SystemDialogMoment(6)
 
@@ -164,6 +169,7 @@ object SystemDialogQueueBuilder {
         dialogs: List<ScriptDialog>,
         doNotDisturb: Boolean,
         isZen: Boolean = false,
+        experiencePermissions: List<ExperiencePermissionPrompt> = emptyList(),
     ): List<SystemDialogMoment> {
         val moments = mutableListOf<SystemDialogMoment>()
 
@@ -196,9 +202,12 @@ object SystemDialogQueueBuilder {
             // 4. Inventory offers, group invitations, friend requests
             otherOffers.forEach { moments += SystemDialogMoment.InventoryOrSocialOffer(it) }
 
-            // 5. Standard (non-caution) script permissions
+            // 5. Standard (non-caution) script permissions & Experience permission prompts
             scriptPermissions.filterNot { it.requiresCaution }.forEach {
                 moments += SystemDialogMoment.ScriptPermission(it)
+            }
+            experiencePermissions.forEach {
+                moments += SystemDialogMoment.ExperiencePermission(it)
             }
 
             // 6. General simulator alerts
@@ -206,6 +215,11 @@ object SystemDialogQueueBuilder {
 
             // 7. Script dialogs (llDialog / llTextBox)
             dialogs.forEach { moments += SystemDialogMoment.ScriptDialogPrompt(it) }
+        } else {
+            // Worn HUD dialogs bypass DND and Zen mode so residents can still operate AO/outfit/pose HUDs.
+            dialogs.filter { it.isFromWornHud }.forEach {
+                moments += SystemDialogMoment.ScriptDialogPrompt(it)
+            }
         }
 
         return moments.sortedBy { it.priority }
@@ -298,7 +312,16 @@ fun SystemDialogSheetHost(
     },
 ) {
     val session = host.session
+    val sessionState by session.state.collectAsState()
+    val isConnected = sessionState == ConnectionState.CONNECTED
+    val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
+    var reconnectingNotice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(isConnected) {
+        if (isConnected) reconnectingNotice = null
+    }
+    val onDisconnected: (String) -> Unit = { reconnectingNotice = it }
     val scriptPermissions by session.scriptPermissions.collectAsState()
+    val experiencePermissions by session.experiencePermissions.collectAsState()
     val notifications by session.notifications.collectAsState()
     val offers by session.offers.collectAsState()
     val dialogs by session.dialogs.collectAsState()
@@ -307,6 +330,7 @@ fun SystemDialogSheetHost(
 
     val queue = remember(
         scriptPermissions,
+        experiencePermissions,
         notifications,
         offers,
         paymentTarget,
@@ -322,6 +346,7 @@ fun SystemDialogSheetHost(
             dialogs = dialogs,
             doNotDisturb = doNotDisturb,
             isZen = isZen,
+            experiencePermissions = experiencePermissions,
         )
     }
 
@@ -332,8 +357,16 @@ fun SystemDialogSheetHost(
         is SystemDialogMoment.CautionScriptPermission -> {
             ScriptCautionModal(
                 prompt = active.prompt,
-                onDeny = { session.answerScriptPermission(active.prompt, grant = false) },
-                onGrant = { session.answerScriptPermission(active.prompt, grant = true) },
+                onDeny = {
+                    val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                        session.answerScriptPermission(active.prompt, grant = false)
+                    }
+                },
+                onGrant = {
+                    val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                        session.answerScriptPermission(active.prompt, grant = true)
+                    }
+                },
             )
         }
 
@@ -346,8 +379,12 @@ fun SystemDialogSheetHost(
                 record = active.record,
                 queueSize = queueSize,
                 onTeleportHome = {
-                    session.teleportHome()
-                    session.dismissNotification(active.record.id)
+                    if (runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                            session.teleportHome()
+                        }
+                    ) {
+                        session.dismissNotification(active.record.id)
+                    }
                 },
                 onStay = { session.dismissNotification(active.record.id) },
                 onDismiss = { session.dismissNotification(active.record.id) },
@@ -360,6 +397,10 @@ fun SystemDialogSheetHost(
                 host = host,
                 offer = active.offer,
                 queueSize = queueSize,
+                isConnected = isConnected,
+                disconnectedMsg = disconnectedMsg,
+                reconnectingNotice = reconnectingNotice,
+                onDisconnected = onDisconnected,
                 modifier = modifier,
             )
         }
@@ -369,6 +410,10 @@ fun SystemDialogSheetHost(
                 host = host,
                 offer = active.offer,
                 queueSize = queueSize,
+                isConnected = isConnected,
+                disconnectedMsg = disconnectedMsg,
+                reconnectingNotice = reconnectingNotice,
+                onDisconnected = onDisconnected,
                 modifier = modifier,
             )
         }
@@ -378,6 +423,23 @@ fun SystemDialogSheetHost(
                 host = host,
                 prompt = active.prompt,
                 queueSize = queueSize,
+                isConnected = isConnected,
+                disconnectedMsg = disconnectedMsg,
+                reconnectingNotice = reconnectingNotice,
+                onDisconnected = onDisconnected,
+                modifier = modifier,
+            )
+        }
+
+        is SystemDialogMoment.ExperiencePermission -> {
+            ExperiencePermissionSheetContent(
+                host = host,
+                prompt = active.prompt,
+                queueSize = queueSize,
+                isConnected = isConnected,
+                disconnectedMsg = disconnectedMsg,
+                reconnectingNotice = reconnectingNotice,
+                onDisconnected = onDisconnected,
                 modifier = modifier,
             )
         }
@@ -396,6 +458,10 @@ fun SystemDialogSheetHost(
                 host = host,
                 dialog = active.dialog,
                 queueSize = queueSize,
+                isConnected = isConnected,
+                disconnectedMsg = disconnectedMsg,
+                reconnectingNotice = reconnectingNotice,
+                onDisconnected = onDisconnected,
                 modifier = modifier,
             )
         }
@@ -414,7 +480,7 @@ private fun SystemDialogSheetContainer(
     content: @Composable () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val layout = LocalLinkpointLayout.current
+    val look = LocalLinkpointLook.current
     val density = LocalDensity.current
     val windowHeightDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
     val maxSheetHeight = if (windowHeightDp > 0.dp) {
@@ -423,21 +489,18 @@ private fun SystemDialogSheetContainer(
         480.dp
     }
     val accent = if (isUrgent) cs.primary else cs.secondary
-    val cornerRadius = layout.cornerLarge
-    val sheetShape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
 
-    Surface(
+    ThemedDockedSheetSurface(
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = 560.dp)
             .imePadding()
             .testTag("system_dialog_sheet_host"),
-        shape = sheetShape,
-        color = cs.surfaceContainerLow,
-        contentColor = cs.onSurface,
-        border = BorderStroke(1.5.dp, accent),
-        tonalElevation = 8.dp,
-        shadowElevation = 12.dp,
+        accentColor = accent,
+        paneTitleText = categoryLabel,
+        showDragHandle = true,
+        applyNavigationBarsPadding = false,
+        applyImePadding = false,
     ) {
         Column(
             modifier = Modifier
@@ -476,7 +539,7 @@ private fun SystemDialogSheetContainer(
                     )
                     if (queueSize > 1) {
                         Surface(
-                            shape = CircleShape,
+                            shape = look.badgeShape,
                             color = cs.surfaceContainerHighest,
                             contentColor = cs.onSurfaceVariant,
                             modifier = Modifier.testTag("system_dialog_queue_badge"),
@@ -641,6 +704,10 @@ private fun OfferSheetContent(
     host: ViewerHost,
     offer: PendingOffer,
     queueSize: Int,
+    isConnected: Boolean,
+    disconnectedMsg: String,
+    reconnectingNotice: String?,
+    onDisconnected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val rlvaEnabled by host.rlvaEnabled.collectAsState()
@@ -683,11 +750,24 @@ private fun OfferSheetContent(
         categoryLabel = categoryLabel,
         icon = icon,
         queueSize = queueSize,
-        onClose = { host.session.declineOffer(offer) },
+        onClose = {
+            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                host.session.declineOffer(offer)
+            }
+        },
         modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
         sheetTestTag = "pending_offers_banner",
         isUrgent = offer is PendingOffer.Lure || offer is PendingOffer.TeleportRequest,
     ) {
+        if (!isConnected) {
+            SimulatorReconnectingBanner(testTag = "offer_reconnecting_banner")
+        } else if (!reconnectingNotice.isNullOrBlank()) {
+            Text(
+                text = reconnectingNotice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         when (offer) {
             is PendingOffer.InventoryOffer -> {
                 Row(
@@ -833,12 +913,14 @@ private fun OfferSheetContent(
         ) {
             ThemedButton(
                 onClick = {
-                    host.session.acceptOffer(offer)
-                    if (offer is PendingOffer.ConferenceInvitation) {
+                    if (runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                            host.session.acceptOffer(offer)
+                        } && offer is PendingOffer.ConferenceInvitation
+                    ) {
                         host.conferenceTarget.value = offer.sessionId to offer.sessionName
                     }
                 },
-                enabled = !lureBlockedByRlva,
+                enabled = isConnected && !lureBlockedByRlva,
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("offer_accept_button"),
@@ -846,7 +928,12 @@ private fun OfferSheetContent(
                 Text(acceptLabel)
             }
             ThemedButton(
-                onClick = { host.session.declineOffer(offer) },
+                onClick = {
+                    val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                        host.session.declineOffer(offer)
+                    }
+                },
+                enabled = isConnected,
                 variant = ThemedButtonVariant.OUTLINED,
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -857,13 +944,16 @@ private fun OfferSheetContent(
             if (blockableSenderId != null) {
                 ThemedButton(
                     onClick = {
-                        host.session.declineOffer(offer)
-                        host.session.muteEntity(
-                            blockableSenderId,
-                            offer.fromName,
-                            isObject = (offer as? PendingOffer.InventoryOffer)?.isTaskOffer == true,
-                        )
+                        val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                            host.session.declineOffer(offer)
+                            host.session.muteEntity(
+                                blockableSenderId,
+                                offer.fromName,
+                                isObject = (offer as? PendingOffer.InventoryOffer)?.isTaskOffer == true,
+                            )
+                        }
                     },
+                    enabled = isConnected,
                     variant = ThemedButtonVariant.TEXT,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
@@ -881,6 +971,10 @@ private fun ScriptPermissionSheetContent(
     host: ViewerHost,
     prompt: ScriptPermissionPrompt,
     queueSize: Int,
+    isConnected: Boolean,
+    disconnectedMsg: String,
+    reconnectingNotice: String?,
+    onDisconnected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val objectLabel = prompt.objectName.ifBlank { "Scripted Object" }
@@ -891,10 +985,23 @@ private fun ScriptPermissionSheetContent(
         categoryLabel = "SCRIPT PERMISSION",
         icon = Icons.Filled.Security,
         queueSize = queueSize,
-        onClose = { host.session.answerScriptPermission(prompt, grant = false) },
+        onClose = {
+            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                host.session.answerScriptPermission(prompt, grant = false)
+            }
+        },
         modifier = modifier,
         sheetTestTag = "script_permission_banner",
     ) {
+        if (!isConnected) {
+            SimulatorReconnectingBanner(testTag = "script_permission_reconnecting_banner")
+        } else if (!reconnectingNotice.isNullOrBlank()) {
+            Text(
+                text = reconnectingNotice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         Text(
             text = objectLabel,
             style = MaterialTheme.typography.titleMedium,
@@ -918,7 +1025,12 @@ private fun ScriptPermissionSheetContent(
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         ) {
             ThemedButton(
-                onClick = { host.session.answerScriptPermission(prompt, grant = false) },
+                onClick = {
+                    val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                        host.session.answerScriptPermission(prompt, grant = false)
+                    }
+                },
+                enabled = isConnected,
                 variant = ThemedButtonVariant.OUTLINED,
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -930,7 +1042,12 @@ private fun ScriptPermissionSheetContent(
                 Text(stringResource(R.string.social_social_and_rlva_deny))
             }
             ThemedButton(
-                onClick = { host.session.answerScriptPermission(prompt, grant = true) },
+                onClick = {
+                    val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                        host.session.answerScriptPermission(prompt, grant = true)
+                    }
+                },
+                enabled = isConnected,
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
                     .semantics {
@@ -946,16 +1063,195 @@ private fun ScriptPermissionSheetContent(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun ExperiencePermissionSheetContent(
+    host: ViewerHost,
+    prompt: ExperiencePermissionPrompt,
+    queueSize: Int,
+    isConnected: Boolean,
+    disconnectedMsg: String,
+    reconnectingNotice: String?,
+    onDisconnected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val coroutineScope = rememberCoroutineScope()
+    var isSubmitting by remember(prompt.experienceId) { mutableStateOf(false) }
+    var actionError by remember(prompt.experienceId) { mutableStateOf<String?>(null) }
+
+    val titleLabel = prompt.displayTitle
+    val ownerLabel = prompt.displayOwner
+    val objectLabel = prompt.displayObjectName
+    val explanationLabel = stringResource(R.string.system_dialog_experience_permission_explanation)
+    val summaryText = prompt.displayDescription
+    val inlineError = actionError ?: reconnectingNotice
+
+    fun submitDecision(decision: ExperiencePermissionDecision) {
+        if (isSubmitting) return
+        if (decision != ExperiencePermissionDecision.IGNORE && !isConnected) {
+            actionError = disconnectedMsg
+            onDisconnected(disconnectedMsg)
+            return
+        }
+        isSubmitting = true
+        actionError = null
+        val _ = coroutineScope.launch {
+            try {
+                val result = host.session.answerExperiencePermission(prompt, decision)
+                val err = result.exceptionOrNull()
+                if (err != null) {
+                    actionError = err.message?.takeIf { it.isNotBlank() } ?: disconnectedMsg
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                isSubmitting = false
+            }
+        }
+    }
+
+    SystemDialogSheetContainer(
+        categoryLabel = "EXPERIENCE PERMISSION",
+        icon = Icons.Filled.Security,
+        queueSize = queueSize,
+        onClose = { submitDecision(ExperiencePermissionDecision.IGNORE) },
+        modifier = modifier,
+        sheetTestTag = "experience_permission_banner",
+    ) {
+        if (!isConnected) {
+            SimulatorReconnectingBanner(testTag = "experience_permission_reconnecting_banner")
+        } else if (!inlineError.isNullOrBlank()) {
+            Text(
+                text = inlineError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("experience_permission_error"),
+            )
+        }
+        Text(
+            text = titleLabel,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.linkpointHeading(),
+        )
+        Text(
+            text = stringResource(R.string.system_dialog_script_owner, ownerLabel),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (objectLabel.isNotBlank() && objectLabel != titleLabel) {
+            Text(
+                text = stringResource(R.string.system_dialog_experience_object_label, objectLabel),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (prompt.summary == null) {
+            Text(
+                text = stringResource(R.string.system_dialog_experience_id_label, prompt.experienceId.toString()),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (summaryText.isNotBlank()) {
+            Text(
+                text = summaryText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        val announcementText = stringResource(
+            R.string.system_dialog_experience_permission_announcement,
+            titleLabel,
+            ownerLabel,
+            explanationLabel,
+        )
+        val blockContentDescription = stringResource(
+            R.string.system_dialog_experience_block_cd,
+            titleLabel,
+            ownerLabel,
+        )
+        val ignoreContentDescription = stringResource(
+            R.string.system_dialog_experience_ignore_cd,
+            titleLabel,
+            ownerLabel,
+        )
+        val allowContentDescription = stringResource(
+            R.string.system_dialog_experience_allow_cd,
+            titleLabel,
+            ownerLabel,
+        )
+        Text(
+            text = explanationLabel,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.linkpointAssertiveAlert(
+                announcement = announcementText,
+            ),
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ThemedButton(
+                onClick = { submitDecision(ExperiencePermissionDecision.BLOCK) },
+                enabled = isConnected && !isSubmitting,
+                variant = ThemedButtonVariant.TEXT,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = blockContentDescription
+                    }
+                    .testTag("experience_permission_block"),
+            ) {
+                Text(
+                    text = stringResource(R.string.system_dialog_experience_block),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            ThemedButton(
+                onClick = { submitDecision(ExperiencePermissionDecision.IGNORE) },
+                enabled = !isSubmitting,
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = ignoreContentDescription
+                    }
+                    .testTag("experience_permission_ignore"),
+            ) {
+                Text(stringResource(R.string.system_dialog_experience_ignore))
+            }
+            ThemedButton(
+                onClick = { submitDecision(ExperiencePermissionDecision.ALLOW) },
+                enabled = isConnected && !isSubmitting,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = allowContentDescription
+                    }
+                    .testTag("experience_permission_allow"),
+            ) {
+                Text(stringResource(R.string.system_dialog_experience_allow))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ScriptDialogSheetContent(
     host: ViewerHost,
     dialog: ScriptDialog,
     queueSize: Int,
+    isConnected: Boolean,
+    disconnectedMsg: String,
+    reconnectingNotice: String?,
+    onDisconnected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val session = host.session
     val mutedIds by session.mutedIds.collectAsState()
     val muteList by session.muteList.collectAsState()
-    var typed by remember(dialog) { mutableStateOf("") }
 
     val objectMuted = dialog.objectId in mutedIds ||
         muteList.any { it.type == MuteType.BY_NAME && it.name.equals(dialog.objectName, ignoreCase = true) }
@@ -989,52 +1285,24 @@ private fun ScriptDialogSheetContent(
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
-        if (dialog.isTextBox) {
-            ThemedTextField(
-                value = typed,
-                onValueChange = { typed = it },
-                label = { Text(stringResource(R.string.shell_notification_center_response)) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (typed.isNotEmpty() && session.answerDialogText(dialog, typed)) {
-                            typed = ""
-                        }
-                    },
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .worldTextInputFocus(host.worldInput)
-                    .testTag("script_dialog_textbox_input"),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ThemedButton(
-                    onClick = { if (session.answerDialogText(dialog, typed)) typed = "" },
-                    enabled = typed.isNotEmpty(),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("script_dialog_textbox_submit"),
-                ) {
-                    Text(stringResource(R.string.shell_notification_center_submit))
+        ScriptDialogInteractionContent(
+            dialog = dialog,
+            worldInput = host.worldInput,
+            isConnected = isConnected,
+            reconnectingNotice = reconnectingNotice,
+            onSelectButton = { wireIndex ->
+                val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                    val _ = session.answerDialog(dialog, wireIndex)
                 }
-            }
-        } else {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                dialog.visibleButtons.forEachIndexed { idx, label ->
-                    ThemedButton(
-                        onClick = { session.answerDialog(dialog, idx) },
-                        variant = ThemedButtonVariant.TONAL,
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                    ) {
-                        Text(label)
-                    }
+            },
+            onSubmitText = { text ->
+                var sent = false
+                val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                    sent = session.answerDialogText(dialog, text)
                 }
-            }
-        }
+                sent
+            },
+        )
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -1042,12 +1310,15 @@ private fun ScriptDialogSheetContent(
         ) {
             ThemedButton(
                 onClick = {
-                    if (objectMuted) {
-                        session.unmuteEntity(dialog.objectId, dialog.objectName)
-                    } else {
-                        session.muteEntity(dialog.objectId, dialog.objectName.ifBlank { "Object" }, isObject = true)
+                    val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                        if (objectMuted) {
+                            session.unmuteEntity(dialog.objectId, dialog.objectName)
+                        } else {
+                            session.muteEntity(dialog.objectId, dialog.objectName.ifBlank { "Object" }, isObject = true)
+                        }
                     }
                 },
+                enabled = isConnected,
                 variant = ThemedButtonVariant.TEXT,
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -1060,12 +1331,15 @@ private fun ScriptDialogSheetContent(
             if (ownerId != null) {
                 ThemedButton(
                     onClick = {
-                        if (ownerMuted) {
-                            session.unmuteEntity(ownerId, dialog.ownerName)
-                        } else {
-                            session.muteEntity(ownerId, dialog.ownerName.ifBlank { "Resident" }, isObject = false)
+                        val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                            if (ownerMuted) {
+                                session.unmuteEntity(ownerId, dialog.ownerName)
+                            } else {
+                                session.muteEntity(ownerId, dialog.ownerName.ifBlank { "Resident" }, isObject = false)
+                            }
                         }
                     },
+                    enabled = isConnected,
                     variant = ThemedButtonVariant.TEXT,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)

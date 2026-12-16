@@ -2,6 +2,7 @@ package app.linkpoint.viewer.data
 
 import android.content.SharedPreferences
 import app.linkpoint.core.cache.CacheBucket
+import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.login.AccountKey
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.model.DisplayNameFormat
@@ -10,6 +11,7 @@ import app.linkpoint.core.tools.AoAnimEntry
 import app.linkpoint.core.tools.AoProfile
 import app.linkpoint.core.tools.AoSet
 import app.linkpoint.core.tools.AoSlot
+import app.linkpoint.core.tools.Contact
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -138,13 +140,17 @@ class SettingsBackupAndResetTest {
 
     @Test
     fun registryMapsAllNonSecretKeysInPrefsSourceAndExcludesSecretsAndDeviceKeys() {
-        val candidates = listOf(
-            File("src/main/kotlin/app/linkpoint/viewer/data/Prefs.kt"),
-            File("app/src/main/kotlin/app/linkpoint/viewer/data/Prefs.kt"),
+        val dataDirCandidates = listOf(
+            File("src/main/kotlin/app/linkpoint/viewer/data"),
+            File("app/src/main/kotlin/app/linkpoint/viewer/data"),
         )
-        val prefsFile = candidates.firstOrNull { it.isFile }
-            ?: error("Could not locate Prefs.kt from ${File(".").absolutePath}")
-        val src = prefsFile.readText()
+        val dataDir = dataDirCandidates.firstOrNull { it.isDirectory }
+            ?: error("Could not locate viewer/data directory from ${File(".").absolutePath}")
+        val prefsFiles = listOf("Prefs.kt", "PrefsLovense.kt", "PrefsMcpStudio.kt")
+            .map { File(dataDir, it) }
+            .filter { it.isFile }
+        assertTrue("Expected Prefs.kt in ${dataDir.path}", prefsFiles.any { it.name == "Prefs.kt" })
+        val src = prefsFiles.joinToString("\n") { it.readText() }
         val keyRegex = Regex("""sp\.(?:getString|getBoolean|getInt|getLong|getFloat|contains)\(\s*"([^"$]+)"\s*[),]""")
         val literalKeys = keyRegex.findAll(src).map { it.groupValues[1] }.toSet()
         assertTrue("Expected to discover literal keys in Prefs.kt", literalKeys.size >= 50)
@@ -214,6 +220,13 @@ class SettingsBackupAndResetTest {
         )
         sourcePrefs.masterVolume = 0.45f
         sourcePrefs.voiceNoiseSuppressionLevel = 3
+        val customHudLayout = HudOverlayLayoutSettings(
+            globalScale = 1.35f,
+            horizontalPadding = 0.08f,
+            topPadding = 0.12f,
+            bottomPadding = 0.16f,
+        )
+        sourcePrefs.hudOverlayLayoutSettings = customHudLayout
         val customGrid = Grid(
             key = "mycustomgrid",
             label = "My Custom Grid",
@@ -280,6 +293,7 @@ class SettingsBackupAndResetTest {
         assertEquals("Sunset Pier", targetPrefs.loadCameraBookmarks().single().name)
         assertEquals(0.45f, targetPrefs.masterVolume, 0.001f)
         assertEquals(3, targetPrefs.voiceNoiseSuppressionLevel)
+        assertEquals(customHudLayout, targetPrefs.hudOverlayLayoutSettings)
         assertEquals("mycustomgrid", targetPrefs.loadCustomGrids().single().key)
         assertFalse(targetPrefs.autoReconnect)
         assertTrue(targetPrefs.loadAoProfile("agni_jane").enabled)
@@ -330,6 +344,13 @@ class SettingsBackupAndResetTest {
         prefs.paletteKey = "pipboy"
         prefs.drawDistanceMeters = 240f
         prefs.masterVolume = 0.2f
+        val customHudLayout = HudOverlayLayoutSettings(
+            globalScale = 1.25f,
+            horizontalPadding = 0.06f,
+            topPadding = 0.10f,
+            bottomPadding = 0.14f,
+        )
+        prefs.hudOverlayLayoutSettings = customHudLayout
         prefs.rlvaEnabled = true
         prefs.developerModeEnabled = true
 
@@ -339,16 +360,30 @@ class SettingsBackupAndResetTest {
         assertEquals(defaultDrawDistance, prefs.drawDistanceMeters, 0.001f) // back to default
         assertEquals("pipboy", prefs.paletteKey) // untouched
         assertEquals(0.2f, prefs.masterVolume, 0.001f) // untouched
+        assertEquals(customHudLayout, prefs.hudOverlayLayoutSettings) // untouched
 
         // Undo scoped reset
         prefs.restoreSettingsRollback(scopedRollback)
         assertEquals(240f, prefs.drawDistanceMeters, 0.001f)
+
+        // Scoped reset: only Controls & Audio
+        val controlsRollback = prefs.resetSettingsCategories(setOf(SettingsCategory.CONTROLS_AUDIO))
+        assertEquals(1.0f, prefs.masterVolume, 0.001f)
+        assertEquals(HudOverlayLayoutSettings.DEFAULT, prefs.hudOverlayLayoutSettings)
+        assertEquals("pipboy", prefs.paletteKey) // untouched
+        assertEquals(240f, prefs.drawDistanceMeters, 0.001f) // untouched
+
+        // Undo Controls & Audio scoped reset
+        prefs.restoreSettingsRollback(controlsRollback)
+        assertEquals(0.2f, prefs.masterVolume, 0.001f)
+        assertEquals(customHudLayout, prefs.hudOverlayLayoutSettings)
 
         // Global reset: all 6 categories
         val globalRollback = prefs.resetSettingsCategories(SettingsCategory.entries.toSet())
         assertEquals("ink", prefs.paletteKey)
         assertEquals(defaultDrawDistance, prefs.drawDistanceMeters, 0.001f)
         assertEquals(1.0f, prefs.masterVolume, 0.001f)
+        assertEquals(HudOverlayLayoutSettings.DEFAULT, prefs.hudOverlayLayoutSettings)
         assertFalse(prefs.rlvaEnabled)
         assertFalse(prefs.developerModeEnabled)
 
@@ -362,6 +397,7 @@ class SettingsBackupAndResetTest {
         assertEquals("pipboy", prefs.paletteKey)
         assertEquals(240f, prefs.drawDistanceMeters, 0.001f)
         assertEquals(0.2f, prefs.masterVolume, 0.001f)
+        assertEquals(customHudLayout, prefs.hudOverlayLayoutSettings)
         assertTrue(prefs.rlvaEnabled)
         assertTrue(prefs.developerModeEnabled)
     }
@@ -463,6 +499,62 @@ class SettingsBackupAndResetTest {
     }
 
     @Test
+    fun legacyBackupWithAppLocaleTagsImportsCleanlyIntoAppLanguageTag() {
+        val legacyJson = """
+            {
+              "schemaVersion": 1,
+              "exportedAtUtc": "2026-12-13T00:00:00Z",
+              "appVersion": "2.4.0",
+              "categories": {
+                "appearance_ui": {
+                  "palette": { "type": "string", "value": "aurora" },
+                  "app_locale_tags": { "type": "string", "value": "ja-JP,en-US" }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = SettingsBackupCodec.decode(legacyJson)
+        assertTrue("Legacy backup with app_locale_tags must decode cleanly, got $parsed", parsed is SettingsBackupParseResult.Success)
+        val doc = (parsed as SettingsBackupParseResult.Success).document
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        val result = targetPrefs.importSettingsBackup(doc, setOf(SettingsCategory.APPEARANCE_UI))
+
+        assertEquals(setOf(SettingsCategory.APPEARANCE_UI), result.appliedCategories)
+        assertEquals("aurora", targetPrefs.paletteKey)
+        assertEquals("ja", targetPrefs.appLanguageTag)
+        assertFalse(
+            "Legacy app_locale_tags should be cleared after mapping into app_language_tag",
+            targetSp.contains(Prefs.KEY_APP_LOCALE_TAGS),
+        )
+    }
+
+    @Test
+    fun api33LocaleMigrationSentinelIsExcludedFromBackupExportImportAndReset() {
+        assertTrue(PrefsKeyRegistry.isExcludedKey(Prefs.KEY_APP_LOCALE_MIGRATED_TO_PLATFORM))
+        assertNull(PrefsKeyRegistry.resolve(Prefs.KEY_APP_LOCALE_MIGRATED_TO_PLATFORM))
+
+        val sp = BackupTestSharedPreferences()
+        val prefs = Prefs(sp)
+        prefs.appLocaleMigratedToPlatform = true
+        prefs.appLanguageTag = "fr"
+
+        val doc = prefs.exportSettingsBackup(appVersion = "2.5.0")
+        val json = SettingsBackupCodec.encode(doc)
+        assertFalse(json.contains(Prefs.KEY_APP_LOCALE_MIGRATED_TO_PLATFORM))
+
+        val rollback = prefs.resetSettingsCategories(SettingsCategory.entries.toSet())
+        assertTrue("Migration sentinel must survive global settings reset", prefs.appLocaleMigratedToPlatform)
+        assertEquals("", prefs.appLanguageTag)
+
+        prefs.restoreSettingsRollback(rollback)
+        assertTrue("Migration sentinel must survive rollback restore", prefs.appLocaleMigratedToPlatform)
+        assertEquals("fr", prefs.appLanguageTag)
+    }
+
+    @Test
     fun notificationToneUrisAreBackedUpRestoredResetAndRolledBackWhileRevisionsStayExcluded() {
         val toneResolved = PrefsKeyRegistry.resolve("${Prefs.KEY_NOTIFY_TONE_PREFIX}private_im")
         assertNotNull(toneResolved)
@@ -515,5 +607,216 @@ class SettingsBackupAndResetTest {
         assertEquals("content://media/internal/audio/media/77", targetPrefs.notificationToneUri("group_chat"))
         assertEquals(2, targetPrefs.notificationChannelRevision("private_im"))
         assertEquals(1, targetPrefs.notificationChannelRevision("group_chat"))
+    }
+
+    @Test
+    fun automationCustomRoutinesAndRulesAreBackedUpRestoredResetAndRolledBackUnderSocialAo() {
+        val routinesResolved = PrefsKeyRegistry.resolve(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES)
+        assertNotNull(routinesResolved)
+        assertEquals(SettingsCategory.SOCIAL_AO, routinesResolved!!.category)
+        assertEquals(PrefValueType.STRING, routinesResolved.valueType)
+
+        val rulesResolved = PrefsKeyRegistry.resolve(Prefs.KEY_AUTOMATION_RULES)
+        assertNotNull(rulesResolved)
+        assertEquals(SettingsCategory.SOCIAL_AO, rulesResolved!!.category)
+        assertEquals(PrefValueType.STRING, rulesResolved.valueType)
+
+        val sourceSp = BackupTestSharedPreferences()
+        val protectedEntries = seedSecretsAndDeviceCompliance(sourceSp)
+        val sourcePrefs = Prefs(sourceSp)
+
+        val customRoutine = app.linkpoint.core.mcp.QuickRoutine(
+            id = "custom_club_night",
+            name = "Club Night",
+            summary = "Switch AO and twilight EEP",
+            icon = app.linkpoint.core.mcp.QuickRoutineIcon.DARK_MODE,
+            steps = listOf(
+                app.linkpoint.core.mcp.AutomationStepBuilders.aoSetStep("Dance AO"),
+                app.linkpoint.core.mcp.AutomationStepBuilders.eepEnvironmentStep(preset = "Night"),
+            ),
+            isBuiltIn = false,
+        )
+        val customRule = app.linkpoint.core.mcp.AutomationRule(
+            id = "rule_club_enter",
+            name = "Club Entry",
+            triggerType = app.linkpoint.core.mcp.AutomationTriggerType.REGION_ENTER,
+            matchValue = "Neon*",
+            routineId = "custom_club_night",
+            enabled = true,
+            debounceMs = 2_000L,
+            cooldownMs = 30_000L,
+        )
+        sourcePrefs.saveCustomRoutines(listOf(customRoutine))
+        sourcePrefs.saveAutomationRules(listOf(customRule))
+
+        val exported = sourcePrefs.exportSettingsBackup(
+            appVersion = "2.5.0",
+            categories = setOf(SettingsCategory.SOCIAL_AO),
+            now = Instant.parse("2026-12-15T12:00:00Z"),
+        )
+        val json = SettingsBackupCodec.encode(exported)
+        val decoded = (SettingsBackupCodec.decode(json) as SettingsBackupParseResult.Success).document
+        val socialEntries = decoded.categories[SettingsCategory.SOCIAL_AO].orEmpty()
+        assertTrue(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES in socialEntries)
+        assertTrue(Prefs.KEY_AUTOMATION_RULES in socialEntries)
+        val allExportedKeys = decoded.categories.values.flatMap { it.keys }.toSet()
+        for (secretKey in protectedEntries.keys) {
+            assertFalse("Backup must not leak excluded key $secretKey", secretKey in allExportedKeys)
+        }
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        val _ = targetPrefs.importSettingsBackup(decoded, setOf(SettingsCategory.SOCIAL_AO))
+
+        assertEquals(listOf(customRoutine), targetPrefs.loadCustomRoutines())
+        assertEquals(listOf(customRule), targetPrefs.loadAutomationRules())
+
+        // Reset SOCIAL_AO clears custom routines and resets automation rules to null (defaults)
+        val rollback = targetPrefs.resetSettingsCategories(setOf(SettingsCategory.SOCIAL_AO))
+        assertTrue(targetPrefs.loadCustomRoutines().isEmpty())
+        assertNull(targetPrefs.loadAutomationRules())
+
+        // Rollback restores custom routines and rules
+        targetPrefs.restoreSettingsRollback(rollback)
+        assertEquals(listOf(customRoutine), targetPrefs.loadCustomRoutines())
+        assertEquals(listOf(customRule), targetPrefs.loadAutomationRules())
+    }
+
+    @Test
+    fun gridScopedV2KeysResolveInRegistryAndRoundTripThroughBackupAndRestore() {
+        val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridScope = GridCacheKey.fromGrid(Grid.OSGRID)
+
+        val maturityResolved = PrefsKeyRegistry.resolve("${Prefs.KEY_ACCOUNT_MATURITY_RATING_V2_PREFIX}$agniScope")
+        assertNotNull(maturityResolved)
+        assertEquals(SettingsCategory.GRIDS_NAVIGATION, maturityResolved!!.category)
+        assertEquals(PrefValueType.STRING, maturityResolved.valueType)
+
+        for (prefix in listOf(
+            Prefs.KEY_CONTACTS_V2_PREFIX,
+            Prefs.KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX,
+            Prefs.KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX,
+            Prefs.KEY_CHAT_TRANSLATION_AUTO_THREADS_V2_PREFIX,
+        )) {
+            val resolved = PrefsKeyRegistry.resolve("$prefix$agniScope")
+            assertNotNull("Expected $prefix$agniScope to resolve", resolved)
+            assertEquals(SettingsCategory.SOCIAL_AO, resolved!!.category)
+            assertEquals(PrefValueType.STRING, resolved.valueType)
+        }
+
+        val sourceSp = BackupTestSharedPreferences()
+        val sourcePrefs = Prefs(sourceSp)
+        val agniOwner = UUID.fromString("aaaaaaaa-0000-0000-0000-000000000001")
+        val osgridOwner = UUID.fromString("bbbbbbbb-0000-0000-0000-000000000002")
+        val agniContact = Contact(id = agniOwner.toString(), name = "Agni Contact", note = "", savedAt = 10L, updatedAt = 10L)
+        val osgridContact = Contact(id = osgridOwner.toString(), name = "OSgrid Contact", note = "", savedAt = 20L, updatedAt = 20L)
+
+        sourcePrefs.saveContacts(listOf(agniContact), agniScope)
+        sourcePrefs.saveRlvaTrustedOwners(setOf(agniOwner), agniScope)
+        sourcePrefs.saveLovenseTrustedOwners(setOf(agniOwner), agniScope)
+        sourcePrefs.saveChatTranslationAutoThreadIds(setOf("im:$agniOwner"), agniScope)
+        sourcePrefs.saveLastSyncedMaturityRating("M", agniScope)
+
+        sourcePrefs.saveContacts(listOf(osgridContact), osgridScope)
+        sourcePrefs.saveRlvaTrustedOwners(setOf(osgridOwner), osgridScope)
+        sourcePrefs.saveLovenseTrustedOwners(setOf(osgridOwner), osgridScope)
+        sourcePrefs.saveChatTranslationAutoThreadIds(setOf("im:$osgridOwner"), osgridScope)
+        sourcePrefs.saveLastSyncedMaturityRating("A", osgridScope)
+
+        val exported = sourcePrefs.exportSettingsBackup(
+            appVersion = "2.5.0",
+            categories = setOf(SettingsCategory.GRIDS_NAVIGATION, SettingsCategory.SOCIAL_AO),
+            now = Instant.parse("2026-12-15T12:00:00Z"),
+        )
+        val json = SettingsBackupCodec.encode(exported)
+        val parsed = SettingsBackupCodec.decode(json)
+        assertTrue("Expected valid backup parse, got $parsed", parsed is SettingsBackupParseResult.Success)
+        val decoded = (parsed as SettingsBackupParseResult.Success).document
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        val _ = targetPrefs.importSettingsBackup(
+            decoded,
+            setOf(SettingsCategory.GRIDS_NAVIGATION, SettingsCategory.SOCIAL_AO),
+        )
+
+        assertEquals(listOf(agniContact), targetPrefs.loadContacts(agniScope))
+        assertEquals(setOf(agniOwner), targetPrefs.loadRlvaTrustedOwners(agniScope))
+        assertEquals(setOf(agniOwner), targetPrefs.loadLovenseTrustedOwners(agniScope))
+        assertEquals(setOf("im:$agniOwner"), targetPrefs.loadChatTranslationAutoThreadIds(agniScope))
+        assertEquals("M", targetPrefs.loadLastSyncedMaturityRating(agniScope))
+
+        assertEquals(listOf(osgridContact), targetPrefs.loadContacts(osgridScope))
+        assertEquals(setOf(osgridOwner), targetPrefs.loadRlvaTrustedOwners(osgridScope))
+        assertEquals(setOf(osgridOwner), targetPrefs.loadLovenseTrustedOwners(osgridScope))
+        assertEquals(setOf("im:$osgridOwner"), targetPrefs.loadChatTranslationAutoThreadIds(osgridScope))
+        assertEquals("A", targetPrefs.loadLastSyncedMaturityRating(osgridScope))
+
+        // Legacy backup files with unscoped exact keys must still decode cleanly.
+        val legacyJson = """
+            {
+              "schemaVersion": 1,
+              "exportedAtUtc": "2026-12-13T00:00:00Z",
+              "appVersion": "2.4.0",
+              "categories": {
+                "grids_navigation": {
+                  "account_maturity_rating": { "type": "string", "value": "A" }
+                },
+                "social_ao": {
+                  "contacts": { "type": "string", "value": "[]" },
+                  "rlva_trusted_owners": { "type": "string", "value": "$agniOwner" },
+                  "lovense_trusted_owners": { "type": "string", "value": "$osgridOwner" },
+                  "chat_translation_auto_threads": { "type": "string", "value": "im:$agniOwner" }
+                }
+              }
+            }
+        """.trimIndent()
+        val legacyParsed = SettingsBackupCodec.decode(legacyJson)
+        assertTrue("Legacy backup with unscoped keys must decode cleanly, got $legacyParsed", legacyParsed is SettingsBackupParseResult.Success)
+    }
+
+    @Test
+    fun presenceAutoAwayAndAutoResponseSettingsSurviveBackupAndRestore() {
+        val sourceSp = BackupTestSharedPreferences()
+        val sourcePrefs = Prefs(sourceSp)
+        sourcePrefs.awayMessage = "Custom away note"
+        sourcePrefs.busyMessage = "Custom busy note"
+        sourcePrefs.busyAutoDeclineTp = false
+        sourcePrefs.busyAutoDeclineInventory = false
+        sourcePrefs.autoAwayTimeoutSeconds = 600
+        sourcePrefs.autoAwayOnBackground = true
+        sourcePrefs.autoResponseEnabled = true
+        sourcePrefs.autoResponseMessage = "Custom standalone reply"
+        sourcePrefs.autoResponseNonFriendsEnabled = true
+        sourcePrefs.autoResponseNonFriendsMessage = "Custom non-friend reply"
+        sourcePrefs.autoResponseMutedEnabled = true
+        sourcePrefs.autoResponseMutedMessage = "Custom muted reply"
+
+        val exported = sourcePrefs.exportSettingsBackup(
+            appVersion = "2.5.0",
+            categories = setOf(SettingsCategory.SOCIAL_AO),
+            now = Instant.parse("2026-12-16T12:00:00Z"),
+        )
+        val json = SettingsBackupCodec.encode(exported)
+        val parsed = SettingsBackupCodec.decode(json)
+        assertTrue("Expected valid backup parse, got $parsed", parsed is SettingsBackupParseResult.Success)
+        val decoded = (parsed as SettingsBackupParseResult.Success).document
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        val _ = targetPrefs.importSettingsBackup(decoded, setOf(SettingsCategory.SOCIAL_AO))
+
+        assertEquals("Custom away note", targetPrefs.awayMessage)
+        assertEquals("Custom busy note", targetPrefs.busyMessage)
+        assertFalse(targetPrefs.busyAutoDeclineTp)
+        assertFalse(targetPrefs.busyAutoDeclineInventory)
+        assertEquals(600, targetPrefs.autoAwayTimeoutSeconds)
+        assertTrue(targetPrefs.autoAwayOnBackground)
+        assertTrue(targetPrefs.autoResponseEnabled)
+        assertEquals("Custom standalone reply", targetPrefs.autoResponseMessage)
+        assertTrue(targetPrefs.autoResponseNonFriendsEnabled)
+        assertEquals("Custom non-friend reply", targetPrefs.autoResponseNonFriendsMessage)
+        assertTrue(targetPrefs.autoResponseMutedEnabled)
+        assertEquals("Custom muted reply", targetPrefs.autoResponseMutedMessage)
     }
 }

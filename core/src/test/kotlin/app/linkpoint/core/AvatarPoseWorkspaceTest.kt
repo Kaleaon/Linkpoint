@@ -1,6 +1,7 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.scene.AnimConstraints
+import app.linkpoint.core.scene.AnimationPlayer
 import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarPose
 import app.linkpoint.core.scene.AvatarPoseWorkspace
@@ -14,11 +15,14 @@ import app.linkpoint.core.scene.MeshSkinner
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.VisualParams
-import kotlin.math.abs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.management.ManagementFactory
+import java.util.UUID
+import kotlin.math.abs
 
 /**
  * Regression tests verifying exact parity (`1e-5f`) between [AvatarRig.computePose] and
@@ -398,5 +402,481 @@ class AvatarPoseWorkspaceTest {
                 )
             }
         }
+    }
+
+    private fun testAnim(
+        basePriority: Int,
+        duration: Float = 2.0f,
+        loop: Boolean = true,
+        easeIn: Float = 0.4f,
+        easeOut: Float = 0.4f,
+        joints: List<KeyframeAnim.JointTrack>,
+        constraints: List<KeyframeAnim.AnimConstraint> = emptyList(),
+    ) = KeyframeAnim(
+        version = 1,
+        subVersion = 0,
+        basePriority = basePriority,
+        duration = duration,
+        emoteName = "",
+        loopInPoint = 0f,
+        loopOutPoint = duration,
+        loop = loop,
+        easeInDuration = easeIn,
+        easeOutDuration = easeOut,
+        handPose = 0,
+        joints = joints,
+        constraints = constraints,
+    )
+
+    @Test
+    fun evaluateIntoMatchesLegacyEvaluateAndComputePoseAcrossEdgeCases() {
+        val idLow = UUID(1L, 1L)
+        val idEqA = UUID(1L, 2L)
+        val idEqB = UUID(1L, 3L)
+        val idHighNonLoop = UUID(1L, 4L)
+        val idUnresolved = UUID(1L, 99L)
+
+        val qLow1 = Quat(0.10f, 0.20f, -0.05f, 0.97f).normalized()
+        val qLow2 = Quat(-0.08f, 0.25f, 0.12f, 0.95f).normalized()
+        val qEqA1 = Quat(0.25f, -0.10f, 0.15f, 0.95f).normalized()
+        val qEqA2 = Quat(0.30f, -0.18f, 0.08f, 0.93f).normalized()
+        val qEqB1 = Quat(-0.22f, 0.14f, -0.18f, 0.94f).normalized()
+        val qEqB2 = Quat(-0.15f, 0.22f, -0.10f, 0.95f).normalized()
+        val qHigh = Quat(0.04f, 0.35f, -0.20f, 0.91f).normalized()
+
+        val anims = mapOf(
+            idLow to testAnim(
+                basePriority = 1,
+                duration = 2.0f,
+                loop = true,
+                easeIn = 0.5f,
+                easeOut = 0.5f,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mTorso",
+                        priority = 1,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qLow1), KeyframeAnim.RotKey(2f, qLow2)),
+                        positions = emptyList(),
+                    ),
+                    KeyframeAnim.JointTrack(
+                        name = "mPelvis",
+                        priority = 1,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qLow2)),
+                        positions = listOf(
+                            KeyframeAnim.PosKey(0f, Vec3(0.02f, -0.01f, 0.04f)),
+                            KeyframeAnim.PosKey(2f, Vec3(0.06f, 0.02f, -0.02f)),
+                        ),
+                    ),
+                    KeyframeAnim.JointTrack(
+                        name = "UNKNOWN_CUSTOM_JOINT",
+                        priority = 4,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qHigh)),
+                        positions = listOf(KeyframeAnim.PosKey(0f, Vec3(1f, 2f, 3f))),
+                    ),
+                ),
+            ),
+            idEqA to testAnim(
+                basePriority = 3,
+                duration = 1.6f,
+                loop = true,
+                easeIn = 0.6f,
+                easeOut = 0.5f,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mTorso",
+                        priority = 3,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qEqA1), KeyframeAnim.RotKey(1.6f, qEqA2)),
+                        positions = emptyList(),
+                    ),
+                    KeyframeAnim.JointTrack(
+                        name = "mChest",
+                        priority = 3,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qEqA2)),
+                        positions = listOf(
+                            KeyframeAnim.PosKey(0f, Vec3(0.01f, 0.02f, 0.03f)),
+                            KeyframeAnim.PosKey(1.6f, Vec3(-0.01f, 0.01f, 0.05f)),
+                        ),
+                    ),
+                ),
+                constraints = listOf(
+                    constraint(
+                        chainLength = 2,
+                        type = AnimConstraints.CONSTRAINT_TYPE_POINT,
+                        sourceVolume = "L_HAND",
+                        sourceOffset = Vec3(0.01f, 0.04f, 0f),
+                        targetVolume = "CHEST",
+                        targetOffset = Vec3(0.02f, 0f, 0.04f),
+                        easeInStart = 0f,
+                        easeInStop = 0.5f,
+                        easeOutStart = 1.2f,
+                        easeOutStop = 1.6f,
+                    ),
+                ),
+            ),
+            idEqB to testAnim(
+                basePriority = 3,
+                duration = 1.6f,
+                loop = true,
+                easeIn = 0.8f,
+                easeOut = 0.6f,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mTorso",
+                        priority = 3,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qEqB1), KeyframeAnim.RotKey(1.6f, qEqB2)),
+                        positions = emptyList(),
+                    ),
+                    KeyframeAnim.JointTrack(
+                        name = "mChest",
+                        priority = 3,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qEqB2)),
+                        positions = listOf(KeyframeAnim.PosKey(0f, Vec3(-0.02f, 0.01f, 0.02f))),
+                    ),
+                ),
+                constraints = listOf(
+                    constraint(
+                        chainLength = 2,
+                        type = AnimConstraints.CONSTRAINT_TYPE_PLANE,
+                        sourceVolume = "R_HAND",
+                        sourceOffset = Vec3(0.01f, -0.04f, 0f),
+                        targetVolume = "CHEST",
+                        targetOffset = Vec3(0.03f, -0.02f, 0.05f),
+                        easeInStart = 0f,
+                        easeInStop = 0.4f,
+                        easeOutStart = 1.2f,
+                        easeOutStop = 1.6f,
+                    ),
+                ),
+            ),
+            idHighNonLoop to testAnim(
+                basePriority = 4,
+                duration = 0.5f,
+                loop = false,
+                easeIn = 0.2f,
+                easeOut = 0.3f,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mHead",
+                        priority = 4,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qHigh)),
+                        positions = emptyList(),
+                    ),
+                    KeyframeAnim.JointTrack(
+                        name = "mTorso",
+                        priority = 4,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, qHigh)),
+                        positions = emptyList(),
+                    ),
+                ),
+            ),
+        )
+
+        val legacyPlayer = AnimationPlayer()
+        val flatPlayer = AnimationPlayer()
+        val workspace = AvatarPoseWorkspace()
+        val morph = customShapeMorph()
+        val jointOverrides = mapOf("mHead" to Vec3(0.01f, 0f, 0.09f))
+        val indexedOverrides = IndexedJointPosOverrides.fromMap(jointOverrides)
+        val poserOverrides = mapOf("mShoulderLeft" to Quat(-0.15f, 0.10f, 0.05f, 0.98f).normalized())
+        val resolve: (UUID) -> KeyframeAnim? = { anims[it] }
+
+        fun stepAndAssert(label: String, activeIds: List<UUID>, nowSec: Float, motion: AvatarMotionPose) {
+            legacyPlayer.syncActive(activeIds, nowSec)
+            flatPlayer.syncActive(activeIds, nowSec)
+            assertEquals("$label: hasTracks", legacyPlayer.trackIds().isNotEmpty(), flatPlayer.hasTracks())
+
+            val procedural = AvatarRig.proceduralLocalRotations(motion, nowSec)
+            val blended = legacyPlayer.evaluate(nowSec, baseRotations = procedural, resolve = resolve)
+            val expected = AvatarRig.computePose(
+                avatarScaleZ = 1.90f,
+                hoverZ = 0.08f,
+                motion = motion,
+                phaseSeconds = nowSec,
+                blendedPose = blended,
+                shapeMorph = morph,
+                jointPosOverrides = jointOverrides,
+                poserOverrides = poserOverrides,
+            )
+
+            AvatarRig.writeProceduralLocalRotationsInto(workspace, motion, nowSec)
+            val applied = flatPlayer.evaluateInto(nowSec, workspace, resolve)
+            assertEquals("$label: hasActiveKeyframeTracks", blended.hasActiveKeyframeTracks, applied)
+            val actual = AvatarRig.computePoseInto(
+                workspace = workspace,
+                avatarScaleZ = 1.90f,
+                hoverZ = 0.08f,
+                motion = motion,
+                phaseSeconds = nowSec,
+                shapeMorph = morph,
+                poserOverrides = poserOverrides,
+                indexedJointPosOverrides = indexedOverrides,
+                useWorkspaceAnim = true,
+            )
+            assertPoseEquals(expected, actual, label, eps = 1e-5f)
+        }
+
+        // 1. Mid-ease-in with equal-priority tie-break + priority override + pelvis pos + constraints + unknown joint.
+        stepAndAssert(
+            label = "mid-ease-in",
+            activeIds = listOf(idLow, idEqA, idEqB, idHighNonLoop),
+            nowSec = 0.25f,
+            motion = AvatarMotionPose.WALK,
+        )
+        // 2. Non-looping high-priority track begins auto-easing out while equal-priority tracks are active.
+        stepAndAssert(
+            label = "high-auto-ease-out",
+            activeIds = listOf(idLow, idEqA, idEqB, idHighNonLoop),
+            nowSec = 0.65f,
+            motion = AvatarMotionPose.WALK,
+        )
+        // 3. Non-looping track expired; stop idEqA so it eases out against idEqB & idLow.
+        stepAndAssert(
+            label = "eqA-ease-out",
+            activeIds = listOf(idLow, idEqB),
+            nowSec = 0.95f,
+            motion = AvatarMotionPose.RUN,
+        )
+        // 4. Mid-ease-out of idEqA.
+        stepAndAssert(
+            label = "eqA-mid-ease-out",
+            activeIds = listOf(idLow, idEqB),
+            nowSec = 1.20f,
+            motion = AvatarMotionPose.RUN,
+        )
+        // 5. Stop all remaining tracks and advance past ease-out so all tracks expire -> procedural fallback.
+        stepAndAssert(
+            label = "stop-all",
+            activeIds = emptyList(),
+            nowSec = 1.50f,
+            motion = AvatarMotionPose.STAND,
+        )
+        stepAndAssert(
+            label = "all-expired-procedural-fallback",
+            activeIds = emptyList(),
+            nowSec = 2.50f,
+            motion = AvatarMotionPose.STAND,
+        )
+        assertFalse("All tracks should have expired", flatPlayer.hasTracks())
+
+        // 6. Only unresolved track active -> procedural rotations retained, zero positions/constraints.
+        stepAndAssert(
+            label = "unresolved-only",
+            activeIds = listOf(idUnresolved),
+            nowSec = 3.00f,
+            motion = AvatarMotionPose.WALK,
+        )
+    }
+
+    @Test
+    fun evaluateIntoHandlesDynamicPoolGrowthBeyondInitialCapacities() {
+        val trackCount = 10
+        val rotJointsPerTrack = 20
+        val posJointsPerTrack = 5
+        val constraintsPerTrack = 2
+
+        val anims = LinkedHashMap<UUID, KeyframeAnim>(trackCount)
+        val activeIds = ArrayList<UUID>(trackCount)
+        for (t in 0 until trackCount) {
+            val id = UUID(2L, t.toLong() + 1L)
+            activeIds.add(id)
+            val joints = ArrayList<KeyframeAnim.JointTrack>(rotJointsPerTrack)
+            for (j in 0 until rotJointsPerTrack) {
+                val jointName = AvatarRig.JOINTS[(t * 3 + j) % AvatarRig.JOINTS.size].name
+                val q0 = Quat(0.05f * (t + 1) * 0.1f, -0.03f * (j % 5), 0.04f, 0.99f).normalized()
+                val q1 = Quat(-0.04f, 0.06f * ((t + j) % 4) * 0.2f, -0.02f, 0.98f).normalized()
+                val posKeys = if (j < posJointsPerTrack) {
+                    listOf(
+                        KeyframeAnim.PosKey(0f, Vec3(0.002f * t, -0.001f * j, 0.003f)),
+                        KeyframeAnim.PosKey(2f, Vec3(-0.001f * t, 0.002f * j, 0.001f)),
+                    )
+                } else {
+                    emptyList()
+                }
+                joints.add(
+                    KeyframeAnim.JointTrack(
+                        name = jointName,
+                        priority = (t % 4) + 1,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, q0), KeyframeAnim.RotKey(2f, q1)),
+                        positions = posKeys,
+                    ),
+                )
+            }
+            val constraints = List(constraintsPerTrack) { ci ->
+                constraint(
+                    chainLength = 2,
+                    type = if (ci % 2 == 0) AnimConstraints.CONSTRAINT_TYPE_POINT else AnimConstraints.CONSTRAINT_TYPE_PLANE,
+                    sourceVolume = if (ci % 2 == 0) "L_HAND" else "R_HAND",
+                    sourceOffset = Vec3(0.01f, 0.02f * (ci + 1), 0f),
+                    targetVolume = "CHEST",
+                    targetOffset = Vec3(0.02f, -0.01f * t * 0.1f, 0.03f),
+                )
+            }
+            anims[id] = testAnim(
+                basePriority = (t % 4) + 1,
+                duration = 2.0f,
+                loop = true,
+                easeIn = 0.6f,
+                easeOut = 0.4f,
+                joints = joints,
+                constraints = constraints,
+            )
+        }
+
+        val resolve: (UUID) -> KeyframeAnim? = { anims[it] }
+        val legacyPlayer = AnimationPlayer()
+        val flatPlayer = AnimationPlayer()
+        val workspace = AvatarPoseWorkspace()
+
+        legacyPlayer.syncActive(activeIds, 0f)
+        flatPlayer.syncActive(activeIds, 0f)
+
+        val nowSec = 0.35f // Partial ease-in so multiple tracks blend through the grown pools.
+        val procedural = AvatarRig.proceduralLocalRotations(AvatarMotionPose.WALK, nowSec)
+        val blended = legacyPlayer.evaluate(nowSec, baseRotations = procedural, resolve = resolve)
+        val expected = AvatarRig.computePose(
+            avatarScaleZ = 1.82f,
+            motion = AvatarMotionPose.WALK,
+            phaseSeconds = nowSec,
+            blendedPose = blended,
+        )
+
+        AvatarRig.writeProceduralLocalRotationsInto(workspace, AvatarMotionPose.WALK, nowSec)
+        val applied = flatPlayer.evaluateInto(nowSec, workspace, resolve)
+        assertTrue("Expected dynamic-growth evaluation to apply keyframe tracks", applied)
+        val actual = AvatarRig.computePoseInto(
+            workspace = workspace,
+            avatarScaleZ = 1.82f,
+            motion = AvatarMotionPose.WALK,
+            phaseSeconds = nowSec,
+            useWorkspaceAnim = true,
+        )
+        assertPoseEquals(expected, actual, "dynamic-pool-growth", eps = 1e-5f)
+    }
+
+    @Test
+    fun steadyStateEvaluateIntoAndComputePoseIntoAllocatesZeroBytes() {
+        val threadBean = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean ?: return
+        if (!threadBean.isThreadAllocatedMemorySupported) return
+        if (!threadBean.isThreadAllocatedMemoryEnabled) {
+            threadBean.isThreadAllocatedMemoryEnabled = true
+        }
+
+        val trackCount = 4
+        val rotJointCount = 80
+        val posJointCount = 16
+        val anims = HashMap<UUID, KeyframeAnim>(trackCount)
+        val activeIds = ArrayList<UUID>(trackCount)
+        for (t in 0 until trackCount) {
+            val id = UUID(3L, t.toLong() + 1L)
+            activeIds.add(id)
+            val joints = ArrayList<KeyframeAnim.JointTrack>(rotJointCount)
+            for (j in 0 until rotJointCount) {
+                val jointName = AvatarRig.JOINTS[(j * 2 + t) % AvatarRig.JOINTS.size].name
+                val q0 = Quat(0.1f, -0.05f * (t + 1), 0.08f, 0.98f).normalized()
+                val q1 = Quat(-0.08f, 0.12f, -0.06f * (t + 1), 0.98f).normalized()
+                val posKeys = if (j < posJointCount) {
+                    listOf(
+                        KeyframeAnim.PosKey(0f, Vec3(0.01f, -0.005f, 0.015f)),
+                        KeyframeAnim.PosKey(2f, Vec3(-0.01f, 0.005f, -0.005f)),
+                    )
+                } else {
+                    emptyList()
+                }
+                joints.add(
+                    KeyframeAnim.JointTrack(
+                        name = jointName,
+                        priority = (t % 3) + 1,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, q0), KeyframeAnim.RotKey(2f, q1)),
+                        positions = posKeys,
+                    ),
+                )
+            }
+            anims[id] = testAnim(
+                basePriority = (t % 3) + 1,
+                duration = 2.0f,
+                loop = true,
+                easeIn = 0.5f,
+                easeOut = 0.5f,
+                joints = joints,
+                constraints = if (t == 0) {
+                    listOf(
+                        constraint(
+                            chainLength = 2,
+                            type = AnimConstraints.CONSTRAINT_TYPE_POINT,
+                            sourceVolume = "L_HAND",
+                            sourceOffset = Vec3(0.01f, 0.04f, 0f),
+                            targetVolume = "CHEST",
+                            targetOffset = Vec3(0.02f, 0f, 0.04f),
+                        ),
+                    )
+                } else {
+                    emptyList()
+                },
+            )
+        }
+
+        val player = AnimationPlayer()
+        val workspace = AvatarPoseWorkspace()
+        val morph = customShapeMorph()
+        val indexedOverrides = IndexedJointPosOverrides.fromMap(mapOf("mHead" to Vec3(0.01f, 0f, 0.09f)))
+        val resolve: (UUID) -> KeyframeAnim? = { anims[it] }
+
+        player.syncActive(activeIds, 0f)
+
+        // Warmup so JIT compiles all paths and pools reach steady-state capacity.
+        var t = 0.1f
+        repeat(2500) {
+            player.syncActive(activeIds, t)
+            AvatarRig.writeProceduralLocalRotationsInto(workspace, AvatarMotionPose.WALK, t)
+            val _ = player.evaluateInto(t, workspace, resolve)
+            val _ = AvatarRig.computePoseInto(
+                workspace = workspace,
+                avatarScaleZ = 1.85f,
+                motion = AvatarMotionPose.WALK,
+                phaseSeconds = t,
+                shapeMorph = morph,
+                indexedJointPosOverrides = indexedOverrides,
+                useWorkspaceAnim = true,
+            )
+            t += 1f / 30f
+        }
+
+        val tid = Thread.currentThread().threadId()
+        val measuredTicks = 200
+        var syncBytes = 0L
+        var procBytes = 0L
+        var evalBytes = 0L
+        var poseBytes = 0L
+        repeat(measuredTicks) {
+            val b0 = threadBean.getThreadAllocatedBytes(tid)
+            player.syncActive(activeIds, t)
+            val b1 = threadBean.getThreadAllocatedBytes(tid)
+            AvatarRig.writeProceduralLocalRotationsInto(workspace, AvatarMotionPose.WALK, t)
+            val b2 = threadBean.getThreadAllocatedBytes(tid)
+            val _ = player.evaluateInto(t, workspace, resolve)
+            val b3 = threadBean.getThreadAllocatedBytes(tid)
+            val _ = AvatarRig.computePoseInto(
+                workspace = workspace,
+                avatarScaleZ = 1.85f,
+                motion = AvatarMotionPose.WALK,
+                phaseSeconds = t,
+                shapeMorph = morph,
+                indexedJointPosOverrides = indexedOverrides,
+                useWorkspaceAnim = true,
+            )
+            val b4 = threadBean.getThreadAllocatedBytes(tid)
+            syncBytes += b1 - b0
+            procBytes += b2 - b1
+            evalBytes += b3 - b2
+            poseBytes += b4 - b3
+            t += 1f / 30f
+        }
+        val allocatedBytes = syncBytes + procBytes + evalBytes + poseBytes
+        assertEquals(
+            "Expected 0 bytes allocated across $measuredTicks steady-state ticks " +
+                "(sync=$syncBytes, proc=$procBytes, eval=$evalBytes, pose=$poseBytes)",
+            0L,
+            allocatedBytes,
+        )
     }
 }

@@ -9,7 +9,9 @@ import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.WireReader
+import app.linkpoint.core.net.WireWriter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -90,6 +92,7 @@ class OutfitActionResultTest {
             assertEquals(OutfitActionResult.NotConnected, session.wearItemResult(meshItem))
             assertEquals(OutfitActionResult.NotConnected, session.takeOffWearableResult(WearableType.SHIRT))
             assertEquals(OutfitActionResult.NotConnected, session.takeOffWearableItemResult(meshItem.id))
+            assertEquals(OutfitActionResult.NotConnected, session.moveWearableLayerResult(meshItem.id, 1))
             assertEquals(OutfitActionResult.NotConnected, session.takeOffOrDetachItemResult(meshItem))
             assertEquals(OutfitActionResult.NotConnected, session.wearOutfitFolderResult(folderId, replace = true))
             assertEquals(OutfitActionResult.NotConnected, session.attachInventoryItemResult(meshItem, 5 or 0x80))
@@ -102,6 +105,7 @@ class OutfitActionResultTest {
             // Boolean compatibility delegates also return false without throwing when disconnected.
             assertFalse(session.wearItem(meshItem))
             assertFalse(session.takeOffWearable(WearableType.SHIRT))
+            assertFalse(session.moveWearableLayer(meshItem.id, 1))
             assertFalse(session.attachInventoryItem(meshItem, 5))
             assertFalse(session.detachInventoryItem(meshItem.id))
         } finally {
@@ -145,6 +149,48 @@ class OutfitActionResultTest {
                 // Non-worn clothing layer -> NotWorn (not RLVa)
                 val notWornRes = session.takeOffWearableResult(WearableType.SHIRT)
                 assertTrue(notWornRes is OutfitActionResult.NotWorn)
+                val moveNotWorn = session.moveWearableLayerResult(UUID.randomUUID(), 1)
+                assertTrue(moveNotWorn is OutfitActionResult.NotWorn)
+                val moveZeroDelta = session.moveWearableLayerResult(UUID.randomUUID(), 0)
+                assertTrue(moveZeroDelta is OutfitActionResult.Failed)
+
+                // Sync wearables with 1 tattoo layer, then add a 2nd, and test moveWearableLayerResult.
+                val tat1Id = UUID.randomUUID()
+                val tat1AssetId = UUID.randomUUID()
+                val tat2 = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "Freckles",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.TATTOO.code,
+                )
+                val initialWearablesBody = WireWriter()
+                    .uuid(sim.agent)
+                    .uuid(UUID.randomUUID())
+                    .u32(1L)
+                    .u8(1)
+                    .uuid(tat1Id)
+                    .uuid(tat1AssetId)
+                    .u8(WearableType.TATTOO.code and 0xFF)
+                    .toByteArray()
+                sim.inject(Outgoing(Msg.AgentWearablesUpdate, initialWearablesBody, true))
+                val _ = session.wornWearables.awaitState(what = "initial tattoo wearable") {
+                    it[WearableType.TATTOO]?.any { w -> w.itemId == tat1Id } == true
+                }
+
+                val singleLayerMove = session.moveWearableLayerResult(tat1Id, 1)
+                assertTrue(singleLayerMove is OutfitActionResult.Failed)
+
+                assertTrue(session.wearItemResult(tat2, replace = false) is OutfitActionResult.Success)
+                val boundaryMove = session.moveWearableLayerResult(tat1Id, -1)
+                assertTrue(boundaryMove is OutfitActionResult.Failed)
+
+                val reorderOk = session.moveWearableLayerResult(tat1Id, 1)
+                assertTrue(reorderOk is OutfitActionResult.Success)
+                assertEquals(listOf(tat2.id, tat1Id), session.wornWearables.value[WearableType.TATTOO]?.map { it.itemId })
 
                 // Unsupported item -> UnsupportedItem (not RLVa)
                 val unsupportedWear = session.wearItemResult(notecard)
@@ -191,11 +237,14 @@ class OutfitActionResultTest {
                 // RLVa restriction -> BlockedByRlva
                 session.rlva.enabled = true
                 val rlvRelayId = UUID.randomUUID()
-                session.rlva.processCommand(rlvRelayId, "RLV Relay", "@addoutfit=n")
+                val _ = session.rlva.processCommand(rlvRelayId, "RLV Relay", "@addattach=n")
                 val rlvaBlocked = session.attachInventoryItemResult(meshItem, 2)
                 assertTrue(rlvaBlocked is OutfitActionResult.BlockedByRlva)
+                val _ = session.rlva.processCommand(rlvRelayId, "RLV Relay", "@addoutfit=n")
+                val moveBlocked = session.moveWearableLayerResult(tat2.id, 1)
+                assertTrue(moveBlocked is OutfitActionResult.BlockedByRlva)
 
-                session.rlva.processCommand(rlvRelayId, "RLV Relay", "@detach=n")
+                val _ = session.rlva.processCommand(rlvRelayId, "RLV Relay", "@remattach=n")
                 val detachBlocked = session.detachWornObjectResult(778L, "Top Left")
                 assertTrue(detachBlocked is OutfitActionResult.BlockedByRlva)
             } finally {

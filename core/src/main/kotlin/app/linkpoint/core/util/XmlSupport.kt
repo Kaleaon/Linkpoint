@@ -9,9 +9,9 @@ import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.parsers.SAXParserFactory
 
 /**
- * Shared XXE-hardened DOM/SAX parsing, child-element traversal, and XML escaping helpers for `:core`.
+ * Shared XML escaping helpers and `:core`-internal XXE-hardened DOM/SAX parsing and child-element traversal helpers.
  */
-internal object XmlSupport {
+object XmlSupport {
     private val XXE_FEATURES = listOf(
         "http://apache.org/xml/features/disallow-doctype-decl" to true,
         "http://xml.org/sax/features/external-general-entities" to false,
@@ -22,7 +22,7 @@ internal object XmlSupport {
         "http://apache.org/xml/features/nonvalidating/load-external-dtd" to false
         )
 
-    fun newSafeDocumentBuilder(): DocumentBuilder {
+    internal fun newSafeDocumentBuilder(): DocumentBuilder {
         val factory = DocumentBuilderFactory.newInstance()
         // Never resolve DTDs or external entities on untrusted XML inputs.
         for ((feature, value) in XXE_FEATURES) {
@@ -32,7 +32,7 @@ internal object XmlSupport {
         return factory.newDocumentBuilder()
     }
 
-    fun newHardenedSaxParserFactory(): SAXParserFactory = SAXParserFactory.newInstance().apply {
+    internal fun newHardenedSaxParserFactory(): SAXParserFactory = SAXParserFactory.newInstance().apply {
         isNamespaceAware = false
         val _ = runCatching { isXIncludeAware = false }
         // Never resolve DTDs or external entities on untrusted XML inputs.
@@ -41,9 +41,9 @@ internal object XmlSupport {
         }
     }
 
-    fun parseDocument(bytes: ByteArray): Document = newSafeDocumentBuilder().parse(ByteArrayInputStream(bytes))
+    internal fun parseDocument(bytes: ByteArray): Document = newSafeDocumentBuilder().parse(ByteArrayInputStream(bytes))
 
-    fun childElements(parent: Element?): List<Element> {
+    internal fun childElements(parent: Element?): List<Element> {
         parent ?: return emptyList()
         val out = ArrayList<Element>()
         var node: Node? = parent.firstChild
@@ -54,7 +54,7 @@ internal object XmlSupport {
         return out
     }
 
-    fun firstChildByTag(parent: Element?, tag: String): Element? {
+    internal fun firstChildByTag(parent: Element?, tag: String): Element? {
         parent ?: return null
         var node: Node? = parent.firstChild
         while (node != null) {
@@ -64,7 +64,7 @@ internal object XmlSupport {
         return null
     }
 
-    fun childElementsByTag(parent: Element?, tag: String): List<Element> {
+    internal fun childElementsByTag(parent: Element?, tag: String): List<Element> {
         parent ?: return emptyList()
         val out = ArrayList<Element>()
         var node: Node? = parent.firstChild

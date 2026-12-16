@@ -11,6 +11,8 @@ import app.linkpoint.core.scene.GltfMaterial
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PredictivePreloadTelemetry
 import app.linkpoint.core.scene.PredictiveTexturePreloader
+import app.linkpoint.core.scene.PredictiveTextureUsage
+import app.linkpoint.core.scene.PredictiveTextureUsageHint
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
@@ -837,5 +839,249 @@ class PredictiveTexturePreloaderTest {
         } finally {
             collectJob.cancel()
         }
+    }
+
+    @Test
+    fun planPreloadsEmitsPerSlotColorSpaceAndRgb565UsageHints() {
+        val store = SceneStore()
+        val pose = CameraPose(Vec3(0f, 0f, 20f), Vec3(1f, 0f, 20f), Vec3(0f, 0f, 1f), 60f)
+
+        val bakedHead = UUID.randomUUID()
+        val litDefaultTex = UUID.randomUUID()
+        val fullbrightFaceTex = UUID.randomUUID()
+        val pbrBaseTex = UUID.randomUUID()
+        val pbrEmissiveTex = UUID.randomUUID()
+        val pbrNormalTex = UUID.randomUUID()
+        val pbrMrTex = UUID.randomUUID()
+        val matId = UUID.randomUUID()
+
+        val avatarId = UUID.randomUUID()
+        val avatar =
+            SimObject(
+                localId = 10L,
+                fullId = avatarId,
+                pcode = PCode.AVATAR,
+                position = Vec3(-6f, 0f, 20f),
+                textures =
+                TextureEntry(
+                    default = FaceAppearance(FaceAppearance.NULL_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    faces = mapOf(AvatarTextureSlots.HEAD_BAKED to FaceAppearance(bakedHead, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f)),
+                ),
+            )
+        store.putForTest(avatar)
+
+        val prim =
+            SimObject(
+                localId = 11L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(-8f, 0f, 20f),
+                textures =
+                TextureEntry(
+                    default = FaceAppearance(litDefaultTex, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = false),
+                    faces =
+                    mapOf(
+                        1 to FaceAppearance(fullbrightFaceTex, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = true),
+                    ),
+                ),
+                materialIds = listOf(matId),
+            )
+        store.putForTest(prim)
+
+        val pbrMaterial =
+            GltfMaterial(
+                textures =
+                mapOf(
+                    TextureSlot.BASE_COLOR to pbrBaseTex,
+                    TextureSlot.EMISSIVE to pbrEmissiveTex,
+                    TextureSlot.NORMAL to pbrNormalTex,
+                    TextureSlot.METALLIC_ROUGHNESS to pbrMrTex,
+                ),
+            )
+
+        val preloader = PredictiveTexturePreloader(minIntervalMs = 0L)
+        val (_, plan) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                scene = store,
+                selfId = null,
+                peekMaterial = { id -> if (id == matId) pbrMaterial else null },
+                maxRequests = 16,
+            )
+        val hintsById = plan.associate { it.textureId to it.usageHint }
+
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[bakedHead])
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[litDefaultTex])
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[pbrBaseTex])
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[pbrEmissiveTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_COLOR, hintsById[fullbrightFaceTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[pbrNormalTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[pbrMrTex])
+
+        assertTrue(hintsById[bakedHead]!!.wantsSrgb)
+        assertFalse(hintsById[bakedHead]!!.wantsLinear)
+        assertTrue(hintsById[bakedHead]!!.allowCompactRgb565)
+
+        assertFalse(hintsById[fullbrightFaceTex]!!.wantsSrgb)
+        assertTrue(hintsById[fullbrightFaceTex]!!.wantsLinear)
+        assertTrue(hintsById[fullbrightFaceTex]!!.allowCompactRgb565)
+
+        assertFalse(hintsById[pbrNormalTex]!!.wantsSrgb)
+        assertTrue(hintsById[pbrNormalTex]!!.wantsLinear)
+        assertFalse(hintsById[pbrNormalTex]!!.allowCompactRgb565)
+        assertFalse(hintsById[pbrMrTex]!!.allowCompactRgb565)
+    }
+
+    @Test
+    fun planPreloadsMergesMultiRoleHintsWithoutDroppingColorSpacesOrRelaxingRgb565() {
+        val store = SceneStore()
+        val pose = CameraPose(Vec3(0f, 0f, 20f), Vec3(1f, 0f, 20f), Vec3(0f, 0f, 1f), 60f)
+
+        val sharedColorAndFullbright = UUID.randomUUID()
+        val sharedLitAndNormal = UUID.randomUUID()
+        val sharedFullbrightAndMr = UUID.randomUUID()
+        val matId = UUID.randomUUID()
+
+        val prim =
+            SimObject(
+                localId = 20L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(-7f, 0f, 20f),
+                textures =
+                TextureEntry(
+                    default = FaceAppearance(sharedColorAndFullbright, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = false),
+                    faces =
+                    mapOf(
+                        1 to FaceAppearance(sharedColorAndFullbright, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = true),
+                        2 to FaceAppearance(sharedLitAndNormal, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = false),
+                        3 to FaceAppearance(sharedFullbrightAndMr, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = true),
+                    ),
+                ),
+                materialIds = listOf(matId),
+            )
+        store.putForTest(prim)
+
+        val pbrMaterial =
+            GltfMaterial(
+                textures =
+                mapOf(
+                    TextureSlot.NORMAL to sharedLitAndNormal,
+                    TextureSlot.METALLIC_ROUGHNESS to sharedFullbrightAndMr,
+                ),
+            )
+
+        val preloader = PredictiveTexturePreloader(minIntervalMs = 0L)
+        val (_, plan) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                scene = store,
+                selfId = null,
+                peekMaterial = { id -> if (id == matId) pbrMaterial else null },
+                maxRequests = 16,
+            )
+        val hintsById = plan.associate { it.textureId to it.usageHint }
+
+        val cfHint = hintsById[sharedColorAndFullbright]!!
+        assertTrue("Merged lit+fullbright must keep SRGB", cfHint.wantsSrgb)
+        assertTrue("Merged lit+fullbright must keep LINEAR", cfHint.wantsLinear)
+        assertTrue("Merged lit+fullbright keeps RGB565 allowed", cfHint.allowCompactRgb565)
+
+        val lnHint = hintsById[sharedLitAndNormal]!!
+        assertTrue("Merged lit+normal must keep SRGB", lnHint.wantsSrgb)
+        assertTrue("Merged lit+normal must keep LINEAR", lnHint.wantsLinear)
+        assertFalse("Merged lit+normal must not relax disabled RGB565", lnHint.allowCompactRgb565)
+        assertFalse("Merged lit+normal linear slot must keep RGB565 disabled", lnHint.allowCompactRgb565ForLinear)
+
+        val fmHint = hintsById[sharedFullbrightAndMr]!!
+        assertFalse("Merged fullbright+metallicRoughness should not add SRGB", fmHint.wantsSrgb)
+        assertTrue("Merged fullbright+metallicRoughness must keep LINEAR", fmHint.wantsLinear)
+        assertFalse("Merged fullbright+metallicRoughness must not relax disabled RGB565", fmHint.allowCompactRgb565)
+    }
+
+    @Test
+    fun planPreloadsClassifiesColorAndLinearDataTextureUsage() {
+        val preloader = PredictiveTexturePreloader()
+        val store = SceneStore()
+        val pose =
+            CameraPose(
+                eye = Vec3(0f, 0f, 20f),
+                center = Vec3(1f, 0f, 20f),
+                up = Vec3(0f, 0f, 1f),
+                fovYDegrees = 60f,
+            )
+
+        val bakedHeadTex = UUID.randomUUID()
+        val diffuseTex = UUID.randomUUID()
+        val baseColorTex = UUID.randomUUID()
+        val emissiveTex = UUID.randomUUID()
+        val normalTex = UUID.randomUUID()
+        val mrTex = UUID.randomUUID()
+        val materialId = UUID.randomUUID()
+
+        val avatarId = UUID.randomUUID()
+        store.putForTest(
+            SimObject(
+                localId = 10L,
+                fullId = avatarId,
+                pcode = PCode.AVATAR,
+                position = Vec3(-8f, 0f, 20f),
+                textures =
+                TextureEntry(
+                    default = FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    faces = mapOf(
+                        AvatarTextureSlots.HEAD_BAKED to FaceAppearance(
+                            bakedHeadTex,
+                            floatArrayOf(1f, 1f, 1f, 1f),
+                            1f,
+                            1f,
+                            0f,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        store.putForTest(
+            SimObject(
+                localId = 11L,
+                position = Vec3(-9f, 2f, 20f),
+                textures = solidTexEntry(diffuseTex),
+                materialIds = listOf(materialId),
+            ),
+        )
+
+        val pbrMaterial =
+            GltfMaterial(
+                textures = mapOf(
+                    TextureSlot.BASE_COLOR to baseColorTex,
+                    TextureSlot.EMISSIVE to emissiveTex,
+                    TextureSlot.NORMAL to normalTex,
+                    TextureSlot.METALLIC_ROUGHNESS to mrTex,
+                ),
+            )
+
+        val (_, plan) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = store,
+                selfId = null,
+                peekMaterial = { id -> if (id == materialId) pbrMaterial else null },
+                maxRequests = 16,
+            )
+
+        val usageById = plan.associate { it.textureId to it.usage }
+        assertEquals(PredictiveTextureUsage.SRGB_COLOR, usageById[bakedHeadTex])
+        assertEquals(PredictiveTextureUsage.SRGB_COLOR, usageById[diffuseTex])
+        assertEquals(PredictiveTextureUsage.SRGB_COLOR, usageById[baseColorTex])
+        assertEquals(PredictiveTextureUsage.SRGB_COLOR, usageById[emissiveTex])
+        assertEquals(PredictiveTextureUsage.LINEAR_DATA, usageById[normalTex])
+        assertEquals(PredictiveTextureUsage.LINEAR_DATA, usageById[mrTex])
     }
 }

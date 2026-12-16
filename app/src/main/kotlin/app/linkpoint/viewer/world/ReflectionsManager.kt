@@ -43,6 +43,7 @@ class ReflectionsManager(
         maxTotalRetainedBytes = 512L * 1024L,
     ),
     workerExecutor: ExecutorService? = null,
+    private val textureDestroyer: FilamentTextureDestroyer? = null,
 ) {
     /** Environment snapshot paired with a newly installed cubemap for atomic IndirectLight sync. */
     data class InstalledReflections(
@@ -82,7 +83,10 @@ class ReflectionsManager(
      * Dispatches asynchronous cubemap generation when the sky fingerprint changes and installs
      * any ready background cubemap on the render thread. Returns true only when a new cubemap
      * and skybox were installed during this call; never blocks the render thread on
-     * [DynamicCubemap.generate].
+     * [DynamicCubemap.generate]. When [allowRebuild] is false (e.g. Battery Saver, GPU overload,
+     * thermal throttling, or `CONSERVE` budget tier), returns false immediately without dispatching
+     * new worker rebuilds or 7-mip uploads while keeping the last installed cubemap and skybox
+     * bound.
      */
     fun update(
         engine: Engine,
@@ -90,7 +94,9 @@ class ReflectionsManager(
         sample: EnvSample,
         ambient: FloatArray,
         attachToScene: Boolean = true,
+        allowRebuild: Boolean = true,
     ): Boolean {
+        if (!allowRebuild) return false
         val fp = DynamicSH.fingerprint(
             sample.shIrradiance,
             DynamicSH.iblIntensity(ambient, sample.sky.reflectionProbeAmbiance),
@@ -101,7 +107,7 @@ class ReflectionsManager(
         }
         if (!formatSupported) return false
         if (fp != lastFingerprint) {
-            val _ = scheduler.request(fp, sample, ambient)
+            val _ = scheduler.request(fp, sample, ambient, allowRebuild = allowRebuild)
         }
         return pollAndInstall(engine, scene, attachToScene = attachToScene) != null
     }
@@ -128,7 +134,11 @@ class ReflectionsManager(
         val newSkybox = try {
             Skybox.Builder().environment(newTexture).showSun(false).build(engine)
         } catch (_: Exception) {
-            engine.destroyTexture(newTexture)
+            if (textureDestroyer != null) {
+                textureDestroyer.destroyImmediately(newTexture)
+            } else {
+                engine.destroyTexture(newTexture)
+            }
             scheduler.clearRequestedOnFailure(ready.fingerprint)
             return null
         }
@@ -144,7 +154,13 @@ class ReflectionsManager(
         texture = newTexture
         if (attachToScene) scene.skybox = newSkybox
         retiredSkybox?.let { engine.destroySkybox(it) }
-        retiredTexture?.let { engine.destroyTexture(it) }
+        retiredTexture?.let {
+            if (textureDestroyer != null) {
+                textureDestroyer.enqueue(it)
+            } else {
+                engine.destroyTexture(it)
+            }
+        }
         retiredSkybox = oldSkybox
         retiredTexture = oldTexture
         lastFingerprint = ready.fingerprint
@@ -157,7 +173,13 @@ class ReflectionsManager(
     fun destroyRetired(engine: Engine) {
         retiredSkybox?.let { engine.destroySkybox(it) }
         retiredSkybox = null
-        retiredTexture?.let { engine.destroyTexture(it) }
+        retiredTexture?.let {
+            if (textureDestroyer != null) {
+                textureDestroyer.enqueue(it)
+            } else {
+                engine.destroyTexture(it)
+            }
+        }
         retiredTexture = null
     }
 
@@ -181,7 +203,13 @@ class ReflectionsManager(
         texture = null
         if (attachToScene) scene.skybox = flat
         oldSkybox?.let { engine.destroySkybox(it) }
-        oldTexture?.let { engine.destroyTexture(it) }
+        oldTexture?.let {
+            if (textureDestroyer != null) {
+                textureDestroyer.enqueue(it)
+            } else {
+                engine.destroyTexture(it)
+            }
+        }
         destroyRetired(engine)
         lastFingerprint = null
     }
@@ -215,7 +243,11 @@ class ReflectionsManager(
                 )
             }
         } catch (_: Exception) {
-            engine.destroyTexture(texture)
+            if (textureDestroyer != null) {
+                textureDestroyer.destroyImmediately(texture)
+            } else {
+                engine.destroyTexture(texture)
+            }
             return null
         }
         return texture
@@ -226,9 +258,24 @@ class ReflectionsManager(
         scene.skybox = null
         skybox?.let { engine.destroySkybox(it) }
         skybox = null
-        texture?.let { engine.destroyTexture(it) }
+        texture?.let {
+            if (textureDestroyer != null) {
+                textureDestroyer.destroyImmediately(it)
+            } else {
+                engine.destroyTexture(it)
+            }
+        }
         texture = null
-        destroyRetired(engine)
+        retiredSkybox?.let { engine.destroySkybox(it) }
+        retiredSkybox = null
+        retiredTexture?.let {
+            if (textureDestroyer != null) {
+                textureDestroyer.destroyImmediately(it)
+            } else {
+                engine.destroyTexture(it)
+            }
+        }
+        retiredTexture = null
         lastFingerprint = null
     }
 
@@ -310,10 +357,17 @@ internal class AsyncCubemapScheduler(
     @Volatile private var installedFingerprint: Long? = null
 
     /**
-     * Submits a background cubemap build + per-level pack for [fingerprint] unless it is already
-     * installed or in flight. Returns true when a new worker job was enqueued.
+     * Submits a background cubemap build + per-level pack for [fingerprint] unless [allowRebuild]
+     * is false or it is already installed or in flight. Returns true when a new worker job was
+     * enqueued.
      */
-    fun request(fingerprint: Long, sample: EnvSample, ambient: FloatArray): Boolean {
+    fun request(
+        fingerprint: Long,
+        sample: EnvSample,
+        ambient: FloatArray,
+        allowRebuild: Boolean = true,
+    ): Boolean {
+        if (!allowRebuild) return false
         if (fingerprint == installedFingerprint || fingerprint == requestedFingerprint) return false
         val gen = generation.incrementAndGet()
         requestedFingerprint = fingerprint

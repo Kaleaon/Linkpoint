@@ -35,6 +35,8 @@ object Caps {
         "GetMesh2",
         "FetchInventory2",
         "FetchInventoryDescendents2",
+        "FetchLib2",
+        "FetchLibDescendents2",
         "InventoryAPIv3",
         "ExtEnvironment",
         "ParcelVoiceInfoRequest",
@@ -55,6 +57,7 @@ object Caps {
         "ReadOfflineMsgs",
         "SimulatorFeatures",
         "AgentPreferences",
+        "UpdateAgentInformation",
         "GetDisplayNames",
         "SetDisplayName",
         "UpdateAvatarAppearance",
@@ -64,6 +67,10 @@ object Caps {
         "UploadBakedTexture",
         "SendUserReportWithScreenshot",
         "GroupBanList",
+        "GetObjectPhysicsData",
+        "UpdateAgentExperiences",
+        "GetExperienceInfo",
+        "AgentExperiences",
     )
 
     private val LOCAL_WANTED = listOf(
@@ -74,6 +81,8 @@ object Caps {
         "GetMesh2",
         "FetchInventoryDescendents2",
         "FetchInventory2",
+        "FetchLibDescendents2",
+        "FetchLib2",
         "SimulatorFeatures",
     )
 
@@ -81,6 +90,9 @@ object Caps {
         "InventoryAPIv3",
         "VoiceSignalingRequest",
         "SpatialVoiceModerationRequest",
+        "UpdateAgentExperiences",
+        "GetExperienceInfo",
+        "AgentExperiences",
     )
 
     /**

@@ -13,7 +13,9 @@ import app.linkpoint.core.scene.LlMesh
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.MeshFetcher
 import app.linkpoint.core.scene.MeshLod
+import app.linkpoint.core.scene.ObjectMediaPlayback.MediaImplState
 import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.PickHit
 import app.linkpoint.core.scene.PrimVolume
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.Sculpt
@@ -21,6 +23,9 @@ import app.linkpoint.core.scene.SculptFetcher
 import app.linkpoint.core.scene.SculptKind
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.WaterPrim
+import app.linkpoint.viewer.ui.SharedMediaLogic
+import app.linkpoint.viewer.ui.runConnectedSessionAction
 import app.linkpoint.viewer.world.HudLayoutTransform
 import app.linkpoint.viewer.world.HudPickHit
 import app.linkpoint.viewer.world.VirtualWorldNode
@@ -44,7 +49,7 @@ data class HudAccessibilitySnapshot(
 class SharedHudPassCoordinator(
     private val scene: SceneStore,
     private val knownName: (UUID) -> String?,
-    private val touchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3) -> Unit,
+    private val touchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3, normal: Vec3, binormal: Vec3) -> Unit,
     private val requestMesh: (UUID) -> Unit,
     private val peekMesh: (UUID, String) -> LlMesh.Decoded?,
     private val hasMeshFailure: (UUID) -> Boolean,
@@ -53,6 +58,8 @@ class SharedHudPassCoordinator(
     private val hasSculptFailure: (UUID) -> Boolean,
     private val lodFactorProvider: () -> Float,
     private val geometrySignature: (SimObject) -> Int,
+    private val mediaImplProvider: (UUID, Int) -> MediaImplState? = { _, _ -> null },
+    private val onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
 ) {
     constructor(
         session: ViewerSession,
@@ -60,11 +67,14 @@ class SharedHudPassCoordinator(
         sculpts: SculptFetcher,
         lodFactorProvider: () -> Float,
         geometrySignature: (SimObject) -> Int,
+        onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
     ) : this(
         scene = session.scene,
         knownName = session::knownName,
-        touchObject = { localId, faceIndex, position, uv, st ->
-            session.touchObject(localId, faceIndex, position, uv, st)
+        touchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+            val _ = runConnectedSessionAction(session) {
+                val _ = session.touchObject(localId, faceIndex, position, uv, st, normal, binormal)
+            }
         },
         requestMesh = meshes::request,
         peekMesh = { id, lod -> meshes.peek(id, lod) },
@@ -74,13 +84,22 @@ class SharedHudPassCoordinator(
         hasSculptFailure = { id -> sculpts.failure(id) != null },
         lodFactorProvider = lodFactorProvider,
         geometrySignature = geometrySignature,
+        mediaImplProvider = { fullId, faceIndex -> session.mediaImplFor(fullId, faceIndex) },
+        onHudMediaPickProvider = onHudMediaPickProvider,
     )
 
     @Volatile
     private var a11ySnapshots: Map<Long, HudAccessibilitySnapshot> = emptyMap()
 
     fun snapshotFor(hudId: Long): HudAccessibilitySnapshot? {
-        a11ySnapshots[hudId]?.let { return it }
+        a11ySnapshots[hudId]?.let { cached ->
+            val liveRoot = scene.get(hudId)
+            return if (liveRoot != null && liveRoot.attachmentPoint != cached.rootObj.attachmentPoint) {
+                cached.copy(rootObj = liveRoot)
+            } else {
+                cached
+            }
+        }
         val root = scene.get(hudId) ?: return null
         val ms = scene.members(root)
         val pls = ms.mapNotNull { o ->
@@ -164,13 +183,26 @@ class SharedHudPassCoordinator(
             HudPickPrim(liveObj.localId, p, liveObj.scale, faces, appearancesFor(liveObj, faces))
         }
         val hit = HudLayout.pick(origin, dir, prims) ?: return null
-        val position = HudLayout.touchPosition(point, x, y, viewWidth.toFloat(), viewHeight.toFloat())
+        val position = HudLayout.touchPosition(
+            point = point,
+            touchX = x,
+            touchY = y,
+            viewportWidth = viewWidth.toFloat(),
+            viewportHeight = viewHeight.toFloat(),
+            userScale = transform.scaleFactor,
+            offsetH = transform.offsetX,
+            offsetV = transform.offsetY,
+            paddingH = transform.paddingH,
+            paddingTop = transform.paddingTop,
+            paddingBottom = transform.paddingBottom,
+        )
         return HudPickHit(hudRootId, point, hit, position)
     }
 
     /**
      * A tap on any visible HUD: pick the front-most face under it (HUD-local ray pick,
-     * [HudLayout.pick]) and send the grab/degrab pair with SurfaceInfo.
+     * [HudLayout.pick]), route qualifying first-click Shared Media faces to `onHudMediaPick`,
+     * or otherwise send the grab/degrab pair with SurfaceInfo.
      */
     fun onTap(
         visibleIds: List<Long>,
@@ -181,8 +213,27 @@ class SharedHudPassCoordinator(
         viewHeight: Int,
     ): Boolean {
         val hit = pickAt(visibleIds, transformFor, x, y, viewWidth, viewHeight) ?: return false
-        touchObject(hit.pick.localId, hit.pick.faceIndex, hit.position, hit.pick.uv, hit.pick.st)
-        return true
+        val liveObj = scene.get(hit.pick.localId)
+        if (liveObj != null &&
+            tryDispatchHudMediaPick(
+                obj = liveObj,
+                faceIndex = hit.pick.faceIndex,
+                position = hit.position,
+                localPos = hit.pick.position,
+                uv = hit.pick.uv,
+                st = hit.pick.st,
+                normal = hit.pick.normal,
+                binormal = hit.pick.binormal,
+            )
+        ) {
+            return true
+        }
+        return try {
+            touchObject(hit.pick.localId, hit.pick.faceIndex, hit.position, hit.pick.uv, hit.pick.st, hit.pick.normal, hit.pick.binormal)
+            true
+        } catch (_: IllegalStateException) {
+            false
+        }
     }
 
     /**
@@ -320,6 +371,92 @@ class SharedHudPassCoordinator(
     }
 
     /**
+     * Project visible HUD prim `llSetText` hovertext into 2D screen-space [ProjectedWorldLabel]s
+     * using the active HUD projection matrix ([HudLayout.fitMatrix]), ordered front-most HUD first
+     * so HUD status text draws cleanly over 3D world labels in `ProjectedWorldLabelOverlay`.
+     */
+    fun projectedHoverLabels(
+        visibleIds: List<Long>,
+        transformFor: (Long) -> HudLayoutTransform,
+        viewWidth: Int,
+        viewHeight: Int,
+    ): List<ProjectedWorldLabel> {
+        if (visibleIds.isEmpty() || viewWidth <= 0 || viewHeight <= 0) return emptyList()
+
+        val safeAspect = (viewWidth.toFloat() / viewHeight.coerceAtLeast(1)).coerceAtLeast(0.1f)
+        val cornerOffsets = floatArrayOf(-0.5f, 0.5f)
+        var out: ArrayList<ProjectedWorldLabel>? = null
+
+        for (orderIndex in visibleIds.lastIndex downTo 0) {
+            val hudId = visibleIds[orderIndex]
+            val snap = snapshotFor(hudId) ?: continue
+            var fit: FloatArray? = null
+
+            for (p in snap.placements) {
+                val liveObj = scene.get(p.obj.localId) ?: p.obj
+                if (!liveObj.hasVisibleHoverText) continue
+                if (WaterPrim.isWaterMarker(liveObj.text)) continue
+                val sanitizedText = WorldLabelProjector.sanitizeHoverText(liveObj.text) ?: continue
+
+                val matrix = fit ?: run {
+                    val point = AttachmentPoint.of(snap.rootObj.attachmentPoint)
+                    val transform = transformFor(hudId)
+                    HudLayout.fitMatrix(
+                        extents = snap.extents,
+                        userScale = transform.scaleFactor,
+                        offsetH = transform.offsetX,
+                        offsetV = transform.offsetY,
+                        anchorY = point?.anchorY ?: 0f,
+                        anchorZ = point?.anchorZ ?: 0f,
+                        aspect = safeAspect,
+                        zOffset = orderIndex * HUD_LAYER_Z_STEP,
+                        maxDepth = HUD_LAYER_MAX_DEPTH,
+                        paddingH = transform.paddingH,
+                        paddingTop = transform.paddingTop,
+                        paddingBottom = transform.paddingBottom,
+                    ).also { fit = it }
+                }
+
+                val s = liveObj.scale
+                var minPx = Float.MAX_VALUE
+                var maxPx = -Float.MAX_VALUE
+                var minPy = Float.MAX_VALUE
+                var maxPy = -Float.MAX_VALUE
+                for (sx in cornerOffsets) {
+                    for (sy in cornerOffsets) {
+                        for (sz in cornerOffsets) {
+                            val hudPt = p.position + p.rotation.rotate(Vec3(sx * s.x, sy * s.y, sz * s.z))
+                            val viewPt = HudLayout.applyMatrix(matrix, hudPt)
+                            val px = ((viewPt.x / safeAspect) + 1f) * 0.5f * viewWidth
+                            val py = (1f - viewPt.y) * 0.5f * viewHeight
+                            if (px < minPx) minPx = px
+                            if (px > maxPx) maxPx = px
+                            if (py < minPy) minPy = py
+                            if (py > maxPy) maxPy = py
+                        }
+                    }
+                }
+
+                if (!minPx.isFinite() || !maxPx.isFinite() || !minPy.isFinite() || !maxPy.isFinite()) continue
+                if (maxPx < 0f || minPx > viewWidth.toFloat() || maxPy < 0f || minPy > viewHeight.toFloat()) continue
+
+                val target = out ?: ArrayList<ProjectedWorldLabel>(4).also { out = it }
+                target += ProjectedWorldLabel(
+                    localId = liveObj.localId,
+                    kind = ProjectedWorldLabelKind.HOVER_TEXT,
+                    text = sanitizedText,
+                    secondaryText = null,
+                    textColorArgb = liveObj.textColor,
+                    screenX = ((minPx + maxPx) * 0.5f).coerceIn(0f, viewWidth.toFloat()),
+                    screenY = minPy.coerceIn(0f, viewHeight.toFloat()),
+                    distanceMeters = 0f,
+                )
+            }
+        }
+        return out ?: emptyList()
+    }
+
+    /**
      * Trigger a HUD touch on [localId] from an accessibility `ACTION_CLICK`, preferring exact
      * ray-picked face/UV/ST coordinates at `(centerX, centerY)` and falling back to center UV
      * if mesh geometry is still streaming or hollow at center.
@@ -350,15 +487,21 @@ class SharedHudPassCoordinator(
         val placement = targetPlacement ?: return false
         val point = AttachmentPoint.of(snap.rootObj.attachmentPoint) ?: return false
         val liveObj = scene.get(localId) ?: placement.obj
-        val position = HudLayout.touchPosition(
-            point,
-            centerX,
-            centerY,
-            viewWidth.coerceAtLeast(1).toFloat(),
-            viewHeight.coerceAtLeast(1).toFloat(),
-        )
         val safeAspect = (viewWidth.toFloat() / viewHeight.coerceAtLeast(1)).coerceAtLeast(0.1f)
         val transform = transformFor(snap.rootObj.localId)
+        val position = HudLayout.touchPosition(
+            point = point,
+            touchX = centerX,
+            touchY = centerY,
+            viewportWidth = viewWidth.coerceAtLeast(1).toFloat(),
+            viewportHeight = viewHeight.coerceAtLeast(1).toFloat(),
+            userScale = transform.scaleFactor,
+            offsetH = transform.offsetX,
+            offsetV = transform.offsetY,
+            paddingH = transform.paddingH,
+            paddingTop = transform.paddingTop,
+            paddingBottom = transform.paddingBottom,
+        )
         val faces = cpuFacesFor(liveObj)
         if (faces != null) {
             val ndcX = 2f * centerX / viewWidth.coerceAtLeast(1) - 1f
@@ -380,15 +523,105 @@ class SharedHudPassCoordinator(
             val pickPrim = HudPickPrim(localId, placement, liveObj.scale, faces, appearancesFor(liveObj, faces))
             val hit = HudLayout.pick(origin, dir, listOf(pickPrim))
             if (hit != null) {
-                touchObject(hit.localId, hit.faceIndex, position, hit.uv, hit.st)
-                return true
+                if (tryDispatchHudMediaPick(
+                        obj = liveObj,
+                        faceIndex = hit.faceIndex,
+                        position = position,
+                        localPos = hit.position,
+                        uv = hit.uv,
+                        st = hit.st,
+                        normal = hit.normal,
+                        binormal = hit.binormal,
+                    )
+                ) {
+                    return true
+                }
+                return try {
+                    touchObject(hit.localId, hit.faceIndex, position, hit.uv, hit.st, hit.normal, hit.binormal)
+                    true
+                } catch (_: IllegalStateException) {
+                    false
+                }
             }
         }
 
-        val defaultUv = Vec3(0.5f, 0.5f, 0f)
-        val defaultSt = HudLayout.stCoords(0.5f, 0.5f, liveObj.textures?.face(0))
-        touchObject(localId, 0, position, defaultUv, defaultSt)
+        val defaultSt = Vec3(0.5f, 0.5f, 0f)
+        val fallbackMediaFace = resolveFirstClickMediaFaceForFallback(liveObj)
+        if (fallbackMediaFace != null) {
+            val onMediaPick = onHudMediaPickProvider()
+            if (onMediaPick != null) {
+                val mediaUv = HudLayout.stCoords(0.5f, 0.5f, liveObj.textures?.face(fallbackMediaFace.faceIndex))
+                onMediaPick(
+                    buildHudMediaPickHit(
+                        obj = liveObj,
+                        faceIndex = fallbackMediaFace.faceIndex,
+                        position = position,
+                        uv = mediaUv,
+                        st = defaultSt,
+                    ),
+                )
+                return true
+            }
+        }
+        val defaultUv = HudLayout.stCoords(0.5f, 0.5f, liveObj.textures?.face(0))
+        return try {
+            touchObject(localId, 0, position, defaultUv, defaultSt, Vec3.ZERO, Vec3.ZERO)
+            true
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
+    private fun tryDispatchHudMediaPick(
+        obj: SimObject,
+        faceIndex: Int,
+        position: Vec3,
+        localPos: Vec3,
+        uv: Vec3,
+        st: Vec3,
+        normal: Vec3,
+        binormal: Vec3,
+    ): Boolean {
+        val onMediaPick = onHudMediaPickProvider() ?: return false
+        val mediaImpl = obj.fullId?.let { mediaImplProvider(it, faceIndex) }
+        val resolved = SharedMediaLogic.shouldOpenSharedMediaOnFirstClick(
+            obj = obj,
+            pickedFaceIndex = faceIndex,
+            mediaImpl = mediaImpl,
+            settingAllows = true,
+        ) ?: return false
+        onMediaPick(
+            buildHudMediaPickHit(
+                obj = obj,
+                faceIndex = resolved.faceIndex,
+                position = position,
+                localPos = localPos,
+                uv = uv,
+                st = st,
+                normal = normal,
+                binormal = binormal,
+            ),
+        )
         return true
+    }
+
+    private fun resolveFirstClickMediaFaceForFallback(obj: SimObject): SharedMediaLogic.ResolvedMediaFace? {
+        val face0Impl = obj.fullId?.let { mediaImplProvider(it, 0) }
+        SharedMediaLogic.shouldOpenSharedMediaOnFirstClick(
+            obj = obj,
+            pickedFaceIndex = 0,
+            mediaImpl = face0Impl,
+            settingAllows = true,
+        )?.let { return it }
+        return SharedMediaLogic.listMediaFaces(obj).firstNotNullOfOrNull { (faceIdx, _) ->
+            val mediaImpl = obj.fullId?.let { mediaImplProvider(it, faceIdx) }
+            SharedMediaLogic.shouldOpenSharedMediaOnFirstClick(
+                obj = obj,
+                pickedFaceIndex = faceIdx,
+                mediaImpl = mediaImpl,
+                settingAllows = true,
+            )
+        }
     }
 
     /** Per-face appearances indexed sparsely by [MeshFace.faceIndex] (required by [HudLayout.pick]). */
@@ -423,9 +656,10 @@ class SharedHudPassCoordinator(
         return PrimVolume.build(o.params).faces
     }
 
-    /** Fingerprint of a HUD linkset including each member's backend geometry signature and transform. */
+    /** Fingerprint of a HUD linkset including attachment point and each member's backend geometry signature and transform. */
     fun fingerprint(rootObj: SimObject, ms: List<SimObject>): Int {
         var h = rootObj.localId.hashCode()
+        h = h * 31 + rootObj.attachmentPoint
         for (o in ms) {
             h = h * 31 + o.localId.hashCode()
             h = h * 31 + geometrySignature(o)
@@ -447,3 +681,26 @@ class SharedHudPassCoordinator(
         const val HUD_LAYER_MAX_DEPTH = HudLayout.LAYER_Z_SLAB
     }
 }
+
+internal fun buildHudMediaPickHit(
+    obj: SimObject,
+    faceIndex: Int,
+    position: Vec3,
+    localPos: Vec3 = Vec3.ZERO,
+    uv: Vec3 = Vec3(0.5f, 0.5f, 0f),
+    st: Vec3 = Vec3(0.5f, 0.5f, 0f),
+    normal: Vec3 = Vec3.ZERO,
+    binormal: Vec3 = Vec3.ZERO,
+): PickHit = PickHit(
+    obj = obj,
+    distance = 0f,
+    worldPoint = position,
+    localPoint = localPos,
+    faceIndex = faceIndex,
+    uv = uv,
+    isAvatar = false,
+    fullId = obj.fullId,
+    st = st,
+    normal = normal,
+    binormal = binormal,
+)

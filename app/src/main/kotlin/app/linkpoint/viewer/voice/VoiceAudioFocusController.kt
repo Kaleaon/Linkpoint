@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.voice
 
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,18 +14,57 @@ import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import app.linkpoint.viewer.audio.AppAudioFocusCoordinator
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** High-level category for a selectable Android voice communication audio route. */
+enum class VoiceAudioRouteKind {
+    SPEAKER,
+    EARPIECE,
+    BLUETOOTH,
+    WIRED_HEADSET,
+    USB_HEADSET,
+}
+
+/** Represents a single selectable audio output endpoint for active WebRTC voice calls. */
+data class VoiceAudioRoute(
+    val deviceType: Int,
+    val kind: VoiceAudioRouteKind,
+    val productName: String? = null,
+) {
+    /** True when audio is routed to an external headset/earbuds where head-tracked spatial voice is safe. */
+    val isHeadset: Boolean
+        get() = kind == VoiceAudioRouteKind.BLUETOOTH ||
+            kind == VoiceAudioRouteKind.WIRED_HEADSET ||
+            kind == VoiceAudioRouteKind.USB_HEADSET
+}
+
+/** Live snapshot of available and active voice communication audio routes. */
+data class VoiceAudioRoutingState(
+    val availableRoutes: List<VoiceAudioRoute> = emptyList(),
+    val activeRoute: VoiceAudioRoute? = null,
+    val userPreferredDeviceType: Int? = null,
+    val defaultHandheldSpeaker: Boolean = false,
+) {
+    val isSpeakerActive: Boolean
+        get() = activeRoute?.deviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+
+    val isHeadsetActive: Boolean
+        get() = activeRoute?.isHeadset == true
+}
+
 /**
- * Manages Android voice-communication audio focus, headset/Bluetooth routing,
+ * Manages Android voice-communication audio focus, headset/Bluetooth/speakerphone routing,
  * and `ACTION_AUDIO_BECOMING_NOISY` handling for active WebRTC voice peer connections.
  *
  * - Requests `AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE` with `USAGE_VOICE_COMMUNICATION`
  *   and `CONTENT_TYPE_SPEECH` on [acquire], and abandons focus cleanly on [release].
  * - On API 31+, routes communication audio using `AudioManager.setCommunicationDevice`
  *   and observes changes with `OnCommunicationDeviceChangedListener` + `AudioDeviceCallback`.
- * - On API 26–30, manages Bluetooth SCO with `startBluetoothSco`, `setBluetoothScoOn`,
- *   and `ACTION_SCO_AUDIO_STATE_UPDATED`.
+ * - On API 26–30, manages speakerphone and Bluetooth SCO with `setSpeakerphoneOn`,
+ *   `startBluetoothSco`, `setBluetoothScoOn`, and `ACTION_SCO_AUDIO_STATE_UPDATED`.
  * - Registers dynamic receivers with `ContextCompat.RECEIVER_NOT_EXPORTED` and unregisters
  *   all listeners/receivers idempotently on [release].
  */
@@ -34,6 +74,8 @@ class VoiceAudioFocusController internal constructor(
     private val onFocusSuspended: () -> Unit,
     private val onFocusRestored: () -> Unit,
     private val onFocusLostPermanently: () -> Unit = onFocusSuspended,
+    private val onAudioModeChanged: () -> Unit = {},
+    defaultHandheldSpeaker: Boolean = false,
 ) {
     constructor(
         context: Context,
@@ -41,12 +83,16 @@ class VoiceAudioFocusController internal constructor(
         onFocusRestored: () -> Unit,
         onFocusLostPermanently: () -> Unit = onFocusSuspended,
         coordinator: AppAudioFocusCoordinator? = null,
+        onAudioModeChanged: () -> Unit = {},
+        defaultHandheldSpeaker: Boolean = false,
     ) : this(
         bridge = AndroidAudioBridge(context.applicationContext, coordinator),
         sdkInt = Build.VERSION.SDK_INT,
         onFocusSuspended = onFocusSuspended,
         onFocusRestored = onFocusRestored,
         onFocusLostPermanently = onFocusLostPermanently,
+        onAudioModeChanged = onAudioModeChanged,
+        defaultHandheldSpeaker = defaultHandheldSpeaker,
     )
 
     private val acquired = AtomicBoolean(false)
@@ -61,38 +107,74 @@ class VoiceAudioFocusController internal constructor(
     private var scoRequested: Boolean = false
 
     @Volatile
+    private var routingSuspended: Boolean = false
+
+    @Volatile
+    private var defaultHandheldSpeaker: Boolean = defaultHandheldSpeaker
+
+    @Volatile
+    private var userPreferredDeviceType: Int? = null
+
+    @Volatile
     var isFocusMuted: Boolean = false
+        private set
+
+    @Volatile
+    var isFocusDucked: Boolean = false
         private set
 
     @Volatile
     var activeCommunicationDeviceType: Int? = null
         private set
 
+    private val _routingState = MutableStateFlow(
+        VoiceAudioRoutingState(defaultHandheldSpeaker = defaultHandheldSpeaker),
+    )
+
+    /** Live stream of available output routes and the currently active route. */
+    val routingState: StateFlow<VoiceAudioRoutingState> = _routingState.asStateFlow()
+
     val isAcquired: Boolean
         get() = acquired.get()
 
     /**
-     * Acquire voice communication audio focus, set audio mode, and configure headset routing.
+     * Acquire voice communication audio focus, set audio mode, and configure headset/speaker routing.
      * Idempotent when already acquired. Returns `true` when focus is held.
      */
     fun acquire(): Boolean {
         if (!acquired.compareAndSet(false, true)) return !isFocusMuted
         previousAudioMode = bridge.getMode()
-        previousSpeakerphoneOn = bridge.isSpeakerphoneOn()
+        if (sdkInt < Build.VERSION_CODES.S) {
+            previousSpeakerphoneOn = bridge.isSpeakerphoneOn()
+        }
         val result = runCatching {
             bridge.requestAudioFocus { focusChange -> onAudioFocusChange(focusChange) }
         }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
         if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             isFocusMuted = true
+            isFocusDucked = false
+            routingSuspended = false
             acquired.set(false)
             return false
         }
         isFocusMuted = false
-        val _ = runCatching { bridge.setMode(AudioManager.MODE_IN_COMMUNICATION) }
+        isFocusDucked = false
+        routingSuspended = false
+        setAudioMode(AudioManager.MODE_IN_COMMUNICATION)
         val _ = runCatching { bridge.registerAudioBecomingNoisyReceiver { onAudioBecomingNoisy() } }
 
         if (sdkInt >= Build.VERSION_CODES.S) {
-            val _ = runCatching { bridge.registerCommunicationDeviceListener { type -> activeCommunicationDeviceType = type } }
+            val _ = runCatching {
+                bridge.registerCommunicationDeviceListener { type ->
+                    if (acquired.get() && !isFocusMuted) {
+                        activeCommunicationDeviceType = type
+                        publishRoutingState(
+                            devices = runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList()),
+                            activeType = type,
+                        )
+                    }
+                }
+            }
             val _ = runCatching { bridge.registerAudioDeviceCallback { refreshCommunicationRouting() } }
             refreshCommunicationRouting()
         } else {
@@ -109,14 +191,13 @@ class VoiceAudioFocusController internal constructor(
 
     /**
      * Re-acquire voice communication focus after `AUDIOFOCUS_LOSS` (when released) or while
-     * suspended by a transient loss. Restores `MODE_IN_COMMUNICATION` and headset routing when
-     * focus is granted.
+     * suspended by a transient loss. Restores `MODE_IN_COMMUNICATION` and routing when focus is granted.
      */
     fun reacquire(): Boolean {
         if (!acquired.get()) {
             return acquire()
         }
-        if (!isFocusMuted) return true
+        if (!isFocusMuted && !routingSuspended) return true
         val result = runCatching {
             bridge.requestAudioFocus { focusChange -> onAudioFocusChange(focusChange) }
         }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
@@ -124,7 +205,9 @@ class VoiceAudioFocusController internal constructor(
             return false
         }
         isFocusMuted = false
-        val _ = runCatching { bridge.setMode(AudioManager.MODE_IN_COMMUNICATION) }
+        isFocusDucked = false
+        routingSuspended = false
+        setAudioMode(AudioManager.MODE_IN_COMMUNICATION)
         if (sdkInt >= Build.VERSION_CODES.S) {
             refreshCommunicationRouting()
         } else {
@@ -133,21 +216,179 @@ class VoiceAudioFocusController internal constructor(
         return true
     }
 
+    /** Refreshes the list of available routes in [routingState] without altering active audio focus. */
+    fun refreshAvailableRoutes() {
+        val devices = if (sdkInt >= Build.VERSION_CODES.S) {
+            runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList())
+        } else {
+            runCatching { bridge.getAvailableOutputDeviceDescriptors() }.getOrDefault(emptyList())
+        }
+        publishRoutingState(devices = devices, activeType = activeCommunicationDeviceType)
+    }
+
+    /** Updates the default handheld route preference (`true` = Speaker, `false` = Earpiece). */
+    fun setDefaultHandheldSpeaker(speakerDefault: Boolean) {
+        defaultHandheldSpeaker = speakerDefault
+        val current = _routingState.value
+        _routingState.value = current.copy(defaultHandheldSpeaker = speakerDefault)
+        if (acquired.get() && userPreferredDeviceType == null) {
+            val active = activeCommunicationDeviceType
+            if (active == null ||
+                active == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                active == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            ) {
+                if (sdkInt >= Build.VERSION_CODES.S) {
+                    refreshCommunicationRouting()
+                } else {
+                    refreshLegacyRouting()
+                }
+            }
+        }
+    }
+
+    /**
+     * Explicitly routes voice output to [deviceType] (Speaker, Earpiece, Bluetooth, USB, or Wired).
+     * Returns `true` when the route was accepted/applied.
+     */
+    @SuppressLint("InlinedApi")
+    fun selectRoute(deviceType: Int): Boolean {
+        if (routeKindForDeviceType(deviceType) == null) return false
+        if (!acquired.get()) {
+            val devices = if (sdkInt >= Build.VERSION_CODES.S) {
+                runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList())
+            } else {
+                runCatching { bridge.getAvailableOutputDeviceDescriptors() }.getOrDefault(emptyList())
+            }
+            val isHandheld = deviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                deviceType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            if (!isHandheld && devices.none { it.type == deviceType }) return false
+            userPreferredDeviceType = deviceType
+            publishRoutingState(devices = devices, activeType = activeCommunicationDeviceType)
+            return true
+        }
+        return if (sdkInt >= Build.VERSION_CODES.S) {
+            selectRouteApi31(deviceType)
+        } else {
+            selectRouteLegacy(deviceType)
+        }
+    }
+
+    /**
+     * Toggles between built-in Speakerphone and Earpiece (or available non-speaker fallback).
+     * Returns `true` when the route change was applied.
+     */
+    fun toggleSpeakerphone(): Boolean {
+        val isSpeaker = activeCommunicationDeviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            _routingState.value.isSpeakerActive
+        return if (isSpeaker) {
+            if (selectRoute(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)) {
+                true
+            } else {
+                val fallback = _routingState.value.availableRoutes
+                    .firstOrNull { it.deviceType != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    ?.deviceType
+                fallback != null && selectRoute(fallback)
+            }
+        } else {
+            selectRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        }
+    }
+
+    private fun selectRouteApi31(deviceType: Int): Boolean {
+        val devices = runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList())
+        if (devices.none { it.type == deviceType }) return false
+        val applied = runCatching { bridge.setCommunicationDeviceByType(deviceType) }.getOrDefault(false)
+        if (!applied) return false
+        userPreferredDeviceType = deviceType
+        activeCommunicationDeviceType = deviceType
+        publishRoutingState(devices = devices, activeType = deviceType)
+        return true
+    }
+
+    private fun selectRouteLegacy(deviceType: Int): Boolean {
+        val devices = runCatching { bridge.getAvailableOutputDeviceDescriptors() }.getOrDefault(emptyList())
+        val outputs = devices.map { it.type }
+        when (deviceType) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> {
+                stopBluetoothScoIfActive()
+                val _ = runCatching { bridge.setSpeakerphoneOn(true) }
+            }
+
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> {
+                stopBluetoothScoIfActive()
+                val _ = runCatching { bridge.setSpeakerphoneOn(false) }
+            }
+
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
+                if (AudioDeviceInfo.TYPE_BLUETOOTH_SCO !in outputs || !bridge.isBluetoothScoAvailableOffCall()) {
+                    return false
+                }
+                val wasSpeakerActive = activeCommunicationDeviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                val _ = runCatching { bridge.setSpeakerphoneOn(false) }
+                if (!tryStartBluetoothSco()) {
+                    if (wasSpeakerActive) {
+                        val _ = runCatching { bridge.setSpeakerphoneOn(true) }
+                    }
+                    return false
+                }
+            }
+
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            -> {
+                if (deviceType !in outputs) return false
+                stopBluetoothScoIfActive()
+                val _ = runCatching { bridge.setSpeakerphoneOn(false) }
+            }
+
+            else -> return false
+        }
+        userPreferredDeviceType = deviceType
+        activeCommunicationDeviceType = deviceType
+        publishRoutingState(devices = devices, activeType = deviceType)
+        return true
+    }
+
+    private fun tryStartBluetoothSco(): Boolean {
+        if (!scoRequested) {
+            if (runCatching { bridge.startBluetoothSco() }.isFailure) {
+                scoRequested = false
+                return false
+            }
+            scoRequested = true
+        }
+        if (runCatching { bridge.setBluetoothScoOn(true) }.isFailure) {
+            scoRequested = false
+            val _ = runCatching { bridge.setBluetoothScoOn(false) }
+            val _ = runCatching { bridge.stopBluetoothSco() }
+            return false
+        }
+        return true
+    }
+
+    private fun stopBluetoothScoIfActive() {
+        if (scoRequested) {
+            scoRequested = false
+            val _ = runCatching { bridge.setBluetoothScoOn(false) }
+            val _ = runCatching { bridge.stopBluetoothSco() }
+        } else {
+            val _ = runCatching { bridge.setBluetoothScoOn(false) }
+        }
+    }
+
     /** Abandon audio focus, unregister all receivers/listeners, and restore prior audio mode and routing. Idempotent. */
     fun release() {
         releaseInternal(externalLoss = false)
     }
 
-    private fun releaseInternal(externalLoss: Boolean) {
-        if (!acquired.compareAndSet(true, false)) return
+    private fun suspendRoutingAndMode() {
+        if (routingSuspended) return
+        routingSuspended = true
         activeCommunicationDeviceType = null
-        val _ = runCatching { bridge.unregisterAudioBecomingNoisyReceiver() }
-        val _ = runCatching { bridge.unregisterAudioDeviceCallback() }
         if (sdkInt >= Build.VERSION_CODES.S) {
-            val _ = runCatching { bridge.unregisterCommunicationDeviceListener() }
             val _ = runCatching { bridge.clearCommunicationDevice() }
         } else {
-            val _ = runCatching { bridge.unregisterScoStateReceiver() }
             if (scoRequested) {
                 scoRequested = false
                 val _ = runCatching { bridge.setBluetoothScoOn(false) }
@@ -155,41 +396,77 @@ class VoiceAudioFocusController internal constructor(
             }
             val _ = runCatching { bridge.setSpeakerphoneOn(previousSpeakerphoneOn) }
         }
+        setAudioMode(previousAudioMode)
+        publishRoutingState(devices = emptyList(), activeType = null)
+    }
+
+    private fun releaseInternal(externalLoss: Boolean) {
+        if (!acquired.compareAndSet(true, false)) return
+        isFocusDucked = false
+        val _ = runCatching { bridge.unregisterAudioBecomingNoisyReceiver() }
+        val _ = runCatching { bridge.unregisterAudioDeviceCallback() }
+        if (sdkInt >= Build.VERSION_CODES.S) {
+            val _ = runCatching { bridge.unregisterCommunicationDeviceListener() }
+        } else {
+            val _ = runCatching { bridge.unregisterScoStateReceiver() }
+        }
+        suspendRoutingAndMode()
+        routingSuspended = false
         val _ = runCatching { bridge.abandonAudioFocus(externalLoss = externalLoss) }
-        val _ = runCatching { bridge.setMode(previousAudioMode) }
+    }
+
+    private fun setAudioMode(mode: Int) {
+        val _ = runCatching { bridge.setMode(mode) }
+        val _ = runCatching { onAudioModeChanged() }
     }
 
     internal fun onAudioFocusChange(focusChange: Int) {
         if (!acquired.get()) return
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
-            -> {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                isFocusDucked = false
                 isFocusMuted = true
                 onFocusSuspended()
+                suspendRoutingAndMode()
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                isFocusDucked = true
             }
 
             AudioManager.AUDIOFOCUS_GAIN -> {
-                isFocusMuted = false
-                val _ = runCatching { bridge.setMode(AudioManager.MODE_IN_COMMUNICATION) }
-                if (sdkInt >= Build.VERSION_CODES.S) {
-                    refreshCommunicationRouting()
-                } else {
-                    refreshLegacyRouting()
+                val shouldRestore = isFocusMuted || routingSuspended
+                isFocusDucked = false
+                if (shouldRestore) {
+                    isFocusMuted = false
+                    routingSuspended = false
+                    setAudioMode(AudioManager.MODE_IN_COMMUNICATION)
+                    if (sdkInt >= Build.VERSION_CODES.S) {
+                        refreshCommunicationRouting()
+                    } else {
+                        refreshLegacyRouting()
+                    }
+                    onFocusRestored()
                 }
-                onFocusRestored()
             }
 
             AudioManager.AUDIOFOCUS_LOSS -> {
+                isFocusDucked = false
                 isFocusMuted = true
+                onFocusSuspended()
                 releaseInternal(externalLoss = true)
-                onFocusLostPermanently()
+                if (onFocusLostPermanently !== onFocusSuspended) {
+                    onFocusLostPermanently()
+                }
             }
         }
     }
 
     internal fun onAudioBecomingNoisy() {
-        if (!acquired.get()) return
+        if (!acquired.get() || isFocusMuted) return
+        if (isHeadsetDeviceType(userPreferredDeviceType)) {
+            userPreferredDeviceType = null
+        }
         if (sdkInt >= Build.VERSION_CODES.S) {
             refreshCommunicationRouting()
         } else {
@@ -198,26 +475,39 @@ class VoiceAudioFocusController internal constructor(
                 val _ = runCatching { bridge.setBluetoothScoOn(false) }
                 val _ = runCatching { bridge.stopBluetoothSco() }
             }
-            val _ = runCatching { bridge.setSpeakerphoneOn(false) }
-            activeCommunicationDeviceType = selectLegacyFallbackDeviceType(bridge.getAvailableOutputDeviceTypes())
+            val devices = runCatching { bridge.getAvailableOutputDeviceDescriptors() }.getOrDefault(emptyList())
+            val outputs = devices.map { it.type }
+            val fallback = if (userPreferredDeviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            } else if (userPreferredDeviceType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            } else {
+                selectLegacyFallbackDeviceType(outputs, defaultHandheldSpeaker)
+            }
+            val _ = runCatching { bridge.setSpeakerphoneOn(fallback == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) }
+            activeCommunicationDeviceType = fallback
+            publishRoutingState(devices = devices, activeType = fallback)
         }
     }
 
-    // Legacy SCO state constants are only used on the API 26-30 fallback path (API 31+ uses setCommunicationDevice).
-    @Suppress("DEPRECATION")
     internal fun onScoAudioStateUpdated(
         state: Int,
         isInitialSticky: Boolean = false,
     ) {
-        if (isInitialSticky || !acquired.get() || sdkInt >= Build.VERSION_CODES.S) return
+        if (isInitialSticky || !acquired.get() || isFocusMuted || sdkInt >= Build.VERSION_CODES.S) return
+        val devices = runCatching { bridge.getAvailableOutputDeviceDescriptors() }.getOrDefault(emptyList())
         when (state) {
-            AudioManager.SCO_AUDIO_STATE_CONNECTED -> {
-                val _ = runCatching { bridge.setSpeakerphoneOn(false) }
-                val _ = runCatching { bridge.setBluetoothScoOn(true) }
-                activeCommunicationDeviceType = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            LegacyAudioApi26To30.SCO_AUDIO_STATE_CONNECTED -> {
+                val userPref = userPreferredDeviceType
+                if (userPref == null || userPref == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    val _ = runCatching { bridge.setSpeakerphoneOn(false) }
+                    val _ = runCatching { bridge.setBluetoothScoOn(true) }
+                    activeCommunicationDeviceType = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    publishRoutingState(devices = devices, activeType = AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                }
             }
 
-            AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> {
+            LegacyAudioApi26To30.SCO_AUDIO_STATE_DISCONNECTED -> {
                 if (scoRequested) {
                     scoRequested = false
                     val _ = runCatching { bridge.setBluetoothScoOn(false) }
@@ -225,15 +515,53 @@ class VoiceAudioFocusController internal constructor(
                 } else {
                     val _ = runCatching { bridge.setBluetoothScoOn(false) }
                 }
-                val _ = runCatching { bridge.setSpeakerphoneOn(false) }
-                activeCommunicationDeviceType = selectLegacyFallbackDeviceType(bridge.getAvailableOutputDeviceTypes())
+                if (userPreferredDeviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    userPreferredDeviceType = null
+                }
+                val outputs = devices.map { it.type }
+                val fallback = if (userPreferredDeviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                } else if (userPreferredDeviceType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                } else {
+                    selectLegacyFallbackDeviceType(outputs, defaultHandheldSpeaker)
+                }
+                val _ = runCatching { bridge.setSpeakerphoneOn(fallback == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) }
+                activeCommunicationDeviceType = fallback
+                publishRoutingState(devices = devices, activeType = fallback)
             }
         }
     }
 
+    private fun queryCommunicationDescriptors(): List<AudioDeviceDescriptor> {
+        val descriptors = runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList())
+        if (descriptors.isNotEmpty()) return descriptors
+        return runCatching { bridge.getAvailableCommunicationDeviceTypes() }
+            .getOrDefault(emptyList())
+            .map { AudioDeviceDescriptor(it) }
+    }
+
+    private fun queryOutputDescriptors(): List<AudioDeviceDescriptor> {
+        val descriptors = runCatching { bridge.getAvailableOutputDeviceDescriptors() }.getOrDefault(emptyList())
+        if (descriptors.isNotEmpty()) return descriptors
+        return runCatching { bridge.getAvailableOutputDeviceTypes() }
+            .getOrDefault(emptyList())
+            .map { AudioDeviceDescriptor(it) }
+    }
+
     internal fun refreshCommunicationRouting() {
-        if (!acquired.get() || sdkInt < Build.VERSION_CODES.S) return
-        val preferred = selectPreferredDeviceType(bridge.getAvailableCommunicationDeviceTypes())
+        if (!acquired.get() || isFocusMuted || sdkInt < Build.VERSION_CODES.S) return
+        val devices = queryCommunicationDescriptors()
+        val types = devices.map { it.type }
+        val userPref = userPreferredDeviceType
+        val preferred = if (userPref != null && userPref in types) {
+            userPref
+        } else {
+            if (userPref != null && userPref !in types) {
+                userPreferredDeviceType = null
+            }
+            selectPreferredDeviceType(types, defaultHandheldSpeaker)
+        }
         if (preferred != null) {
             val applied = runCatching { bridge.setCommunicationDeviceByType(preferred) }.getOrDefault(false)
             if (applied) {
@@ -243,30 +571,92 @@ class VoiceAudioFocusController internal constructor(
             val _ = runCatching { bridge.clearCommunicationDevice() }
             activeCommunicationDeviceType = null
         }
+        publishRoutingState(devices = devices, activeType = activeCommunicationDeviceType)
     }
 
     internal fun refreshLegacyRouting() {
-        if (!acquired.get() || sdkInt >= Build.VERSION_CODES.S) return
-        val outputs = bridge.getAvailableOutputDeviceTypes()
+        if (!acquired.get() || isFocusMuted || sdkInt >= Build.VERSION_CODES.S) return
+        val devices = queryOutputDescriptors()
+        val outputs = devices.map { it.type }
         val hasBtSco = AudioDeviceInfo.TYPE_BLUETOOTH_SCO in outputs && bridge.isBluetoothScoAvailableOffCall()
-        if (hasBtSco) {
-            val _ = runCatching { bridge.setSpeakerphoneOn(false) }
-            if (!scoRequested) {
-                scoRequested = true
-                val _ = runCatching { bridge.startBluetoothSco() }
-            }
-            val _ = runCatching { bridge.setBluetoothScoOn(true) }
-            activeCommunicationDeviceType = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-        } else {
-            if (scoRequested) {
-                scoRequested = false
-                val _ = runCatching { bridge.setBluetoothScoOn(false) }
-                val _ = runCatching { bridge.stopBluetoothSco() }
-            }
-            val _ = runCatching { bridge.setSpeakerphoneOn(false) }
-            activeCommunicationDeviceType = selectLegacyFallbackDeviceType(outputs)
+        val userPref = userPreferredDeviceType
+        val resolvedUserPref = when (userPref) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            -> userPref
+
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> if (hasBtSco) userPref else null
+
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            -> if (userPref in outputs) userPref else null
+
+            else -> null
         }
+        if (userPref != null && resolvedUserPref == null) {
+            userPreferredDeviceType = null
+        }
+        var target = resolvedUserPref ?: if (hasBtSco) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        } else {
+            selectLegacyFallbackDeviceType(outputs, defaultHandheldSpeaker)
+        }
+        if (target == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            val _ = runCatching { bridge.setSpeakerphoneOn(false) }
+            if (!tryStartBluetoothSco()) {
+                if (userPreferredDeviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    userPreferredDeviceType = null
+                }
+                target = selectLegacyFallbackDeviceType(outputs, defaultHandheldSpeaker)
+            }
+        }
+        when (target) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> Unit
+
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> {
+                if (scoRequested) {
+                    scoRequested = false
+                    val _ = runCatching { bridge.setBluetoothScoOn(false) }
+                    val _ = runCatching { bridge.stopBluetoothSco() }
+                }
+                val _ = runCatching { bridge.setSpeakerphoneOn(true) }
+            }
+
+            else -> {
+                if (scoRequested) {
+                    scoRequested = false
+                    val _ = runCatching { bridge.setBluetoothScoOn(false) }
+                    val _ = runCatching { bridge.stopBluetoothSco() }
+                }
+                val _ = runCatching { bridge.setSpeakerphoneOn(false) }
+            }
+        }
+        activeCommunicationDeviceType = target
+        publishRoutingState(devices = devices, activeType = target)
     }
+
+    private fun publishRoutingState(
+        devices: List<AudioDeviceDescriptor>,
+        activeType: Int?,
+    ) {
+        val routes = buildAvailableRoutes(devices)
+        val activeRoute = activeType?.let { type ->
+            routes.firstOrNull { it.deviceType == type }
+                ?: routeKindForDeviceType(type)?.let { kind -> VoiceAudioRoute(deviceType = type, kind = kind) }
+        }
+        _routingState.value = VoiceAudioRoutingState(
+            availableRoutes = routes,
+            activeRoute = activeRoute,
+            userPreferredDeviceType = userPreferredDeviceType,
+            defaultHandheldSpeaker = defaultHandheldSpeaker,
+        )
+    }
+
+    internal data class AudioDeviceDescriptor(
+        val type: Int,
+        val productName: String? = null,
+    )
 
     internal interface AudioBridge {
         fun getMode(): Int
@@ -277,11 +667,13 @@ class VoiceAudioFocusController internal constructor(
         fun abandonAudioFocus()
         fun abandonAudioFocus(externalLoss: Boolean) = abandonAudioFocus()
         fun getAvailableCommunicationDeviceTypes(): List<Int>
+        fun getAvailableCommunicationDeviceDescriptors(): List<AudioDeviceDescriptor> = getAvailableCommunicationDeviceTypes().map { AudioDeviceDescriptor(it) }
         fun setCommunicationDeviceByType(type: Int): Boolean
         fun clearCommunicationDevice()
         fun registerCommunicationDeviceListener(onChanged: (Int?) -> Unit)
         fun unregisterCommunicationDeviceListener()
         fun getAvailableOutputDeviceTypes(): List<Int>
+        fun getAvailableOutputDeviceDescriptors(): List<AudioDeviceDescriptor> = getAvailableOutputDeviceTypes().map { AudioDeviceDescriptor(it) }
         fun isBluetoothScoAvailableOffCall(): Boolean
         fun startBluetoothSco()
         fun stopBluetoothSco()
@@ -314,13 +706,10 @@ class VoiceAudioFocusController internal constructor(
             audioManager?.mode = mode
         }
 
-        // Legacy speakerphone API is only used on API 26-30 (API 31+ uses setCommunicationDevice).
-        @Suppress("DEPRECATION")
-        override fun isSpeakerphoneOn(): Boolean = audioManager?.isSpeakerphoneOn ?: false
+        override fun isSpeakerphoneOn(): Boolean = LegacyAudioApi26To30.isSpeakerphoneOn(audioManager)
 
-        @Suppress("DEPRECATION")
         override fun setSpeakerphoneOn(on: Boolean) {
-            audioManager?.isSpeakerphoneOn = on
+            LegacyAudioApi26To30.setSpeakerphoneOn(audioManager, on)
         }
 
         override fun requestAudioFocus(onFocusChange: (Int) -> Unit): Int {
@@ -385,17 +774,24 @@ class VoiceAudioFocusController internal constructor(
             val _ = audioManager?.abandonAudioFocusRequest(req)
         }
 
-        override fun getAvailableCommunicationDeviceTypes(): List<Int> {
+        override fun getAvailableCommunicationDeviceTypes(): List<Int> = getAvailableCommunicationDeviceDescriptors().map { it.type }
+
+        override fun getAvailableCommunicationDeviceDescriptors(): List<AudioDeviceDescriptor> {
             val am = audioManager ?: return emptyList()
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                getAvailableCommunicationDeviceTypesApi31(am)
+                getAvailableCommunicationDevicesApi31(am)
             } else {
                 emptyList()
             }
         }
 
         @RequiresApi(Build.VERSION_CODES.S)
-        private fun getAvailableCommunicationDeviceTypesApi31(am: AudioManager): List<Int> = am.availableCommunicationDevices.map { it.type }
+        private fun getAvailableCommunicationDevicesApi31(am: AudioManager): List<AudioDeviceDescriptor> = am.availableCommunicationDevices.map { device ->
+            AudioDeviceDescriptor(
+                type = device.type,
+                productName = device.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
 
         override fun setCommunicationDeviceByType(type: Int): Boolean {
             val am = audioManager ?: return false
@@ -458,28 +854,30 @@ class VoiceAudioFocusController internal constructor(
             am.removeOnCommunicationDeviceChangedListener(listener)
         }
 
-        override fun getAvailableOutputDeviceTypes(): List<Int> {
+        override fun getAvailableOutputDeviceTypes(): List<Int> = getAvailableOutputDeviceDescriptors().map { it.type }
+
+        override fun getAvailableOutputDeviceDescriptors(): List<AudioDeviceDescriptor> {
             val am = audioManager ?: return emptyList()
-            return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+            return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { device ->
+                AudioDeviceDescriptor(
+                    type = device.type,
+                    productName = device.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
         }
 
-        // Legacy Bluetooth SCO APIs are only called on API 26-30 (API 31+ uses setCommunicationDevice).
-        @Suppress("DEPRECATION")
-        override fun isBluetoothScoAvailableOffCall(): Boolean = audioManager?.isBluetoothScoAvailableOffCall ?: false
+        override fun isBluetoothScoAvailableOffCall(): Boolean = LegacyAudioApi26To30.isBluetoothScoAvailableOffCall(audioManager)
 
-        @Suppress("DEPRECATION")
         override fun startBluetoothSco() {
-            audioManager?.startBluetoothSco()
+            LegacyAudioApi26To30.startBluetoothSco(audioManager)
         }
 
-        @Suppress("DEPRECATION")
         override fun stopBluetoothSco() {
-            audioManager?.stopBluetoothSco()
+            LegacyAudioApi26To30.stopBluetoothSco(audioManager)
         }
 
-        @Suppress("DEPRECATION")
         override fun setBluetoothScoOn(on: Boolean) {
-            audioManager?.isBluetoothScoOn = on
+            LegacyAudioApi26To30.setBluetoothScoOn(audioManager, on)
         }
 
         override fun registerAudioDeviceCallback(onDevicesChanged: () -> Unit) {
@@ -528,28 +926,9 @@ class VoiceAudioFocusController internal constructor(
             appContext.unregisterReceiver(receiver)
         }
 
-        @Suppress("DEPRECATION")
         override fun registerScoStateReceiver(onScoState: (Int, Boolean) -> Unit) {
             unregisterScoStateReceiver()
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    if (isInitialStickyBroadcast) return
-                    if (intent?.action == AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED) {
-                        val state = intent.getIntExtra(
-                            AudioManager.EXTRA_SCO_AUDIO_STATE,
-                            AudioManager.SCO_AUDIO_STATE_DISCONNECTED,
-                        )
-                        onScoState(state, false)
-                    }
-                }
-            }
-            scoReceiver = receiver
-            ContextCompat.registerReceiver(
-                appContext,
-                receiver,
-                IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED),
-                ContextCompat.RECEIVER_NOT_EXPORTED,
-            )
+            scoReceiver = LegacyAudioApi26To30.registerScoStateReceiver(appContext, onScoState)
         }
 
         override fun unregisterScoStateReceiver() {
@@ -560,11 +939,9 @@ class VoiceAudioFocusController internal constructor(
     }
 
     companion object {
-        /** Equivalent to `AudioDeviceInfo.TYPE_BLE_HEADSET` (API 31+). */
-        const val TYPE_BLE_HEADSET_COMPAT: Int = 26
-
+        @SuppressLint("InlinedApi")
         val COMMUNICATION_DEVICE_PRIORITY: List<Int> = listOf(
-            TYPE_BLE_HEADSET_COMPAT,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_USB_HEADSET,
@@ -572,13 +949,145 @@ class VoiceAudioFocusController internal constructor(
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
         )
 
-        fun selectPreferredDeviceType(availableTypes: Collection<Int>): Int? = COMMUNICATION_DEVICE_PRIORITY.firstOrNull { it in availableTypes }
+        @SuppressLint("InlinedApi")
+        private val COMMUNICATION_DEVICE_PRIORITY_SPEAKER_DEFAULT: List<Int> = listOf(
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+        )
 
-        fun selectLegacyFallbackDeviceType(availableTypes: Collection<Int>): Int = when {
+        @SuppressLint("InlinedApi")
+        private val ROUTE_DISPLAY_ORDER: List<Int> = listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        )
+
+        @SuppressLint("InlinedApi")
+        fun routeKindForDeviceType(deviceType: Int): VoiceAudioRouteKind? = when (deviceType) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> VoiceAudioRouteKind.SPEAKER
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> VoiceAudioRouteKind.EARPIECE
+            AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> VoiceAudioRouteKind.BLUETOOTH
+            AudioDeviceInfo.TYPE_USB_HEADSET -> VoiceAudioRouteKind.USB_HEADSET
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> VoiceAudioRouteKind.WIRED_HEADSET
+            else -> null
+        }
+
+        fun isHeadsetDeviceType(deviceType: Int?): Boolean {
+            if (deviceType == null) return false
+            val kind = routeKindForDeviceType(deviceType) ?: return false
+            return kind == VoiceAudioRouteKind.BLUETOOTH ||
+                kind == VoiceAudioRouteKind.WIRED_HEADSET ||
+                kind == VoiceAudioRouteKind.USB_HEADSET
+        }
+
+        internal fun buildAvailableRoutes(devices: List<AudioDeviceDescriptor>): List<VoiceAudioRoute> {
+            val byType = LinkedHashMap<Int, VoiceAudioRoute>()
+            for (device in devices) {
+                val kind = routeKindForDeviceType(device.type) ?: continue
+                val existing = byType[device.type]
+                val cleanName = if (kind == VoiceAudioRouteKind.SPEAKER || kind == VoiceAudioRouteKind.EARPIECE) {
+                    null
+                } else {
+                    device.productName?.trim()?.takeIf { it.isNotEmpty() }
+                }
+                if (existing == null || (existing.productName == null && cleanName != null)) {
+                    byType[device.type] = VoiceAudioRoute(
+                        deviceType = device.type,
+                        kind = kind,
+                        productName = cleanName,
+                    )
+                }
+            }
+            return ROUTE_DISPLAY_ORDER.mapNotNull { byType[it] }
+        }
+
+        fun selectPreferredDeviceType(
+            availableTypes: Collection<Int>,
+            defaultHandheldSpeaker: Boolean = false,
+        ): Int? {
+            val priority = if (defaultHandheldSpeaker) {
+                COMMUNICATION_DEVICE_PRIORITY_SPEAKER_DEFAULT
+            } else {
+                COMMUNICATION_DEVICE_PRIORITY
+            }
+            return priority.firstOrNull { it in availableTypes }
+        }
+
+        fun selectLegacyFallbackDeviceType(
+            availableTypes: Collection<Int>,
+            defaultHandheldSpeaker: Boolean = false,
+        ): Int = when {
             AudioDeviceInfo.TYPE_WIRED_HEADSET in availableTypes -> AudioDeviceInfo.TYPE_WIRED_HEADSET
             AudioDeviceInfo.TYPE_USB_HEADSET in availableTypes -> AudioDeviceInfo.TYPE_USB_HEADSET
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES in availableTypes -> AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            defaultHandheldSpeaker -> AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             else -> AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
         }
+    }
+}
+
+/**
+ * Isolates deprecated API 26–30 speakerphone and Bluetooth SCO APIs into a single suppressed helper.
+ *
+ * API 31+ voice routing uses `AudioManager.setCommunicationDevice`, `OnCommunicationDeviceChangedListener`,
+ * and `AudioDeviceCallback` exclusively and never invokes these helpers.
+ */
+@Suppress("DEPRECATION")
+internal object LegacyAudioApi26To30 {
+    const val SCO_AUDIO_STATE_CONNECTED: Int = AudioManager.SCO_AUDIO_STATE_CONNECTED
+    const val SCO_AUDIO_STATE_DISCONNECTED: Int = AudioManager.SCO_AUDIO_STATE_DISCONNECTED
+
+    fun isSpeakerphoneOn(audioManager: AudioManager?): Boolean = audioManager?.isSpeakerphoneOn ?: false
+
+    fun setSpeakerphoneOn(audioManager: AudioManager?, on: Boolean) {
+        audioManager?.isSpeakerphoneOn = on
+    }
+
+    fun isBluetoothScoAvailableOffCall(audioManager: AudioManager?): Boolean = audioManager?.isBluetoothScoAvailableOffCall ?: false
+
+    fun startBluetoothSco(audioManager: AudioManager?) {
+        audioManager?.startBluetoothSco()
+    }
+
+    fun stopBluetoothSco(audioManager: AudioManager?) {
+        audioManager?.stopBluetoothSco()
+    }
+
+    fun setBluetoothScoOn(audioManager: AudioManager?, on: Boolean) {
+        audioManager?.isBluetoothScoOn = on
+    }
+
+    fun registerScoStateReceiver(
+        appContext: Context,
+        onScoState: (Int, Boolean) -> Unit,
+    ): BroadcastReceiver {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (isInitialStickyBroadcast) return
+                if (intent?.action == AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED) {
+                    val state = intent.getIntExtra(
+                        AudioManager.EXTRA_SCO_AUDIO_STATE,
+                        AudioManager.SCO_AUDIO_STATE_DISCONNECTED,
+                    )
+                    onScoState(state, false)
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            appContext,
+            receiver,
+            IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        return receiver
     }
 }

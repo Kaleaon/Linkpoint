@@ -69,8 +69,10 @@ class CloudMaterialTest {
         assertTrue("planar dome UVs", src.contains("vec2 uv = domePlane * 0.5 + 0.5;"))
         assertTrue("horizontal flip", src.contains("vec2 uv1 = vec2(-uv.x, uv.y);"))
         assertTrue("scale about 0.5 by cloud_scale", src.contains("uv1 = (uv1 - 0.5) / max(materialParams.uCloudScale, 0.05) + 0.5;"))
-        assertTrue("self-shadow offset from the light direction",
-            src.contains("vec2 uv2 = uv1 + vec2(materialParams.uLightNorm.x, materialParams.uLightNorm.y) * 0.0125;"))
+        assertTrue(
+            "self-shadow offset from the light direction",
+            src.contains("vec2 uv2 = uv1 + vec2(materialParams.uLightNorm.x, materialParams.uLightNorm.y) * 0.0125;"),
+        )
         assertTrue("small layer at 16x", src.contains("vec2 uv3 = uv1 * 16.0;"))
         assertTrue("small self-shadow layer at 16x", src.contains("vec2 uv4 = uv2 * 16.0;"))
     }
@@ -86,27 +88,37 @@ class CloudMaterialTest {
     @Test fun alphaFormulasMatchTheViewer() {
         // cloudsF.glsl:324, :359-389.
         assertTrue("cloud density", src.contains("float cloudDensity = 2.0 * (materialParams.uCloudShadow - 0.25);"))
-        assertTrue("alpha1 noise terms",
-            src.contains("float alpha1 = (cloudNoise(uv1).x - 0.5) + (cloudNoise(uv3).x - 0.5) * materialParams.uCloudPosDensity2.z;"))
-        assertTrue("alpha1 ramp *10*d1.z",
-            src.contains("alpha1 = min(max(alpha1 + cloudDensity, 0.0) * 10.0 * materialParams.uCloudPosDensity1.z, 1.0);"))
+        assertTrue(
+            "alpha1 noise terms",
+            src.contains("float alpha1 = (cloudNoise(uv1).x - 0.5) + (cloudNoise(uv3).x - 0.5) * materialParams.uCloudPosDensity2.z;"),
+        )
+        assertTrue(
+            "alpha1 ramp *10*d1.z",
+            src.contains("alpha1 = min(max(alpha1 + cloudDensity, 0.0) * 10.0 * materialParams.uCloudPosDensity1.z, 1.0);"),
+        )
         assertTrue("alpha1 double smoothing", src.contains("alpha1 = 1.0 - alpha1 * alpha1;"))
         assertTrue("alpha1 takes the altitude blend and horizon fade", src.contains("alpha1 *= altitudeBlend * horizonFade;"))
         assertTrue("alpha2 noise term", src.contains("float alpha2 = cloudNoise(uv2).x - 0.5;"))
-        assertTrue("alpha2 ramp *2.5*d1.z",
-            src.contains("alpha2 = min(max(alpha2 + cloudDensity, 0.0) * 2.5 * materialParams.uCloudPosDensity1.z, 1.0);"))
+        assertTrue(
+            "alpha2 ramp *2.5*d1.z",
+            src.contains("alpha2 = min(max(alpha2 + cloudDensity, 0.0) * 2.5 * materialParams.uCloudPosDensity1.z, 1.0);"),
+        )
     }
 
     @Test fun colourAndOutputMatchTheViewer() {
         // cloudsF.glsl:396-400 — sun-lit where unshadowed, ambient elsewhere, *2.0.
-        assertTrue("sun/ambient mix",
-            src.contains("vec3 color = cloudColorSun * (1.0 - alpha2) + cloudColorAmbient;"))
+        assertTrue(
+            "sun/ambient mix",
+            src.contains("vec3 color = cloudColorSun * (1.0 - alpha2) + cloudColorAmbient;"),
+        )
         assertTrue("colour clamped", src.contains("color = clamp(color, vec3(0.0), vec3(1.0));"))
         assertTrue("colour doubled", src.contains("color *= 2.0;"))
         assertTrue("hardware depth culling enabled", src.contains("depthCulling : true"))
-        assertTrue("premultiplied tone-mapped output for Filament transparent blending",
+        assertTrue(
+            "premultiplied exposed tone-mapped output for Filament transparent blending",
             src.contains("vec3 mapped = toneMapSky(color);") &&
-                src.contains("material.baseColor = vec4(mapped * alpha1, alpha1);"))
+                src.contains("material.baseColor = vec4(mapped * getExposure() * alpha1, alpha1);"),
+        )
     }
 
     @Test fun noiseTexturesMixByBlendFactor() {
@@ -121,29 +133,47 @@ class CloudMaterialTest {
     @Test fun disturbanceAndDensityVarianceMatchTheViewer() {
         // cloudsF.glsl:334-353 — the *0.2 IS in the viewer, on uv1 only (session 207
         // spec-capture corrected the s206 gap text, which had it backwards).
-        assertTrue("disturbance definition",
-            src.contains("vec2 disturbance = vec2(cloudNoise(uv1 / 8.0).x, cloudNoise((uv3 + uv1) / 16.0).x)"))
-        assertTrue("disturbance2 definition",
-            src.contains("vec2 disturbance2 = vec2(cloudNoise((uv1 + uv3) / 4.0).x, cloudNoise((uv4 + uv2) / 8.0).x)"))
-        assertTrue("variance scale tail",
-            src.contains("* materialParams.uCloudVariance * (1.0 - materialParams.uCloudScale * 0.25);"))
-        assertTrue("uv1 takes d1.xy + disturbance * 0.2",
-            src.contains("uv1 += materialParams.uCloudPosDensity1.xy + disturbance * 0.2;"))
-        assertTrue("uv2 takes d1.xy only, no disturbance",
-            src.contains("uv2 += materialParams.uCloudPosDensity1.xy;"))
-        assertTrue("uv3 takes d2.xy only, no disturbance",
-            src.contains("uv3 += materialParams.uCloudPosDensity2.xy;"))
-        assertTrue("uv4 takes d2.xy only, no disturbance",
-            src.contains("uv4 += materialParams.uCloudPosDensity2.xy;"))
+        assertTrue(
+            "disturbance definition",
+            src.contains("vec2 disturbance = vec2(cloudNoise(uv1 / 8.0).x, cloudNoise((uv3 + uv1) / 16.0).x)"),
+        )
+        assertTrue(
+            "disturbance2 definition",
+            src.contains("vec2 disturbance2 = vec2(cloudNoise((uv1 + uv3) / 4.0).x, cloudNoise((uv4 + uv2) / 8.0).x)"),
+        )
+        assertTrue(
+            "variance scale tail",
+            src.contains("* materialParams.uCloudVariance * (1.0 - materialParams.uCloudScale * 0.25);"),
+        )
+        assertTrue(
+            "uv1 takes d1.xy + disturbance * 0.2",
+            src.contains("uv1 += materialParams.uCloudPosDensity1.xy + disturbance * 0.2;"),
+        )
+        assertTrue(
+            "uv2 takes d1.xy only, no disturbance",
+            src.contains("uv2 += materialParams.uCloudPosDensity1.xy;"),
+        )
+        assertTrue(
+            "uv3 takes d2.xy only, no disturbance",
+            src.contains("uv3 += materialParams.uCloudPosDensity2.xy;"),
+        )
+        assertTrue(
+            "uv4 takes d2.xy only, no disturbance",
+            src.contains("uv4 += materialParams.uCloudPosDensity2.xy;"),
+        )
         // disturbance2 displaces no uv: it is used only in the density variance.
         // (The uv2/uv3/uv4 offset lines, between the uv1 offset and the density variance.)
         val offsets = src.substringAfter("uv1 += materialParams.uCloudPosDensity1.xy + disturbance * 0.2;")
             .substringBefore("float densityVariance")
         assertTrue("disturbance2 must not appear in any uv offset", !offsets.contains("disturbance2"))
-        assertTrue("density variance from the disturbance components, no fresh fetch",
-            src.contains("float densityVariance = min(1.0, (disturbance.x * 2.0 + disturbance.y * 2.0 + disturbance2.x + disturbance2.y) * 4.0);"))
-        assertTrue("density variance modulates cloudDensity",
-            src.contains("cloudDensity *= 1.0 - densityVariance * densityVariance;"))
+        assertTrue(
+            "density variance from the disturbance components, no fresh fetch",
+            src.contains("float densityVariance = min(1.0, (disturbance.x * 2.0 + disturbance.y * 2.0 + disturbance2.x + disturbance2.y) * 4.0);"),
+        )
+        assertTrue(
+            "density variance modulates cloudDensity",
+            src.contains("cloudDensity *= 1.0 - densityVariance * densityVariance;"),
+        )
     }
 
     @Test fun moonTermUsesTheViewerRuleNoDimming() {
@@ -152,9 +182,13 @@ class CloudMaterialTest {
         // and llsettingsvo.cpp:782-786 binds it straight. There is no *0.7 anywhere in
         // the cloud path; night kills the sun term via haze_glow = 0 (uSunMoonGlow < 1.0).
         assertTrue("no 0.7 moon dimming anywhere in the cloud shader", !src.contains("* 0.7"))
-        assertTrue("sunlight taken straight from the uniform (below-cloud)",
-            src.contains("vec3 sunlight = materialParams.uSunlight;"))
-        assertTrue("sunlight reset straight from the uniform (cloud section)",
-            src.contains("sunlight = materialParams.uSunlight;"))
+        assertTrue(
+            "sunlight taken straight from the uniform (below-cloud)",
+            src.contains("vec3 sunlight = materialParams.uSunlight;"),
+        )
+        assertTrue(
+            "sunlight reset straight from the uniform (cloud section)",
+            src.contains("sunlight = materialParams.uSunlight;"),
+        )
     }
 }

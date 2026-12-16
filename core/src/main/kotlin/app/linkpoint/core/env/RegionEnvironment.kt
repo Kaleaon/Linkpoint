@@ -4,7 +4,10 @@ import java.util.UUID
 
 /** Sky, water and derived light at one moment. */
 class EnvSample(
-    val sky: Sky, val water: Water, val state: SkyState, val estimated: Boolean,
+    val sky: Sky,
+    val water: Water,
+    val state: SkyState,
+    val estimated: Boolean,
     /**
      * The next water frame and the blend factor between it and [water]: texture fields cannot
      * lerp, so the water shader samples the current normal map ([water].normalMap) and the next
@@ -12,7 +15,8 @@ class EnvSample(
      * blend_factor pairing. [waterNext] is [water] and [waterBlend] is 0 when there is no day
      * cycle or no bracket (single frame).
      */
-    val waterNext: Water = water, val waterBlend: Double = 0.0,
+    val waterNext: Water = water,
+    val waterBlend: Double = 0.0,
     /**
      * The next sky frame and the blend factor between it and [sky]: texture
      * fields cannot lerp, so the cloud shader samples the current noise
@@ -21,11 +25,13 @@ class EnvSample(
      * (LLDrawPoolWLSky, cf58687). [skyNext] is [sky] and [skyBlend] is 0 when
      * there is no day cycle or no bracket (single frame).
      */
-    val skyNext: Sky = sky, val skyBlend: Double = 0.0,
+    val skyNext: Sky = sky,
+    val skyBlend: Double = 0.0,
 ) {
     /** Direction towards the light that lights surfaces (sun by day, moon at night). */
     val lightDirection get() = state.lightDirection
     val lightColor get() = if (state.sunUp) state.sunDiffuse else state.moonDiffuse
+
     /**
      * The scene ambient the IBL sees (design §6, E-6, session 259): the RAW sky ambient
      * by day — the viewer's AMBIENT uniform is getTotalAmbient(), the raw ambient
@@ -40,6 +46,7 @@ class EnvSample(
      * water-ambient input (the flat analogue of the viewer's raised amblit for water).
      */
     val ambientColor get() = if (state.sunUp) sky.ambient else state.moonAmbient
+
     /**
      * Pre-scaled irradiance SH (FloatArray(27), Filament IndirectLight order) derived from the
      * resolved sky by [DynamicSH] — the dynamic-sky splice of Lumiya P3 session 31. Follows
@@ -71,6 +78,7 @@ class RegionEnvironment(
 ) {
     /** True while no day cycle or fixed environment has been installed — the "region hasn't answered" signal (the sample itself is the built-in default, not an estimate). */
     val estimated: Boolean get() = cycle == null && fixed == null
+
     /** True for a fixed sky/water pair (W-5) — sampling ignores the clock. */
     val isFixed: Boolean get() = fixed != null
 
@@ -118,6 +126,7 @@ class RegionEnvironment(
         fun fromLlsd(root: Map<String, Any?>?): RegionEnvironment? {
             @Suppress("UNCHECKED_CAST")
             val env = (root?.get("environment") as? Map<String, Any?>) ?: root ?: return null
+
             @Suppress("UNCHECKED_CAST")
             val cycle = env["day_cycle"] as? Map<String, Any?> ?: return null
             val length = (env["day_length"] as? Number)?.toDouble() ?: 14400.0

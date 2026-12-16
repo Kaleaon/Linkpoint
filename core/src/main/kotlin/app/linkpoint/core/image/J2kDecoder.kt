@@ -7,6 +7,22 @@ import kotlin.math.min
 import kotlin.math.pow
 
 /**
+ * Pluggable native JPEG 2000 decoder backend (backed by OpenJPEG `liblinkpoint_j2k.so` on Android).
+ *
+ * Implementations return the decoded [J2kImage] on success, or `null` to fall back transparently
+ * to the pure-Kotlin decoder when the native library is unavailable or encounters an unsupported
+ * codestream variant. Oversized codestreams exceeding [maxSourcePixels] must throw [J2kException]
+ * immediately so callers reject them before allocating decode buffers.
+ */
+fun interface J2kNativeDecoder {
+    fun decode(
+        bytes: ByteArray,
+        discardLevels: Int,
+        maxSourcePixels: Long,
+    ): J2kImage?
+}
+
+/**
  * A JPEG 2000 (ISO 15444-1) decoder for the codestreams Second Life uses for textures: raw
  * codestreams or JP2 files, any progression order, tiles, precincts, layers, 5/3 and 9/7 wavelets,
  * the multiple component transform and all code-block styles (bypass, reset, termination on each
@@ -19,6 +35,20 @@ object J2kDecoder {
 
     /** Reduced maximum source image pixel count (4 megapixels = 2048×2048) for constrained devices. */
     const val CONSTRAINED_MAX_SOURCE_PIXELS: Long = 4L * 1024 * 1024
+
+    @Volatile
+    private var nativeBackend: J2kNativeDecoder? = null
+
+    /**
+     * Install (or clear with `null`) the native JPEG 2000 decoder backend used by [decode].
+     * Pure-JVM tests leave this unset so [decode] runs the pure-Kotlin decoder directly.
+     */
+    fun installNativeDecoder(decoder: J2kNativeDecoder?) {
+        nativeBackend = decoder
+    }
+
+    /** Currently installed native JPEG 2000 decoder backend, or `null` when using pure Kotlin. */
+    fun currentNativeDecoder(): J2kNativeDecoder? = nativeBackend
 
     /**
      * Probe the full-resolution `(width, height)` from the JPEG 2000 SIZ marker without decoding
@@ -36,7 +66,27 @@ object J2kDecoder {
         bytes: ByteArray,
         discardLevels: Int = 0,
         maxSourcePixels: Long = DEFAULT_MAX_SOURCE_PIXELS,
-    ): J2kImage = Codestream(bytes, maxSourcePixels).decode(discardLevels.coerceAtLeast(0))
+    ): J2kImage {
+        val safeDiscard = discardLevels.coerceAtLeast(0)
+        val safeMaxPixels = maxSourcePixels.coerceAtLeast(1L)
+        val backend = nativeBackend
+        if (backend != null) {
+            try {
+                backend.decode(bytes, safeDiscard, safeMaxPixels)?.let { return it }
+            } catch (e: J2kException) {
+                throw e
+            } catch (_: Throwable) {
+                // Fall back to pure-Kotlin decoder on unexpected native bridge errors.
+            }
+        }
+        return decodePureKotlin(bytes, safeDiscard, safeMaxPixels)
+    }
+
+    internal fun decodePureKotlin(
+        bytes: ByteArray,
+        discardLevels: Int = 0,
+        maxSourcePixels: Long = DEFAULT_MAX_SOURCE_PIXELS,
+    ): J2kImage = Codestream(bytes, maxSourcePixels.coerceAtLeast(1L)).decode(discardLevels.coerceAtLeast(0))
 }
 
 private fun ceilDiv(a: Int, b: Int): Int = Math.floorDiv(a + b - 1, b)

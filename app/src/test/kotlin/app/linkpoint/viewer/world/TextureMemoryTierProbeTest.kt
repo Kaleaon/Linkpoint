@@ -148,8 +148,10 @@ class TextureMemoryTierProbeTest {
                     http = http,
                     scope = scope,
                     capability = { "https://sim.example/GetTexture" },
+                    maxDimension = 512,
                     generateCpuMipChain = false,
                 )
+                assertEquals(tier.maxDimension, fetcher.maxDimension)
                 val backend = RecordingBackend()
                 val coordinator = SharedTextureCacheCoordinator(
                     fetcher = fetcher,
@@ -187,6 +189,9 @@ class TextureMemoryTierProbeTest {
                 assertNotNull("Expected uploaded handle for $tier", uploaded)
                 assertEquals(tier.maxDimension, uploaded!!.width)
                 assertEquals(tier.maxDimension, uploaded.height)
+
+                fetcher.updateMaxDimension(1024)
+                assertEquals(tier.maxAllowedDimension, fetcher.maxDimension)
             }
         } finally {
             scope.cancel()

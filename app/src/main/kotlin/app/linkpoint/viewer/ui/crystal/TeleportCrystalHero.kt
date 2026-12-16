@@ -88,22 +88,22 @@ fun TeleportCrystalHero(
     val animatedGap by animateFloatAsState(
         targetValue = targetGap,
         animationSpec = transitionSpec,
-        label = "pyramidGap"
+        label = "pyramidGap",
     )
     val animatedRadius by animateFloatAsState(
         targetValue = targetRadius,
         animationSpec = transitionSpec,
-        label = "coreRadius"
+        label = "coreRadius",
     )
     val animatedOpacity by animateFloatAsState(
         targetValue = targetOpacity,
         animationSpec = transitionSpec,
-        label = "coreOpacity"
+        label = "coreOpacity",
     )
     val animatedScale by animateFloatAsState(
         targetValue = targetScale,
         animationSpec = transitionSpec,
-        label = "crystalScale"
+        label = "crystalScale",
     )
 
     val colorScheme = MaterialTheme.colorScheme
@@ -127,13 +127,13 @@ fun TeleportCrystalHero(
             Brush.linearGradient(
                 colors = listOf(errColor, errDark),
                 start = Offset(0f, 0f),
-                end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE)
+                end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE),
             )
         } else {
             Brush.linearGradient(
                 colors = listOf(pri, priC),
                 start = Offset(0f, 0f),
-                end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE)
+                end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE),
             )
         }
     }
@@ -143,13 +143,13 @@ fun TeleportCrystalHero(
             Brush.linearGradient(
                 colors = listOf(errLight, errMid),
                 start = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, 0f),
-                end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE)
+                end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE),
             )
         } else {
             Brush.linearGradient(
                 colors = listOf(sec2, sec),
                 start = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, 0f),
-                end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE)
+                end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE),
             )
         }
     }
@@ -160,10 +160,10 @@ fun TeleportCrystalHero(
             colorStops = arrayOf(
                 0.0f to Color.White.copy(alpha = 0.95f),
                 0.5f to glowColor.copy(alpha = 0.8f),
-                1.0f to glowColor.copy(alpha = 0f)
+                1.0f to glowColor.copy(alpha = 0f),
             ),
             center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
-            radius = animatedRadius.coerceAtLeast(1f)
+            radius = animatedRadius.coerceAtLeast(1f),
         )
     }
 
@@ -173,7 +173,7 @@ fun TeleportCrystalHero(
     val ringStroke = remember {
         Stroke(
             width = 1f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 8f), 0f)
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 8f), 0f),
         )
     }
 
@@ -184,7 +184,7 @@ fun TeleportCrystalHero(
     Canvas(
         modifier = modifier
             .size(size)
-            .crystalImageSemantics(contentDescription)
+            .crystalImageSemantics(contentDescription),
     ) {
         val masterSize = CrystalGeometry.MASTER_CANVAS_SIZE
         val baseScale = min(this.size.width, this.size.height) / masterSize
@@ -204,7 +204,7 @@ fun TeleportCrystalHero(
                 color = priColor.copy(alpha = if (isFailed) 0.35f else 0.25f),
                 radius = CrystalGeometry.RING_R,
                 center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
-                style = ringStroke
+                style = ringStroke,
             )
 
             // Bottom Pyramid Half
@@ -227,7 +227,7 @@ fun TeleportCrystalHero(
                 drawPath(
                     path = paths.botRidge,
                     color = priColor.copy(alpha = if (isFailed) 0.6f else 0.45f),
-                    style = ridgeStroke
+                    style = ridgeStroke,
                 )
             }
 
@@ -251,7 +251,7 @@ fun TeleportCrystalHero(
                 drawPath(
                     path = paths.topRidge,
                     color = priColor.copy(alpha = if (isFailed) 0.6f else 0.45f),
-                    style = ridgeStroke
+                    style = ridgeStroke,
                 )
             }
 
@@ -260,7 +260,7 @@ fun TeleportCrystalHero(
                 brush = coreGlowBrush,
                 radius = animatedRadius,
                 center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
-                alpha = animatedOpacity
+                alpha = animatedOpacity,
             )
         }
     }

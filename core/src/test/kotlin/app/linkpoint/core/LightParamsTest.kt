@@ -12,9 +12,9 @@ import app.linkpoint.core.scene.PARAMS_LIGHT
 import app.linkpoint.core.scene.PARAMS_LIGHT_IMAGE
 import app.linkpoint.core.scene.legacyDistanceAttenuation
 import app.linkpoint.core.scene.lightSize
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Punctual light parameters (design §6, E-3): the PARAMS_LIGHT (0x20) and
@@ -23,8 +23,13 @@ import org.junit.Test
  */
 class LightParamsTest {
     private fun lightPayload(
-        r: Int, g: Int, b: Int, a: Int,
-        radius: Float, cutoff: Float, falloff: Float,
+        r: Int,
+        g: Int,
+        b: Int,
+        a: Int,
+        radius: Float,
+        cutoff: Float,
+        falloff: Float,
     ): ByteArray = WireWriter()
         .u8(r).u8(g).u8(b).u8(a)
         .f32(radius).f32(cutoff).f32(falloff)
@@ -141,7 +146,9 @@ class LightParamsTest {
     @Test fun fullAndCompressedUpdatesCarryLightParams() {
         val tex = UUID.fromString("11111111-2222-3333-4444-555555555555")
         val spec = ObjectSpec(
-            87, fullId = UUID(5, 87), position = app.linkpoint.core.scene.Vec3(10f, 20f, 30f),
+            87,
+            fullId = UUID(5, 87),
+            position = app.linkpoint.core.scene.Vec3(10f, 20f, 30f),
             light = LightParams(1f, 128f / 255f, 0f, 204f / 255f, radius = 10f, falloff = 0.75f, cutoff = 45f),
             lightImage = LightImageParams(tex, 1.2f, -0.5f, 0.25f),
         )

@@ -3,12 +3,12 @@ package app.linkpoint.core
 import app.linkpoint.core.env.haloCoord
 import app.linkpoint.core.env.rainbowCoord
 import app.linkpoint.core.env.resolveHaloRainbowBind
-import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 import kotlin.math.sqrt
 
 /**

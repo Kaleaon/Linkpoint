@@ -12,7 +12,7 @@ enum class FaceGrad {
     FACE1,
     FACE2,
     FACE3,
-    FACE4
+    FACE4,
 }
 
 data class CrystalPoint(val x: Float, val y: Float)
@@ -20,27 +20,27 @@ data class CrystalPoint(val x: Float, val y: Float)
 data class CrystalFace(
     val grad: FaceGrad,
     val points: List<CrystalPoint>,
-    val opacity: Float = 1.0f
+    val opacity: Float = 1.0f,
 )
 
 data class CrystalPyramid(
     val base: List<CrystalPoint>,
     val faces: List<CrystalFace>,
-    val ridge: List<CrystalPoint>? = null
+    val ridge: List<CrystalPoint>? = null,
 )
 
 data class StaticMote(
     val cx: Float,
     val cy: Float,
     val r: Float,
-    val token: String
+    val token: String,
 )
 
 data class OrbitMote(
     val nearR: Float,
     val farR: Float,
     val token: String,
-    val beginDelaySec: Float
+    val beginDelaySec: Float,
 )
 
 object CrystalGeometry {
@@ -50,7 +50,7 @@ object CrystalGeometry {
     val motes = listOf(
         OrbitMote(nearR = 4f, farR = 3f, token = "pri", beginDelaySec = 0f),
         OrbitMote(nearR = 5f, farR = 3.5f, token = "sec2", beginDelaySec = -2f),
-        OrbitMote(nearR = 3f, farR = 2.25f, token = "sec", beginDelaySec = -4f)
+        OrbitMote(nearR = 3f, farR = 2.25f, token = "sec", beginDelaySec = -4f),
     )
 
     val top = CrystalPyramid(
@@ -58,31 +58,31 @@ object CrystalGeometry {
             CrystalPoint(392f, 170f),
             CrystalPoint(256f, 220f),
             CrystalPoint(120f, 170f),
-            CrystalPoint(256f, 120f)
+            CrystalPoint(256f, 120f),
         ),
         faces = listOf(
             CrystalFace(
                 grad = FaceGrad.FACE1,
                 points = listOf(CrystalPoint(256f, 40f), CrystalPoint(392f, 170f), CrystalPoint(256f, 220f)),
-                opacity = 1.0f
+                opacity = 1.0f,
             ),
             CrystalFace(
                 grad = FaceGrad.FACE2,
                 points = listOf(CrystalPoint(256f, 40f), CrystalPoint(256f, 220f), CrystalPoint(120f, 170f)),
-                opacity = 1.0f
+                opacity = 1.0f,
             ),
             CrystalFace(
                 grad = FaceGrad.FACE3,
                 points = listOf(CrystalPoint(256f, 40f), CrystalPoint(120f, 170f), CrystalPoint(256f, 120f)),
-                opacity = 0.9f
+                opacity = 0.9f,
             ),
             CrystalFace(
                 grad = FaceGrad.FACE4,
                 points = listOf(CrystalPoint(256f, 40f), CrystalPoint(256f, 120f), CrystalPoint(392f, 170f)),
-                opacity = 0.9f
-            )
+                opacity = 0.9f,
+            ),
         ),
-        ridge = listOf(CrystalPoint(120f, 170f), CrystalPoint(256f, 120f), CrystalPoint(392f, 170f))
+        ridge = listOf(CrystalPoint(120f, 170f), CrystalPoint(256f, 120f), CrystalPoint(392f, 170f)),
     )
 
     val bot = CrystalPyramid(
@@ -90,50 +90,50 @@ object CrystalGeometry {
             CrystalPoint(392f, 342f),
             CrystalPoint(256f, 392f),
             CrystalPoint(120f, 342f),
-            CrystalPoint(256f, 292f)
+            CrystalPoint(256f, 292f),
         ),
         faces = listOf(
             CrystalFace(
                 grad = FaceGrad.FACE4,
                 points = listOf(CrystalPoint(256f, 472f), CrystalPoint(392f, 342f), CrystalPoint(256f, 392f)),
-                opacity = 0.9f
+                opacity = 0.9f,
             ),
             CrystalFace(
                 grad = FaceGrad.FACE3,
                 points = listOf(CrystalPoint(256f, 472f), CrystalPoint(256f, 392f), CrystalPoint(120f, 342f)),
-                opacity = 0.9f
+                opacity = 0.9f,
             ),
             CrystalFace(
                 grad = FaceGrad.FACE1,
                 points = listOf(CrystalPoint(256f, 472f), CrystalPoint(120f, 342f), CrystalPoint(256f, 292f)),
-                opacity = 0.9f
+                opacity = 0.9f,
             ),
             CrystalFace(
                 grad = FaceGrad.FACE2,
                 points = listOf(CrystalPoint(256f, 472f), CrystalPoint(256f, 292f), CrystalPoint(392f, 342f)),
-                opacity = 0.9f
-            )
+                opacity = 0.9f,
+            ),
         ),
-        ridge = listOf(CrystalPoint(120f, 342f), CrystalPoint(256f, 292f), CrystalPoint(392f, 342f))
+        ridge = listOf(CrystalPoint(120f, 342f), CrystalPoint(256f, 292f), CrystalPoint(392f, 342f)),
     )
 
     val staticMotesFar = listOf(
-        StaticMote(cx = 150f, cy = 201f, r = 3.5f, token = "sec2")
+        StaticMote(cx = 150f, cy = 201f, r = 3.5f, token = "sec2"),
     )
 
     val staticMotesNear = listOf(
         StaticMote(cx = 56f, cy = 256f, r = 4f, token = "pri"),
-        StaticMote(cx = 430f, cy = 280f, r = 3f, token = "sec")
+        StaticMote(cx = 430f, cy = 280f, r = 3f, token = "sec"),
     )
 
     val wireframeFarPolylines = listOf(
         listOf(CrystalPoint(82f, 256f), CrystalPoint(256f, 180f), CrystalPoint(430f, 256f)),
-        listOf(CrystalPoint(22f, 256f), CrystalPoint(256f, 120f), CrystalPoint(490f, 256f))
+        listOf(CrystalPoint(22f, 256f), CrystalPoint(256f, 120f), CrystalPoint(490f, 256f)),
     )
 
     val wireframeNearPolylines = listOf(
         listOf(CrystalPoint(430f, 256f), CrystalPoint(256f, 332f), CrystalPoint(82f, 256f)),
-        listOf(CrystalPoint(490f, 256f), CrystalPoint(256f, 392f), CrystalPoint(22f, 256f))
+        listOf(CrystalPoint(490f, 256f), CrystalPoint(256f, 392f), CrystalPoint(22f, 256f)),
     )
 
     val axisVertical = Pair(CrystalPoint(256f, 20f), CrystalPoint(256f, 492f))
@@ -143,7 +143,7 @@ object CrystalGeometry {
         CrystalPoint(256f, 242f),
         CrystalPoint(270f, 256f),
         CrystalPoint(256f, 270f),
-        CrystalPoint(242f, 256f)
+        CrystalPoint(242f, 256f),
     )
 
     const val CORE_CX = 256f
@@ -210,7 +210,7 @@ class CachedPaths {
             rect = Rect(56f, 191f, 456f, 321f),
             startAngleDegrees = 180f,
             sweepAngleDegrees = 180f,
-            forceMoveTo = false
+            forceMoveTo = false,
         )
     }
 
@@ -220,7 +220,7 @@ class CachedPaths {
             rect = Rect(41f, 184f, 471f, 328f),
             startAngleDegrees = 180f,
             sweepAngleDegrees = 180f,
-            forceMoveTo = false
+            forceMoveTo = false,
         )
     }
 
@@ -230,7 +230,7 @@ class CachedPaths {
             rect = Rect(56f, 191f, 456f, 321f),
             startAngleDegrees = 0f,
             sweepAngleDegrees = 180f,
-            forceMoveTo = false
+            forceMoveTo = false,
         )
     }
 
@@ -240,7 +240,7 @@ class CachedPaths {
             rect = Rect(41f, 184f, 471f, 328f),
             startAngleDegrees = 0f,
             sweepAngleDegrees = 180f,
-            forceMoveTo = false
+            forceMoveTo = false,
         )
     }
 }

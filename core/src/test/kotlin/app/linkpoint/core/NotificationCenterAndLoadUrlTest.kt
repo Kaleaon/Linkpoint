@@ -1231,4 +1231,117 @@ class NotificationCenterAndLoadUrlTest {
         }
         sc.cancel()
     }
+
+    private fun decodeAgentAnimationPackets(sim: FakeSim): List<List<Pair<UUID, Boolean>>> = sim.packets
+        .filter { it.first == Msg.AgentAnimation }
+        .map { (_, body) ->
+            val r = WireReader(body)
+            val _ = r.uuid() // AgentID
+            val _ = r.uuid() // SessionID
+            val count = r.u8()
+            List(count) {
+                val animId = r.uuid()
+                val start = r.u8() != 0
+                animId to start
+            }
+        }
+
+    @Test
+    fun outgoingLocalChatTypingEmitsMatchingAgentAnimationStartAndStopPackets() = runBlocking {
+        val sc = scope()
+        val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        val customTypingAnim = UUID.randomUUID()
+        FakeSim().use { sim ->
+            s.connect(login(sim))
+
+            // 1. Default behavior (no AO override): emits ANIM_AGENT_TYPE start & stop alongside START_TYPING / STOP_TYPING.
+            s.setLocalChatTyping(true)
+            val _ = sim.awaitState(what = "default typing start packets") {
+                decodeAgentAnimationPackets(sim).takeIf { it.size == 1 }
+            }
+            assertEquals(
+                listOf(listOf(app.linkpoint.core.scene.AvatarAnimations.TYPE_ANIM_ID to true)),
+                decodeAgentAnimationPackets(sim),
+            )
+            assertEquals(listOf(Triple("", ChatType.START_TYPING, 0)), decodeChatFromViewerPackets(sim))
+
+            s.setLocalChatTyping(false)
+            val _ = sim.awaitState(what = "default typing stop packets") {
+                decodeAgentAnimationPackets(sim).takeIf { it.size == 2 }
+            }
+            assertEquals(
+                listOf(
+                    listOf(app.linkpoint.core.scene.AvatarAnimations.TYPE_ANIM_ID to true),
+                    listOf(app.linkpoint.core.scene.AvatarAnimations.TYPE_ANIM_ID to false),
+                ),
+                decodeAgentAnimationPackets(sim),
+            )
+            assertEquals(
+                listOf(
+                    Triple("", ChatType.START_TYPING, 0),
+                    Triple("", ChatType.STOP_TYPING, 0),
+                ),
+                decodeChatFromViewerPackets(sim),
+            )
+
+            // 2. Client AO TYPING override: emits custom typing UUID start & stop even if override changes mid-typing.
+            s.typingAnimationOverrideProvider = { customTypingAnim }
+            s.setLocalChatTyping(true)
+            val _ = sim.awaitState(what = "AO typing start packet") {
+                decodeAgentAnimationPackets(sim).takeIf { it.size == 3 }
+            }
+            assertEquals(listOf(customTypingAnim to true), decodeAgentAnimationPackets(sim)[2])
+
+            // Clearing provider mid-typing must still stop the exact custom UUID that was started.
+            s.typingAnimationOverrideProvider = null
+            s.setLocalChatTyping(false)
+            val _ = sim.awaitState(what = "AO typing stop packet") {
+                decodeAgentAnimationPackets(sim).takeIf { it.size == 4 }
+            }
+            assertEquals(listOf(customTypingAnim to false), decodeAgentAnimationPackets(sim)[3])
+
+            s.logout()
+        }
+        sc.cancel()
+    }
+
+    @Test
+    fun busyPresenceActivatesDoNotDisturbAndRestoresManualStateOnExit() = runBlocking {
+        val store = InMemoryNotificationStore()
+        val sc = scope()
+        val session = ViewerSession(noHttp, sc, notificationStore = store, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+
+        // Default: Online + DND off.
+        assertEquals(app.linkpoint.core.tools.PresenceStatus.ONLINE, session.presenceConfig.value.status)
+        assertFalse(session.doNotDisturb.value)
+
+        // Entering BUSY activates effective DND automatically.
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.BUSY)
+        assertTrue(session.doNotDisturb.value)
+
+        // Leaving BUSY to AWAY or ONLINE restores prior manual DND state (false).
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.AWAY)
+        assertFalse(session.doNotDisturb.value)
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.BUSY)
+        assertTrue(session.doNotDisturb.value)
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.ONLINE)
+        assertFalse(session.doNotDisturb.value)
+
+        // Manual DND=true is preserved across entering and leaving BUSY.
+        session.setDoNotDisturb(true)
+        assertTrue(session.doNotDisturb.value)
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.BUSY)
+        assertTrue(session.doNotDisturb.value)
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.ONLINE)
+        assertTrue("Manual DND must remain enabled after leaving BUSY", session.doNotDisturb.value)
+
+        // Turning off DND while BUSY resets presence to ONLINE and clears effective DND.
+        session.setPresence(app.linkpoint.core.tools.PresenceStatus.BUSY)
+        assertTrue(session.doNotDisturb.value)
+        session.setDoNotDisturb(false)
+        assertEquals(app.linkpoint.core.tools.PresenceStatus.ONLINE, session.presenceConfig.value.status)
+        assertFalse(session.doNotDisturb.value)
+
+        sc.cancel()
+    }
 }

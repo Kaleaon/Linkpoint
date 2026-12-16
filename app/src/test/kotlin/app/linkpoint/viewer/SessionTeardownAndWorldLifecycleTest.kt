@@ -77,10 +77,11 @@ class SessionTeardownAndWorldLifecycleTest {
             "parcelInspectorState.value = null",
             "notificationDrawerOpen.value = false",
             "placesDrawerOpen.value = false",
-            "assetBlacklistStore.clearTemporary()",
+            "clearAccountScopedState()",
             "pendingMapRegionQuery.value = null",
             "notificationPresentation.reset()",
             "backgroundNotifications.cancelAllBackgroundNotifications()",
+            "chatTranslationController.resetSessionState()",
             "VoiceCallNotifications.dismissIncomingCall(app)",
             "subViews.reset()",
         )) {
@@ -185,7 +186,6 @@ class SessionTeardownAndWorldLifecycleTest {
             "snapshotPreviewBitmap = null",
             "captureStatus = null",
             "movementPadRevealed = false",
-            "showToolsTeleports = false",
         )) {
             assertTrue("Disconnect/logout effect must reset `$reset`", disconnectEffectBody.contains(reset))
         }
@@ -226,5 +226,107 @@ class SessionTeardownAndWorldLifecycleTest {
             "CAPTURE_STATUS dismiss IconButton must expose world_capture_status_dismiss_button testTag",
             bannerBody.contains(".testTag(\"world_capture_status_dismiss_button\")"),
         )
+    }
+
+    @Test
+    fun deleteCustomGridSwitchesActiveCacheToAgniBeforeClearingDirectory() {
+        val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
+
+        assertTrue(
+            "ViewerHost must declare gridCacheMutex = Mutex() to serialize cache transitions",
+            hostSrc.contains("private val gridCacheMutex = Mutex()"),
+        )
+
+        val deleteStart = hostSrc.indexOf("fun deleteCustomGrid(key: String)")
+        assertTrue("ViewerHost must define fun deleteCustomGrid(key: String)", deleteStart >= 0)
+        val deleteEnd = hostSrc.indexOf("fun setActiveBeacon(", deleteStart)
+        assertTrue("Could not locate end of deleteCustomGrid", deleteEnd > deleteStart)
+        val deleteBody = hostSrc.substring(deleteStart, deleteEnd)
+
+        assertTrue(
+            "deleteCustomGrid must serialize cache transitions with gridCacheMutex.withLock",
+            deleteBody.contains("gridCacheMutex.withLock"),
+        )
+        for (activeCheck in listOf(
+            "removedCacheKey == caches.activeGridKey()",
+            "removedCacheKey == activeGridCacheKey.value",
+            "removedCacheKey == prefs.activeGridCacheKey",
+        )) {
+            assertTrue(
+                "deleteCustomGrid must check `$activeCheck` before deleting",
+                deleteBody.contains(activeCheck),
+            )
+        }
+
+        val switchIdx = deleteBody.indexOf("switchActiveGridCacheLocked(Grid.AGNI)")
+        val clearIdx = deleteBody.indexOf("caches.clearGrid(removedCacheKey)")
+        val overviewIdx = deleteBody.indexOf("cacheOverview.value = caches.overview()")
+        assertTrue("deleteCustomGrid must switch active cache to Grid.AGNI", switchIdx >= 0)
+        assertTrue("deleteCustomGrid must call caches.clearGrid(removedCacheKey)", clearIdx > switchIdx)
+        assertTrue("deleteCustomGrid must refresh cacheOverview after clearing", overviewIdx > clearIdx)
+    }
+
+    @Test
+    fun enterWorldSynchronizesGridCacheWithoutTouchingSecondLifeSessionState() {
+        val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
+
+        val enterWorldStart = hostSrc.indexOf("fun enterWorld(grid: Grid, displayName: String)")
+        assertTrue("ViewerHost must define fun enterWorld(grid: Grid, displayName: String)", enterWorldStart >= 0)
+        val leaveWorldStart = hostSrc.indexOf("fun leaveWorld()", enterWorldStart)
+        assertTrue("ViewerHost must define fun leaveWorld()", leaveWorldStart > enterWorldStart)
+        val enterWorldBody = hostSrc.substring(enterWorldStart, leaveWorldStart)
+
+        assertTrue(
+            "enterWorld must switch active grid cache with updateLindenSession = false",
+            enterWorldBody.contains("switchActiveGridCache(grid, updateLindenSession = false)"),
+        )
+        for (forbiddenSlTouch in listOf(
+            "session.setActiveGrid",
+            "session.connect",
+            "savedAccounts",
+            "savePassword",
+            "loginUi",
+        )) {
+            assertFalse(
+                "enterWorld must preserve Worlds TPV isolation and not touch `$forbiddenSlTouch`",
+                enterWorldBody.contains(forbiddenSlTouch),
+            )
+        }
+
+        val switchStart = hostSrc.indexOf("internal suspend fun switchActiveGridCache(")
+        assertTrue("ViewerHost must define switchActiveGridCache", switchStart >= 0)
+        val clearMemStart = hostSrc.indexOf("private fun clearInMemoryAssetCaches(", switchStart)
+        assertTrue("Could not locate clearInMemoryAssetCaches after switchActiveGridCache", clearMemStart > switchStart)
+        val switchBody = hostSrc.substring(switchStart, clearMemStart)
+
+        assertTrue(
+            "switchActiveGridCache must serialize transitions with gridCacheMutex.withLock",
+            switchBody.contains("gridCacheMutex.withLock"),
+        )
+        assertTrue(
+            "switchActiveGridCache must default updateLindenSession to grid.kind != DestinationKind.LINKPOINT_WORLD",
+            switchBody.contains("updateLindenSession: Boolean = grid.kind != DestinationKind.LINKPOINT_WORLD"),
+        )
+        assertTrue(
+            "switchActiveGridCacheLocked must guard session.setActiveGrid(grid) behind if (updateLindenSession)",
+            switchBody.contains("if (updateLindenSession) {\n            session.setActiveGrid(grid)\n        }"),
+        )
+        for (requiredSync in listOf(
+            "backgroundCache.resetPendingWrites()",
+            "chatTranslationController.resetSessionState()",
+            "clearInMemoryAssetCaches(clearStagedSoundFiles = false)",
+            "caches.switchGrid(targetKey)",
+            "soundController.switchCacheDirectory(",
+            "streamingCache.reconfigure(",
+            "prefs.activeGridCacheKey = targetKey",
+            "activeGridCacheKey.value = targetKey",
+            "activeGridDisplayLabel.value = grid.label",
+            "cacheOverview.value = caches.overview()",
+        )) {
+            assertTrue(
+                "switchActiveGridCacheLocked must execute `$requiredSync`",
+                switchBody.contains(requiredSync),
+            )
+        }
     }
 }

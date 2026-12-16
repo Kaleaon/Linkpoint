@@ -22,8 +22,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import app.linkpoint.core.model.AvatarGroupEntry
 import app.linkpoint.core.model.AvatarName
 import app.linkpoint.core.model.DisplayNameValidationResult
@@ -34,13 +32,17 @@ import app.linkpoint.core.model.SetDisplayNameResult
 import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.ui.components.AsyncLoadState
+import app.linkpoint.viewer.ui.components.LinkpointAsyncStateContainer
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
-import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.loadAsyncOrError
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -129,180 +131,166 @@ internal fun InventoryTexturePickerDialog(
         },
     )
 
-    Dialog(
+    ThemedDialog(
+        title = title,
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        accentColor = cs.primary,
+        maxWidth = 520.dp,
+        maxHeight = 600.dp,
+        scrollableBody = false,
+        modifier = Modifier.testTag("profile_texture_picker_dialog"),
     ) {
-        Box(
+        ThemedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text(stringResource(R.string.social_texture_picker_search_label)) },
+            placeholder = { Text(stringResource(R.string.social_texture_picker_search_placeholder)) },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    ThemedIconButton(
+                        onClick = { query = "" },
+                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(Icons.Filled.Clear, contentDescription = stringResource(R.string.social_presence_and_logs_clear))
+                    }
+                }
+            },
+            singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()
-                .imePadding()
-                .padding(horizontal = 16.dp, vertical = 20.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            ThemedToolPanel(
-                title = title,
-                accentColor = cs.primary,
-                onClose = onDismiss,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 520.dp)
-                    .heightIn(max = 600.dp)
-                    .testTag("profile_texture_picker_dialog"),
-            ) {
-                ThemedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text(stringResource(R.string.social_texture_picker_search_label)) },
-                    placeholder = { Text(stringResource(R.string.social_texture_picker_search_placeholder)) },
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(
-                                onClick = { query = "" },
-                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                            ) {
-                                Icon(Icons.Filled.Clear, contentDescription = stringResource(R.string.social_presence_and_logs_clear))
-                            }
-                        }
-                    },
-                    singleLine = true,
+                .worldTextInputFocus(host.worldInput)
+                .testTag("profile_texture_picker_search"),
+        )
+
+        when {
+            loadingFolder && filteredTextures.isEmpty() -> {
+                LinkpointLoadingState(
+                    modifier = Modifier.fillMaxWidth(),
+                    layout = LinkpointLoadingLayout.Block,
+                    label = stringResource(R.string.social_texture_picker_loading),
+                )
+            }
+
+            filteredTextures.isEmpty() -> {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag("profile_texture_picker_search"),
-                )
-
-                when {
-                    loadingFolder && filteredTextures.isEmpty() -> {
-                        LinkpointLoadingState(
-                            modifier = Modifier.fillMaxWidth(),
-                            layout = LinkpointLoadingLayout.Block,
-                            label = stringResource(R.string.social_texture_picker_loading),
-                        )
-                    }
-
-                    filteredTextures.isEmpty() -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.social_texture_picker_empty),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = cs.onSurfaceVariant,
-                            )
-                            if (texturesFolder != null) {
-                                ThemedButton(
-                                    onClick = {
-                                        scope.launch {
-                                            loadingFolder = true
-                                            val _ = runCatching { host.session.fetchInventoryFolder(texturesFolder.id) }
-                                            loadingFolder = false
-                                        }
-                                    },
-                                    variant = ThemedButtonVariant.OUTLINED,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("profile_texture_picker_load_btn"),
-                                ) {
-                                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(stringResource(R.string.social_texture_picker_load_more))
+                        .padding(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.social_texture_picker_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurfaceVariant,
+                    )
+                    if (texturesFolder != null) {
+                        ThemedButton(
+                            onClick = {
+                                scope.launch {
+                                    loadingFolder = true
+                                    val _ = runCatching { host.session.fetchInventoryFolder(texturesFolder.id) }
+                                    loadingFolder = false
                                 }
-                            }
+                            },
+                            variant = ThemedButtonVariant.OUTLINED,
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("profile_texture_picker_load_btn"),
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.social_texture_picker_load_more))
                         }
                     }
+                }
+            }
 
-                    else -> {
-                        LazyColumn(
+            else -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(max = 340.dp)
+                        .testTag("profile_texture_picker_list"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(filteredTextures, key = { it.item.id }) { entry ->
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = cs.surfaceContainerLow,
+                            border = BorderStroke(1.dp, cs.outlineVariant),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f, fill = false)
-                                .heightIn(max = 340.dp)
-                                .testTag("profile_texture_picker_list"),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                .defaultMinSize(minHeight = 56.dp)
+                                .clickable(role = Role.Button) {
+                                    onSelectTexture(entry.assetId)
+                                }
+                                .testTag("profile_texture_picker_item_${entry.item.id}"),
                         ) {
-                            items(filteredTextures, key = { it.item.id }) { entry ->
-                                Surface(
-                                    shape = MaterialTheme.shapes.small,
-                                    color = cs.surfaceContainerLow,
-                                    border = BorderStroke(1.dp, cs.outlineVariant),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 56.dp)
-                                        .clickable(role = Role.Button) {
-                                            onSelectTexture(entry.assetId)
-                                        }
-                                        .testTag("profile_texture_picker_item_${entry.item.id}"),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ProfileTexturePreview(
+                                    host = host,
+                                    textureId = entry.assetId,
+                                    contentDescription = entry.item.name,
+                                    isAvatarPortrait = false,
+                                    modifier = Modifier.size(44.dp),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        ProfileTexturePreview(
-                                            host = host,
-                                            textureId = entry.assetId,
-                                            contentDescription = entry.item.name,
-                                            isAvatarPortrait = false,
-                                            modifier = Modifier.size(44.dp),
+                                    Text(
+                                        text = entry.item.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (entry.folderName.isNotBlank()) {
+                                        Text(
+                                            text = entry.folderName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = cs.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                                        ) {
-                                            Text(
-                                                text = entry.item.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (entry.folderName.isNotBlank()) {
-                                                Text(
-                                                    text = entry.folderName,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = cs.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
 
-                HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.6f))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ThemedButton(
-                        onClick = { onSelectTexture(null) },
-                        variant = ThemedButtonVariant.OUTLINED,
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("profile_texture_picker_clear_btn"),
-                    ) {
-                        Text(stringResource(R.string.social_profile_portrait_clear))
-                    }
-                    ThemedButton(
-                        onClick = onDismiss,
-                        variant = ThemedButtonVariant.TEXT,
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                    ) {
-                        Text(stringResource(R.string.social_info_cancel))
-                    }
-                }
+        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.6f))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ThemedButton(
+                onClick = { onSelectTexture(null) },
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("profile_texture_picker_clear_btn"),
+            ) {
+                Text(stringResource(R.string.social_profile_portrait_clear))
+            }
+            ThemedButton(
+                onClick = onDismiss,
+                variant = ThemedButtonVariant.TEXT,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Text(stringResource(R.string.social_info_cancel))
             }
         }
     }
@@ -355,109 +343,95 @@ internal fun EditDisplayNameDialog(
     val unavailableMsg = stringResource(R.string.social_profile_display_name_unavailable)
     val cooldownHint = stringResource(R.string.social_profile_display_name_cooldown_hint)
 
-    Dialog(
-        onDismissRequest = { if (!submitting) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ThemedDialog(
+        title = stringResource(R.string.social_profile_display_name_dialog_title),
+        onDismissRequest = onDismiss,
+        canDismiss = !submitting,
+        accentColor = cs.primary,
+        maxWidth = 460.dp,
+        modifier = Modifier.testTag("profile_edit_display_name_dialog"),
     ) {
-        Box(
+        ThemedTextField(
+            value = input,
+            onValueChange = {
+                input = it
+                serverError = null
+            },
+            label = { Text(stringResource(R.string.social_profile_display_name_input_label, codePoints)) },
+            isError = validationError != null || serverError != null,
+            errorMessage = serverError ?: validationError,
+            supportingText = {
+                val msg = serverError ?: validationError ?: cooldownHint
+                Text(text = msg)
+            },
+            singleLine = true,
+            enabled = !submitting,
             modifier = Modifier
                 .fillMaxWidth()
-                .imePadding()
-                .padding(horizontal = 16.dp, vertical = 20.dp),
-            contentAlignment = Alignment.Center,
+                .worldTextInputFocus(host.worldInput)
+                .testTag("profile_display_name_input"),
+        )
+
+        if (nextUpdateLabel != null) {
+            Text(
+                text = stringResource(R.string.social_profile_display_name_cooldown_until, nextUpdateLabel),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.tertiary,
+                modifier = Modifier.linkpointPoliteStatus(),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         ) {
-            ThemedToolPanel(
-                title = stringResource(R.string.social_profile_display_name_dialog_title),
-                accentColor = cs.primary,
-                onClose = { if (!submitting) onDismiss() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 460.dp)
-                    .testTag("profile_edit_display_name_dialog"),
+            ThemedButton(
+                onClick = onDismiss,
+                variant = ThemedButtonVariant.TEXT,
+                enabled = !submitting,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
             ) {
-                ThemedTextField(
-                    value = input,
-                    onValueChange = {
-                        input = it
+                Text(stringResource(R.string.social_info_cancel))
+            }
+            ThemedButton(
+                onClick = {
+                    scope.launch {
+                        submitting = true
                         serverError = null
-                    },
-                    label = { Text(stringResource(R.string.social_profile_display_name_input_label, codePoints)) },
-                    isError = validationError != null || serverError != null,
-                    errorMessage = serverError ?: validationError,
-                    supportingText = {
-                        val msg = serverError ?: validationError ?: cooldownHint
-                        Text(text = msg)
-                    },
-                    singleLine = true,
-                    enabled = !submitting,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag("profile_display_name_input"),
-                )
-
-                if (nextUpdateLabel != null) {
-                    Text(
-                        text = stringResource(R.string.social_profile_display_name_cooldown_until, nextUpdateLabel),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = cs.tertiary,
-                        modifier = Modifier.linkpointPoliteStatus(),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    ThemedButton(
-                        onClick = onDismiss,
-                        variant = ThemedButtonVariant.TEXT,
-                        enabled = !submitting,
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                    ) {
-                        Text(stringResource(R.string.social_info_cancel))
-                    }
-                    ThemedButton(
-                        onClick = {
-                            scope.launch {
-                                submitting = true
-                                serverError = null
-                                when (val result = host.session.setDisplayName(input)) {
-                                    is SetDisplayNameResult.Accepted -> {
-                                        onUpdated(result.avatarName.displayName)
-                                    }
-
-                                    is SetDisplayNameResult.Cooldown -> {
-                                        serverError = result.reason.ifBlank { cooldownHint }
-                                    }
-
-                                    is SetDisplayNameResult.Rejected -> {
-                                        serverError = result.reason
-                                    }
-
-                                    SetDisplayNameResult.CapabilityUnavailable -> {
-                                        serverError = unavailableMsg
-                                    }
-                                }
-                                submitting = false
+                        when (val result = host.session.setDisplayName(input)) {
+                            is SetDisplayNameResult.Accepted -> {
+                                onUpdated(result.avatarName.displayName)
                             }
-                        },
-                        enabled = !submitting && validation is DisplayNameValidationResult.Valid,
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("profile_display_name_save_btn"),
-                    ) {
-                        Text(
-                            stringResource(
-                                if (submitting) {
-                                    R.string.social_profile_display_name_saving
-                                } else {
-                                    R.string.social_profile_display_name_save
-                                },
-                            ),
-                        )
+
+                            is SetDisplayNameResult.Cooldown -> {
+                                serverError = result.reason.ifBlank { cooldownHint }
+                            }
+
+                            is SetDisplayNameResult.Rejected -> {
+                                serverError = result.reason
+                            }
+
+                            SetDisplayNameResult.CapabilityUnavailable -> {
+                                serverError = unavailableMsg
+                            }
+                        }
+                        submitting = false
                     }
-                }
+                },
+                enabled = !submitting && validation is DisplayNameValidationResult.Valid,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("profile_display_name_save_btn"),
+            ) {
+                Text(
+                    stringResource(
+                        if (submitting) {
+                            R.string.social_profile_display_name_saving
+                        } else {
+                            R.string.social_profile_display_name_save
+                        },
+                    ),
+                )
             }
         }
     }
@@ -471,124 +445,128 @@ internal fun ProfileGroupInspectorDialog(
     host: ViewerHost,
     group: AvatarGroupEntry,
     onDismiss: () -> Unit,
+    loadGroupProfile: suspend (UUID) -> GroupProfile? = { groupId ->
+        host.session.requestGroupProfileAsync(groupId)
+    },
 ) {
     val cs = MaterialTheme.colorScheme
-    var loading by remember(group.groupId) { mutableStateOf(true) }
-    var detail by remember(group.groupId) { mutableStateOf<GroupProfile?>(null) }
+    val loadingLabel = stringResource(R.string.social_profile_group_loading)
+    val unavailableMsg = stringResource(R.string.social_profile_group_unavailable, group.groupName)
+    var groupState by remember(group.groupId) {
+        mutableStateOf<AsyncLoadState<GroupProfile>>(AsyncLoadState.Loading(loadingLabel))
+    }
+    var groupLoadAttempt by remember(group.groupId) { mutableIntStateOf(0) }
 
-    LaunchedEffect(group.groupId) {
-        loading = true
-        detail = runCatching { host.session.requestGroupProfileAsync(group.groupId) }.getOrNull()
-        loading = false
+    LaunchedEffect(group.groupId, groupLoadAttempt) {
+        groupState = AsyncLoadState.Loading(loadingLabel)
+        groupState = loadAsyncOrError(
+            errorMessage = unavailableMsg,
+            fetch = { loadGroupProfile(group.groupId) },
+        )
     }
 
-    Dialog(
+    val loadedGroup = (groupState as? AsyncLoadState.Loaded)?.data
+
+    ThemedDialog(
+        title = loadedGroup?.name?.ifBlank { group.groupName } ?: group.groupName,
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        accentColor = cs.primary,
+        maxWidth = 480.dp,
+        maxHeight = 520.dp,
+        scrollableBody = false,
+        modifier = Modifier.testTag("profile_group_inspector_dialog"),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp),
-            contentAlignment = Alignment.Center,
+                .weight(1f, fill = false),
         ) {
-            ThemedToolPanel(
-                title = detail?.name?.ifBlank { group.groupName } ?: group.groupName,
-                accentColor = cs.primary,
-                onClose = onDismiss,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 480.dp)
-                    .heightIn(max = 520.dp)
-                    .testTag("profile_group_inspector_dialog"),
-            ) {
-                when {
-                    loading -> LinkpointLoadingState(
-                        modifier = Modifier.fillMaxWidth(),
-                        layout = LinkpointLoadingLayout.Block,
-                        label = stringResource(R.string.social_profile_group_loading),
-                    )
-
-                    detail == null -> Text(
-                        text = stringResource(R.string.social_profile_group_unavailable, group.groupName),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = cs.onSurfaceVariant,
-                    )
-
-                    else -> {
-                        val gp = detail!!
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            ProfileTexturePreview(
-                                host = host,
-                                textureId = gp.insigniaId.takeUnless { it == Messages.NULL_UUID } ?: group.insigniaId,
-                                contentDescription = gp.name,
-                                isAvatarPortrait = false,
-                                modifier = Modifier.size(60.dp),
-                            )
-                            val enrollment = stringResource(
-                                if (gp.openEnrollment) {
-                                    R.string.social_profile_group_open_enrollment
-                                } else {
-                                    R.string.social_profile_group_invite_only
-                                },
-                            )
-                            val feeLabel = if (gp.membershipFee <= 0) {
-                                stringResource(R.string.social_profile_group_free)
-                            } else {
-                                stringResource(R.string.social_profile_group_fee, gp.membershipFee)
-                            }
-                            val membersLabel = pluralStringResource(
-                                R.plurals.social_profile_group_members,
-                                gp.memberCount,
-                                gp.memberCount,
-                            )
-                            val rolesLabel = pluralStringResource(
-                                R.plurals.social_profile_group_roles,
-                                gp.roleCount,
-                                gp.roleCount,
-                            )
-                            Text(
-                                text = stringResource(
-                                    R.string.social_profile_group_stats,
-                                    membersLabel,
-                                    rolesLabel,
-                                    enrollment,
-                                    feeLabel,
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = cs.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = false)
-                                .verticalScroll(rememberScrollState()),
-                        ) {
-                            Text(
-                                text = gp.charter.ifBlank { stringResource(R.string.social_profile_group_charter_empty) },
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                    }
-                }
-                Row(
+            LinkpointAsyncStateContainer(
+                state = groupState,
+                modifier = Modifier.fillMaxWidth(),
+                loadingLabel = loadingLabel,
+                loadingLayout = LinkpointLoadingLayout.Block,
+                errorMessage = unavailableMsg,
+                onRetry = { groupLoadAttempt++ },
+                testTagPrefix = "profile_group_inspector",
+            ) { gp ->
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    ThemedButton(
-                        onClick = onDismiss,
-                        variant = ThemedButtonVariant.TEXT,
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(stringResource(R.string.social_info_close))
+                        ProfileTexturePreview(
+                            host = host,
+                            textureId = gp.insigniaId.takeUnless { it == Messages.NULL_UUID } ?: group.insigniaId,
+                            contentDescription = gp.name,
+                            isAvatarPortrait = false,
+                            modifier = Modifier.size(60.dp),
+                        )
+                        val enrollment = stringResource(
+                            if (gp.openEnrollment) {
+                                R.string.social_profile_group_open_enrollment
+                            } else {
+                                R.string.social_profile_group_invite_only
+                            },
+                        )
+                        val feeLabel = if (gp.membershipFee <= 0) {
+                            stringResource(R.string.social_profile_group_free)
+                        } else {
+                            stringResource(R.string.social_profile_group_fee, gp.membershipFee)
+                        }
+                        val membersLabel = pluralStringResource(
+                            R.plurals.social_profile_group_members,
+                            gp.memberCount,
+                            gp.memberCount,
+                        )
+                        val rolesLabel = pluralStringResource(
+                            R.plurals.social_profile_group_roles,
+                            gp.roleCount,
+                            gp.roleCount,
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.social_profile_group_stats,
+                                membersLabel,
+                                rolesLabel,
+                                enrollment,
+                                feeLabel,
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = gp.charter.ifBlank { stringResource(R.string.social_profile_group_charter_empty) },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                     }
                 }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            ThemedButton(
+                onClick = onDismiss,
+                variant = ThemedButtonVariant.TEXT,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("profile_group_inspector_close_btn"),
+            ) {
+                Text(stringResource(R.string.social_info_close))
             }
         }
     }

@@ -16,11 +16,9 @@ import org.junit.Test
  * the OpenSim live tests, not here; the parse + store halves it drives are JVM-tested.
  */
 class GenericStreamingTest {
-    private fun body(method: Int, data: ByteArray) =
-        WireWriter().u16(method).bin2(data).toByteArray()
+    private fun body(method: Int, data: ByteArray) = WireWriter().u16(method).bin2(data).toByteArray()
 
-    private fun notationPayload(id: Int = 7) =
-        "{'id':i$id,'te':[i0,i2],'od':[{'rf':r0.3},{}]}".toByteArray(Charsets.UTF_8)
+    private fun notationPayload(id: Int = 7) = "{'id':i$id,'te':[i0,i2],'od':[{'rf':r0.3},{}]}".toByteArray(Charsets.UTF_8)
 
     @Test fun genericStreamingParsesMethodAndData() {
         val data = notationPayload()

@@ -43,12 +43,18 @@ class WaterGlintMaterialTest {
     private val src get() = mat("water.mat")
 
     @Test fun glintUniformsDeclared() {
-        assertTrue("uRoughness declared",
-            src.contains("{ type : float,  name : uRoughness }"))
-        assertTrue("uReflectionLod declared",
-            src.contains("{ type : float,  name : uReflectionLod }"))
-        assertTrue("uSpecular declared",
-            src.contains("{ type : float3, name : uSpecular }"))
+        assertTrue(
+            "uRoughness declared",
+            src.contains("{ type : float,  name : uRoughness }"),
+        )
+        assertTrue(
+            "uReflectionLod declared",
+            src.contains("{ type : float,  name : uReflectionLod }"),
+        )
+        assertTrue(
+            "uSpecular declared",
+            src.contains("{ type : float3, name : uSpecular }"),
+        )
     }
 
     @Test fun noFixedExponentGlint() {
@@ -79,16 +85,22 @@ class WaterGlintMaterialTest {
         // the trunk's vdu is clamp(2*viewDir.z, 0, 1).
         assertTrue("vdu from viewDir.z", src.contains("float vdu = clamp(2.0 * viewDir.z, 0.0, 1.0);"))
         assertTrue("flattened normal", src.contains("vec3 puncN = normalize(normal + vec3(0.0, 0.0, 1.0) * (max(distanceToCamera, 32.0) / 32.0 * (1.0 - vdu)));"))
-        assertTrue("specular linearised with the unlit 2.2 pair",
-            src.contains("pow(materialParams.uSpecular, vec3(2.2))"))
+        assertTrue(
+            "specular linearised with the unlit 2.2 pair",
+            src.contains("pow(materialParams.uSpecular, vec3(2.2))"),
+        )
     }
 
     @Test fun envMapSampledWithProbeLod() {
         // class3 reflectionProbeF.glsl:749 — lod = (1-gloss)*reflection_lods,
         // bound as uReflectionLod; the class2 form has no lod.
-        assertTrue("textureLod with uReflectionLod",
-            src.contains("textureLod(materialParams_uEnvironmentMap, reflectDir, materialParams.uReflectionLod)"))
-        assertFalse("no plain texture() env-map sample left",
-            src.contains("texture(materialParams_uEnvironmentMap, reflectDir)"))
+        assertTrue(
+            "textureLod with uReflectionLod",
+            src.contains("textureLod(materialParams_uEnvironmentMap, reflectDir, materialParams.uReflectionLod)"),
+        )
+        assertFalse(
+            "no plain texture() env-map sample left",
+            src.contains("texture(materialParams_uEnvironmentMap, reflectDir)"),
+        )
     }
 }

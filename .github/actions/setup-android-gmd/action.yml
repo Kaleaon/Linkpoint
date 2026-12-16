@@ -1,9 +1,11 @@
 name: Set up Android GMD API 34 ATD system image
 description: >-
-  Prepares user-owned Android SDK system-images directories, caches
-  system-images;android-34;aosp_atd;x86_64 directly under ANDROID_HOME with key
-  android-gmd-linux-api34-aosp-atd-x86_64-v2, installs the package via
-  sdkmanager on cache miss, and verifies package.xml and source.properties.
+  Prepares user-owned Android SDK system-images directories and installs
+  system-images;android-34;aosp_atd;x86_64 via sdkmanager on every run,
+  then verifies package.xml and source.properties. The image is deliberately
+  NOT cached: restoring it from actions/cache left AGP's managed-device
+  setup task dying with MissingValueException (Publish #588-#591), while a
+  fresh sdkmanager install (cache miss, Publish #586) works.
 
 outputs:
   dir:
@@ -47,17 +49,9 @@ runs:
         echo "dir=$SDK_DIR" >> "$GITHUB_OUTPUT"
         echo "image_dir=$IMAGE_DIR" >> "$GITHUB_OUTPUT"
 
-    - name: Cache Android API 34 ATD x86_64 system image
-      id: cache-android-gmd
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ steps.locate-android-gmd.outputs.image_dir }}
-        key: android-gmd-linux-api34-aosp-atd-x86_64-v2
-
-    - name: Install or verify Android API 34 ATD x86_64 system image
+    - name: Install Android API 34 ATD x86_64 system image
       shell: bash
       env:
-        GMD_CACHE_HIT: ${{ steps.cache-android-gmd.outputs.cache-hit }}
         SDK_DIR: ${{ steps.locate-android-gmd.outputs.dir }}
         IMAGE_DIR: ${{ steps.locate-android-gmd.outputs.image_dir }}
       run: |
@@ -69,15 +63,35 @@ runs:
         if [ -L "$IMAGE_DIR" ]; then
           rm -f "$IMAGE_DIR"
         fi
-        if [ "$GMD_CACHE_HIT" != "true" ] || [ ! -d "$IMAGE_DIR" ] || [ ! -f "$IMAGE_DIR/package.xml" ] || [ ! -f "$IMAGE_DIR/source.properties" ]; then
+        cleanup_gmd_paths() {
           if command -v sudo >/dev/null 2>&1; then
-            sudo rm -rf "$IMAGE_DIR" 2>/dev/null || true
+            sudo rm -rf "$@" 2>/dev/null || rm -rf "$@" 2>/dev/null || true
           else
-            rm -rf "$IMAGE_DIR" 2>/dev/null || true
+            rm -rf "$@" 2>/dev/null || true
           fi
-          "$SDKMANAGER" "system-images;android-34;aosp_atd;x86_64"
-        else
-          echo "Using cached Android API 34 ATD x86_64 system image at $IMAGE_DIR"
+        }
+        # Always install fresh via sdkmanager. A cache-restored image made
+        # :app:pixel6Api34AtdSetup fail with MissingValueException on every
+        # Publish from #588 on; the sdkmanager-installed image works (#586).
+        gmd_installed=false
+        for attempt in 1 2 3; do
+          cleanup_gmd_paths "$IMAGE_DIR" "$SDK_DIR/.temp"
+          if "$SDKMANAGER" "system-images;android-34;aosp_atd;x86_64" \
+            && [ -d "$IMAGE_DIR" ] \
+            && [ ! -L "$IMAGE_DIR" ] \
+            && [ -f "$IMAGE_DIR/package.xml" ] \
+            && [ -f "$IMAGE_DIR/source.properties" ]; then
+            gmd_installed=true
+            break
+          fi
+          echo "sdkmanager attempt $attempt failed for system-images;android-34;aosp_atd;x86_64." >&2
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 5))
+          fi
+        done
+        if [ "$gmd_installed" != "true" ]; then
+          echo "Failed to install Android API 34 ATD x86_64 system image after 3 attempts." >&2
+          exit 1
         fi
         test -d "$IMAGE_DIR"
         test ! -L "$IMAGE_DIR"

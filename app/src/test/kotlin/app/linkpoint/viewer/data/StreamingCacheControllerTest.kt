@@ -1,19 +1,33 @@
 package app.linkpoint.viewer.data
 
+import android.content.Context
 import android.content.ContextWrapper
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.cache.CacheBucket
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.annotation.DelicateCoilApi
+import com.sun.net.httpserver.HttpServer
+import okhttp3.Cache
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class StreamingCacheControllerTest {
 
@@ -24,9 +38,16 @@ class StreamingCacheControllerTest {
         tempRoot = Files.createTempDirectory("linkpoint-streaming-cache-test").toFile()
     }
 
+    @OptIn(DelicateCoilApi::class)
     @After
     fun tearDown() {
+        SingletonImageLoader.reset()
         val _ = tempRoot.deleteRecursively()
+    }
+
+    private fun testCacheContext(cacheDir: File): Context = object : ContextWrapper(null) {
+        override fun getApplicationContext(): Context = this
+        override fun getCacheDir(): File = cacheDir
     }
 
     @Test
@@ -228,6 +249,316 @@ class StreamingCacheControllerTest {
             assertFalse("Oldest streaming file should be deleted first", oldStream.exists())
             assertTrue("Newer streaming file should survive", newStream.exists())
             assertEquals(4096L, controller.streamingBytesUsed())
+        } finally {
+            controller.release()
+        }
+    }
+
+    @OptIn(DelicateCoilApi::class)
+    @Test
+    fun coilImageLoaderDisablesDiskCacheWhenDownloadsDisabledOrBelowThreshold() {
+        SingletonImageLoader.reset()
+        val appCacheDir = File(tempRoot, "app-cache-disk-policy").apply { mkdirs() }
+        val cacheRoot = File(tempRoot, "grid-disk-policy").apply { mkdirs() }
+        val ctx = testCacheContext(appCacheDir)
+
+        val controller = StreamingCacheController(
+            context = ctx,
+            initialRootDir = cacheRoot,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = false,
+        )
+        try {
+            controller.installCoilImageLoader()
+
+            // 1. Downloads disabled -> diskCache must be null (no fallback to cacheDir/image_cache).
+            val disabledLoader = SingletonImageLoader.get(ctx)
+            assertNull("Coil diskCache must be null when downloads are disabled", disabledLoader.diskCache)
+            assertFalse(File(appCacheDir, "image_cache").exists())
+
+            // 2. Downloads enabled but budget < 3 MiB (share < 1 MiB) -> diskCache must remain null.
+            controller.reconfigure(
+                newRootDir = cacheRoot,
+                newStreamingLimitBytes = 16L * 1024L * 1024L,
+                newDownloadsLimitBytes = 2L * 1024L * 1024L,
+                newStreamingEnabled = true,
+                newDownloadsEnabled = true,
+            )
+            val belowThresholdLoader = SingletonImageLoader.get(ctx)
+            assertNotSame(disabledLoader, belowThresholdLoader)
+            assertNull(
+                "Coil diskCache must be null when downloadsLimitBytes is below 3 MiB",
+                belowThresholdLoader.diskCache,
+            )
+            assertFalse(File(appCacheDir, "image_cache").exists())
+
+            // 3. Downloads enabled with budget >= 3 MiB -> diskCache points to <rootDir>/downloads_coil.
+            controller.reconfigure(
+                newRootDir = cacheRoot,
+                newStreamingLimitBytes = 16L * 1024L * 1024L,
+                newDownloadsLimitBytes = 12L * 1024L * 1024L,
+                newStreamingEnabled = true,
+                newDownloadsEnabled = true,
+            )
+            val enabledLoader = SingletonImageLoader.get(ctx)
+            val enabledDiskCache = enabledLoader.diskCache
+            assertNotNull("Coil diskCache must be enabled when budget >= 3 MiB", enabledDiskCache)
+            assertEquals(
+                File(cacheRoot, "downloads_coil").canonicalFile,
+                enabledDiskCache!!.directory.toFile().canonicalFile,
+            )
+            assertFalse(File(appCacheDir, "image_cache").exists())
+        } finally {
+            controller.release()
+        }
+    }
+
+    @OptIn(DelicateCoilApi::class)
+    @Test
+    fun coilImageLoaderShutsDownPreviousLoaderAfterSwapOnReconfigureAndOnRelease() {
+        SingletonImageLoader.reset()
+        val appCacheDir = File(tempRoot, "app-cache-shutdown").apply { mkdirs() }
+        val gridA = File(tempRoot, "grid-a").apply { mkdirs() }
+        val gridB = File(tempRoot, "grid-b").apply { mkdirs() }
+        val ctx = testCacheContext(appCacheDir)
+
+        val controller = StreamingCacheController(
+            context = ctx,
+            initialRootDir = gridA,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = true,
+        )
+        val shutdownEvents = CopyOnWriteArrayList<Pair<ImageLoader, ImageLoader>>()
+        val defaultShutdown = controller.coilImageLoaderShutdownAction
+        controller.coilImageLoaderShutdownAction = { loader ->
+            shutdownEvents.add(loader to SingletonImageLoader.get(ctx))
+            defaultShutdown(loader)
+        }
+
+        controller.installCoilImageLoader()
+        val firstLoader = SingletonImageLoader.get(ctx)
+        assertEquals(
+            File(gridA, "downloads_coil").canonicalFile,
+            firstLoader.diskCache!!.directory.toFile().canonicalFile,
+        )
+
+        // Reconfigure to another grid -> installs next loader first, then shuts down previous loader.
+        controller.reconfigure(
+            newRootDir = gridB,
+            newStreamingLimitBytes = 16L * 1024L * 1024L,
+            newDownloadsLimitBytes = 12L * 1024L * 1024L,
+            newStreamingEnabled = true,
+            newDownloadsEnabled = true,
+        )
+        val secondLoader = SingletonImageLoader.get(ctx)
+        assertNotSame(firstLoader, secondLoader)
+        assertEquals(
+            File(gridB, "downloads_coil").canonicalFile,
+            secondLoader.diskCache!!.directory.toFile().canonicalFile,
+        )
+        assertEquals("Previous loader should be shut down on reconfigure", 1, shutdownEvents.size)
+        assertSame(firstLoader, shutdownEvents[0].first)
+        assertSame(
+            "SingletonImageLoader must already point to nextLoader before previousLoader shuts down",
+            secondLoader,
+            shutdownEvents[0].second,
+        )
+
+        // Release -> shuts down the active tracked loader.
+        controller.release()
+        assertEquals("Active loader should be shut down on release", 2, shutdownEvents.size)
+        assertSame(secondLoader, shutdownEvents[1].first)
+    }
+
+    @OptIn(DelicateCoilApi::class)
+    @Test
+    fun legacyGlobalCoilImageCacheIsPurgedOnInstallAndClearDownloadsExtraCache() {
+        SingletonImageLoader.reset()
+        val appCacheDir = File(tempRoot, "app-cache-legacy").apply { mkdirs() }
+        val cacheRoot = File(tempRoot, "grid-legacy").apply { mkdirs() }
+        val legacyDir = File(appCacheDir, "image_cache").apply { mkdirs() }
+        val leakedTileOnInstall = File(legacyDir, "leaked-tile-1.bin").apply {
+            writeBytes(ByteArray(1024) { 7 })
+        }
+        assertTrue(leakedTileOnInstall.exists())
+
+        val ctx = testCacheContext(appCacheDir)
+        val controller = StreamingCacheController(
+            context = ctx,
+            initialRootDir = cacheRoot,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = true,
+        )
+        try {
+            controller.installCoilImageLoader()
+            assertFalse(
+                "installCoilImageLoader() should purge pre-existing cacheDir/image_cache",
+                legacyDir.exists(),
+            )
+
+            // Recreate stale legacy image_cache and verify clearDownloadsExtraCache() purges it.
+            val _ = legacyDir.mkdirs()
+            val leakedTileOnClear = File(legacyDir, "leaked-tile-2.bin").apply {
+                writeBytes(ByteArray(2048) { 9 })
+            }
+            assertTrue(leakedTileOnClear.exists())
+
+            controller.clearDownloadsExtraCache()
+            assertFalse(
+                "clearDownloadsExtraCache() should purge cacheDir/image_cache",
+                legacyDir.exists(),
+            )
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun okHttpCacheInterceptorsReportBytesWrittenAndSkipDiskWritesUnderDiskPressure() {
+        val cacheRoot = File(tempRoot, "okhttp-write-gate").apply { mkdirs() }
+        val httpCacheDir = File(tempRoot, "okhttp-local-cache").apply { mkdirs() }
+        val pressureActive = AtomicBoolean(false)
+        val reportedBytes = AtomicLong(0L)
+        val controller = StreamingCacheController(
+            context = ContextWrapper(null),
+            initialRootDir = cacheRoot,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = false,
+            isDiskPressureActive = { pressureActive.get() },
+            onExternalBytesWritten = { bytes -> reportedBytes.addAndGet(bytes) },
+        )
+
+        val payload1 = ByteArray(2048) { 0x41 }
+        val payload2 = ByteArray(3072) { 0x42 }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/tile1") { ex ->
+            ex.responseHeaders.add("Cache-Control", "public, max-age=3600")
+            ex.sendResponseHeaders(200, payload1.size.toLong())
+            ex.responseBody.use { it.write(payload1) }
+        }
+        server.createContext("/tile2") { ex ->
+            ex.responseHeaders.add("Cache-Control", "public, max-age=3600")
+            ex.sendResponseHeaders(200, payload2.size.toLong())
+            ex.responseBody.use { it.write(payload2) }
+        }
+        server.start()
+
+        val httpCache = Cache(httpCacheDir, 4L * 1024L * 1024L)
+        val client = controller.attachOkHttpCacheInterceptors(
+            OkHttpClient.Builder().cache(httpCache),
+            httpCache,
+        ).build()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+            // 1. Healthy disk: cacheable response is written to OkHttp cache and reported via callback.
+            client.newCall(Request.Builder().url("$baseUrl/tile1").build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals(payload1.size, resp.body.bytes().size)
+            }
+            assertEquals("Expected OkHttp cache write to be committed", 1, httpCache.writeSuccessCount())
+            assertEquals("Expected reported bytes to match written payload", payload1.size.toLong(), reportedBytes.get())
+
+            // 2. Disk pressure active: new cacheable response bypasses disk cache writes, while existing
+            //    cached entry (/tile1) remains readable from cache.
+            pressureActive.set(true)
+            client.newCall(Request.Builder().url("$baseUrl/tile2").build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals(payload2.size, resp.body.bytes().size)
+            }
+            assertEquals("OkHttp must not write new entries during disk pressure", 1, httpCache.writeSuccessCount())
+            assertEquals("onExternalBytesWritten must not advance during disk pressure", payload1.size.toLong(), reportedBytes.get())
+
+            // Existing cached /tile1 still serves from cache with zero network/write activity.
+            client.newCall(Request.Builder().url("$baseUrl/tile1").build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertNotNull("Cached response should remain readable during disk pressure", resp.cacheResponse)
+                assertNull("Cached hit should not hit network", resp.networkResponse)
+                assertEquals(payload1.size, resp.body.bytes().size)
+            }
+            assertEquals(1, httpCache.writeSuccessCount())
+            assertEquals(payload1.size.toLong(), reportedBytes.get())
+        } finally {
+            httpCache.close()
+            server.stop(0)
+            controller.release()
+        }
+    }
+
+    @Test
+    fun clearStreamingCacheAndDeleteStreamingDirectoryInvokeSimpleCacheDeleteBeforeFallback() {
+        val activeRoot = File(tempRoot, "streaming-delete-active").apply { mkdirs() }
+        val activeStreamingDir = File(activeRoot, "streaming").apply { mkdirs() }
+        val activeUid = File(activeStreamingDir, "0001.uid").apply { writeBytes(ByteArray(16) { 0x10 }) }
+        val activeChunk = File(activeStreamingDir, "chunk.exo").apply { writeBytes(ByteArray(2048) { 0x11 }) }
+
+        val inactiveStreamingDir = File(tempRoot, "streaming-delete-inactive/streaming").apply { mkdirs() }
+        val inactiveUid = File(inactiveStreamingDir, "0002.uid").apply { writeBytes(ByteArray(16) { 0x20 }) }
+        val inactiveChunk = File(inactiveStreamingDir, "chunk.exo").apply { writeBytes(ByteArray(1024) { 0x22 }) }
+
+        val controller = StreamingCacheController(
+            context = ContextWrapper(null),
+            initialRootDir = activeRoot,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = false,
+        )
+        try {
+            val recorded = CopyOnWriteArrayList<Pair<File, Boolean>>()
+            var throwOnDelete = false
+            controller.simpleCacheDeleteAction = { dir ->
+                val uidExists = dir.listFiles()?.any { it.name.endsWith(".uid") } == true
+                val _ = recorded.add(dir.canonicalFile to uidExists)
+                if (throwOnDelete) {
+                    throw IllegalStateException("Simulated SQLite deletion failure")
+                }
+            }
+
+            // 1. clearStreamingCache() invokes SimpleCache.delete while UID file still exists and falls back to file deletion.
+            assertTrue(controller.streamingBytesUsed() >= 2048L)
+            controller.clearStreamingCache()
+            assertEquals(1, recorded.size)
+            assertEquals(activeStreamingDir.canonicalFile, recorded[0].first)
+            assertTrue("SimpleCache.delete must run before UID file is removed", recorded[0].second)
+            assertFalse("Fallback must delete active UID file", activeUid.exists())
+            assertFalse("Fallback must delete active chunk file", activeChunk.exists())
+            assertEquals(0L, controller.streamingBytesUsed())
+
+            // 2. deleteStreamingDirectory() invokes SimpleCache.delete and falls back cleanly even when SimpleCache.delete throws.
+            throwOnDelete = true
+            controller.deleteStreamingDirectory(inactiveStreamingDir)
+            assertEquals(2, recorded.size)
+            assertEquals(inactiveStreamingDir.canonicalFile, recorded[1].first)
+            assertTrue("SimpleCache.delete must run before inactive UID file is removed", recorded[1].second)
+            assertFalse("Fallback must delete inactive UID file after exception", inactiveUid.exists())
+            assertFalse("Fallback must delete inactive chunk file after exception", inactiveChunk.exists())
+
+            // 3. deleteStreamingDirectory() on active streaming dir invalidates cached fallback bytes.
+            File(activeStreamingDir, "0003.uid").writeBytes(ByteArray(16) { 0x30 })
+            File(activeStreamingDir, "chunk2.exo").writeBytes(ByteArray(4096) { 0x33 })
+            controller.reconfigure(
+                newRootDir = activeRoot,
+                newStreamingLimitBytes = 32L * 1024L * 1024L,
+                newDownloadsLimitBytes = 12L * 1024L * 1024L,
+                newStreamingEnabled = true,
+                newDownloadsEnabled = false,
+            )
+            assertEquals(4112L, controller.streamingBytesUsed())
+            controller.deleteStreamingDirectory(activeStreamingDir)
+            assertEquals(3, recorded.size)
+            assertEquals(activeStreamingDir.canonicalFile, recorded[2].first)
+            assertTrue(recorded[2].second)
+            assertEquals(0L, controller.streamingBytesUsed())
         } finally {
             controller.release()
         }

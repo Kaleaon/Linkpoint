@@ -8,17 +8,16 @@ import java.io.File
 
 /**
  * The occlusion (R) channel of the metallic-roughness texture (design §6,
- * occlusion bullet; session 193). The mapping lives entirely in the lit
- * materials' fragment shaders, so this pins the shader source itself:
+ * occlusion bullet; session 193) with glTF 2.0 `occlusionTexture.strength`.
+ * The mapping lives in the lit materials' fragment shaders, so this pins the
+ * shader source itself:
  *
  * - the MR sample's R channel feeds Filament's `material.ambientOcclusion`
- *   unmultiplied (the viewer carries R verbatim into the deferred G-buffer,
- *   pbropaqueF.glsl:116, and LLGLTFMaterial has NO occlusion factor —
- *   llgltfmaterial.h:100-106 aliases GLTF_TEXTURE_INFO_OCCLUSION onto
- *   METALLIC_ROUGHNESS, "only ORM materials are supported");
+ *   blended with `1.0` via `materialParams.uOcclusionStrength` (reducing to
+ *   `mr.r` at the default strength `1.0` and `1.0` at strength `0.0`);
  * - without the MR map occlusion is 1.0 (the viewer's default ORM occlusion,
  *   pbropaqueF.glsl:95);
- * - no `uOcclusion` parameter exists — there is no factor to upload.
+ * - `uOcclusionStrength` is declared in the shared lit parameters include.
  *
  * The materials dir is passed as `-Dlinkpoint.materials.dir=<repo>/materials`
  * by the sandbox verify script; Gradle runs resolve it relative to the module
@@ -50,10 +49,13 @@ class OcclusionTest {
     private val litNames = listOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat")
 
     @Test
-    fun bothLitMaterialsFeedMrRedIntoOcclusion() {
+    fun bothLitMaterialsFeedMrRedIntoOcclusionWithStrengthMix() {
         for (name in litNames) {
             val src = mat(name)
-            assertTrue("$name: R channel must feed material.ambientOcclusion", src.contains("material.ambientOcclusion = mr.r;"))
+            assertTrue(
+                "$name: R channel must feed material.ambientOcclusion blended by uOcclusionStrength",
+                src.contains("material.ambientOcclusion = mix(1.0, mr.r, materialParams.uOcclusionStrength);"),
+            )
         }
     }
 
@@ -66,12 +68,10 @@ class OcclusionTest {
     }
 
     @Test
-    fun noOcclusionFactorParameterExists() {
-        // Pinned: LLGLTFMaterial has no occlusion factor/strength member and
-        // bind() uploads no occlusion uniform — the trunk must not invent one.
+    fun occlusionStrengthParameterExists() {
         for (name in litNames) {
             val src = mat(name)
-            assertFalse("$name: no uOcclusion parameter may exist", src.contains("uOcclusion"))
+            assertTrue("$name: uOcclusionStrength parameter must be declared", src.contains("{ type : float,  name : uOcclusionStrength }"))
             assertFalse("$name: the old 'not consumed' gap wording must be gone", src.contains("not consumed"))
         }
     }

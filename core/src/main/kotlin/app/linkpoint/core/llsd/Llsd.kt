@@ -208,18 +208,18 @@ object Llsd {
 
             is Float -> sb.append("<real>").append(v.toDouble()).append("</real>")
 
-            is String -> sb.append("<string>").append(escape(v)).append("</string>")
+            is String -> sb.append("<string>").append(XmlSupport.escapeXml(v)).append("</string>")
 
             is UUID -> sb.append("<uuid>").append(v).append("</uuid>")
 
-            is LlsdDate -> sb.append("<date>").append(escape(v.iso)).append("</date>")
+            is LlsdDate -> sb.append("<date>").append(XmlSupport.escapeXml(v.iso)).append("</date>")
 
             is ByteArray -> sb.append("<binary encoding=\"base64\">").append(Base64.getEncoder().encodeToString(v)).append("</binary>")
 
             is Map<*, *> -> {
                 sb.append("<map>")
                 for ((k, x) in v) {
-                    sb.append("<key>").append(escape(k.toString())).append("</key>")
+                    sb.append("<key>").append(XmlSupport.escapeXml(k.toString())).append("</key>")
                     write(sb, x)
                 }
                 sb.append("</map>")
@@ -232,17 +232,6 @@ object Llsd {
             }
 
             else -> throw IllegalArgumentException("Cannot encode ${v::class.simpleName} as LLSD")
-        }
-    }
-
-    private fun escape(s: String) = buildString(s.length) {
-        for (c in s) {
-            when (c) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                else -> append(c)
-            }
         }
     }
 

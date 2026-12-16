@@ -1,12 +1,16 @@
 package app.linkpoint.viewer.diagnostics
 
 import android.content.SharedPreferences
+import app.linkpoint.core.diagnostics.BugReportSeverity
 import app.linkpoint.core.diagnostics.BugReportStatus
+import app.linkpoint.core.diagnostics.SceneMeshScanSummary
 import app.linkpoint.viewer.BuildConfig
 import app.linkpoint.viewer.data.Prefs
 import kotlinx.coroutines.CoroutineDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -161,6 +165,104 @@ class AutoBugReporterTest {
     }
 
     @Test
+    fun reportsDirByteCapEvictsOldestNonCrashAndDropsSnapshotsBeforeUnacknowledgedCrashMetadata() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-cap-test").toFile()
+        try {
+            val prefs = Prefs(InMemorySharedPreferences())
+            // Cap large enough to hold the first user report + snapshot (~13 KB), but too small
+            // once an unacknowledged fatal crash with a 14 KB snapshot is added.
+            val capBytes = 18_000L
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = prefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                maxReportsDirBytes = capBytes,
+            )
+
+            // 1. Capture an older non-crash user report with a large snapshot (~10 KB).
+            val oldUserReport = reporter.captureEvent(
+                severity = BugReportSeverity.USER_FEEDBACK,
+                title = "Old visual glitch",
+                message = "Older non-crash report with snapshot",
+                userNotes = "Older non-crash report with snapshot",
+                snapshotJpegBytes = ByteArray(10_000) { 0x42 },
+                snapshotWidthPx = 640,
+                snapshotHeightPx = 360,
+            )
+            assertNotNull(oldUserReport)
+            assertTrue(File(reportsDir, "${oldUserReport!!.id}.json").isFile)
+
+            // 2. Capture an unacknowledged fatal crash synchronously.
+            val crash = reporter.captureException(
+                throwable = RuntimeException("fatal renderer crash"),
+                severity = BugReportSeverity.FATAL_CRASH,
+                title = "Fatal crash",
+                syncToDisk = true,
+            )
+            assertNotNull(crash)
+
+            // Attach a large snapshot file to the crash and re-trigger cap via a fresh loadFromDisk.
+            val crashSnap = File(reportsDir, "${crash!!.id}.snapshot.jpg")
+            crashSnap.writeBytes(ByteArray(14_000) { 0x7F })
+
+            val reloaded = AutoBugReporter(
+                context = null,
+                prefs = prefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                maxReportsDirBytes = capBytes,
+            )
+
+            val totalBytes = reportsDir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
+            assertTrue("bug_reports directory ($totalBytes B) must be capped at $capBytes B", totalBytes <= capBytes)
+            assertFalse("Old non-crash report must be evicted first", reloaded.reports.value.any { it.id == oldUserReport.id })
+            assertFalse("Large crash snapshot must be dropped before crash metadata", crashSnap.exists())
+            val survivingCrash = reloaded.reports.value.firstOrNull { it.id == crash.id }
+            assertNotNull("Unacknowledged crash metadata must be preserved", survivingCrash)
+            assertNull("Dropped snapshotFileName must be cleared on surviving crash", survivingCrash?.snapshotFileName)
+            assertEquals(crash.id, reloaded.pendingCrashPrompt.value?.id)
+        } finally {
+            reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sweepExpiredSharedExportsDeletesOnlyFilesOlderThan24Hours() {
+        val sharedDir = Files.createTempDirectory("linkpoint-shared-ttl-test").toFile()
+        try {
+            val nowMs = 1_800_000_000_000L
+            val expiredMd = File(sharedDir, "linkpoint-bug-old.md").apply {
+                writeText("old report")
+                val _ = setLastModified(nowMs - AutoBugReporter.SHARED_EXPORT_TTL_MS - 60_000L)
+            }
+            val expiredIcs = File(sharedDir, "old-event.ics").apply {
+                writeText("BEGIN:VCALENDAR")
+                val _ = setLastModified(nowMs - AutoBugReporter.SHARED_EXPORT_TTL_MS - 1_000L)
+            }
+            val freshExport = File(sharedDir, "recent-export.md").apply {
+                writeText("fresh report")
+                val _ = setLastModified(nowMs - 60_000L)
+            }
+            val boundaryExport = File(sharedDir, "boundary-event.ics").apply {
+                writeText("BEGIN:VCALENDAR")
+                val _ = setLastModified(nowMs - AutoBugReporter.SHARED_EXPORT_TTL_MS)
+            }
+
+            val deleted = AutoBugReporter.sweepExpiredSharedExports(sharedDir, nowMs = nowMs)
+            assertEquals(2, deleted)
+            assertFalse("Expired markdown export must be deleted", expiredMd.exists())
+            assertFalse("Expired ICS export must be deleted", expiredIcs.exists())
+            assertTrue("Fresh export within 24h must be kept", freshExport.exists())
+            assertTrue("Export at exact 24h boundary must be kept", boundaryExport.exists())
+        } finally {
+            sharedDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun markerGatedFlushAndAsyncInitLoadFromDiskOnlyOnce() {
         val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-dedupe-load-test").toFile()
         try {
@@ -207,6 +309,82 @@ class AutoBugReporterTest {
         assertTrue(
             "STARTUP_FLUSH_TIMEOUT_MS must be capped to <= 500ms",
             AutoBugReporter.STARTUP_FLUSH_TIMEOUT_MS <= 500L,
+        )
+    }
+
+    @Test
+    fun meshIntegrityScanEmitsAtMostOneDeduplicatedReportPerScan() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-mesh-scan-test").toFile()
+        try {
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = Prefs(InMemorySharedPreferences()),
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+            )
+            val summary = SceneMeshScanSummary(
+                timestampMs = 1_797_283_727_987L,
+                totalAssetsScanned = 1,
+                healthyCount = 0,
+                flaggedCount = 1,
+                reversedNormalsCount = 0,
+                invertedUvsCount = 1,
+                negativeScalingCount = 0,
+                reports = emptyList(),
+            )
+
+            val first = reporter.captureMeshIntegrityScanReport(summary)
+            val second = reporter.captureMeshIntegrityScanReport(summary)
+
+            assertNotNull("First mesh scan capture should produce a BugReport", first)
+            assertNotNull("Second mesh scan capture should return the deduplicated BugReport", second)
+            assertEquals("Repeated captures of the same scan must share one fingerprint", first!!.fingerprint, second!!.fingerprint)
+            assertEquals("Repeated captures of the same scan must share one report ID", first.id, second.id)
+            assertEquals("A single 3D Mesh Integrity Scan must emit at most one report", 1, reporter.reports.value.size)
+            assertEquals(BugReportSeverity.RENDERER_ERROR, first.severity)
+            assertEquals(
+                "3D Mesh Integrity Scan: 1 flagged (normals=0, uvs=1, scale=0)",
+                first.title,
+            )
+            assertEquals(
+                "Automated 3D asset metadata audit found 1 flagged asset(s) out of 1 scanned.",
+                first.message,
+            )
+        } finally {
+            reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun meshScannerPanelUsesSingleCanonicalReportEmitterAndCopyDoesNotEmitReport() {
+        val bugUiFile = File("src/main/kotlin/app/linkpoint/viewer/ui/BugReportUi.kt")
+            .takeIf { it.exists() }
+            ?: File("app/src/main/kotlin/app/linkpoint/viewer/ui/BugReportUi.kt")
+        assertTrue("BugReportUi.kt must exist at ${bugUiFile.path}", bugUiFile.exists())
+        val src = bugUiFile.readText()
+        val scannerSection = src
+            .substringAfter("fun MeshAssetIntegrityScannerPanel(")
+            .substringBefore("private fun MeshAssetReportRow(")
+
+        assertFalse(
+            "MeshAssetIntegrityScannerPanel must not call captureEvent directly with divergent mesh scan titles",
+            scannerSection.contains("captureEvent("),
+        )
+        val canonicalEmitterCalls = Regex("""captureMeshIntegrityScanReport\(""").findAll(scannerSection).count()
+        assertEquals(
+            "MeshAssetIntegrityScannerPanel must have exactly one captureMeshIntegrityScanReport call site",
+            1,
+            canonicalEmitterCalls,
+        )
+        val copyButtonRegion = scannerSection
+            .substringAfter("fun ensureCapturedScanReport()")
+            .substringAfter("Row(")
+            .substringBefore("mesh_diag_copy_button")
+        assertTrue(
+            "Copy Report button must copy diagnostic markdown directly without emitting an auto-report",
+            copyButtonRegion.contains("copyDiagnosticMarkdownToClipboard(") &&
+                !copyButtonRegion.contains("ensureCapturedScanReport(") &&
+                !copyButtonRegion.contains("captureMeshIntegrityScanReport("),
         )
     }
 

@@ -24,7 +24,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -38,17 +37,22 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.WearableType
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
@@ -75,6 +79,7 @@ fun WardrobeLayerPickerSheet(
 ) {
     val inv by host.session.inventory.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val cs = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -106,7 +111,7 @@ fun WardrobeLayerPickerSheet(
     ThemedBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        paneTitleText = "Wardrobe Layer Picker",
+        paneTitleText = stringResource(R.string.bom_wardrobe_picker_pane_title),
         modifier = Modifier.testTag("bom_wardrobe_picker_sheet"),
     ) {
         Column(
@@ -123,40 +128,42 @@ fun WardrobeLayerPickerSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (selectedSlot != null) {
-                            "Add ${selectedSlot!!.label}"
-                        } else {
-                            "Wardrobe & BoM Picker"
-                        },
+                        text = selectedSlot?.let { slot ->
+                            stringResource(R.string.bom_wardrobe_picker_add_slot, slot.label)
+                        } ?: stringResource(R.string.bom_wardrobe_picker_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${candidates.size} compatible items across loaded folders",
+                        text = pluralStringResource(
+                            R.plurals.bom_wardrobe_compatible_items,
+                            candidates.size,
+                            candidates.size,
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onSurfaceVariant,
                     )
                 }
-                IconButton(
+                ThemedIconButton(
                     onClick = onDismiss,
                     modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).testTag("bom_wardrobe_close"),
                 ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Close wardrobe picker")
+                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.bom_wardrobe_picker_close_cd))
                 }
             }
 
             ThemedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                label = { Text("Search name, slot, or folder") },
+                label = { Text(stringResource(R.string.bom_wardrobe_search_label)) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(
+                        ThemedIconButton(
                             onClick = { searchQuery = "" },
                             modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                         ) {
-                            Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                            Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.bom_wardrobe_clear_search_cd))
                         }
                     }
                 },
@@ -173,9 +180,12 @@ fun WardrobeLayerPickerSheet(
             ) {
                 item(key = "slot_all") {
                     ThemedHudChip(
-                        label = "All Slots",
-                        selected = selectedSlot == null,
-                        onClick = { selectedSlot = null },
+                        label = stringResource(R.string.bom_wardrobe_all_slots),
+                        selected = selectedSlot == null && selectedCategory == LayerManagerCategory.ALL,
+                        onClick = {
+                            selectedSlot = null
+                            selectedCategory = LayerManagerCategory.ALL
+                        },
                         modifier = Modifier.testTag("bom_wardrobe_slot_all"),
                     )
                 }
@@ -184,7 +194,12 @@ fun WardrobeLayerPickerSheet(
                         label = slot.label,
                         selected = selectedSlot == slot,
                         onClick = {
-                            selectedSlot = if (selectedSlot == slot) null else slot
+                            if (selectedSlot == slot) {
+                                selectedSlot = null
+                                selectedCategory = LayerManagerCategory.ALL
+                            } else {
+                                selectedSlot = slot
+                            }
                         },
                         modifier = Modifier.testTag("bom_wardrobe_slot_${slot.rlvaName}"),
                     )
@@ -205,12 +220,16 @@ fun WardrobeLayerPickerSheet(
                         Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = cs.secondary)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "${unloadedFolders.size} wardrobe folder(s) not yet loaded",
+                                text = pluralStringResource(
+                                    R.plurals.bom_wardrobe_unloaded_folders,
+                                    unloadedFolders.size,
+                                    unloadedFolders.size,
+                                ),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = "Fetch Clothing, Body Parts & Objects to browse everything",
+                                text = stringResource(R.string.bom_wardrobe_unloaded_hint),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.onSurfaceVariant,
                             )
@@ -227,12 +246,14 @@ fun WardrobeLayerPickerSheet(
                                         try {
                                             var firstErr: String? = null
                                             for (folderId in unloadedFolders) {
-                                                val err = executeInventoryFolderFetch("Could not load wardrobe folder.") {
+                                                val err = executeInventoryFolderFetch(
+                                                    context.getString(R.string.bom_wardrobe_error_load_folder),
+                                                ) {
                                                     host.session.fetchInventoryFolder(folderId)
                                                 }
                                                 if (firstErr == null && err != null) firstErr = err
                                             }
-                                            fetchMessage = firstErr ?: "Synced wardrobe folders"
+                                            fetchMessage = firstErr ?: context.getString(R.string.bom_wardrobe_status_synced_folders)
                                         } catch (e: CancellationException) {
                                             throw e
                                         } finally {
@@ -242,7 +263,7 @@ fun WardrobeLayerPickerSheet(
                                 },
                                 modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_fetch_wardrobe_folders"),
                             ) {
-                                Text("Fetch")
+                                Text(stringResource(R.string.bom_wardrobe_fetch_button))
                             }
                         }
                     }
@@ -265,11 +286,13 @@ fun WardrobeLayerPickerSheet(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 ) {
                     Text(
-                        text = if (unloadedFolders.isNotEmpty()) {
-                            "No matching items in loaded folders yet. Tap Fetch above or open the Inventory screen to browse deeper subfolders."
-                        } else {
-                            "No matching wearables or attachments found."
-                        },
+                        text = stringResource(
+                            if (unloadedFolders.isNotEmpty()) {
+                                R.string.bom_wardrobe_empty_unloaded
+                            } else {
+                                R.string.bom_wardrobe_empty
+                            },
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp),
@@ -346,7 +369,11 @@ private fun WardrobeCandidateRow(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(12.dp), tint = cs.onPrimaryContainer)
-                            Text("Worn", style = MaterialTheme.typography.labelSmall, color = cs.onPrimaryContainer)
+                            Text(
+                                stringResource(R.string.bom_wardrobe_badge_worn),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onPrimaryContainer,
+                            )
                         }
                     }
                 }
@@ -364,7 +391,7 @@ private fun WardrobeCandidateRow(
                     ) {
                         Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text("Replace Slot")
+                        Text(stringResource(R.string.bom_wardrobe_replace_slot))
                     }
                     ThemedButton(
                         onClick = onAddLayer,
@@ -373,7 +400,11 @@ private fun WardrobeCandidateRow(
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text(if (candidate.isAlreadyWorn) "Layer Worn" else "Add Layer")
+                        Text(
+                            stringResource(
+                                if (candidate.isAlreadyWorn) R.string.bom_wardrobe_layer_worn else R.string.bom_layer_add_layer,
+                            ),
+                        )
                     }
                 } else {
                     ThemedButton(
@@ -384,11 +415,13 @@ private fun WardrobeCandidateRow(
                         Icon(Icons.Filled.Checkroom, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(6.dp))
                         Text(
-                            when {
-                                candidate.isAlreadyWorn -> "Active"
-                                candidate.isAttachableObject -> "Attach Mesh"
-                                else -> "Wear"
-                            },
+                            stringResource(
+                                when {
+                                    candidate.isAlreadyWorn -> R.string.bom_wardrobe_status_active
+                                    candidate.isAttachableObject -> R.string.bom_layer_attach_mesh
+                                    else -> R.string.bom_wardrobe_action_wear
+                                },
+                            ),
                         )
                     }
                 }

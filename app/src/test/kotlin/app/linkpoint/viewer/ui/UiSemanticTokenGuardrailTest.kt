@@ -73,6 +73,46 @@ class UiSemanticTokenGuardrailTest {
     private val roundedCornerShape50Regex = Regex("""\bRoundedCornerShape\(\s*50\s*\)""")
     private val modalCallRegex = Regex("""\b(ModalBottomSheet|AlertDialog)\s*\(""")
     private val topLevelShapeArgRegex = Regex("""\bshape\s*=""")
+    private val rawDialogCallRegex = Regex("""(?<![A-Za-z0-9_])Dialog\s*\(""")
+    private val circleShapeRegex = Regex("""\bCircleShape\b""")
+    private val roundedCornerShapeCallRegex = Regex("""\bRoundedCornerShape\s*\(""")
+    private val smallShapeOverrideRegex = Regex("""\bshape\s*=\s*MaterialTheme\.shapes\.small\b""")
+    private val navChromeRegex = Regex("""\bNavChrome\.""")
+
+    private val rawDialogExemptFiles = setOf(
+        "components/ThemedDialog.kt",
+        "components/AccessibleControls.kt",
+    )
+
+    private val dockedSheetAndCanonicalShellFiles = listOf(
+        "SystemDialogSheetHost.kt",
+        "WorldScreen.kt",
+        "CanonicalPackShells.kt",
+    )
+
+    private fun readSourceLines(file: File): List<String> = file.readLines()
+
+    private fun extractFunctionLines(lines: List<String>, signaturePrefix: String): List<Pair<Int, String>> {
+        val startIdx = lines.indexOfFirst { it.trimStart().startsWith(signaturePrefix) }
+        if (startIdx < 0) return emptyList()
+        val result = mutableListOf<Pair<Int, String>>()
+        var braceDepth = 0
+        var sawBodyStart = false
+        for (i in startIdx until lines.size) {
+            val line = lines[i]
+            result += (i + 1) to line
+            for (ch in line) {
+                if (ch == '{') {
+                    braceDepth++
+                    sawBodyStart = true
+                } else if (ch == '}') {
+                    braceDepth--
+                }
+            }
+            if (sawBodyStart && braceDepth == 0) break
+        }
+        return result
+    }
 
     private fun extractTopLevelCallArgs(
         lines: List<String>,
@@ -129,10 +169,10 @@ class UiSemanticTokenGuardrailTest {
 
         for ((relPath, file) in listUiKotlinFiles(uiDir)) {
             if (relPath in rawBlackWhiteExemptFiles) continue
-            file.readLines().forEachIndexed { idx, line ->
+            readSourceLines(file).forEachIndexed { idx, line ->
                 val trimmed = line.trim()
                 if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
-                if (rawBlackWhiteRegex.containsMatchIn(line)) {
+                if (rawBlackWhiteRegex.find(line) != null) {
                     violations += "$relPath:${idx + 1}: $trimmed"
                 }
             }
@@ -153,12 +193,11 @@ class UiSemanticTokenGuardrailTest {
 
         for ((relPath, file) in listUiKotlinFiles(uiDir)) {
             if (relPath in packBranchedShapeExemptFiles) continue
-            val lines = file.readLines()
+            val lines = readSourceLines(file)
             lines.forEachIndexed { idx, line ->
                 val trimmed = line.trim()
                 if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
-                val startCol = line.indexOf("RoundedCornerShape(")
-                if (startCol < 0) return@forEachIndexed
+                val startCol = roundedCornerShapeCallRegex.find(line)?.range?.first ?: return@forEachIndexed
 
                 // Collect the full argument list across lines up to the matching closing paren.
                 val snippet = StringBuilder()
@@ -188,10 +227,10 @@ class UiSemanticTokenGuardrailTest {
                     col = 0
                 }
 
-                if (literalDpRegex.containsMatchIn(snippet)) {
+                if (literalDpRegex.find(snippet) != null) {
                     // WorldChatBar.kt has legitimate pack-branched NavChrome geometry; allow only
                     // expressions whose opening line directly branches on NavChrome.
-                    if (relPath == "WorldChatBar.kt" && trimmed.contains("NavChrome.")) {
+                    if (relPath == "WorldChatBar.kt" && navChromeRegex.find(trimmed) != null) {
                         return@forEachIndexed
                     }
                     violations += "$relPath:${idx + 1}: $trimmed"
@@ -213,13 +252,13 @@ class UiSemanticTokenGuardrailTest {
         val violations = mutableListOf<String>()
 
         for ((relPath, file) in listUiKotlinFiles(uiDir)) {
-            val lines = file.readLines()
+            val lines = readSourceLines(file)
             lines.forEachIndexed { idx, line ->
                 val trimmed = line.trim()
                 if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
                 val match = themedButtonCallRegex.find(line) ?: return@forEachIndexed
                 val topLevelArgs = extractTopLevelCallArgs(lines, idx, match.range.first)
-                if (Regex("""\bshape\s*=\s*MaterialTheme\.shapes\.small\b""").containsMatchIn(topLevelArgs)) {
+                if (smallShapeOverrideRegex.find(topLevelArgs) != null) {
                     violations += "$relPath:${idx + 1}: $trimmed"
                 }
             }
@@ -239,13 +278,13 @@ class UiSemanticTokenGuardrailTest {
         val violations = mutableListOf<String>()
 
         for ((relPath, file) in listUiKotlinFiles(uiDir)) {
-            file.readLines().forEachIndexed { idx, line ->
+            readSourceLines(file).forEachIndexed { idx, line ->
                 val trimmed = line.trim()
                 if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
-                if (cornerLargeClampRegex.containsMatchIn(line)) {
+                if (cornerLargeClampRegex.find(line) != null) {
                     violations += "$relPath:${idx + 1} (cornerLarge clamp): $trimmed"
                 }
-                if (roundedCornerShape50Regex.containsMatchIn(line)) {
+                if (roundedCornerShape50Regex.find(line) != null) {
                     violations += "$relPath:${idx + 1} (RoundedCornerShape(50)): $trimmed"
                 }
             }
@@ -266,13 +305,13 @@ class UiSemanticTokenGuardrailTest {
 
         for ((relPath, file) in listUiKotlinFiles(uiDir)) {
             if (relPath in legacyUnshapedModalExemptFiles) continue
-            val lines = file.readLines()
+            val lines = readSourceLines(file)
             lines.forEachIndexed { idx, line ->
                 val trimmed = line.trim()
                 if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
                 val match = modalCallRegex.find(line) ?: return@forEachIndexed
                 val topLevelArgs = extractTopLevelCallArgs(lines, idx, match.range.first)
-                if (!topLevelShapeArgRegex.containsMatchIn(topLevelArgs)) {
+                if (topLevelShapeArgRegex.find(topLevelArgs) == null) {
                     violations += "$relPath:${idx + 1} (${match.groupValues[1]}): $trimmed"
                 }
             }
@@ -282,6 +321,81 @@ class UiSemanticTokenGuardrailTest {
             "Found ModalBottomSheet or AlertDialog calls omitting an explicit shape argument " +
                 "(pass RoundedCornerShape(topStart = layout.cornerLarge, topEnd = layout.cornerLarge) " +
                 "or LocalLinkpointLook.current.panelShape):\n" +
+                violations.joinToString("\n"),
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun noUiScreenCallsRawDialogOutsideSharedPrimitives() {
+        val uiDir = resolveUiDir()
+        val violations = mutableListOf<String>()
+
+        for ((relPath, file) in listUiKotlinFiles(uiDir)) {
+            if (relPath in rawDialogExemptFiles) continue
+            readSourceLines(file).forEachIndexed { idx, line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
+                if (rawDialogCallRegex.find(line) != null) {
+                    violations += "$relPath:${idx + 1}: $trimmed"
+                }
+            }
+        }
+
+        assertTrue(
+            "Found forbidden raw Dialog( calls under viewer/ui/ outside ThemedDialog.kt and " +
+                "AccessibleControls.kt (use ThemedDialog or AccessibleModalOverlayHost instead):\n" +
+                violations.joinToString("\n"),
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun noSharedBadgeOrAudioMuteControlUsesCircleShape() {
+        val uiDir = resolveUiDir()
+        val controlsFile = File(uiDir, "components/AccessibleControls.kt")
+        val lines = readSourceLines(controlsFile)
+        val violations = mutableListOf<String>()
+
+        for (fnName in listOf("fun MasterAudioMuteButton(", "fun ThemedStatusBadge(")) {
+            val fnLines = extractFunctionLines(lines, fnName)
+            assertTrue("Expected to locate $fnName in AccessibleControls.kt", fnLines.isNotEmpty())
+            for ((lineNo, line) in fnLines) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue
+                if (circleShapeRegex.find(line) != null) {
+                    violations += "components/AccessibleControls.kt:$lineNo ($fnName): $trimmed"
+                }
+            }
+        }
+
+        assertTrue(
+            "Found forbidden CircleShape inside MasterAudioMuteButton or ThemedStatusBadge " +
+                "(use LocalLinkpointLook.current.buttonShape / badgeShape instead):\n" +
+                violations.joinToString("\n"),
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun noDockedSheetHostOrCanonicalShellUsesHardcodedRoundedCornerShape() {
+        val uiDir = resolveUiDir()
+        val violations = mutableListOf<String>()
+
+        for (relPath in dockedSheetAndCanonicalShellFiles) {
+            val file = File(uiDir, relPath)
+            readSourceLines(file).forEachIndexed { idx, line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
+                if (roundedCornerShapeCallRegex.find(line) != null) {
+                    violations += "$relPath:${idx + 1}: $trimmed"
+                }
+            }
+        }
+
+        assertTrue(
+            "Found hardcoded RoundedCornerShape( in docked sheet hosts or CanonicalPackShells.kt " +
+                "(use ThemedDockedSheetSurface, sheetTopShapeFor(pack), or LocalLinkpointLook.current.panelShape):\n" +
                 violations.joinToString("\n"),
             violations.isEmpty(),
         )

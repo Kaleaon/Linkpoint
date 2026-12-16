@@ -1,17 +1,25 @@
 package app.linkpoint.viewer
 
+import app.linkpoint.core.mcp.McpPendingApproval
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ConferenceChatEntry
+import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.GroupChatEntry
 import app.linkpoint.core.model.GroupNotice
 import app.linkpoint.core.model.NotificationRecord
 import app.linkpoint.core.model.PaymentNotice
 import app.linkpoint.core.model.PaymentStatus
 import app.linkpoint.core.model.PendingOffer
+import app.linkpoint.core.model.RadarPresenceEvent
 import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
+import app.linkpoint.core.model.ScriptTeleportRequestEvent
+import app.linkpoint.viewer.audio.UiSoundCooldownBucket
 import app.linkpoint.viewer.audio.UiSoundEffect
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -39,7 +47,16 @@ class ForegroundAlertRouter(
         senderId: UUID?,
         respectDoNotDisturb: Boolean,
         channel: AlertBackgroundChannel?,
+        cooldownBucket: UiSoundCooldownBucket,
     ) -> Unit,
+    private val radarPresenceEvents: SharedFlow<RadarPresenceEvent> = MutableSharedFlow(),
+    private val shouldPlayRadarPresenceSound: (RadarPresenceEvent) -> Boolean = { false },
+    private val keywordMatcherProvider: () -> KeywordAlertMatcher? = { null },
+    private val scriptTeleportRequests: SharedFlow<ScriptTeleportRequestEvent> = MutableSharedFlow(),
+    private val isGroupMuted: (UUID) -> Boolean = { false },
+    private val mcpPendingApprovals: StateFlow<List<McpPendingApproval>> = MutableStateFlow(emptyList()),
+    private val isMcpApprovalsEnabled: () -> Boolean = { true },
+    private val experiencePermissions: StateFlow<List<ExperiencePermissionPrompt>> = MutableStateFlow(emptyList()),
 ) {
     private val started = AtomicBoolean(false)
 
@@ -52,8 +69,12 @@ class ForegroundAlertRouter(
         observeOffers()
         observeDialogs()
         observeScriptPermissions()
+        observeExperiencePermissions()
         observePaymentNotices()
         observeGroupNotices()
+        observeRadarPresence()
+        observeMcpPendingApprovals()
+        observeScriptTeleportRequests()
     }
 
     /**
@@ -76,6 +97,7 @@ class ForegroundAlertRouter(
             classification.senderId,
             classification.respectDoNotDisturb,
             channel,
+            classification.cooldownBucket,
         )
     }
 
@@ -98,7 +120,7 @@ class ForegroundAlertRouter(
                     if (entry.isHistorical) continue
                     if (entry.id <= lastSoundedChatId) continue
                     lastSoundedChatId = entry.id
-                    dispatch(AlertEventClassifier.classifyChat(entry))
+                    dispatch(AlertEventClassifier.classifyChat(entry, keywordMatcher = keywordMatcherProvider()))
                 }
             }
         }
@@ -129,7 +151,8 @@ class ForegroundAlertRouter(
                         if (entry.isHistorical) continue
                         if (entry.id <= lastId) continue
                         lastId = entry.id
-                        dispatch(AlertEventClassifier.classifyGroupChat(entry))
+                        if (isGroupMuted(gid)) continue
+                        dispatch(AlertEventClassifier.classifyGroupChat(entry, keywordMatcher = keywordMatcherProvider()))
                     }
                     if (lastId != Long.MIN_VALUE) {
                         lastSoundedGroupIds[gid] = lastId
@@ -167,7 +190,7 @@ class ForegroundAlertRouter(
                     for (entry in list) {
                         if (entry.id <= lastId) continue
                         lastId = entry.id
-                        dispatch(AlertEventClassifier.classifyConferenceChat(entry))
+                        dispatch(AlertEventClassifier.classifyConferenceChat(entry, keywordMatcher = keywordMatcherProvider()))
                     }
                     if (lastId != Long.MIN_VALUE) {
                         lastSoundedConferenceIds[sid] = lastId
@@ -252,6 +275,31 @@ class ForegroundAlertRouter(
         }
     }
 
+    private fun observeExperiencePermissions() {
+        val _ = scope.launch {
+            var activeExperienceIds = emptySet<UUID>()
+            var firstEmission = true
+            experiencePermissions.collect { prompts ->
+                val currentIds = prompts.mapTo(HashSet()) { it.experienceId }
+                if (firstEmission) {
+                    firstEmission = false
+                    activeExperienceIds = currentIds
+                    return@collect
+                }
+                if (prompts.isEmpty()) {
+                    activeExperienceIds = emptySet()
+                    return@collect
+                }
+                for (prompt in prompts) {
+                    if (prompt.experienceId !in activeExperienceIds) {
+                        dispatch(AlertEventClassifier.classifyExperiencePermission(prompt))
+                    }
+                }
+                activeExperienceIds = currentIds
+            }
+        }
+    }
+
     private fun observePaymentNotices() {
         val _ = scope.launch {
             val seenReceivedIds = HashSet<Long>()
@@ -317,6 +365,49 @@ class ForegroundAlertRouter(
                         dispatch(AlertEventClassifier.classifyGroupNotice(notice))
                     }
                 }
+            }
+        }
+    }
+
+    private fun observeRadarPresence() {
+        val _ = scope.launch {
+            radarPresenceEvents.collect { event ->
+                if (shouldPlayRadarPresenceSound(event)) {
+                    dispatch(AlertEventClassifier.classifyRadarPresence(event))
+                }
+            }
+        }
+    }
+
+    private fun observeMcpPendingApprovals() {
+        val _ = scope.launch {
+            var activeApprovalIds = emptySet<String>()
+            var firstEmission = true
+            mcpPendingApprovals.collect { approvals ->
+                val currentIds = approvals.mapTo(HashSet()) { it.id }
+                if (firstEmission) {
+                    firstEmission = false
+                    activeApprovalIds = currentIds
+                    return@collect
+                }
+                if (approvals.isEmpty()) {
+                    activeApprovalIds = emptySet()
+                    return@collect
+                }
+                for (approval in approvals) {
+                    if (approval.id !in activeApprovalIds && isMcpApprovalsEnabled()) {
+                        dispatch(AlertEventClassifier.classifyMcpApproval(approval))
+                    }
+                }
+                activeApprovalIds = currentIds
+            }
+        }
+    }
+
+    private fun observeScriptTeleportRequests() {
+        val _ = scope.launch {
+            scriptTeleportRequests.collect { request ->
+                dispatch(AlertEventClassifier.classifyScriptTeleportRequest(request))
             }
         }
     }

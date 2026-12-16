@@ -31,10 +31,19 @@ import app.linkpoint.viewer.ui.components.ThemedAlertDialog
  */
 @Composable
 fun UpdateGate(host: ViewerHost) {
-    val controller = host.updates
+    UpdateGate(controller = host.updates)
+}
+
+@Composable
+internal fun UpdateGate(
+    controller: UpdateController,
+    runAutoCheck: Boolean = true,
+) {
     val state by controller.state.collectAsState()
 
-    LaunchedEffect(Unit) { controller.checkAuto() }
+    if (runAutoCheck) {
+        LaunchedEffect(Unit) { controller.checkAuto() }
+    }
 
     when (val s = state) {
         is UpdateUiState.Available -> ThemedAlertDialog(
@@ -108,6 +117,47 @@ fun UpdateGate(host: ViewerHost) {
                 TextButton(onClick = {}, enabled = false) { Text(stringResource(R.string.shell_update_please_wait)) }
             },
             modifier = Modifier.testTag("update_downloading_dialog"),
+        )
+
+        is UpdateUiState.ReadyToInstall -> ThemedAlertDialog(
+            onDismissRequest = { controller.dismiss() },
+            title = { Text(stringResource(R.string.shell_update_ready_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        stringResource(R.string.shell_update_ready_to_install, s.release.tag),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    val name = s.release.name
+                    if (!name.isNullOrBlank() && name != s.release.tag) {
+                        Text(name, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Text(
+                        stringResource(R.string.shell_update_ready_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { controller.installReady() },
+                    modifier = Modifier.testTag("update_ready_install_button"),
+                ) { Text(stringResource(R.string.shell_update_install)) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = { controller.skip(s.release) },
+                        modifier = Modifier.testTag("update_ready_skip_button"),
+                    ) { Text(stringResource(R.string.shell_update_skip_version)) }
+                    TextButton(
+                        onClick = { controller.dismiss() },
+                        modifier = Modifier.testTag("update_ready_later_button"),
+                    ) { Text(stringResource(R.string.shell_update_later)) }
+                }
+            },
+            modifier = Modifier.testTag("update_ready_dialog"),
         )
 
         is UpdateUiState.NeedsInstallPermission -> ThemedAlertDialog(

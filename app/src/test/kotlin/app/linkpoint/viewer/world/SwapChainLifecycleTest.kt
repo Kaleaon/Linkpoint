@@ -29,17 +29,22 @@ class SwapChainLifecycleTest {
     }
 
     @Test
-    fun `surfaceDestroyed destroys SwapChain synchronously when flushAndWait succeeds within budget`() {
+    fun `surfaceDestroyed destroys SwapChain synchronously and flushes before and after destroySwapChain`() {
+        val events = mutableListOf<String>()
         val flushTimeouts = mutableListOf<Long>()
         val destroyed = mutableListOf<FakeSwapChain>()
         var scheduledCount = 0
 
         val coordinator = SwapChainLifecycleCoordinator<FakeSwapChain>(
             flushAndWait = { timeoutNs ->
+                events += "flush:$timeoutNs"
                 flushTimeouts += timeoutNs
                 true
             },
-            destroySwapChain = { destroyed += it },
+            destroySwapChain = {
+                events += "destroy:${it.id}"
+                destroyed += it
+            },
             scheduleDeferredDrain = { scheduledCount++ },
         )
 
@@ -50,7 +55,12 @@ class SwapChainLifecycleTest {
         assertTrue("Normal surfaceDestroyed should destroy SwapChain synchronously", destroyedSync)
         assertNull("windowSwapChain must be cleared immediately", coordinator.windowSwapChain)
         assertEquals(listOf(sc), destroyed)
-        assertEquals(listOf(SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS), flushTimeouts)
+        val expectedTimeout = SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS
+        assertEquals(listOf(expectedTimeout, expectedTimeout), flushTimeouts)
+        assertEquals(
+            listOf("flush:$expectedTimeout", "destroy:win-1", "flush:$expectedTimeout"),
+            events,
+        )
         assertEquals(0, coordinator.pendingDestroyCount)
         assertEquals(0, scheduledCount)
     }
@@ -152,8 +162,10 @@ class SwapChainLifecycleTest {
         )
 
         val win1 = coordinator.onSurfaceCreated { FakeSwapChain("win-1") }
-        assertNull("Headless SwapChain must not be created while window SwapChain is active",
-            coordinator.ensureHeadlessSwapChain { FakeSwapChain("headless-should-not-exist") })
+        assertNull(
+            "Headless SwapChain must not be created while window SwapChain is active",
+            coordinator.ensureHeadlessSwapChain { FakeSwapChain("headless-should-not-exist") },
+        )
 
         assertTrue(coordinator.onSurfaceDestroyed())
         assertEquals(listOf(win1), destroyed)
@@ -204,14 +216,104 @@ class SwapChainLifecycleTest {
     }
 
     @Test
+    fun `drainPending flushes after destroying queued SwapChains`() {
+        var backendDrained = false
+        val events = mutableListOf<String>()
+
+        val coordinator = SwapChainLifecycleCoordinator<FakeSwapChain>(
+            flushAndWait = { timeoutNs ->
+                events += "flush:$timeoutNs"
+                backendDrained
+            },
+            destroySwapChain = { events += "destroy:${it.id}" },
+        )
+
+        coordinator.onSurfaceCreated { FakeSwapChain("win-queued") }
+        assertFalse(coordinator.onSurfaceDestroyed())
+        events.clear()
+
+        backendDrained = true
+        val probeTimeout = SwapChainLifecycleCoordinator.DEFAULT_PROBE_FLUSH_TIMEOUT_NS
+        assertEquals(1, coordinator.drainPending())
+        assertEquals(
+            listOf("flush:$probeTimeout", "destroy:win-queued", "flush:$probeTimeout"),
+            events,
+        )
+    }
+
+    @Test
     fun `default surfaceDestroyed flush timeout stays well below Android 5s input ANR threshold`() {
         assertTrue(
             "surfaceDestroyed flush budget must be positive",
             SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS > 0L,
         )
         assertTrue(
-            "surfaceDestroyed flush budget must stay strictly below 2.5s (half of 5s ANR limit)",
-            SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS <= 2_500_000_000L,
+            "combined pre+post surfaceDestroyed flush budget must stay strictly below 2.5s (half of 5s ANR limit)",
+            SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS * 2L <= 2_500_000_000L,
+        )
+    }
+
+    @Test
+    fun `worldRenderer guards attach teardown, surfaceChanged dimensions, and windowed doFrame surface readiness`() {
+        val src = readWorldFile("WorldRenderer.kt")
+
+        val attachStart = src.indexOf("override fun attach(")
+        val attachEnd = src.indexOf("private fun dispatchViewportTap(", startIndex = attachStart)
+        assertTrue("attach() located", attachStart in 0 until attachEnd)
+        val attachBody = src.substring(attachStart, attachEnd)
+        assertTrue(
+            "attach() removes callback from previous surface",
+            attachBody.contains("previous.holder.removeCallback(this)"),
+        )
+        assertTrue(
+            "attach() resets surfaceFrameRateApplier when detaching previous surface",
+            attachBody.contains("surfaceFrameRateApplier.reset()"),
+        )
+        assertTrue(
+            "attach() tears down previous surface SwapChain via swapChainCoordinator.onSurfaceDestroyed()",
+            attachBody.contains("swapChainCoordinator.onSurfaceDestroyed()"),
+        )
+        assertTrue(
+            "attach() resets viewport dimensions when detaching previous surface",
+            attachBody.contains("viewportWidth = 0") && attachBody.contains("viewportHeight = 0"),
+        )
+
+        val changedStart = src.indexOf("override fun surfaceChanged(")
+        val destroyedStart = src.indexOf("override fun surfaceDestroyed(")
+        assertTrue("surfaceChanged() located", changedStart in 0 until destroyedStart)
+        val changedBody = src.substring(changedStart, destroyedStart)
+        val nonPositiveGuardAt = changedBody.indexOf("if (width <= 0 || height <= 0)")
+        val viewportAssignAt = changedBody.indexOf("view.viewport = Viewport(0, 0, width, height)")
+        assertTrue(
+            "surfaceChanged guards non-positive dimensions before configuring Filament viewport",
+            nonPositiveGuardAt in 0 until viewportAssignAt,
+        )
+        val nonPositiveGuardBody = changedBody.substring(nonPositiveGuardAt, viewportAssignAt)
+        assertTrue(
+            "surfaceChanged clears viewportWidth and viewportHeight when dimensions are non-positive",
+            nonPositiveGuardBody.contains("viewportWidth = 0") &&
+                nonPositiveGuardBody.contains("viewportHeight = 0"),
+        )
+
+        val doFrameStart = src.indexOf("override fun doFrame(")
+        val doFrameEnd = src.indexOf("// ---- per-frame update", startIndex = doFrameStart)
+        assertTrue("doFrame() located", doFrameStart in 0 until doFrameEnd)
+        val doFrameBody = src.substring(doFrameStart, doFrameEnd)
+        val visibilityCheckAt = doFrameBody.indexOf("it.isVisible")
+        val validCheckAt = doFrameBody.indexOf("it.holder.surface?.isValid == true")
+        val viewportCheckAt = doFrameBody.indexOf("viewportWidth <= 0 || viewportHeight <= 0")
+        val beginFrameAt = doFrameBody.indexOf("if (renderer.beginFrame(sc, frameTimeNanos))")
+        assertTrue(
+            "doFrame checks attachedSurface visibility before renderer.beginFrame(sc, ...)",
+            visibilityCheckAt in 0 until beginFrameAt,
+        )
+        assertTrue(
+            "doFrame checks attachedSurface.holder.surface?.isValid before renderer.beginFrame(sc, ...)",
+            validCheckAt in 0 until beginFrameAt,
+        )
+        assertTrue(
+            "doFrame checks positive viewportWidth/viewportHeight before renderer.beginFrame(sc, ...)",
+            viewportCheckAt in 0 until beginFrameAt,
         )
     }
 
@@ -250,7 +352,7 @@ class SwapChainLifecycleTest {
         )
         assertTrue(
             "doFrame reports GPU backpressure when beginFrame returns false",
-            doFrameBody.contains("vsyncController.recordFrameHealth(true)"),
+            doFrameBody.contains("framePacing.recordSkippedFrame("),
         )
 
         val destroyStart = src.indexOf("override fun destroy()")

@@ -10,18 +10,27 @@ import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.cache.PurgeReason
 import app.linkpoint.core.cache.PurgeResult
 import app.linkpoint.core.login.Grid
+import app.linkpoint.core.login.LoginResult
+import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.Messages
 import app.linkpoint.core.scene.AnimDecoder
 import app.linkpoint.core.scene.AnimFetcher
 import app.linkpoint.core.scene.KeyframeAnim
 import app.linkpoint.core.scene.MaterialFetcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -38,6 +47,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -329,6 +340,69 @@ class PerGridCacheIsolationTest {
     }
 
     @Test
+    fun inFlightBackgroundWritePausedBeforePutImmediateNeverLandsInNewGrid() = runBlocking {
+        val baseDir = File(tempRoot, "bg-write-race")
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 32L * AssetCacheManager.BYTES_PER_MIB,
+            initialGridKey = agniKey,
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = BackgroundAssetCacheEngine(
+            cacheManager = manager,
+            scope = scope,
+            sweepIntervalMs = 60_000L,
+        )
+        val writerPaused = CountDownLatch(1)
+        val allowWriterResume = CountDownLatch(1)
+        try {
+            engine.beforeDiskWrite = { bucket, key ->
+                if (bucket == CacheBucket.TEXTURES && key == "racy_key") {
+                    writerPaused.countDown()
+                    val _ = allowWriterResume.await(5, TimeUnit.SECONDS)
+                }
+            }
+            engine.start()
+
+            val agniPayload = "agni-stale-texture".toByteArray()
+            val osgridSentinel = "osgrid-sentinel".toByteArray()
+
+            // Enqueue on Agni and wait until writerJob has passed its cacheGeneration check.
+            manager.textures.put("racy_key", agniPayload)
+            assertTrue("Expected writerJob to pause before putImmediate", writerPaused.await(5, TimeUnit.SECONDS))
+
+            // Switch grids while writerJob is paused right before DiskByteCache.putImmediate.
+            engine.resetPendingWrites()
+            assertTrue(manager.switchGrid(osgridKey))
+            engine.resetPendingWrites()
+
+            // Release the paused writer and flush a fresh OSgrid sentinel write behind it.
+            allowWriterResume.countDown()
+            manager.textures.put("osgrid_sentinel", osgridSentinel)
+            engine.flushPendingWrites()
+
+            assertNull("Stale Agni write must not appear in OSgrid cache", manager.textures.get("racy_key"))
+            assertArrayEquals(osgridSentinel, manager.textures.get("osgrid_sentinel"))
+            val osgridTexFiles = manager.textures.directory().listFiles { f -> f.isFile && f.name.endsWith(".dat") }.orEmpty()
+            assertEquals("OSgrid textures dir must contain only the OSgrid sentinel file", 1, osgridTexFiles.size)
+
+            val telemetry = engine.telemetry.value
+            assertEquals("Rejected stale write must not increment completedWrites", 1L, telemetry.completedWrites)
+            assertEquals(
+                "Rejected stale write must not increment bytesWrittenInBackground",
+                osgridSentinel.size.toLong(),
+                telemetry.bytesWrittenInBackground,
+            )
+        } finally {
+            allowWriterResume.countDown()
+            engine.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun clearingSingleGridPreservesOtherGridsAndClearAllGridsCleansLegacyDirs() {
         val baseDir = File(tempRoot, "clear-isolation")
         // Seed a legacy un-namespaced bucket directory directly under baseDir.
@@ -434,6 +508,45 @@ class PerGridCacheIsolationTest {
         assertEquals(1, manager.textures.entryCount())
         assertEquals(agniPayload.size.toLong(), manager.textures.bytesUsed())
         assertArrayEquals(agniPayload, manager.textures.get("shared-key"))
+    }
+
+    @Test
+    fun switchingFromCustomGridToAgniBeforeClearGridDeletesCustomDirectoryRecursively() {
+        val baseDir = File(tempRoot, "delete-custom-grid")
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val customKey = GridCacheKey.fromIdentity("custom-opensim", "http://custom-delete.example:8002/")
+        val agniPayload = ByteArray(2048) { 0x33 }
+        val customPayload = ByteArray(4096) { 0x44 }
+
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 64L * AssetCacheManager.BYTES_PER_MIB,
+            initialGridKey = agniKey,
+        )
+        manager.textures.putImmediate("agni-tex", agniPayload)
+
+        assertTrue(manager.switchGrid(customKey))
+        manager.textures.putImmediate("custom-tex", customPayload)
+        manager.sounds.putImmediate("custom-snd", customPayload)
+        val customDir = File(File(baseDir, AssetCacheManager.GRIDS_DIR_NAME), customKey)
+        assertTrue("Custom grid directory must exist while active", customDir.isDirectory)
+
+        // Calling clearGrid while custom grid is still active empties buckets but leaves the directory.
+        manager.clearGrid(customKey)
+        assertTrue("Active grid directory remains on disk when cleared while active", customDir.isDirectory)
+        manager.textures.putImmediate("custom-tex", customPayload)
+
+        // Switching to Agni first allows clearGrid(customKey) to take the inactive branch and remove the directory.
+        assertTrue(manager.switchGrid(agniKey))
+        manager.clearGrid(customKey)
+        assertFalse("Removed custom grid directory must be recursively deleted once inactive", customDir.exists())
+
+        val overview = manager.overview()
+        assertEquals(agniKey, overview.activeGridKey)
+        assertEquals(1, overview.cachedGridCount)
+        assertEquals(agniPayload.size.toLong(), overview.totalBytesUsed)
+        assertEquals(agniPayload.size.toLong(), overview.allGridsBytesUsed)
+        assertArrayEquals("Agni cached data must remain intact", agniPayload, manager.textures.get("agni-tex"))
     }
 
     @Test
@@ -580,6 +693,111 @@ class PerGridCacheIsolationTest {
     }
 
     @Test
+    fun tier2ReclaimInvokesSoundsAtPriorityOneAndContinuesWhenSoundsProtected() {
+        val baseDir = File(tempRoot, "tier2-sounds-reclaim")
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+
+        val externalDownloadsBytes = AtomicLong(10_000L)
+        val externalSoundsBytes = AtomicLong(40_000L)
+        val externalStreamingBytes = AtomicLong(30_000L)
+        val soundsProtected = AtomicInteger(0)
+        val reclaimerOrder = mutableListOf<CacheBucket>()
+
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 100_000L,
+            initialPolicy = DiskSpacePolicy(
+                minFreeDiskBytes = 1024L,
+                highWaterRatio = 0.90f,
+                lowWaterRatio = 0.70f,
+                maxAssetAgeMs = 0L,
+                autoPurgeEnabled = true,
+            ),
+            externalBytesProvider = { bucket ->
+                when (bucket) {
+                    CacheBucket.DOWNLOADS -> externalDownloadsBytes.get()
+                    CacheBucket.SOUNDS -> externalSoundsBytes.get()
+                    CacheBucket.STREAMING -> externalStreamingBytes.get()
+                    else -> 0L
+                }
+            },
+            externalReclaimer = { bucket, bytesToFree ->
+                reclaimerOrder.add(bucket)
+                when (bucket) {
+                    CacheBucket.DOWNLOADS -> {
+                        val freed = minOf(externalDownloadsBytes.get(), bytesToFree)
+                        externalDownloadsBytes.addAndGet(-freed)
+                        PurgeResult(filesRemoved = if (freed > 0L) 1 else 0, bytesFreed = freed)
+                    }
+
+                    CacheBucket.SOUNDS -> {
+                        if (soundsProtected.get() != 0) {
+                            PurgeResult()
+                        } else {
+                            val freed = minOf(externalSoundsBytes.get(), bytesToFree)
+                            externalSoundsBytes.addAndGet(-freed)
+                            PurgeResult(filesRemoved = if (freed > 0L) 1 else 0, bytesFreed = freed)
+                        }
+                    }
+
+                    CacheBucket.STREAMING -> {
+                        val freed = minOf(externalStreamingBytes.get(), bytesToFree)
+                        externalStreamingBytes.addAndGet(-freed)
+                        PurgeResult(filesRemoved = if (freed > 0L) 1 else 0, bytesFreed = freed)
+                    }
+
+                    else -> PurgeResult()
+                }
+            },
+            freeSpaceProvider = { 4L * AssetCacheManager.BYTES_PER_GIB },
+            initialGridKey = agniKey,
+        )
+
+        val now = 25_000_000L
+        // Seed inactive grid sound_stage file and switch to OSgrid; it must be preserved on switch.
+        val agniSoundStageDir = File(manager.gridDirectory(agniKey), "sound_stage").apply { mkdirs() }
+        val agniStagedSound = File(agniSoundStageDir, "${UUID.randomUUID()}.ogg").apply {
+            writeBytes(ByteArray(5_000) { 1 })
+            val _ = setLastModified(now - 20_000L)
+        }
+        assertTrue(manager.switchGrid(osgridKey))
+        assertTrue("Inactive grid sound_stage file must survive switchGrid", agniStagedSound.isFile)
+
+        // Seed active-grid TEXTURES (25K <= 30K limit) + GLTF (10K <= 15K limit).
+        // Total = 5K (inactive) + 10K + 40K + 30K + 25K + 10K = 120K > 100K limit -> overflow 20K.
+        manager.textures.putImmediate("active_tex", ByteArray(25_000) { 2 }, timestampMs = now - 1_000L)
+        manager.gltfAssets.putImmediate("active_gltf", ByteArray(10_000) { 3 }, timestampMs = now - 500L)
+        manager.enforceGlobalBudget()
+
+        // Overflow 20K: Tier 1 reclaims 5K inactive sound_stage, Tier 2 reclaims 10K DOWNLOADS + 5K SOUNDS.
+        assertFalse("Tier 1 must reclaim inactive sound_stage file first", agniStagedSound.exists())
+        assertEquals(0L, externalDownloadsBytes.get())
+        assertEquals(35_000L, externalSoundsBytes.get())
+        assertEquals(30_000L, externalStreamingBytes.get())
+        assertEquals(listOf(CacheBucket.DOWNLOADS, CacheBucket.SOUNDS), reclaimerOrder)
+        assertNotNull("Active grid TEXTURES must remain untouched", manager.textures.get("active_tex"))
+        assertNotNull("Active grid GLTF must remain untouched", manager.gltfAssets.get("active_gltf"))
+
+        // Now mark all staged sounds as active/protected and push over budget again -> must continue to STREAMING.
+        reclaimerOrder.clear()
+        soundsProtected.set(1)
+        manager.meshesAssets.putImmediate("active_mesh", ByteArray(12_000) { 4 }, timestampMs = now - 250L)
+        // Total = 35K (protected SOUNDS) + 30K (STREAMING) + 25K (TEXTURES) + 10K (GLTF) + 12K (MESH) = 112K > 100K.
+        manager.enforceGlobalBudget()
+
+        assertEquals(35_000L, externalSoundsBytes.get())
+        assertEquals(18_000L, externalStreamingBytes.get())
+        assertTrue(
+            "SOUNDS (priority 1) must be queried before STREAMING (priority 2)",
+            reclaimerOrder.indexOf(CacheBucket.SOUNDS) < reclaimerOrder.indexOf(CacheBucket.STREAMING),
+        )
+        assertNotNull("Active grid TEXTURES must still survive", manager.textures.get("active_tex"))
+        assertNotNull("Active grid GLTF must still survive", manager.gltfAssets.get("active_gltf"))
+        assertNotNull("Active grid MESH must still survive", manager.meshesAssets.get("active_mesh"))
+    }
+
+    @Test
     fun gridSwitchWithBackgroundSweepPreservesIsolationAndBoundsMultiGridUsage() = runBlocking {
         val baseDir = File(tempRoot, "switch-bounded")
         val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
@@ -646,6 +864,386 @@ class PerGridCacheIsolationTest {
             engine.stop()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun putWithStaleExpectedDirGenerationSkipsDirectWriteAfterSwitchOrClear() {
+        val baseDir = File(tempRoot, "stale-direct-put")
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 16L * AssetCacheManager.BYTES_PER_MIB,
+            initialGridKey = agniKey,
+        )
+        val stalePayload = "stale-payload".toByteArray()
+        val freshPayload = "fresh-payload".toByteArray()
+
+        val genBeforeSwitch = manager.textures.dirGeneration()
+        assertTrue(manager.switchGrid(osgridKey))
+        manager.textures.put("stale_after_switch", stalePayload, expectedDirGeneration = genBeforeSwitch)
+        assertNull(
+            "Direct put() with pre-switch expectedDirGeneration must skip write",
+            manager.textures.get("stale_after_switch"),
+        )
+        assertEquals(0, manager.textures.entryCount())
+
+        val genBeforeClear = manager.textures.dirGeneration()
+        manager.clearBucket(CacheBucket.TEXTURES)
+        manager.textures.put("stale_after_clear", stalePayload, expectedDirGeneration = genBeforeClear)
+        assertNull(
+            "Direct put() with pre-clear expectedDirGeneration must skip write",
+            manager.textures.get("stale_after_clear"),
+        )
+        assertEquals(0, manager.textures.entryCount())
+
+        val currentGen = manager.textures.dirGeneration()
+        manager.textures.put("fresh_after_clear", freshPayload, expectedDirGeneration = currentGen)
+        assertArrayEquals(freshPayload, manager.textures.get("fresh_after_clear"))
+        assertEquals(1, manager.textures.entryCount())
+    }
+
+    @Test
+    fun backgroundEngineDropsStaleExpectedDirGenerationBeforePendingWrites() = runBlocking {
+        val baseDir = File(tempRoot, "stale-bg-put")
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 16L * AssetCacheManager.BYTES_PER_MIB,
+            initialGridKey = agniKey,
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val engine = BackgroundAssetCacheEngine(
+            cacheManager = manager,
+            scope = scope,
+            sweepIntervalMs = 60_000L,
+        )
+        try {
+            engine.start()
+            val agniGen = manager.meshesAssets.dirGeneration()
+            val agniPayload = "agni-stale-mesh".toByteArray()
+            val osgridPayload = "osgrid-fresh-mesh".toByteArray()
+
+            engine.resetPendingWrites()
+            assertTrue(manager.switchGrid(osgridKey))
+            engine.resetPendingWrites()
+
+            // Stale write must be dropped before entering pendingWrites or writeQueue.
+            manager.meshesAssets.put("stale_mesh", agniPayload, expectedDirGeneration = agniGen)
+            assertNull("Stale write must not appear in pendingReader", manager.meshesAssets.get("stale_mesh"))
+            assertEquals("Stale write must not increment pendingWrites", 0, engine.telemetry.value.pendingWrites)
+
+            val osgridGen = manager.meshesAssets.dirGeneration()
+            manager.meshesAssets.put("fresh_mesh", osgridPayload, expectedDirGeneration = osgridGen)
+            engine.flushPendingWrites()
+            assertNull(manager.meshesAssets.get("stale_mesh"))
+            assertArrayEquals(osgridPayload, manager.meshesAssets.get("fresh_mesh"))
+            assertEquals(1L, engine.telemetry.value.completedWrites)
+
+            // Also verify pre-clear expectedDirGeneration is dropped after clearBucket().
+            engine.resetPendingWrites()
+            manager.clearBucket(CacheBucket.MESHES_ASSETS)
+            manager.meshesAssets.put("pre_clear_mesh", agniPayload, expectedDirGeneration = osgridGen)
+            assertNull(manager.meshesAssets.get("pre_clear_mesh"))
+            assertEquals(0, engine.telemetry.value.pendingWrites)
+            assertEquals(0, manager.meshesAssets.entryCount())
+        } finally {
+            engine.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun guardedFetchersSkipDiskWriteWhenBucketClearsWithoutFetcherClear() = runBlocking {
+        val baseDir = File(tempRoot, "fetcher-clear-defense")
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 16L * AssetCacheManager.BYTES_PER_MIB,
+            initialGridKey = GridCacheKey.fromGrid(Grid.AGNI),
+        )
+        val animId = UUID.randomUUID()
+        val soundId = UUID.randomUUID()
+        val animBytes = encodeAnim(duration = 2.0f)
+        val soundBytes = minimalOggVorbisBytes(sampleRate = 44_100)
+
+        val animStarted = CompletableDeferred<Unit>()
+        val animRelease = CompletableDeferred<Unit>()
+        val soundStarted = CompletableDeferred<Unit>()
+        val soundRelease = CompletableDeferred<Unit>()
+
+        val http = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when {
+                "animation_id=" in url -> {
+                    val _ = animStarted.complete(Unit)
+                    animRelease.await()
+                    HttpResponse(200, animBytes)
+                }
+
+                "sound_id=" in url -> {
+                    val _ = soundStarted.complete(Unit)
+                    soundRelease.await()
+                    HttpResponse(200, soundBytes)
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = HttpResponse(404, ByteArray(0))
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val animFetcher = AnimFetcher(http, scope, { "https://sim.example/asset" }, diskCache = manager.meshesAssets)
+            val soundFetcher = SoundFetcher(http, scope, { "https://sim.example/asset" }, diskCache = manager.sounds)
+
+            val animDeferred = animFetcher.request(animId)!!
+            soundFetcher.request(soundId)
+            withTimeout(5_000) {
+                animStarted.await()
+                soundStarted.await()
+            }
+
+            // Clear disk buckets WITHOUT calling animFetcher.clear() or soundFetcher.clear().
+            manager.clearBucket(CacheBucket.MESHES_ASSETS)
+            manager.clearBucket(CacheBucket.SOUNDS)
+
+            val _ = animRelease.complete(Unit)
+            val _ = soundRelease.complete(Unit)
+
+            assertEquals(2.0f, withTimeout(5_000) { animDeferred.await().getOrThrow().duration }, 0.01f)
+            withTimeout(5_000) { while (!soundFetcher.isReady(soundId)) delay(10) }
+
+            assertNull(
+                "Pre-clear animation download must not write to cleared meshesAssets bucket",
+                manager.meshesAssets.get("anim_$animId"),
+            )
+            assertNull(
+                "Pre-clear sound download must not write to cleared sounds bucket",
+                manager.sounds.get("sound_$soundId"),
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun viewerSessionAsyncWritesSkipDiskAfterGridSwitchAndGestureJobsCancel() = runBlocking {
+        val baseDir = File(tempRoot, "session-isolation")
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+        val manager = AssetCacheManager(
+            initialRootDir = baseDir,
+            initialTotalLimitBytes = 16L * AssetCacheManager.BYTES_PER_MIB,
+            initialGridKey = agniKey,
+        )
+        val notecardAssetId = UUID.randomUUID()
+        val scriptAssetId = UUID.randomUUID()
+        val gestureItemId1 = UUID.randomUUID()
+        val gestureAssetId1 = UUID.randomUUID()
+        val gestureItemId2 = UUID.randomUUID()
+        val gestureAssetId2 = UUID.randomUUID()
+
+        val notecardStarted = CompletableDeferred<Unit>()
+        val notecardRelease = CompletableDeferred<Unit>()
+        val scriptStarted = CompletableDeferred<Unit>()
+        val scriptRelease = CompletableDeferred<Unit>()
+        val gesture1Started = CompletableDeferred<Unit>()
+        val gesture1Cancelled = CompletableDeferred<Unit>()
+        val gesture2Started = CompletableDeferred<Unit>()
+        val gesture2Cancelled = CompletableDeferred<Unit>()
+        val holdForever = CompletableDeferred<Unit>()
+
+        val notecardPayload = "Linden text version 2\n{\nLLEmbeddedItems version 1\n{\ncount 0\n}\nText length 12\nHello Agni!!\n}\n"
+            .toByteArray(Charsets.UTF_8)
+        val scriptPayload = "default { state_entry() { llSay(0, \"agni\"); } }".toByteArray(Charsets.UTF_8)
+
+        val http = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when {
+                "notecard_id=$notecardAssetId" in url -> {
+                    val _ = notecardStarted.complete(Unit)
+                    notecardRelease.await()
+                    HttpResponse(200, notecardPayload)
+                }
+
+                "lsltext_id=$scriptAssetId" in url -> {
+                    val _ = scriptStarted.complete(Unit)
+                    scriptRelease.await()
+                    HttpResponse(200, scriptPayload)
+                }
+
+                "gesture_id=$gestureAssetId1" in url -> {
+                    val _ = gesture1Started.complete(Unit)
+                    try {
+                        holdForever.await()
+                        HttpResponse(200, ByteArray(0))
+                    } catch (e: CancellationException) {
+                        val _ = gesture1Cancelled.complete(Unit)
+                        throw e
+                    }
+                }
+
+                "gesture_id=$gestureAssetId2" in url -> {
+                    val _ = gesture2Started.complete(Unit)
+                    try {
+                        holdForever.await()
+                        HttpResponse(200, ByteArray(0))
+                    } catch (e: CancellationException) {
+                        val _ = gesture2Cancelled.complete(Unit)
+                        throw e
+                    }
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = HttpResponse(404, ByteArray(0))
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            FakeSim().use { sim ->
+                val rootId = UUID.randomUUID()
+                val gesturesFolderId = UUID.randomUUID()
+                val folders = listOf(
+                    InventoryFolder(rootId, Messages.NULL_UUID, "My Inventory", 8, 1),
+                    InventoryFolder(gesturesFolderId, rootId, "Gestures", 21, 1),
+                )
+                val gestureItem1 = InventoryItem(
+                    id = gestureItemId1,
+                    parentId = gesturesFolderId,
+                    name = "Wave",
+                    description = "",
+                    assetId = gestureAssetId1,
+                    assetType = 21,
+                    invType = 21,
+                )
+                val gestureItem2 = InventoryItem(
+                    id = gestureItemId2,
+                    parentId = gesturesFolderId,
+                    name = "Clap",
+                    description = "",
+                    assetId = gestureAssetId2,
+                    assetType = 21,
+                    invType = 21,
+                )
+                val session = ViewerSession(
+                    http = http,
+                    scope = scope,
+                    assetDiskCache = manager.meshesAssets,
+                    textureDiskCache = manager.textures,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                )
+                session.connect(makeLogin(sim, folders = folders, rootId = rootId))
+                setSessionCapabilities(session, mapOf("ViewerAsset" to "https://sim.example/cap/viewer_asset"))
+                setSessionInventory(
+                    session,
+                    InventoryState(
+                        rootId = rootId,
+                        folders = folders.associateBy { it.id },
+                        items = mapOf(gesturesFolderId to listOf(gestureItem1, gestureItem2)),
+                        loaded = setOf(rootId, gesturesFolderId),
+                    ),
+                )
+
+                // 1. Start async notecard & script fetches, then switch grid mid-transfer.
+                val notecardJob = async { session.readNotecard(notecardAssetId) }
+                val scriptJob = async { session.fetchAssetText(scriptAssetId, 10) }
+                withTimeout(5_000) {
+                    notecardStarted.await()
+                    scriptStarted.await()
+                }
+
+                assertTrue(manager.switchGrid(osgridKey))
+                val _ = notecardRelease.complete(Unit)
+                val _ = scriptRelease.complete(Unit)
+
+                assertEquals("Hello Agni!!", withTimeout(5_000) { notecardJob.await().first })
+                assertTrue(withTimeout(5_000) { scriptJob.await() }.contains("agni"))
+                assertNull(
+                    "In-flight notecard download must not write to OSgrid assetDiskCache",
+                    manager.meshesAssets.get("notecard_$notecardAssetId"),
+                )
+                assertNull(
+                    "In-flight LSL script download must not write to OSgrid assetDiskCache",
+                    manager.meshesAssets.get("lsltext_id_$scriptAssetId"),
+                )
+
+                // 2. Active gesture fetch launched via activateGesture() must cancel on setActiveGrid().
+                session.activateGesture(gestureItem1)
+                withTimeout(5_000) { gesture1Started.await() }
+                session.setActiveGrid(Grid.OSGRID)
+                withTimeout(5_000) { gesture1Cancelled.await() }
+
+                // 3. Active gesture batch fetch launched via activateGesturesBatch() must cancel on resetSessionState() (via logout).
+                setSessionCapabilities(session, mapOf("ViewerAsset" to "https://sim.example/cap/viewer_asset"))
+                val activated = session.activateGesturesBatch(listOf(gestureItem2))
+                assertEquals(1, activated.size)
+                withTimeout(5_000) { gesture2Started.await() }
+                session.logout()
+                withTimeout(5_000) { gesture2Cancelled.await() }
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun makeLogin(sim: FakeSim, folders: List<InventoryFolder> = emptyList(), rootId: UUID? = null): LoginResult = LoginResult(
+        agentId = sim.agent.toString(),
+        sessionId = UUID.randomUUID().toString(),
+        secureSessionId = UUID.randomUUID().toString(),
+        circuitCode = 101,
+        simIp = "127.0.0.1",
+        simPort = sim.socket.localPort,
+        seedCapability = "",
+        firstName = "Cache",
+        lastName = "Tester",
+        regionX = 256_000,
+        regionY = 256_256,
+        message = "",
+        buddies = emptyList(),
+        inventoryRootId = rootId?.toString(),
+        mfaHash = null,
+        raw = emptyMap(),
+        inventorySkeleton = folders,
+    )
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setSessionInventory(session: ViewerSession, state: InventoryState) {
+        val field = ViewerSession::class.java.getDeclaredField("_inventory")
+        field.isAccessible = true
+        (field.get(session) as MutableStateFlow<InventoryState>).value = state
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setSessionCapabilities(session: ViewerSession, caps: Map<String, String>) {
+        val field = ViewerSession::class.java.getDeclaredField("_capabilities")
+        field.isAccessible = true
+        (field.get(session) as MutableStateFlow<Map<String, String>>).value = caps
     }
 
     private fun encodeAnim(duration: Float): ByteArray = AnimDecoder.encode(

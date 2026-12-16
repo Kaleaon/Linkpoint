@@ -44,8 +44,11 @@ class SharedSurfaceFrameRateApplier {
         if (!surfaceValid || sdkInt < Build.VERSION_CODES.R) return
         if (appliedRate == decision.surfaceFrameRateHint && appliedFixedCompat == decision.fixedSourceCompatibility) return
         val _ = runCatching {
-            if (sdkInt >= Build.VERSION_CODES.S) onApi31(decision.surfaceFrameRateHint, decision.fixedSourceCompatibility)
-            else onApi30(decision.surfaceFrameRateHint, decision.fixedSourceCompatibility)
+            if (sdkInt >= Build.VERSION_CODES.S) {
+                onApi31(decision.surfaceFrameRateHint, decision.fixedSourceCompatibility)
+            } else {
+                onApi30(decision.surfaceFrameRateHint, decision.fixedSourceCompatibility)
+            }
             appliedRate = decision.surfaceFrameRateHint
             appliedFixedCompat = decision.fixedSourceCompatibility
         }

@@ -2,7 +2,7 @@ package app.linkpoint.core
 
 import app.linkpoint.core.inventory.AisClient
 import app.linkpoint.core.inventory.AisHttpResponse
-import app.linkpoint.core.inventory.OkHttpAisTransport
+import app.linkpoint.core.inventory.FakeAisTransport
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.login.LoginResult
@@ -228,7 +228,7 @@ class ServerSideAppearanceTest {
 
         // 1. JSON link creation with _updated_category_versions
         val jsonCreateClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ ->
+            FakeAisTransport { _, _, _, _ ->
                 AisHttpResponse(
                     200,
                     """
@@ -261,7 +261,7 @@ class ServerSideAppearanceTest {
             ),
         )
         val xmlCreateClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(200, xmlCreateBody) },
+            FakeAisTransport { _, _, _, _ -> AisHttpResponse(200, xmlCreateBody) },
             "https://sim.test/ais",
         )
         val xmlCreateResult = xmlCreateClient.createLinkWithVersions(cofId, targetId, name = "Red Pants")
@@ -270,7 +270,7 @@ class ServerSideAppearanceTest {
 
         // 3. JSON item deletion with _updated_category_versions
         val jsonDeleteClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ ->
+            FakeAisTransport { _, _, _, _ ->
                 AisHttpResponse(200, """{"_updated_category_versions":{"$cofId":14}}""")
             },
             "https://sim.test/ais",
@@ -282,7 +282,7 @@ class ServerSideAppearanceTest {
         // 4. LLSD XML item deletion with _updated_category_versions
         val xmlDeleteBody = Llsd.toXml(mapOf("_updated_category_versions" to mapOf(cofId to 15)))
         val xmlDeleteClient = AisClient(
-            OkHttpAisTransport { _, _, _, _ -> AisHttpResponse(200, xmlDeleteBody) },
+            FakeAisTransport { _, _, _, _ -> AisHttpResponse(200, xmlDeleteBody) },
             "https://sim.test/ais",
         )
         val xmlDeleteResult = xmlDeleteClient.deleteItemWithVersions(linkId2)
@@ -611,6 +611,167 @@ class ServerSideAppearanceTest {
                     cachedBakedTe,
                     sentTe,
                 )
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aisAddAndDeleteWithoutCofVersionRefreshCofBeforeSsaBake() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val shapeId = UUID.randomUUID()
+        val shirtId = UUID.randomUUID()
+        val shirtLinkId = UUID.randomUUID()
+
+        val serverCofVersion = AtomicInteger(5)
+        val serverCofItems = CopyOnWriteArrayList<Map<String, Any>>()
+        val events = CopyOnWriteArrayList<String>()
+        val bakePosts = CopyOnWriteArrayList<Int>()
+        val bakeSignal = TestSignal()
+
+        val fakeHttp = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when {
+                url == "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(
+                        mapOf(
+                            "FetchInventoryDescendents2" to "http://sim.test/fetch",
+                            "InventoryAPIv3" to "http://sim.test/ais",
+                            "UpdateAvatarAppearance" to "http://sim.test/ssa-bake",
+                        ),
+                    ).toByteArray(),
+                )
+
+                url == "http://sim.test/fetch" -> {
+                    val ver = serverCofVersion.get()
+                    events += "FETCH_COF:$ver"
+                    HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "folders" to listOf(
+                                    mapOf(
+                                        "folder_id" to cofId,
+                                        "version" to ver,
+                                        "categories" to emptyList<Any>(),
+                                        "items" to serverCofItems.toList(),
+                                    ),
+                                ),
+                            ),
+                        ).toByteArray(),
+                    )
+                }
+
+                url.startsWith("http://sim.test/ais/category/$cofId?tid=") -> {
+                    val nextVer = serverCofVersion.incrementAndGet()
+                    events += "AIS_ADD:$nextVer"
+                    serverCofItems += mapOf(
+                        "item_id" to shirtLinkId,
+                        "parent_id" to cofId,
+                        "name" to "No-Version Shirt",
+                        "desc" to "",
+                        "type" to ViewerSession.AT_LINK,
+                        "inv_type" to 18,
+                        "flags" to WearableType.SHIRT.code,
+                        "asset_id" to shirtId,
+                    )
+                    // Omit _updated_category_versions from AISv3 response.
+                    HttpResponse(
+                        200,
+                        """{"_embedded":{"links":[{"item_id":"$shirtLinkId"}]}}""".toByteArray(),
+                    )
+                }
+
+                url == "http://sim.test/ssa-bake" -> {
+                    val map = Llsd.parseXml(body).asLlsdMap()
+                    val postedVer = (map?.get("cof_version") as? Number)?.toInt() ?: -1
+                    events += "SSA_BAKE:$postedVer"
+                    bakePosts += postedVer
+                    bakeSignal.signal()
+                    HttpResponse(200, Llsd.toXml(mapOf("success" to (postedVer == serverCofVersion.get()))).toByteArray())
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when {
+                method == "DELETE" && url.startsWith("http://sim.test/ais/item/") -> {
+                    val deletedId = url.substringAfterLast('/')
+                    serverCofItems.removeIf { it["item_id"].toString() == deletedId }
+                    val nextVer = serverCofVersion.incrementAndGet()
+                    events += "AIS_DELETE_404:$nextVer"
+                    // Return HTTP 404 (treated as idempotent AISv3 success with empty versions).
+                    HttpResponse(404, ByteArray(0))
+                }
+
+                method == "POST" -> post(url, body ?: ByteArray(0), contentType ?: "application/octet-stream", headers, timeoutMs, maxResponseBytes)
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(fakeHttp, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(buildLogin(sim, rootId, cofId, cofInitialVersion = 5))
+                val _ = session.capabilities.awaitState(what = "UpdateAvatarAppearance cap") { "UpdateAvatarAppearance" in it }
+
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 1L,
+                        wearables = listOf(WornWearable(WearableType.SHAPE, shapeId, UUID.randomUUID())),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "SHAPE worn") { WearableType.SHAPE in it }
+                session.fetchInventoryFolder(cofId)
+                events.clear()
+                bakePosts.clear()
+
+                // 1) wearItem where AISv3 omits _updated_category_versions -> must refresh COF before posting SSA bake with version 6.
+                val shirt = InventoryItem(shirtId, rootId, "No-Version Shirt", 5, 18, "", UUID.randomUUID(), flags = WearableType.SHIRT.code)
+                assertTrue(session.wearItem(shirt))
+                bakeSignal.awaitCondition(what = "bakePosts size >= 1 after AIS add") { bakePosts.size >= 1 }
+                assertEquals(listOf(6), bakePosts.toList())
+                assertEquals(6, session.inventory.value.folders[cofId]?.version)
+                val addIdx = events.indexOf("AIS_ADD:6")
+                val addFetchIdx = events.indexOf("FETCH_COF:6")
+                val addBakeIdx = events.indexOf("SSA_BAKE:6")
+                assertTrue("COF refresh must occur between AIS add and SSA bake: $events", addIdx in 0 until addFetchIdx && addFetchIdx < addBakeIdx)
+
+                // 2) takeOffWearable where AISv3 delete returns HTTP 404 (empty versions) -> must refresh COF before posting SSA bake with version 7.
+                events.clear()
+                bakePosts.clear()
+                assertTrue(session.takeOffWearable(WearableType.SHIRT))
+                bakeSignal.awaitCondition(what = "bakePosts size >= 1 after AIS 404 delete") { bakePosts.size >= 1 }
+                assertEquals(listOf(7), bakePosts.toList())
+                assertEquals(7, session.inventory.value.folders[cofId]?.version)
+                val delIdx = events.indexOf("AIS_DELETE_404:7")
+                val delFetchIdx = events.indexOf("FETCH_COF:7")
+                val delBakeIdx = events.indexOf("SSA_BAKE:7")
+                assertTrue("COF refresh must occur between AIS 404 delete and SSA bake: $events", delIdx in 0 until delFetchIdx && delFetchIdx < delBakeIdx)
             } finally {
                 session.logout()
                 scope.cancel()

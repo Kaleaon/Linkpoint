@@ -1,0 +1,193 @@
+package app.linkpoint.viewer.ui
+
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.net.Circuit
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.theme.LinkpointTheme
+import app.linkpoint.viewer.theme.Palettes
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.net.InetSocketAddress
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Behavioral Robolectric Compose tests for Build Studio locale-aware decimal formatting, parsing,
+ * and inline field validation across Object transform and Texture repeat inputs.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class)
+class BuildStudioLocaleValidationComposeRobolectricTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    private var activeCircuit: Circuit? = null
+
+    @After
+    fun tearDown() {
+        activeCircuit?.close()
+        activeCircuit = null
+        testScope.cancel()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun configureConnectedSession(session: ViewerSession) {
+        val stateField = ViewerSession::class.java.getDeclaredField("_state")
+        stateField.isAccessible = true
+        val stateFlow = stateField.get(session) as MutableStateFlow<ConnectionState>
+        stateFlow.value = ConnectionState.CONNECTED
+
+        val agentField = ViewerSession::class.java.getDeclaredField("agentIdBacking")
+        agentField.isAccessible = true
+        agentField.set(session, UUID.randomUUID())
+
+        val sessionField = ViewerSession::class.java.getDeclaredField("sessionIdBacking")
+        sessionField.isAccessible = true
+        sessionField.set(session, UUID.randomUUID())
+
+        val circuitField = ViewerSession::class.java.getDeclaredField("circuit")
+        circuitField.isAccessible = true
+        activeCircuit?.close()
+        activeCircuit = Circuit(
+            scope = testScope,
+            remote = InetSocketAddress("127.0.0.1", 9000),
+            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+        )
+        circuitField.set(session, activeCircuit)
+    }
+
+    private fun sampleObject(): SimObject = SimObject(
+        localId = 42L,
+        fullId = UUID.randomUUID(),
+        position = Vec3(128.5f, 64.25f, 23f),
+        scale = Vec3(1.5f, 1.5f, 0.75f),
+        rotation = Quat.IDENTITY,
+    )
+
+    @Test
+    fun objectTransformValidatesMalformedInputAndAcceptsCommaDecimalsUnderGermanLocale() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+            configureConnectedSession(app.host.session)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BuildStudioSheet(
+                        host = app.host,
+                        selectedObject = sampleObject(),
+                        initialTab = BuildStudioTab.OBJECT,
+                        onClose = {},
+                    )
+                }
+            }
+
+            // Initialized with comma decimal separator under Locale.GERMANY
+            val posX = composeRule.onNodeWithTag("build_pos_x")
+            val _ = posX.performScrollTo()
+            val _ = posX.assertTextContains("128,500")
+
+            // Malformed input blocks submission and surfaces inline error + error status banner
+            posX.performTextReplacement("12,,5")
+            val applyBtn = composeRule.onNodeWithTag("build_apply_transform")
+            val _ = applyBtn.performScrollTo()
+            val _ = applyBtn.performClick()
+            composeRule.waitForIdle()
+
+            val _ = posX.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+            val _ = composeRule.onNodeWithTag("build_status_error").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("build_status_success").assertDoesNotExist()
+
+            // Editing the field clears its inline error immediately
+            val _ = posX.performScrollTo()
+            posX.performTextReplacement("129,750")
+            composeRule.waitForIdle()
+            val _ = posX.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Error))
+
+            // Valid comma decimal submits and shows success banner
+            val _ = applyBtn.performScrollTo()
+            val _ = applyBtn.performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_status_success").performScrollTo().assertIsDisplayed()
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun textureRepeatValidatesMalformedInputAndAcceptsCommaDecimalsUnderFrenchLocale() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.FRANCE)
+            val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+            configureConnectedSession(app.host.session)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BuildStudioSheet(
+                        host = app.host,
+                        selectedObject = sampleObject(),
+                        initialTab = BuildStudioTab.TEXTURE,
+                        onClose = {},
+                    )
+                }
+            }
+
+            val repU = composeRule.onNodeWithTag("build_repeat_u")
+            val _ = repU.performScrollTo()
+            val _ = repU.assertTextContains("1,00")
+
+            // Malformed input blocks Apply Texture and surfaces inline error + error banner
+            repU.performTextReplacement("abc")
+            val applyTexBtn = composeRule.onNodeWithTag("build_apply_texture")
+            val _ = applyTexBtn.performScrollTo()
+            val _ = applyTexBtn.performClick()
+            composeRule.waitForIdle()
+
+            val _ = repU.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+            val _ = composeRule.onNodeWithTag("build_status_error").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("build_status_success").assertDoesNotExist()
+
+            // Fixing with a valid comma decimal clears the error and succeeds
+            val _ = repU.performScrollTo()
+            repU.performTextReplacement("2,50")
+            composeRule.waitForIdle()
+            val _ = repU.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Error))
+
+            val _ = applyTexBtn.performScrollTo()
+            val _ = applyTexBtn.performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_status_success").performScrollTo().assertIsDisplayed()
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+}

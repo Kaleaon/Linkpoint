@@ -10,9 +10,11 @@ import app.linkpoint.core.classifyDeviceTier
 import app.linkpoint.core.diagnostics.BugReportSeverity
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.diagnostics.AutoBugReporter
+import app.linkpoint.viewer.locale.AppLocaleController
 import app.linkpoint.viewer.world.DeviceCapabilityProbe
 import app.linkpoint.viewer.world.FilamentRuntimeState
-import app.linkpoint.viewer.world.MobileMaterialCompiler
+import app.linkpoint.viewer.world.NativeGraphicsLoader
+import app.linkpoint.viewer.world.NativeJ2kDecoder
 import java.io.File
 
 internal data class StartupGraphicsResult(
@@ -74,31 +76,32 @@ internal fun initializeStartupGraphics(
 
 /**
  * Three-tier Android memory pressure model mapped from `ComponentCallbacks2.onTrimMemory`
- * and `onLowMemory`.
+ * and `onLowMemory`. Defined in `core` so [app.linkpoint.core.ViewerSession] and app caches
+ * share a single trim signal.
  */
-enum class MemoryTrimTier(
-    val gpuTextureBudgetFraction: Double,
-    val isAggressive: Boolean,
-) {
-    /** Early foreground pressure (`TRIM_MEMORY_RUNNING_MODERATE`, level 5): trim GPU textures to 75%. */
-    MODERATE(gpuTextureBudgetFraction = 0.75, isAggressive = false),
-
-    /** Moderate pressure (`TRIM_MEMORY_RUNNING_LOW`, level 10, or `TRIM_MEMORY_UI_HIDDEN`): trim to 50%. */
-    NORMAL(gpuTextureBudgetFraction = 0.50, isAggressive = false),
-
-    /** Severe or background pressure (`TRIM_MEMORY_RUNNING_CRITICAL`, level 15, `TRIM_MEMORY_BACKGROUND`+, or `onLowMemory`). */
-    AGGRESSIVE(gpuTextureBudgetFraction = 0.0, isAggressive = true),
-}
+typealias MemoryTrimTier = app.linkpoint.core.MemoryTrimTier
 
 /**
  * Pure-Kotlin mapping from Android's `ComponentCallbacks2.onTrimMemory` level to [MemoryTrimTier].
  * Numeric literals 5/10/15 cover foreground `TRIM_MEMORY_RUNNING_MODERATE/LOW/CRITICAL` on API < 34
  * without referencing deprecated constants; `TRIM_MEMORY_UI_HIDDEN` / `TRIM_MEMORY_BACKGROUND` handle API 34+.
+ * On [DeviceTier.CONSTRAINED] devices, `TRIM_MEMORY_UI_HIDDEN` escalates to [MemoryTrimTier.AGGRESSIVE]
+ * while preserving [MemoryTrimTier.NORMAL] on [DeviceTier.STANDARD] and [DeviceTier.HIGH_END] tiers.
  */
-internal fun mapTrimMemoryLevel(level: Int): MemoryTrimTier? = when {
+internal fun mapTrimMemoryLevel(
+    level: Int,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
+): MemoryTrimTier? = when {
     level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND || level == 15 -> MemoryTrimTier.AGGRESSIVE
-    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == 10 -> MemoryTrimTier.NORMAL
+
+    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+        if (deviceTier == DeviceTier.CONSTRAINED) MemoryTrimTier.AGGRESSIVE else MemoryTrimTier.NORMAL
+    }
+
+    level == 10 -> MemoryTrimTier.NORMAL
+
     level == 5 -> MemoryTrimTier.MODERATE
+
     else -> null
 }
 
@@ -110,6 +113,10 @@ open class LinkpointApp : Application() {
 
     @Volatile
     private var lastObservedLocaleTag: String? = null
+
+    @Volatile
+    var deviceHardwareProfile: DeviceHardwareProfile = DeviceHardwareProfile()
+        private set
 
     @Volatile
     var deviceTier: DeviceTier = DeviceTier.STANDARD
@@ -132,6 +139,7 @@ open class LinkpointApp : Application() {
         val hardwareProfile = probeDeviceHardwareProfile()
         val resolvedTier = classifyDeviceTier(hardwareProfile)
         val tierDefaults = DeviceTierDefaults.forTier(resolvedTier)
+        deviceHardwareProfile = hardwareProfile
         deviceTier = resolvedTier
         deviceTierDefaults = tierDefaults
         val prefs = Prefs(this, tierDefaults)
@@ -143,7 +151,8 @@ open class LinkpointApp : Application() {
         if (File(filesDir, "bug_reports/${AutoBugReporter.PRE_UI_CRASH_MARKER_NAME}").exists()) {
             bugReporter.flushPendingReportsBlocking()
         }
-        initNativeGraphics()
+        NativeGraphicsLoader.registerAppInitializer { initNativeGraphics() }
+        val _ = NativeJ2kDecoder.installIfAvailable()
         host = try {
             ViewerHost(this, prefs, bugReporter)
         } catch (t: Throwable) {
@@ -176,14 +185,24 @@ open class LinkpointApp : Application() {
      */
     protected open fun probeDeviceHardwareProfile(): DeviceHardwareProfile = DeviceCapabilityProbe.probeHardwareProfile(this)
 
+    internal fun updateRuntimeDeviceTier(
+        profile: DeviceHardwareProfile,
+        tier: DeviceTier,
+    ) {
+        deviceHardwareProfile = profile
+        deviceTier = tier
+        deviceTierDefaults = DeviceTierDefaults.forTier(tier)
+    }
+
     /**
-     * Loads native Filament and mobile material-compiler libraries.
+     * Loads native Filament library on first 3D entry (invoked lazily via [NativeGraphicsLoader]).
+     * `filamat-android` (`MobileMaterialCompiler.ensureInitialized()`) remains separately lazy and
+     * runs only when runtime `.mat` compilation occurs.
      * Overridden as a no-op by Robolectric JVM tests where Android `.so` libraries are absent.
      */
     protected open fun initNativeGraphics() {
-        val graphicsResult = initializeStartupGraphics(
+        val filamentError = NativeGraphicsLoader.initializeFilament(
             initFilament = { com.google.android.filament.Filament.init() },
-            initMobileMaterialCompiler = { MobileMaterialCompiler.ensureInitialized() },
             onFilamentFailure = { error ->
                 val _ = bugReporter.captureException(
                     throwable = error,
@@ -193,39 +212,34 @@ open class LinkpointApp : Application() {
                 )
                 bugReporter.markPreUiCrash()
             },
-            onFilamatSkipped = {
-                bugReporter.recordBreadcrumb(
-                    category = "renderer",
-                    message = "Skipped filamat-android init because Filament native init failed",
-                )
-            },
-            onFilamatFailure = { error ->
-                val _ = bugReporter.captureException(
-                    throwable = error,
-                    severity = BugReportSeverity.RENDERER_ERROR,
-                    title = "filamat-android mobile init failed",
-                    syncToDisk = true,
-                )
-                bugReporter.markPreUiCrash()
-            },
         )
-        isFilamentInitialized = graphicsResult.filamentInitialized
-        filamentInitError = graphicsResult.filamentInitError
+        isFilamentInitialized = filamentError == null
+        filamentInitError = filamentError
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val currentTag = LocalizedContextProvider.activeLocaleTag(this)
-        if (currentTag != lastObservedLocaleTag) {
+        val syncedTag = AppLocaleController.syncFromPlatform(this, Prefs(this))
+        if (::host.isInitialized) {
+            host.syncAppLanguageTagFromPlatform(syncedTag)
+        }
+        val refreshContext = if (!newConfig.locales.isEmpty && newConfig.locales != resources.configuration.locales) {
+            createConfigurationContext(newConfig)
+        } else {
+            this
+        }
+        val currentTag = LocalizedContextProvider.activeLocaleTag(refreshContext)
+        val pendingRefresh = AppLocaleController.consumePendingConfigRefresh()
+        if (pendingRefresh || currentTag != lastObservedLocaleTag) {
             lastObservedLocaleTag = currentTag
-            LocaleRefreshCoordinator.refresh(this)
+            LocaleRefreshCoordinator.refresh(refreshContext)
         }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!::host.isInitialized) return
-        val tier = mapTrimMemoryLevel(level) ?: return
+        val tier = mapTrimMemoryLevel(level, deviceTier) ?: return
         host.trimMemory(tier)
     }
 

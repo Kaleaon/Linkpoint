@@ -3,6 +3,7 @@ package app.linkpoint.core
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireReader
 import kotlinx.coroutines.CoroutineScope
@@ -197,16 +198,24 @@ class SessionAlwaysRunSyncTest {
                 assertEquals(emptyList<Boolean>(), alwaysRunFlags(sim))
 
                 // Phase 1: Toggle Always Run ON while RECONNECTING -> flushes SetAlwaysRun(true) on CONNECTED.
-                sim.ignoreFirstClients = 1
+                val clientsBeforeFirst = sim.distinctClients
+                sim.silent = true
                 val handoverOnJob = scope.launch { session.probeOrReconnectAfterHandover() }
-                val _ = sim.awaitState(what = "2 distinct clients") { it.distinctClients.takeIf { c -> c >= 2 } }
+                val _ = sim.awaitState(what = "first handover probe client") {
+                    it.distinctClients.takeIf { c -> c >= clientsBeforeFirst + 1 }
+                }
                 fakeMono.addAndGet(250L)
                 val _ = session.state.awaitState(what = "RECONNECTING (enable)") { it == ConnectionState.RECONNECTING }
+                val _ = sim.awaitState(what = "first handover retry client") {
+                    it.distinctClients.takeIf { c -> c >= clientsBeforeFirst + 2 }
+                }
 
                 session.setAlwaysRun(true)
                 assertTrue(session.alwaysRun.value)
                 assertEquals(emptyList<Boolean>(), alwaysRunFlags(sim))
 
+                sim.silent = false
+                sim.inject(Messages.completePingCheck(0))
                 handoverOnJob.join()
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
                 val enabledFlags = sim.awaitState(what = "SetAlwaysRun(true) after recovery") {
@@ -217,24 +226,119 @@ class SessionAlwaysRunSyncTest {
                 // Phase 2: Toggle Always Run OFF while RECONNECTING -> flushes SetAlwaysRun(false) on CONNECTED.
                 sim.packets.clear()
                 val clientsBeforeSecond = sim.distinctClients
-                sim.ignoreFirstClients = 2
+                sim.silent = true
                 val handoverOffJob = scope.launch { session.probeOrReconnectAfterHandover() }
-                val _ = sim.awaitState(what = "rebound client for second handover") {
+                val _ = sim.awaitState(what = "second handover probe client") {
                     it.distinctClients.takeIf { c -> c >= clientsBeforeSecond + 1 }
                 }
                 fakeMono.addAndGet(250L)
                 val _ = session.state.awaitState(what = "RECONNECTING (disable)") { it == ConnectionState.RECONNECTING }
+                val _ = sim.awaitState(what = "second handover retry client") {
+                    it.distinctClients.takeIf { c -> c >= clientsBeforeSecond + 2 }
+                }
 
                 session.setAlwaysRun(false)
                 assertFalse(session.alwaysRun.value)
                 assertEquals(emptyList<Boolean>(), alwaysRunFlags(sim))
 
+                sim.silent = false
+                sim.inject(Messages.completePingCheck(0))
                 handoverOffJob.join()
                 assertEquals(ConnectionState.CONNECTED, session.state.value)
                 val disabledFlags = sim.awaitState(what = "SetAlwaysRun(false) after recovery") {
                     alwaysRunFlags(it).takeIf { f -> f == listOf(false) }
                 }
                 assertEquals(listOf(false), disabledFlags)
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun rlvaAlwaysRunAndTempRunLocksClearActiveRunBlockInputsAndMakeAutopilotWalk() = runBlocking {
+        FakeSim("RlvaRunSim").use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
+            val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val notices = session.notices.recordIn(scope)
+            try {
+                session.connect(login(sim))
+                assertEquals(ConnectionState.CONNECTED, session.state.value)
+                session.setRlvaEnabled(true)
+
+                // Start running persistently and moving forward so FAST_AT and SetAlwaysRun(true) are active.
+                session.setAlwaysRun(true)
+                session.setMovement(forward = 1, strafe = 0, fast = false)
+                val _ = sim.awaitState(what = "initial SetAlwaysRun(true)") { alwaysRunFlags(it).takeIf { f -> f == listOf(true) } }
+                assertTrue(session.alwaysRun.value)
+                assertTrue(session.locomotion.value.isRunning)
+
+                // Helper to inject an RLVa owner-say packet from an object owned by the avatar.
+                fun injectOwnerSay(objId: UUID, cmd: String) {
+                    val body = app.linkpoint.core.net.WireWriter()
+                        .str1("Restrictor")
+                        .uuid(objId)
+                        .uuid(sim.agent)
+                        .u8(2) // sourceType = object
+                        .u8(8) // chatType = owner say
+                        .u8(1) // audible
+                        .vec3(128f, 128f, 25f)
+                        .str2(cmd)
+                        .toByteArray()
+                    sim.inject(app.linkpoint.core.net.Outgoing(Msg.ChatFromSimulator, body, reliable = true))
+                }
+
+                // 1. @alwaysrun=n immediately clears _alwaysRun, strips FAST_* flags, and sends SetAlwaysRun(false).
+                val controllerId = UUID.randomUUID()
+                injectOwnerSay(controllerId, "@alwaysrun=n")
+                val _ = session.rlvaRestrictions.awaitState(what = "alwaysrun restriction active") { !session.rlva.canAlwaysRun() }
+                val _ = session.locomotion.awaitState(what = "locomotion.isRunning cleared after @alwaysrun=n") { !it.isRunning }
+                assertFalse("Owner-say @alwaysrun=n must clear alwaysRun immediately", session.alwaysRun.value)
+                assertFalse("Owner-say @alwaysrun=n must clear locomotion.isRunning", session.locomotion.value.isRunning)
+                val _ = sim.awaitState(what = "SetAlwaysRun(false) after @alwaysrun=n") {
+                    alwaysRunFlags(it).takeIf { f -> f == listOf(true, false) }
+                }
+
+                // Attempting to re-enable Always Run is rejected with a ViewerNotice.Error.
+                session.setAlwaysRun(true)
+                assertFalse(session.alwaysRun.value)
+                val _ = notices.awaitStateValue(what = "RLVa alwaysrun error notice") { list ->
+                    list.filterIsInstance<app.linkpoint.core.model.ViewerNotice.Error>().firstOrNull {
+                        it.text == "Always Run is restricted by RLVa"
+                    }
+                }
+
+                // 2. While only @alwaysrun=n is active, transient sprint still works until @temprun=n arrives.
+                session.setMovement(forward = 1, strafe = 0, fast = true)
+                val _ = sim.awaitState(what = "SetAlwaysRun(true) for transient sprint") {
+                    alwaysRunFlags(it).takeIf { f -> f == listOf(true, false, true) }
+                }
+                assertTrue(session.locomotion.value.isRunning)
+
+                // @temprun=n immediately clears active transient sprint and emits SetAlwaysRun(false).
+                injectOwnerSay(controllerId, "@temprun=n")
+                val _ = session.rlvaRestrictions.awaitState(what = "temprun restriction active") { !session.rlva.canTempRun() }
+                val _ = session.locomotion.awaitState(what = "locomotion.isRunning cleared after @temprun=n") { !it.isRunning }
+                assertFalse("Owner-say @temprun=n must clear locomotion.isRunning", session.locomotion.value.isRunning)
+                val _ = sim.awaitState(what = "SetAlwaysRun(false) after @temprun=n") {
+                    alwaysRunFlags(it).takeIf { f -> f == listOf(true, false, true, false) }
+                }
+
+                // Manual setMovement(fast = true) walks instead of running while @temprun=n is active.
+                session.setMovement(forward = 1, strafe = 0, fast = true)
+                delay(80)
+                assertFalse(session.locomotion.value.isRunning)
+                assertEquals(listOf(true, false, true, false), alwaysRunFlags(sim))
+
+                // 3. Autopilot to a distant target (> 8 m) walks instead of running under @temprun=n.
+                session.setAgentPositionForTest(app.linkpoint.core.scene.Vec3(128f, 128f, 25f))
+                assertTrue(session.startAutoPilotTo(150f, 128f, 25f, label = "Far Point"))
+                assertEquals(1, session.locomotion.value.forward)
+                assertFalse("Autopilot must walk instead of sprinting under @temprun=n", session.locomotion.value.isRunning)
+                delay(80)
+                assertEquals(listOf(true, false, true, false), alwaysRunFlags(sim))
             } finally {
                 session.logout()
                 scope.cancel()

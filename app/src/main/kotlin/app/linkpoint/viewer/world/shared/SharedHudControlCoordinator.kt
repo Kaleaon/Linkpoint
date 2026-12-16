@@ -3,15 +3,21 @@ package app.linkpoint.viewer.world.shared
 import android.view.View
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.scene.HudLayout
+import app.linkpoint.core.scene.ObjectMediaPlayback.MediaImplState
+import app.linkpoint.core.scene.PickHit
+import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.ui.SharedMediaLogic
 import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.LinkpointHaptics
+import app.linkpoint.viewer.ui.runConnectedSessionAction
 import app.linkpoint.viewer.world.HudLayoutTransform
 import app.linkpoint.viewer.world.HudOption
 import app.linkpoint.viewer.world.HudPickHit
 import app.linkpoint.viewer.world.MultiHudState
 import app.linkpoint.viewer.world.VirtualWorldNode
 import app.linkpoint.viewer.world.WorldSurfaceView
+import java.util.UUID
 
 /**
  * Shared HUD control, layout, tap-dispatch, focused-prim activation, and touch-grab coordinator
@@ -32,9 +38,12 @@ class SharedHudControlCoordinator(
     private val pickHud: (hudRootId: Long, x: Float, y: Float, viewWidth: Int, viewHeight: Int) -> HudPickHit?,
     private val onTap: (x: Float, y: Float, viewWidth: Int, viewHeight: Int) -> Boolean,
     private val activateVirtualPrim: (localId: Long, centerX: Float, centerY: Float, viewWidth: Int, viewHeight: Int) -> Boolean,
-    private val beginTouchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3) -> Boolean,
-    private val updateTouchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3) -> Unit,
-    private val endTouchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3) -> Unit,
+    private val beginTouchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3, normal: Vec3, binormal: Vec3) -> Boolean,
+    private val updateTouchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3, normal: Vec3, binormal: Vec3) -> Unit,
+    private val endTouchObject: (localId: Long, faceIndex: Int, position: Vec3, uv: Vec3, st: Vec3, normal: Vec3, binormal: Vec3) -> Unit,
+    private val sceneObjectProvider: (Long) -> SimObject? = { null },
+    private val mediaImplProvider: (UUID, Int) -> MediaImplState? = { _, _ -> null },
+    private val onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
 ) {
     constructor(
         session: ViewerSession,
@@ -48,6 +57,7 @@ class SharedHudControlCoordinator(
         pickHud: (hudRootId: Long, x: Float, y: Float, viewWidth: Int, viewHeight: Int) -> HudPickHit?,
         onTap: (x: Float, y: Float, viewWidth: Int, viewHeight: Int) -> Boolean,
         activateVirtualPrim: (localId: Long, centerX: Float, centerY: Float, viewWidth: Int, viewHeight: Int) -> Boolean,
+        onHudMediaPickProvider: () -> ((PickHit) -> Unit)? = { null },
     ) : this(
         multiHudState = multiHudState,
         wornHudTracker = SharedWornHudTracker(session.scene, session::knownName),
@@ -66,15 +76,24 @@ class SharedHudControlCoordinator(
         pickHud = pickHud,
         onTap = onTap,
         activateVirtualPrim = activateVirtualPrim,
-        beginTouchObject = { localId, faceIndex, position, uv, st ->
-            session.beginTouchObject(localId, faceIndex, position, uv, st)
+        beginTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+            var started = false
+            val _ = runConnectedSessionAction(session) {
+                started = session.beginTouchObject(localId, faceIndex, position, uv, st, normal, binormal)
+            }
+            started
         },
-        updateTouchObject = { localId, faceIndex, position, uv, st ->
-            session.updateTouchObject(localId, faceIndex, position, uv, st)
+        updateTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+            val _ = runConnectedSessionAction(session) {
+                val _ = session.updateTouchObject(localId, faceIndex, position, uv, st, normal, binormal)
+            }
         },
-        endTouchObject = { localId, faceIndex, position, uv, st ->
-            session.endTouchObject(localId, faceIndex, position, uv, st)
+        endTouchObject = { localId, faceIndex, position, uv, st, normal, binormal ->
+            val _ = session.endTouchObject(localId, faceIndex, position, uv, st, normal, binormal)
         },
+        sceneObjectProvider = { localId -> session.scene.get(localId) },
+        mediaImplProvider = { fullId, faceIndex -> session.mediaImplFor(fullId, faceIndex) },
+        onHudMediaPickProvider = onHudMediaPickProvider,
     )
 
     @Volatile
@@ -130,6 +149,22 @@ class SharedHudControlCoordinator(
         if (multiHudState.hideAll()) {
             hudEditLayoutMode = false
             cancelActiveHudGrab()
+            invalidateVirtualNodes()
+        }
+    }
+
+    fun suppressAllHudsTemporarily(): MultiHudState.HudVisibilitySnapshot {
+        val snapshot = multiHudState.suppressAllTemporarily()
+        if (snapshot.visibleIds.isNotEmpty() || snapshot.activeEditHudId != null) {
+            hudEditLayoutMode = false
+            cancelActiveHudGrab()
+            invalidateVirtualNodes()
+        }
+        return snapshot
+    }
+
+    fun restoreTemporaryHudSuppression(snapshot: MultiHudState.HudVisibilitySnapshot) {
+        if (multiHudState.restoreTemporarySuppression(snapshot)) {
             invalidateVirtualNodes()
         }
     }
@@ -196,7 +231,15 @@ class SharedHudControlCoordinator(
     fun cancelActiveHudGrab() {
         val grab = activeHudGrab ?: return
         activeHudGrab = null
-        endTouchObject(grab.pick.localId, grab.pick.faceIndex, grab.position, grab.pick.uv, grab.pick.st)
+        endTouchObject(
+            grab.pick.localId,
+            grab.pick.faceIndex,
+            grab.position,
+            grab.pick.uv,
+            grab.pick.st,
+            grab.pick.normal,
+            grab.pick.binormal,
+        )
     }
 
     fun updateWornHuds(ownLocalId: Long?) {
@@ -252,7 +295,7 @@ class SharedHudControlCoordinator(
         viewHeight: Int,
         isDiagnosticPick: Boolean,
     ): Boolean? {
-        if (!isDiagnosticPick && visibleHudIds.isNotEmpty()) {
+        if (!isDiagnosticPick && !isStereoPreviewEnabled() && visibleHudIds.isNotEmpty()) {
             if (hudEditLayoutMode) return false
             if (onTap(tapX, tapY, viewWidth, viewHeight)) {
                 performHaptic(hostView, HapticEffect.HUD_TAP)
@@ -286,16 +329,56 @@ class SharedHudControlCoordinator(
 
     fun onHudGrabDown(view: View?, viewWidth: Int, viewHeight: Int, x: Float, y: Float): Boolean {
         val hudEditActive = isHudEditActive()
-        if (!hudEditActive && !isDiagnosticPickMode() && visibleHudIds.isNotEmpty() && viewWidth > 0 && viewHeight > 0) {
+        if (!hudEditActive && !isDiagnosticPickMode() && !isStereoPreviewEnabled() && visibleHudIds.isNotEmpty() && viewWidth > 0 && viewHeight > 0) {
             val hit = pickAt(x, y, viewWidth, viewHeight)
-            if (hit != null && beginTouchObject(
-                    hit.pick.localId,
-                    hit.pick.faceIndex,
-                    hit.position,
-                    hit.pick.uv,
-                    hit.pick.st,
-                )
-            ) {
+            if (hit != null) {
+                val liveObj = sceneObjectProvider(hit.pick.localId)
+                val onMediaPick = onHudMediaPickProvider()
+                if (liveObj != null && onMediaPick != null) {
+                    val mediaImpl = liveObj.fullId?.let { mediaImplProvider(it, hit.pick.faceIndex) }
+                    val resolved = SharedMediaLogic.shouldOpenSharedMediaOnFirstClick(
+                        obj = liveObj,
+                        pickedFaceIndex = hit.pick.faceIndex,
+                        mediaImpl = mediaImpl,
+                        settingAllows = true,
+                    )
+                    if (resolved != null) {
+                        cancelActiveHudGrab()
+                        performHaptic(view, HapticEffect.HUD_TAP)
+                        onMediaPick(
+                            buildHudMediaPickHit(
+                                obj = liveObj,
+                                faceIndex = resolved.faceIndex,
+                                position = hit.position,
+                                localPos = hit.pick.position,
+                                uv = hit.pick.uv,
+                                st = hit.pick.st,
+                                normal = hit.pick.normal,
+                                binormal = hit.pick.binormal,
+                            ),
+                        )
+                        return true
+                    }
+                }
+            }
+            val started = if (hit != null) {
+                try {
+                    beginTouchObject(
+                        hit.pick.localId,
+                        hit.pick.faceIndex,
+                        hit.position,
+                        hit.pick.uv,
+                        hit.pick.st,
+                        hit.pick.normal,
+                        hit.pick.binormal,
+                    )
+                } catch (_: IllegalStateException) {
+                    false
+                }
+            } else {
+                false
+            }
+            if (hit != null && started) {
                 activeHudGrab = hit
                 performHaptic(view, HapticEffect.HUD_TAP)
                 return true
@@ -321,19 +404,29 @@ class SharedHudControlCoordinator(
         } else {
             null
         }
-        val nextPos = repick?.position
-            ?: HudLayout.touchPosition(
-                grab.point,
-                x,
-                y,
-                viewWidth.coerceAtLeast(1).toFloat(),
-                viewHeight.coerceAtLeast(1).toFloat(),
+        val nextPos = repick?.position ?: run {
+            val transform = hudTransformFor(grab.hudRootId)
+            HudLayout.touchPosition(
+                point = grab.point,
+                touchX = x,
+                touchY = y,
+                viewportWidth = viewWidth.coerceAtLeast(1).toFloat(),
+                viewportHeight = viewHeight.coerceAtLeast(1).toFloat(),
+                userScale = transform.scaleFactor,
+                offsetH = transform.offsetX,
+                offsetV = transform.offsetY,
+                paddingH = transform.paddingH,
+                paddingTop = transform.paddingTop,
+                paddingBottom = transform.paddingBottom,
             )
+        }
         val nextFace = repick?.pick?.faceIndex ?: grab.pick.faceIndex
         val nextUv = repick?.pick?.uv ?: grab.pick.uv
         val nextSt = repick?.pick?.st ?: grab.pick.st
+        val nextNormal = repick?.pick?.normal ?: grab.pick.normal
+        val nextBinormal = repick?.pick?.binormal ?: grab.pick.binormal
         activeHudGrab = repick ?: grab.copy(position = nextPos)
-        updateTouchObject(grab.pick.localId, nextFace, nextPos, nextUv, nextSt)
+        updateTouchObject(grab.pick.localId, nextFace, nextPos, nextUv, nextSt, nextNormal, nextBinormal)
     }
 
     fun onHudGrabUp(view: View, x: Float, y: Float) {
@@ -349,18 +442,28 @@ class SharedHudControlCoordinator(
         } else {
             null
         }
-        val endPos = repick?.position
-            ?: HudLayout.touchPosition(
-                grab.point,
-                x,
-                y,
-                viewWidth.coerceAtLeast(1).toFloat(),
-                viewHeight.coerceAtLeast(1).toFloat(),
+        val endPos = repick?.position ?: run {
+            val transform = hudTransformFor(grab.hudRootId)
+            HudLayout.touchPosition(
+                point = grab.point,
+                touchX = x,
+                touchY = y,
+                viewportWidth = viewWidth.coerceAtLeast(1).toFloat(),
+                viewportHeight = viewHeight.coerceAtLeast(1).toFloat(),
+                userScale = transform.scaleFactor,
+                offsetH = transform.offsetX,
+                offsetV = transform.offsetY,
+                paddingH = transform.paddingH,
+                paddingTop = transform.paddingTop,
+                paddingBottom = transform.paddingBottom,
             )
+        }
         val endFace = repick?.pick?.faceIndex ?: grab.pick.faceIndex
         val endUv = repick?.pick?.uv ?: grab.pick.uv
         val endSt = repick?.pick?.st ?: grab.pick.st
-        endTouchObject(grab.pick.localId, endFace, endPos, endUv, endSt)
+        val endNormal = repick?.pick?.normal ?: grab.pick.normal
+        val endBinormal = repick?.pick?.binormal ?: grab.pick.binormal
+        endTouchObject(grab.pick.localId, endFace, endPos, endUv, endSt, endNormal, endBinormal)
     }
 
     fun onHudGrabCancel() {

@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.*
+import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
 import app.linkpoint.viewer.world.shared.SharedGeometryKey
 import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
@@ -46,7 +47,7 @@ internal class AvatarRenderer(
 
     fun updateJointOverrides(
         avatarSkins: Map<Long, List<LlMesh.MeshSkin>>,
-        animeshSkins: Map<Long, LlMesh.MeshSkin>,
+        animeshSkins: Map<Long, List<LlMesh.MeshSkin>>,
     ) = coordinator.updateJointOverrides(avatarSkins, animeshSkins)
 
     fun resetAvatarSkeleton(ownAvatarId: UUID? = null) = coordinator.requestSelfSkeletonReset(ownAvatarId)
@@ -62,6 +63,11 @@ internal class AvatarRenderer(
         readyAttachmentsVersion: Long = -1L,
         materialVersion: Long = -1L,
         baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
+        triangleLookup: ((SimObject) -> Int)? = null,
+        meshDecodeVersion: Long = -1L,
+        frustumCuller: FrustumCuller? = null,
+        batterySaverEnabled: Boolean = false,
+        governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
     ) = coordinator.updatePoses(
         scene = scene,
         dt = dt,
@@ -73,6 +79,11 @@ internal class AvatarRenderer(
         readyAttachmentsVersion = readyAttachmentsVersion,
         materialVersion = materialVersion,
         baseColorResolver = baseColorResolver,
+        triangleLookup = triangleLookup,
+        meshDecodeVersion = meshDecodeVersion,
+        frustumCuller = frustumCuller,
+        batterySaverEnabled = batterySaverEnabled,
+        governorTier = governorTier,
     )
 
     fun updatePoses(
@@ -87,6 +98,11 @@ internal class AvatarRenderer(
         readyAttachmentsVersion: Long = -1L,
         materialVersion: Long = -1L,
         baseColorResolver: ((SimObject, Int) -> UUID?)? = null,
+        triangleLookup: ((SimObject) -> Int)? = null,
+        meshDecodeVersion: Long = -1L,
+        frustumCuller: FrustumCuller? = null,
+        batterySaverEnabled: Boolean = false,
+        governorTier: AdaptiveFrameGovernor.BudgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
     ) = coordinator.updatePoses(
         all = all,
         scene = scene,
@@ -99,9 +115,16 @@ internal class AvatarRenderer(
         readyAttachmentsVersion = readyAttachmentsVersion,
         materialVersion = materialVersion,
         baseColorResolver = baseColorResolver,
+        triangleLookup = triangleLookup,
+        meshDecodeVersion = meshDecodeVersion,
+        frustumCuller = frustumCuller,
+        batterySaverEnabled = batterySaverEnabled,
+        governorTier = governorTier,
     )
 
     fun stateFor(avatarLocalId: Long): SharedAvatarPoseCoordinator.AvatarState? = coordinator.stateFor(avatarLocalId)
+    fun poseFor(avatarLocalId: Long): AvatarPose? = coordinator.poseFor(avatarLocalId)
+    fun animeshPoseFor(objectLocalId: Long): AvatarPose? = coordinator.animeshPoseFor(objectLocalId)
 
     fun eyeOffsetZ(avatar: SimObject?, scene: SceneStore, isSeated: Boolean = false): Float = coordinator.eyeOffsetZ(avatar, scene, isSeated)
     fun animeshPoseRevision(objectLocalId: Long): Long = coordinator.animeshPoseRevision(objectLocalId)
@@ -159,16 +182,28 @@ internal class AvatarRenderer(
     fun buildGpuSkinnedAvatarBodyFaces(): List<GpuFace> {
         val maxIdx = (AvatarBodyMesh.SKIN.jointNames.size - 1).coerceIn(0, 255)
         if (sharedPool != null) {
-            val key = SharedGeometryKey.RiggedMesh(AVATAR_BODY_MESH_ASSET_ID, "body", maxIdx, maxBonesLimit = 255)
+            val key = SharedGeometryKey.RiggedMesh(
+                assetId = SharedGeometryKey.RiggedMesh.AVATAR_BODY_MESH_ASSET_ID,
+                lod = SharedGeometryKey.RiggedMesh.AVATAR_BODY_LOD,
+                maxBoneIndex = maxIdx,
+                maxBonesLimit = 255,
+            )
             val entry = sharedPool.getGeometry(key)
             val existingPacked = entry?.currentFilamentPacked()
             if (existingPacked != null) {
                 sharedPool.recordPackedHit()
-                return existingPacked.map { Geometry.uploadPacked(engine, it) }
+                val uploaded = existingPacked.map { Geometry.uploadPacked(engine, it) }
+                sharedPool.consumeGeometryAfterGpuUpload(key, keepCpuFacesForSkinning = false)
+                return uploaded
             }
             val packed = AvatarBodyMesh.FACES.map { Geometry.packRiggedFace(it, maxIdx, sharedPool.geometryScratchPool) }
-            sharedPool.attachFilamentPacked(key, AvatarBodyMesh.FACES, packed)
-            return packed.map { Geometry.uploadPacked(engine, it) }
+            val uploaded = packed.map { Geometry.uploadPacked(engine, it) }
+            if (sharedPool.isBackendSwapPinned) {
+                sharedPool.attachFilamentPacked(key, AvatarBodyMesh.FACES, packed)
+            } else {
+                sharedPool.consumeGeometryAfterGpuUpload(key, keepCpuFacesForSkinning = false)
+            }
+            return uploaded
         }
         return AvatarBodyMesh.FACES.map { Geometry.uploadRigged(engine, it, maxIdx) }
     }
@@ -225,12 +260,13 @@ internal class AvatarRenderer(
                 return uploaded
             }
             val packed = decoded.faces.map { Geometry.packRiggedFace(it, maxIdx, sharedPool.geometryScratchPool) }
+            val uploaded = packed.map { Geometry.uploadPacked(engine, it) }
             if (sharedPool.isBackendSwapPinned) {
                 sharedPool.attachFilamentPacked(key, decoded.faces, packed)
             } else {
                 sharedPool.consumeGeometryAfterGpuUpload(key, keepCpuFacesForSkinning = false)
             }
-            return packed.map { Geometry.uploadPacked(engine, it) }
+            return uploaded
         }
         return decoded.faces.map { face -> Geometry.uploadRigged(engine, face, maxIdx) }
     }
@@ -249,14 +285,23 @@ internal class AvatarRenderer(
         uploadBonePalette(skin, pose, drawn, rm)
     }
 
-    private fun resolveRiggedPose(ownerLocalId: Long?, isAnimesh: Boolean, fallbackScaleZ: Float): AvatarPose = when {
-        isAnimesh && ownerLocalId != null ->
-            coordinator.animeshPoseFor(ownerLocalId) ?: AvatarRig.computePose(fallbackScaleZ.coerceIn(0.5f, 3f))
+    private fun resolveRiggedPose(ownerLocalId: Long?, isAnimesh: Boolean, fallbackScaleZ: Float): AvatarPose = resolveRiggedPose(coordinator, ownerLocalId, isAnimesh, fallbackScaleZ)
 
-        ownerLocalId != null ->
-            coordinator.poseFor(ownerLocalId) ?: AvatarRig.computePose(fallbackScaleZ)
+    internal companion object {
+        fun resolveRiggedPose(
+            coordinator: SharedAvatarPoseCoordinator,
+            ownerLocalId: Long?,
+            isAnimesh: Boolean,
+            fallbackScaleZ: Float,
+        ): AvatarPose = when {
+            isAnimesh ->
+                ownerLocalId?.let { coordinator.animeshPoseFor(it) } ?: AvatarRig.computeAnimeshPose()
 
-        else -> AvatarRig.computePose(fallbackScaleZ)
+            ownerLocalId != null ->
+                coordinator.poseFor(ownerLocalId) ?: AvatarRig.computePose(fallbackScaleZ)
+
+            else -> AvatarRig.computePose(fallbackScaleZ)
+        }
     }
 
     private fun uploadBonePalette(
@@ -385,6 +430,7 @@ internal class AvatarRenderer(
         member: SimObject,
         scene: SceneStore,
         isRigged: Boolean,
+        isAnimesh: Boolean = false,
     ): Triple<Vec3, Quat, Vec3>? = coordinator.attachmentWorldTransform(
         avatar = avatar,
         avatarWorldPos = avatarWorldPos,
@@ -393,11 +439,8 @@ internal class AvatarRenderer(
         member = member,
         scene = scene,
         isRigged = isRigged,
+        isAnimesh = isAnimesh,
     )
 
     fun clear() = coordinator.clear()
-
-    private companion object {
-        val AVATAR_BODY_MESH_ASSET_ID: UUID = UUID.fromString("00000000-0000-4000-8000-0000a0a7a700")
-    }
 }

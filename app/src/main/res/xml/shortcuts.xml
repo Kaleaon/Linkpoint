@@ -9,7 +9,7 @@
         <intent
             android:action="app.linkpoint.viewer.action.SHORTCUT_TELEPORT_HOME"
             android:targetPackage="app.linkpoint.viewer"
-            android:targetClass="app.linkpoint.viewer.MainActivity" />
+            android:targetClass="app.linkpoint.viewer.LauncherShortcutActivity" />
     </shortcut>
 
     <shortcut
@@ -21,6 +21,11 @@
         <intent
             android:action="app.linkpoint.viewer.action.SHORTCUT_UPLOAD_TEXTURE"
             android:targetPackage="app.linkpoint.viewer"
-            android:targetClass="app.linkpoint.viewer.MainActivity" />
+            android:targetClass="app.linkpoint.viewer.LauncherShortcutActivity" />
     </shortcut>
+
+    <share-target android:targetClass="app.linkpoint.viewer.MainActivity">
+        <data android:mimeType="text/plain" />
+        <category android:name="android.shortcut.conversation" />
+    </share-target>
 </shortcuts>

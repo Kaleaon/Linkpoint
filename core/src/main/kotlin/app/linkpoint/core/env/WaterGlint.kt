@@ -53,8 +53,7 @@ object WaterGlint {
      * trunk clamps to [0, 1] — a setting above 0.5 would saturate there
      * (recorded deviation; no stock water setting does).
      */
-    fun glintRoughness(blurMultiplier: Double): Double =
-        (2.0 * max(0.0, blurMultiplier)).coerceIn(0.0, 1.0)
+    fun glintRoughness(blurMultiplier: Double): Double = (2.0 * max(0.0, blurMultiplier)).coerceIn(0.0, 1.0)
 
     /**
      * The reflection-probe mip level (`reflectionProbeF.glsl:749`): `lod =
@@ -79,9 +78,12 @@ object WaterGlint {
         if (len <= 0.0) return doubleArrayOf(0.0, 0.0, 0.0)
         val dirLen = sqrt(lightDirection[0] * lightDirection[0] + lightDirection[1] * lightDirection[1] + lightDirection[2] * lightDirection[2])
         val groundProjSq = if (dirLen > 0.0) {
-            val x = lightDirection[0] / dirLen; val y = lightDirection[1] / dirLen
+            val x = lightDirection[0] / dirLen
+            val y = lightDirection[1] / dirLen
             x * x + y * y
-        } else 0.0
+        } else {
+            0.0
+        }
         val scale = (1.5 + 6.0 * groundProjSq) / len
         return doubleArrayOf(lightDiffuse[0] * scale, lightDiffuse[1] * scale, lightDiffuse[2] * scale)
     }
@@ -101,7 +103,9 @@ object WaterGlint {
     fun punctualNormal(normal: DoubleArray, distance: Double, viewDirZ: Double): DoubleArray {
         val vdu = (2.0 * viewDirZ).coerceIn(0.0, 1.0)
         val factor = max(distance, 32.0) / 32.0 * (1.0 - vdu)
-        val x = normal[0]; val y = normal[1]; val z = normal[2] + factor
+        val x = normal[0]
+        val y = normal[1]
+        val z = normal[2] + factor
         val len = sqrt(x * x + y * y + z * z)
         return doubleArrayOf(x / len, y / len, z / len)
     }
@@ -119,8 +123,11 @@ object WaterGlint {
      * and `nl = NdotL`. The roughness floor (`:468`) applies here too.
      */
     fun pbrPunctualSpec(
-        specularColor: DoubleArray, perceptualRoughness: Double,
-        n: DoubleArray, v: DoubleArray, l: DoubleArray,
+        specularColor: DoubleArray,
+        perceptualRoughness: Double,
+        n: DoubleArray,
+        v: DoubleArray,
+        l: DoubleArray,
     ): Punctual {
         val rough = max(perceptualRoughness, ROUGHNESS_FLOOR)
         val alphaRoughness = rough * rough

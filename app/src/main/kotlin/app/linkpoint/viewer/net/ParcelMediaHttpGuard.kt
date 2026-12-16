@@ -1,14 +1,14 @@
 package app.linkpoint.viewer.net
 
 import app.linkpoint.core.audio.StreamUrlResolver
-import java.io.IOException
-import java.net.InetAddress
-import java.net.UnknownHostException
-import java.util.concurrent.TimeUnit
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
+import java.io.IOException
+import java.net.InetAddress
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 
 /**
  * Raised when a parcel media request, playlist entry, or HTTP redirect targets a non-public host
@@ -90,14 +90,13 @@ object ParcelMediaHttpGuard {
      * Builds an [OkHttpClient.Builder] configured for parcel media streaming with public-only DNS
      * and redirect/request SSRF guards.
      */
-    fun newMediaOkHttpClientBuilder(dnsDelegate: Dns = Dns.SYSTEM): OkHttpClient.Builder =
-        OkHttpClient.Builder()
-            .dns(PublicOnlyDns(dnsDelegate))
-            .addInterceptor(requestGuardInterceptor)
-            .addNetworkInterceptor(redirectGuardNetworkInterceptor)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
+    fun newMediaOkHttpClientBuilder(dnsDelegate: Dns = Dns.SYSTEM): OkHttpClient.Builder = OkHttpClient.Builder()
+        .dns(PublicOnlyDns(dnsDelegate))
+        .addInterceptor(requestGuardInterceptor)
+        .addNetworkInterceptor(redirectGuardNetworkInterceptor)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
 }

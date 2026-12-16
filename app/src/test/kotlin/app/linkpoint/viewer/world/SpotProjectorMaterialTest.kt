@@ -101,7 +101,7 @@ class SpotProjectorMaterialTest {
     }
 
     @Test fun postLightingBlendingAndNonDestructiveAlphaConfiguredInAllStaticLitMaterials() {
-        assertTrue("prim_lit.mat: postLightingBlending : add", lit.contains("postLightingBlending : add,"))
+        assertTrue("prim_lit.mat: postLightingBlending : transparent", lit.contains("postLightingBlending : transparent,"))
         assertTrue("prim_lit_mask.mat: postLightingBlending : transparent", masked.contains("postLightingBlending : transparent,"))
         assertTrue("prim_lit_blend.mat: postLightingBlending : add", blend.contains("postLightingBlending : add,"))
         assertTrue("terrain.mat: postLightingBlending : transparent", terrain.contains("postLightingBlending : transparent,"))
@@ -113,10 +113,10 @@ class SpotProjectorMaterialTest {
                 !src.contains("material.postLightingColor = vec4(projDiffuse + projAmb, 1.0);"),
             )
         }
-        assertTrue("prim_lit.mat: writes postAdd with alpha 0.0", lit.contains("material.postLightingColor = vec4(postAdd, 0.0);"))
-        assertTrue("prim_lit_mask.mat: writes postAdd with alpha 0.0 above water", masked.contains("material.postLightingColor = vec4(postAdd, 0.0);"))
-        assertTrue("prim_lit_blend.mat: writes postAdd + waterFogAdd with alpha 0.0", blend.contains("material.postLightingColor = vec4(postAdd + waterFogAdd, 0.0);"))
-        assertTrue("terrain.mat: writes postAdd with alpha 0.0 above water", terrain.contains("material.postLightingColor = vec4(postAdd, 0.0);"))
+        assertTrue("prim_lit.mat: writes exposed postAdd with alpha 0.0 above water", lit.contains("material.postLightingColor = vec4(postAdd * exposure, 0.0);"))
+        assertTrue("prim_lit_mask.mat: writes exposed postAdd with alpha 0.0 above water", masked.contains("material.postLightingColor = vec4(postAdd * exposure, 0.0);"))
+        assertTrue("prim_lit_blend.mat: writes exposed postAdd + waterFogAdd with alpha 0.0", blend.contains("material.postLightingColor = vec4((postAdd + waterFogAdd) * getExposure(), 0.0);"))
+        assertTrue("terrain.mat: writes exposed postAdd with alpha 0.0 above water", terrain.contains("material.postLightingColor = vec4(postAdd * exposure, 0.0);"))
     }
 
     @Test fun prepareMaterialRunsAfterNormalMapAndProjectorUsesWorldNormal() {

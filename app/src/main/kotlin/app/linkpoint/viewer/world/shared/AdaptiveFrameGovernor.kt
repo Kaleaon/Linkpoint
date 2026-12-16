@@ -1,5 +1,9 @@
 package app.linkpoint.viewer.world.shared
 
+import app.linkpoint.core.DeviceTier
+import app.linkpoint.core.scene.FilamentPowerLoadPolicy
+import app.linkpoint.core.scene.FilamentRenderPolicy
+import app.linkpoint.viewer.world.AdaptiveVSyncController
 import app.linkpoint.viewer.world.ThermalPressure
 
 /**
@@ -15,6 +19,7 @@ import app.linkpoint.viewer.world.ThermalPressure
 class AdaptiveFrameGovernor(
     private val stepDownThresholdFrames: Int = DEFAULT_STEP_DOWN_FRAMES,
     private val stepUpThresholdFrames: Int = DEFAULT_STEP_UP_FRAMES,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
 ) {
     enum class BudgetTier(val level: Int, val label: String) {
         FULL(0, "Full"),
@@ -43,22 +48,79 @@ class AdaptiveFrameGovernor(
         val sunCascadeReduction: Int,
         val allowSpotShadows: Boolean,
         val allowWaterRefraction: Boolean,
-    )
+        val allowLocalProbeCapture: Boolean = tier == BudgetTier.FULL,
+        val allowPlanarMirrors: Boolean = tier == BudgetTier.FULL,
+        val localLightScale: Float = 1.0f,
+        val allowProjectorPrefetch: Boolean = true,
+        val weatherDropScale: Float = 1.0f,
+        val weatherShelterCheckIntervalScale: Float = 1.0f,
+        val allowOptionalPostFx: Boolean = tier != BudgetTier.CONSERVE,
+        val allowDynamicIblRebuilds: Boolean = tier != BudgetTier.CONSERVE,
+        val flexiStepDivisor: Int = when (tier) {
+            BudgetTier.FULL -> SharedFlexiblePrimPolicy.FULL_STEP_DIVISOR
+            BudgetTier.BALANCED -> SharedFlexiblePrimPolicy.BALANCED_STEP_DIVISOR
+            BudgetTier.CONSERVE -> SharedFlexiblePrimPolicy.CONSERVE_STEP_DIVISOR
+        },
+    ) {
+        /**
+         * Combine this governor snapshot's budget tier with live Battery Saver, thermal throttling,
+         * and GPU load step-down signals into the shared [FilamentPowerLoadPolicy].
+         */
+        fun toFilamentPowerLoadPolicy(
+            batterySaverEnabled: Boolean = false,
+            thermalThrottling: Boolean = false,
+            gpuOverloaded: Boolean = false,
+        ): FilamentPowerLoadPolicy = FilamentRenderPolicy.resolvePowerLoadPolicy(
+            batterySaverEnabled = batterySaverEnabled,
+            gpuOverloaded = gpuOverloaded,
+            thermalThrottling = thermalThrottling,
+            conserveMode = tier == BudgetTier.CONSERVE,
+        )
+    }
 
-    private var currentTier: BudgetTier = BudgetTier.FULL
+    @Volatile
+    private var activeDeviceTier: DeviceTier = deviceTier
+
+    private val initialTier: BudgetTier
+        get() = if (activeDeviceTier == DeviceTier.CONSTRAINED) {
+            BudgetTier.BALANCED
+        } else {
+            BudgetTier.FULL
+        }
+
+    private var currentTier: BudgetTier = initialTier
     private var emaFrameMs: Float = 16.0f
     private var overloadedFrames: Int = 0
     private var healthyFrames: Int = 0
 
-    @Volatile var currentSnapshot: BudgetSnapshot = snapshotFor(BudgetTier.FULL, 16.0f, 16.67f)
+    @Volatile var currentSnapshot: BudgetSnapshot = snapshotFor(initialTier, 16.0f, 16.67f)
         private set
 
     fun reset() {
-        currentTier = BudgetTier.FULL
+        val startTier = initialTier
+        currentTier = startTier
         emaFrameMs = 16.0f
         overloadedFrames = 0
         healthyFrames = 0
-        currentSnapshot = snapshotFor(BudgetTier.FULL, 16.0f, 16.67f)
+        currentSnapshot = snapshotFor(startTier, 16.0f, 16.67f)
+    }
+
+    /**
+     * Updates the active [DeviceTier] at runtime (e.g., after async weak/software GPU detection).
+     * Clamps [currentTier] down to [BudgetTier.BALANCED] when transitioning to
+     * [DeviceTier.CONSTRAINED] without relaxing [BudgetTier.CONSERVE]. Unchanged tiers are no-ops.
+     */
+    fun updateDeviceTier(tier: DeviceTier): BudgetSnapshot {
+        if (tier == activeDeviceTier) return currentSnapshot
+        activeDeviceTier = tier
+        if (tier == DeviceTier.CONSTRAINED && currentTier.level < BudgetTier.BALANCED.level) {
+            currentTier = BudgetTier.BALANCED
+            healthyFrames = 0
+            val snap = snapshotFor(currentTier, emaFrameMs, currentSnapshot.targetFrameTimeMs)
+            currentSnapshot = snap
+            return snap
+        }
+        return currentSnapshot
     }
 
     /**
@@ -71,10 +133,11 @@ class AdaptiveFrameGovernor(
         batterySaverEnabled: Boolean,
         thermalPressure: ThermalPressure = ThermalPressure.NONE,
         gpuOverloaded: Boolean = false,
+        frameSkipped: Boolean = false,
     ): BudgetSnapshot {
         val safeTargetFps = targetFps.coerceIn(24f, 144f)
         val targetMs = 1000f / safeTargetFps
-        if (frameDurationNanos in 1L..250_000_000L) {
+        if (!frameSkipped && frameDurationNanos in 1L..250_000_000L) {
             val sampleMs = frameDurationNanos / 1_000_000f
             emaFrameMs = emaFrameMs * (1f - EMA_ALPHA) + sampleMs * EMA_ALPHA
         }
@@ -89,7 +152,9 @@ class AdaptiveFrameGovernor(
             return snap
         }
 
-        val maxAllowedTier = if (thermalPressure == ThermalPressure.ELEVATED) {
+        val maxAllowedTier = if (
+            activeDeviceTier == DeviceTier.CONSTRAINED || thermalPressure == ThermalPressure.ELEVATED
+        ) {
             BudgetTier.BALANCED
         } else {
             BudgetTier.FULL
@@ -100,10 +165,18 @@ class AdaptiveFrameGovernor(
             healthyFrames = 0
         }
 
+        // Non-skipped calls with non-positive duration (e.g., thermal-tier syncs) refresh tier
+        // ceilings without counting as either a healthy or overloaded frame sample.
+        if (!frameSkipped && frameDurationNanos <= 0L) {
+            val snap = snapshotFor(currentTier, emaFrameMs, targetMs)
+            currentSnapshot = snap
+            return snap
+        }
+
         val pressureThresholdMs = targetMs * PRESSURE_RATIO
         val relaxThresholdMs = targetMs * RELAX_RATIO
-        val isOverloaded = emaFrameMs > pressureThresholdMs || gpuOverloaded
-        val isHealthy = emaFrameMs < relaxThresholdMs && !gpuOverloaded
+        val isOverloaded = frameSkipped || emaFrameMs > pressureThresholdMs || gpuOverloaded
+        val isHealthy = !frameSkipped && emaFrameMs < relaxThresholdMs && !gpuOverloaded
 
         if (isOverloaded) {
             overloadedFrames++
@@ -151,6 +224,15 @@ class AdaptiveFrameGovernor(
             sunCascadeReduction = 0,
             allowSpotShadows = true,
             allowWaterRefraction = true,
+            allowLocalProbeCapture = true,
+            allowPlanarMirrors = true,
+            localLightScale = 1.0f,
+            allowProjectorPrefetch = true,
+            weatherDropScale = 1.0f,
+            weatherShelterCheckIntervalScale = 1.0f,
+            allowOptionalPostFx = true,
+            allowDynamicIblRebuilds = true,
+            flexiStepDivisor = SharedFlexiblePrimPolicy.FULL_STEP_DIVISOR,
         )
 
         BudgetTier.BALANCED -> BudgetSnapshot(
@@ -174,6 +256,15 @@ class AdaptiveFrameGovernor(
             sunCascadeReduction = 1,
             allowSpotShadows = false,
             allowWaterRefraction = false,
+            allowLocalProbeCapture = false,
+            allowPlanarMirrors = false,
+            localLightScale = 0.5f,
+            allowProjectorPrefetch = true,
+            weatherDropScale = 0.5f,
+            weatherShelterCheckIntervalScale = 2.0f,
+            allowOptionalPostFx = true,
+            allowDynamicIblRebuilds = true,
+            flexiStepDivisor = SharedFlexiblePrimPolicy.BALANCED_STEP_DIVISOR,
         )
 
         BudgetTier.CONSERVE -> BudgetSnapshot(
@@ -197,6 +288,15 @@ class AdaptiveFrameGovernor(
             sunCascadeReduction = 2,
             allowSpotShadows = false,
             allowWaterRefraction = false,
+            allowLocalProbeCapture = false,
+            allowPlanarMirrors = false,
+            localLightScale = 0.25f,
+            allowProjectorPrefetch = false,
+            weatherDropScale = 0.0f,
+            weatherShelterCheckIntervalScale = 4.0f,
+            allowOptionalPostFx = false,
+            allowDynamicIblRebuilds = false,
+            flexiStepDivisor = SharedFlexiblePrimPolicy.CONSERVE_STEP_DIVISOR,
         )
     }
 
@@ -206,5 +306,27 @@ class AdaptiveFrameGovernor(
         const val RELAX_RATIO = 0.78f
         const val DEFAULT_STEP_DOWN_FRAMES = 10
         const val DEFAULT_STEP_UP_FRAMES = 45
+
+        /**
+         * Combines main-thread CPU [workNanos] with the wall-clock [presentedIntervalNanos] between
+         * consecutive accepted frames. On-target V-Sync intervals within pacing tolerance return
+         * [workNanos] so V-Sync idle wait does not block recovery; missed V-Sync deadlines return
+         * `maxOf(workNanos, presentedIntervalNanos)` so GPU stalls drive governor step-down.
+         */
+        fun effectiveFrameDurationNanos(
+            workNanos: Long,
+            presentedIntervalNanos: Long,
+            targetFps: Float,
+        ): Long {
+            val safeWork = workNanos.coerceAtLeast(0L)
+            if (presentedIntervalNanos <= 0L) return safeWork
+            val safeTargetFps = targetFps.coerceIn(24f, 144f)
+            val targetIntervalNanos = (1_000_000_000.0 / safeTargetFps).toLong()
+            return if (presentedIntervalNanos > targetIntervalNanos + AdaptiveVSyncController.FRAME_PACING_TOLERANCE_NS) {
+                maxOf(safeWork, presentedIntervalNanos)
+            } else {
+                safeWork
+            }
+        }
     }
 }

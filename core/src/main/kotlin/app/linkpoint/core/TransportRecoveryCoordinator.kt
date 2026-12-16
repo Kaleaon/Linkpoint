@@ -67,17 +67,18 @@ internal class TransportRecoveryCoordinator {
         }
     }
 
+    /** True when a coalesced transport recovery trigger is waiting to be drained. */
+    fun hasPending(): Boolean = synchronized(lock) { pendingReprobe }
+
     /**
-     * Submits a transport recovery request for [trigger].
+     * Enqueues a transport recovery [trigger] and coalesces it with any pending request.
      *
-     * If another cycle is already running, this request is coalesced into the single pending
-     * re-probe flag and returns immediately without calling [runCycle]. Only the single active
-     * owner executes [runCycle] sequentially until no actionable pending request remains.
+     * When a recovery cycle is already active and [trigger] is [TransportRecoveryTrigger.HANDOVER],
+     * sets `interruptActiveProbe` so the active probe exits early and runs the coalesced rebind.
      */
-    suspend fun requestRecovery(
+    fun enqueue(
         trigger: TransportRecoveryTrigger,
         targetCircuit: Circuit? = null,
-        runCycle: suspend (TransportRecoveryTrigger, Circuit?) -> TransportRecoveryCycleResult,
     ) {
         synchronized(lock) {
             pendingReprobe = true
@@ -91,7 +92,32 @@ internal class TransportRecoveryCoordinator {
                 interruptActiveProbe = true
             }
         }
+    }
 
+    /**
+     * Submits a transport recovery request for [trigger].
+     *
+     * If another cycle is already running, this request is coalesced into the single pending
+     * re-probe flag and returns immediately without calling [runCycle]. Only the single active
+     * owner executes [runCycle] sequentially until no actionable pending request remains.
+     */
+    suspend fun requestRecovery(
+        trigger: TransportRecoveryTrigger,
+        targetCircuit: Circuit? = null,
+        runCycle: suspend (TransportRecoveryTrigger, Circuit?) -> TransportRecoveryCycleResult,
+    ) {
+        enqueue(trigger, targetCircuit)
+        drainPending(runCycle)
+    }
+
+    /**
+     * Drains all queued recovery triggers sequentially under the single-owner [active] guard.
+     *
+     * Returns immediately if no trigger is pending or another owner is already draining.
+     */
+    suspend fun drainPending(
+        runCycle: suspend (TransportRecoveryTrigger, Circuit?) -> TransportRecoveryCycleResult,
+    ) {
         while (true) {
             val hasPending = synchronized(lock) { pendingReprobe }
             if (!hasPending) return

@@ -767,7 +767,8 @@ class BuildAndTaskInventoryTest {
 
     private class TaskInvSim(
         val taskId: UUID,
-        val onXferRequest: (TaskInvSim, Long) -> Unit,
+        val onXferRequest: (TaskInvSim, Long) -> Unit = { _, _ -> },
+        val onTransferRequest: ((TaskInvSim, UUID, Int, Int, ByteArray) -> Unit)? = null,
         val agent: UUID = UUID.randomUUID(),
     ) : AutoCloseable {
         val socket = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 200 }
@@ -842,6 +843,16 @@ class BuildAndTaskInventoryTest {
                         val r = WireReader(p.body)
                         xferConfirms += (r.u64() to r.u32())
                         xferConfirmsSignal.signal()
+                    }
+
+                    Msg.TransferRequest -> {
+                        val r = WireReader(p.body)
+                        val transferId = r.uuid()
+                        val channelType = r.s32()
+                        val sourceType = r.s32()
+                        val _ = r.f32() // priority
+                        val params = r.bin2()
+                        onTransferRequest?.invoke(this, transferId, channelType, sourceType, params)
                     }
 
                     Msg.LogoutRequest -> {
@@ -1216,6 +1227,249 @@ class BuildAndTaskInventoryTest {
             session.logout()
             scope.cancel()
             sim.close()
+        }
+    }
+
+    @Test
+    fun taskInventoryParserExtractsOwnerIdAndComputesCanModify() {
+        val modScriptId = UUID.randomUUID()
+        val noModScriptId = UUID.randomUUID()
+        val ownerUuid = UUID.fromString("aaaaaaaa-1111-4222-8333-444444444444")
+        val raw = """
+            inv_object	0
+            {
+            	obj_id	00000000-0000-0000-0000-000000000001
+            }
+            inv_item	0
+            {
+            	item_id	$modScriptId
+            	parent_id	00000000-0000-0000-0000-000000000001
+            	permissions 0
+            	{
+            		base_mask	0008c000
+            		owner_mask	0008c000
+            		group_mask	00000000
+            		everyone_mask	00000000
+            		next_owner_mask	00008000
+            		owner_id	$ownerUuid
+            	}
+            	asset_id	00000000-0000-0000-0000-000000000000
+            	type	lsltext
+            	inv_type	lsl
+            	name	ModNoTransScript|
+            	desc	|
+            }
+            inv_item	0
+            {
+            	item_id	$noModScriptId
+            	parent_id	00000000-0000-0000-0000-000000000001
+            	permissions 0
+            	{
+            		base_mask	00088000
+            		owner_mask	00088000
+            		next_owner_mask	00008000
+            		owner_id	$ownerUuid
+            	}
+            	asset_id	00000000-0000-0000-0000-000000000000
+            	type	lsltext
+            	inv_type	lsl
+            	name	NoModScript|
+            	desc	|
+            }
+        """.trimIndent()
+
+        val byId = TaskInventoryParser.parse(raw).associateBy { it.itemId }
+        val modItem = byId.getValue(modScriptId)
+        val noModItem = byId.getValue(noModScriptId)
+
+        assertEquals(null, modItem.assetId)
+        assertTrue("Modifiable non-full-perm script must report canModify = true", modItem.canModify)
+        assertEquals(ownerUuid, modItem.ownerId)
+
+        assertEquals(null, noModItem.assetId)
+        assertFalse("No-modify script must report canModify = false", noModItem.canModify)
+        assertEquals(ownerUuid, noModItem.ownerId)
+    }
+
+    @Test
+    fun transferSimInvItemRequestEncodesExact100ByteInvItemParams() {
+        val transferId = UUID.randomUUID()
+        val agentId = UUID.randomUUID()
+        val sessionId = UUID.randomUUID()
+        val ownerId = UUID.randomUUID()
+        val taskId = UUID.randomUUID()
+        val itemId = UUID.randomUUID()
+        val assetId = UUID(0L, 0L)
+
+        val out = Messages.transferSimInvItemRequest(
+            transferId = transferId,
+            agentId = agentId,
+            sessionId = sessionId,
+            ownerId = ownerId,
+            taskId = taskId,
+            itemId = itemId,
+            assetId = assetId,
+            assetType = 10,
+        )
+        assertEquals(Msg.TransferRequest, out.id)
+        assertTrue(out.reliable)
+        assertTrue(out.zeroCoded)
+
+        val r = WireReader(out.body)
+        assertEquals(transferId, r.uuid())
+        assertEquals(Messages.TRANSFER_CHANNEL_ASSET, r.s32())
+        assertEquals(Messages.TRANSFER_SOURCE_SIM_INV_ITEM, r.s32())
+        assertEquals(100.0f, r.f32(), 1e-3f)
+        val params = r.bin2()
+        assertEquals(0, r.remaining)
+        assertEquals(100, params.size)
+
+        val pr = WireReader(params)
+        assertEquals(agentId, pr.uuid())
+        assertEquals(sessionId, pr.uuid())
+        assertEquals(ownerId, pr.uuid())
+        assertEquals(taskId, pr.uuid())
+        assertEquals(itemId, pr.uuid())
+        assertEquals(assetId, pr.uuid())
+        assertEquals(10, pr.s32())
+        assertEquals(0, pr.remaining)
+    }
+
+    @Test
+    fun fetchTaskAssetTextTransfersMaskedScriptViaSimInvItem() = runBlocking {
+        val taskId = UUID.fromString("11111111-aaaa-4bbb-8ccc-111111111111")
+        val itemId = UUID.fromString("22222222-aaaa-4bbb-8ccc-222222222222")
+        val ownerId = UUID.fromString("33333333-aaaa-4bbb-8ccc-333333333333")
+        val expectedSource = "// Real in-world script\ndefault\n{\n    touch_start(integer n)\n    {\n        llSay(0, \"Verified!\");\n    }\n}\n"
+        val sourceBytes = expectedSource.toByteArray(Charsets.UTF_8)
+        val splitAt = sourceBytes.size / 2
+        val capturedSourceType = CopyOnWriteArrayList<Int>()
+        val capturedTaskAndItem = CopyOnWriteArrayList<Triple<UUID, UUID, UUID>>()
+
+        TaskInvSim(
+            taskId = taskId,
+            onTransferRequest = { sim, transferId, channelType, sourceType, params ->
+                capturedSourceType += sourceType
+                val pr = WireReader(params)
+                val _ = pr.uuid() // agentId
+                val _ = pr.uuid() // sessionId
+                val reqOwner = pr.uuid()
+                val reqTask = pr.uuid()
+                val reqItem = pr.uuid()
+                val reqAsset = pr.uuid()
+                val reqType = pr.s32()
+                assertEquals(UUID(0L, 0L), reqAsset)
+                assertEquals(10, reqType)
+                capturedTaskAndItem += Triple(reqOwner, reqTask, reqItem)
+
+                sim.send(
+                    Messages.transferInfo(
+                        transferId = transferId,
+                        channelType = channelType,
+                        status = Messages.TRANSFER_STATUS_OK,
+                        size = sourceBytes.size,
+                    ),
+                    zero = true,
+                )
+                sim.send(
+                    Messages.transferPacket(
+                        transferId = transferId,
+                        channelType = channelType,
+                        packet = 0,
+                        status = Messages.TRANSFER_STATUS_OK,
+                        data = sourceBytes.copyOfRange(0, splitAt),
+                    ),
+                )
+                sim.send(
+                    Messages.transferPacket(
+                        transferId = transferId,
+                        channelType = channelType,
+                        packet = 1,
+                        status = Messages.TRANSFER_STATUS_DONE,
+                        data = sourceBytes.copyOfRange(splitAt, sourceBytes.size),
+                    ),
+                )
+            },
+        ).use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(sim.login())
+                val fetched = session.fetchTaskAssetText(
+                    taskId = taskId,
+                    itemId = itemId,
+                    assetType = 10,
+                    ownerId = ownerId,
+                    assetId = null,
+                )
+                assertEquals(expectedSource, fetched)
+                assertEquals(listOf(Messages.TRANSFER_SOURCE_SIM_INV_ITEM), capturedSourceType)
+                assertEquals(listOf(Triple(ownerId, taskId, itemId)), capturedTaskAndItem)
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun fetchTaskAssetTextThrowsOnInsufficientPermissionsAndUnknownSource() = runBlocking {
+        val taskId = UUID.fromString("44444444-aaaa-4bbb-8ccc-444444444444")
+        val deniedItemId = UUID.fromString("55555555-aaaa-4bbb-8ccc-555555555555")
+        val missingItemId = UUID.fromString("66666666-aaaa-4bbb-8ccc-666666666666")
+
+        TaskInvSim(
+            taskId = taskId,
+            onTransferRequest = { sim, transferId, channelType, _, params ->
+                val pr = WireReader(params)
+                val _ = pr.uuid() // agentId
+                val _ = pr.uuid() // sessionId
+                val _ = pr.uuid() // ownerId
+                val _ = pr.uuid() // taskId
+                val reqItem = pr.uuid()
+                val status = if (reqItem == deniedItemId) {
+                    Messages.TRANSFER_STATUS_INSUFFICIENT_PERMISSIONS
+                } else {
+                    Messages.TRANSFER_STATUS_UNKNOWN_SOURCE
+                }
+                sim.send(
+                    Messages.transferInfo(
+                        transferId = transferId,
+                        channelType = channelType,
+                        status = status,
+                        size = 0,
+                    ),
+                    zero = true,
+                )
+            },
+        ).use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(sim.login())
+                val permErr = assertThrows(java.io.IOException::class.java) {
+                    runBlocking {
+                        session.fetchTaskAssetText(taskId = taskId, itemId = deniedItemId, assetType = 10)
+                    }
+                }
+                assertTrue(
+                    "Permission error should mention permissions: ${permErr.message}",
+                    permErr.message.orEmpty().contains("permission", ignoreCase = true),
+                )
+
+                val missingErr = assertThrows(java.io.IOException::class.java) {
+                    runBlocking {
+                        session.fetchTaskAssetText(taskId = taskId, itemId = missingItemId, assetType = 10)
+                    }
+                }
+                assertTrue(
+                    "Missing asset error should explain failure: ${missingErr.message}",
+                    missingErr.message.orEmpty().contains("not found", ignoreCase = true),
+                )
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
         }
     }
 }

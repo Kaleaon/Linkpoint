@@ -14,6 +14,8 @@ class SharedWorldPickingSupport(
     private val requestSculpt: (UUID) -> Boolean,
     private val peekSculpt: (UUID) -> J2kImage?,
     sculptFaceCacheMaxEntries: Int = 64,
+    private val animeshPoseProvider: (Long) -> AvatarPose? = { null },
+    private val avatarPoseProvider: (Long) -> AvatarPose? = { null },
 ) {
     constructor(
         scene: SceneStore,
@@ -21,12 +23,18 @@ class SharedWorldPickingSupport(
         sculpts: SculptFetcher,
         sharedPool: SharedRenderResourcePool,
         lodFactorProvider: () -> Float,
+        animeshPoseProvider: (Long) -> AvatarPose? = { null },
+        avatarPoseProvider: (Long) -> AvatarPose? = { null },
     ) : this(
-        scene, sharedPool, lodFactorProvider,
+        scene,
+        sharedPool,
+        lodFactorProvider,
         peekMesh = { id, lod -> if (lod == null) meshes.peek(id) else meshes.peek(id, lod) },
         requestMesh = meshes::request,
         requestSculpt = sculpts::request,
         peekSculpt = sculpts::peek,
+        animeshPoseProvider = animeshPoseProvider,
+        avatarPoseProvider = avatarPoseProvider,
     )
 
     private val sculptFaceCache = object : LinkedHashMap<String, List<MeshFace>>(sculptFaceCacheMaxEntries, 0.75f, true) {
@@ -41,19 +49,29 @@ class SharedWorldPickingSupport(
         if (s.kind != SculptKind.MESH) return false
         val attachRoot = scene.attachmentRoot(o)
         val isBodyAttach = attachRoot != null && !AttachmentPoint.isHud(attachRoot.attachmentPoint)
-        if (!isBodyAttach && !o.isAnimesh) return false
+        val isAnimesh = scene.animeshRoot(o) != null
+        if (!isBodyAttach && !isAnimesh) return false
         val decoded = peekMesh(s.assetId, null) ?: return false
         return decoded.skin != null && decoded.faces.any { it.isRigged }
     }
 
     fun pickTransformForObject(o: SimObject): Pair<Vec3, Quat>? {
-        val attachRoot = scene.attachmentRoot(o) ?: return scene.worldTransform(o)
+        val animeshRoot = scene.animeshRoot(o)
+        val attachRoot = scene.attachmentRoot(o)
+        if (attachRoot == null) {
+            if (animeshRoot != null && isRiggedMeshObject(o)) {
+                return scene.worldTransform(animeshRoot)
+            }
+            return scene.worldTransform(o)
+        }
         if (AttachmentPoint.isHud(attachRoot.attachmentPoint)) return null
         val ownerAv = scene.get(attachRoot.parentId)?.takeIf { it.isAvatar } ?: return scene.worldTransform(o)
         val (avPos, avRot) = scene.worldTransform(ownerAv) ?: return null
-        if (isRiggedMeshObject(o)) return avPos to avRot
-        val (bonePos, boneRot) = AvatarRig.computePose(ownerAv.scale.z).attachmentTransform(attachRoot.attachmentPoint)
-        val (relPos, relRot) = if (o.localId == attachRoot.localId) {
+        val isRigged = isRiggedMeshObject(o)
+        if (isRigged && animeshRoot == null) return avPos to avRot
+        val ownerPose = avatarPoseProvider(ownerAv.localId) ?: AvatarRig.computePose(ownerAv.scale.z)
+        val (bonePos, boneRot) = ownerPose.attachmentTransform(attachRoot.attachmentPoint)
+        val (relPos, relRot) = if ((animeshRoot != null && isRigged) || o.localId == attachRoot.localId) {
             attachRoot.position to attachRoot.rotation
         } else {
             scene.relativeTransform(o, attachRoot) ?: return null
@@ -83,12 +101,21 @@ class SharedWorldPickingSupport(
         val decoded = peekMesh(s.assetId, lod) ?: return null
         val skin = decoded.skin
         if (skin != null && decoded.faces.any { it.isRigged }) {
+            val animeshRoot = scene.animeshRoot(o)
             val attachRoot = scene.attachmentRoot(o)
             val ownerAv = if (attachRoot != null && !AttachmentPoint.isHud(attachRoot.attachmentPoint)) {
                 scene.get(attachRoot.parentId)?.takeIf { it.isAvatar }
-            } else null
-            if (ownerAv != null || o.isAnimesh) {
-                val pose = AvatarRig.computePose(ownerAv?.scale?.z ?: o.scale.z.coerceIn(0.5f, 3f))
+            } else {
+                null
+            }
+            if (animeshRoot != null) {
+                val pose = animeshPoseProvider(animeshRoot.localId)
+                    ?: AvatarRig.computePose(animeshRoot.scale.z.coerceIn(0.5f, 3f))
+                val pal = MeshSkinner.palette(skin, pose)
+                return decoded.faces.map { MeshSkinner.skinFace(it, skin, pose, pal) }
+            }
+            if (ownerAv != null) {
+                val pose = avatarPoseProvider(ownerAv.localId) ?: AvatarRig.computePose(ownerAv.scale.z)
                 val pal = MeshSkinner.palette(skin, pose)
                 return decoded.faces.map { MeshSkinner.skinFace(it, skin, pose, pal) }
             }

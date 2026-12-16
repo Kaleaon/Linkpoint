@@ -128,6 +128,8 @@ class WeatherAndNavigationTest {
         val defaultGrade = CinematicLook.resolve(CinematicLookSettings.DEFAULT)
         assertFalse(defaultGrade.active)
         assertFalse(defaultGrade.dofEnabled)
+        assertEquals(2.8f, defaultGrade.dofApertureFStop, 1e-4f)
+        assertEquals(1.0f, defaultGrade.dofCocScale, 1e-4f)
 
         val noirStudio = CinematicLook.resolve(
             CinematicLookSettings(
@@ -147,7 +149,17 @@ class WeatherAndNavigationTest {
         assertTrue(noirStudio.dofEnabled)
         assertEquals(ToneMapperCurve.ACES, noirStudio.toneMapper)
         assertTrue("Noir filter must strongly desaturate", noirStudio.saturation < 0.1f)
+        assertEquals(1.4f, noirStudio.dofApertureFStop, 1e-4f)
         assertTrue("Wide aperture f/1.4 must yield strong CoC bokeh scale", noirStudio.dofCocScale >= 1.9f)
+        assertEquals(2.0f, noirStudio.dofCocScale, 1e-4f)
+
+        val clampedWide = CinematicLook.resolve(CinematicLookSettings(dofEnabled = true, dofApertureFStop = 0.5f))
+        assertEquals(1.4f, clampedWide.dofApertureFStop, 1e-4f)
+        assertEquals(2.0f, clampedWide.dofCocScale, 1e-4f)
+
+        val clampedNarrow = CinematicLook.resolve(CinematicLookSettings(dofEnabled = true, dofApertureFStop = 22f))
+        assertEquals(16f, clampedNarrow.dofApertureFStop, 1e-4f)
+        assertEquals(0.18f, clampedNarrow.dofCocScale, 1e-4f)
     }
 
     @Test

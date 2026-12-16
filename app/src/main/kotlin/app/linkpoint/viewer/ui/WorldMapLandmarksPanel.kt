@@ -2,6 +2,7 @@ package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,12 +16,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,6 +49,8 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import java.util.UUID
 
@@ -57,13 +64,21 @@ internal object WorldMapLandmarksLogic {
     ): List<ResolvedLandmark> {
         val favIds = favorites.map { it.id }.toHashSet()
         val combined = LinkedHashMap<UUID, ResolvedLandmark>()
-        for ((id, lm) in resolved) {
-            combined[id] = if (id in favIds && !lm.isFavorite) lm.copy(isFavorite = true) else lm
-        }
         for (item in favorites + allLandmarks) {
-            if (item.id !in combined) {
-                val assetId = inv.resolveItem(item).assetId ?: item.assetId
-                combined[item.id] = ResolvedLandmark(
+            if (item.id in combined) continue
+            val resolvedTarget = inv.resolveItem(item)
+            val assetId = resolvedTarget.assetId ?: item.assetId
+            val existing = resolved[item.id] ?: resolved[resolvedTarget.id]
+            combined[item.id] = if (existing != null) {
+                existing.copy(
+                    itemId = item.id,
+                    assetId = assetId ?: existing.assetId,
+                    name = item.name,
+                    description = item.description,
+                    isFavorite = item.id in favIds,
+                )
+            } else {
+                ResolvedLandmark(
                     itemId = item.id,
                     assetId = assetId,
                     name = item.name,
@@ -116,6 +131,10 @@ internal fun WorldMapLandmarksPanel(
     onTeleportLandmark: (ResolvedLandmark) -> Unit,
     onRefreshLandmarks: () -> Unit,
     modifier: Modifier = Modifier,
+    onShareSlurl: ((ResolvedLandmark) -> Unit)? = null,
+    onEditLandmark: ((ResolvedLandmark) -> Unit)? = null,
+    onDeleteLandmark: ((ResolvedLandmark) -> Unit)? = null,
+    canMutateLandmark: (ResolvedLandmark) -> Boolean = { true },
 ) {
     val cs = MaterialTheme.colorScheme
     var filterQuery by rememberSaveable { mutableStateOf("") }
@@ -151,7 +170,7 @@ internal fun WorldMapLandmarksPanel(
                         .weight(1f)
                         .testTag("world_map_landmarks_filter_input"),
                 )
-                IconButton(
+                ThemedIconButton(
                     onClick = onRefreshLandmarks,
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -267,6 +286,7 @@ internal fun WorldMapLandmarksPanel(
                                     }
                                 }
                                 Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     ThemedButton(
@@ -291,6 +311,95 @@ internal fun WorldMapLandmarksPanel(
                                         Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text(stringResource(R.string.world_map_landmarks_teleport))
+                                    }
+                                    if (onShareSlurl != null || onEditLandmark != null || onDeleteLandmark != null) {
+                                        var menuExpanded by remember(lm.itemId) { mutableStateOf(false) }
+                                        val canMutate = canMutateLandmark(lm)
+                                        Box {
+                                            ThemedIconButton(
+                                                onClick = { menuExpanded = true },
+                                                modifier = Modifier
+                                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                                    .testTag("world_map_landmark_more_${lm.itemId}"),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.MoreVert,
+                                                    contentDescription = stringResource(
+                                                        R.string.world_places_landmark_actions_cd,
+                                                        lm.name,
+                                                    ),
+                                                    tint = cs.onSurfaceVariant,
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = menuExpanded,
+                                                onDismissRequest = { menuExpanded = false },
+                                            ) {
+                                                if (onShareSlurl != null) {
+                                                    ThemedDropdownMenuItem(
+                                                        text = {
+                                                            Text(stringResource(R.string.world_places_action_share_slurl))
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Filled.QrCode2,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(18.dp),
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onShareSlurl(lm)
+                                                        },
+                                                        modifier = Modifier.testTag("world_map_landmark_action_share_${lm.itemId}"),
+                                                    )
+                                                }
+                                                if (onEditLandmark != null) {
+                                                    ThemedDropdownMenuItem(
+                                                        text = {
+                                                            Text(stringResource(R.string.world_places_action_edit))
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Filled.Edit,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(18.dp),
+                                                            )
+                                                        },
+                                                        enabled = canMutate,
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onEditLandmark(lm)
+                                                        },
+                                                        modifier = Modifier.testTag("world_map_landmark_action_edit_${lm.itemId}"),
+                                                    )
+                                                }
+                                                if (onDeleteLandmark != null) {
+                                                    ThemedDropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                text = stringResource(R.string.world_places_action_delete),
+                                                                color = if (canMutate) cs.error else cs.onSurface.copy(alpha = 0.38f),
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Filled.Delete,
+                                                                contentDescription = null,
+                                                                tint = if (canMutate) cs.error else cs.onSurface.copy(alpha = 0.38f),
+                                                                modifier = Modifier.size(18.dp),
+                                                            )
+                                                        },
+                                                        enabled = canMutate,
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onDeleteLandmark(lm)
+                                                        },
+                                                        modifier = Modifier.testTag("world_map_landmark_action_delete_${lm.itemId}"),
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

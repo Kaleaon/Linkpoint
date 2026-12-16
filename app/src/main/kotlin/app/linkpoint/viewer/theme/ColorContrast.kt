@@ -2,19 +2,119 @@ package app.linkpoint.viewer.theme
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
+
+/**
+ * Pure-JVM HSL representation matching `linkpoint-design/tools/layout-validator/color-math.mjs`.
+ * [h] is in `[0, 360)`, and [s], [l] are in `[0.0, 1.0]`.
+ */
+data class Hsl(
+    val h: Int,
+    val s: Double,
+    val l: Double,
+)
 
 /**
  * WCAG 2.1 contrast and hue-preserving colour adjustment helpers (design §7).
  *
  * Pure Kotlin / Compose Color math with zero Android framework calls so it can
- * be exhaustively unit-tested across all 24 palettes × 6 layout packs on the JVM.
+ * be exhaustively unit-tested across all 64 palettes × 21 layout packs on the JVM.
  */
 object ColorContrast {
     const val WCAG_AA_TEXT = 4.5
     const val WCAG_AA_CHROME = 3.0
+    const val STATUS_ERR_PRIMARY_MIN_HUE_DEG = 15
+    const val STATUS_OK_ERR_MIN_HUE_DEG = 15
+    const val STATUS_WARN_PAIR_MIN_HUE_DEG = 12
+    const val STATUS_LUMINANCE_FALLBACK_RATIO = 1.5
+
+    /**
+     * Converts an sRGB [Color] to [Hsl] (`h` in `[0, 360)`, `s` and `l` in `[0, 1]`),
+     * matching `hexToHsl` in `linkpoint-design/tools/layout-validator/color-math.mjs`.
+     */
+    fun toHsl(color: Color): Hsl {
+        val r = color.red.coerceIn(0f, 1f).toDouble()
+        val g = color.green.coerceIn(0f, 1f).toDouble()
+        val b = color.blue.coerceIn(0f, 1f).toDouble()
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+        val l = (maxC + minC) / 2.0
+        if (delta == 0.0) {
+            return Hsl(h = 0, s = 0.0, l = l)
+        }
+        val s = delta / (1.0 - abs(2.0 * l - 1.0))
+        val rawH = when (maxC) {
+            r -> ((g - b) / delta) % 6.0
+            g -> (b - r) / delta + 2.0
+            else -> (r - g) / delta + 4.0
+        }
+        var h = (rawH * 60.0).roundToInt() % 360
+        if (h < 0) h += 360
+        return Hsl(h = h, s = s, l = l)
+    }
+
+    /**
+     * Shortest angular distance in degrees `[0, 180]` between two hues,
+     * matching `hueDistance` in `linkpoint-design/tools/layout-validator/color-math.mjs`.
+     */
+    fun hueDistance(h1: Int, h2: Int): Int {
+        val diff = abs(h1 - h2) % 360
+        return if (diff > 180) 360 - diff else diff
+    }
+
+    /**
+     * Verifies that semantic [error] is visually distinguishable from [primary]
+     * (different RGB, and either hue distance >= [minHueDeg] or luminance contrast >= [minLumRatio]),
+     * matching `status-hue.error-distinct-from-primary` in `rules.mjs`.
+     */
+    fun isStatusDistinctFromPrimary(
+        error: Color,
+        primary: Color,
+        minHueDeg: Int = STATUS_ERR_PRIMARY_MIN_HUE_DEG,
+        minLumRatio: Double = STATUS_LUMINANCE_FALLBACK_RATIO,
+    ): Boolean {
+        val err = error.copy(alpha = 1f)
+        val pri = primary.copy(alpha = 1f)
+        if (err == pri) return false
+        val dist = hueDistance(toHsl(err).h, toHsl(pri).h)
+        val lumRatio = contrastRatio(err, pri)
+        return dist >= minHueDeg || lumRatio >= minLumRatio
+    }
+
+    /**
+     * Verifies that the semantic status triad ([ok], [warn], [error]) has unique colors
+     * and sufficient pairwise separation (`>= 15deg` ok/error, `>= 12deg` warn pairs, or
+     * `>= 1.5:1` luminance fallback), matching `status-hue.semantic-triad-distinct` in `rules.mjs`.
+     */
+    fun isStatusTriadDistinct(
+        ok: Color,
+        warn: Color,
+        error: Color,
+        minOkErrHueDeg: Int = STATUS_OK_ERR_MIN_HUE_DEG,
+        minWarnHueDeg: Int = STATUS_WARN_PAIR_MIN_HUE_DEG,
+        minLumRatio: Double = STATUS_LUMINANCE_FALLBACK_RATIO,
+    ): Boolean {
+        val okOpaque = ok.copy(alpha = 1f)
+        val warnOpaque = warn.copy(alpha = 1f)
+        val errOpaque = error.copy(alpha = 1f)
+        if (okOpaque == warnOpaque || okOpaque == errOpaque || warnOpaque == errOpaque) {
+            return false
+        }
+        val okH = toHsl(okOpaque).h
+        val warnH = toHsl(warnOpaque).h
+        val errH = toHsl(errOpaque).h
+        val dOkErr = hueDistance(okH, errH)
+        val dWarnErr = hueDistance(warnH, errH)
+        val dOkWarn = hueDistance(okH, warnH)
+        return (dOkErr >= minOkErrHueDeg || contrastRatio(okOpaque, errOpaque) >= minLumRatio) &&
+            (dWarnErr >= minWarnHueDeg || contrastRatio(warnOpaque, errOpaque) >= minLumRatio) &&
+            (dOkWarn >= minWarnHueDeg || contrastRatio(okOpaque, warnOpaque) >= minLumRatio)
+    }
 
     private fun linearize(channel: Float): Double {
         val c = channel.coerceIn(0f, 1f).toDouble()

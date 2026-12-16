@@ -1,12 +1,5 @@
 package app.linkpoint.core.voice
 
-import java.util.UUID
-import kotlin.math.asin
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.roundToInt
-import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -14,6 +7,13 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.UUID
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * The "SLData" data-channel protocol: UTF-8 JSON over the ordered SCTP
@@ -54,7 +54,9 @@ object SlData {
 
     /** VoiceEarLocation (settings.xml): where the listener's ears are. */
     enum class EarLocation(val wireValue: Int) {
-        CAMERA(0), AVATAR(1), MIXED(2)
+        CAMERA(0),
+        AVATAR(1),
+        MIXED(2),
     }
 
     /** A global position, centimetres, as sent on the wire. */
@@ -65,12 +67,11 @@ object SlData {
              * Double: region origins reach ~256 000 m, where Float's
              * 24-bit mantissa can no longer resolve a centimetre.
              */
-            fun fromLocal(regionOriginXM: Double, regionOriginYM: Double, local: FloatArray): GlobalPos =
-                GlobalPos(
-                    ((regionOriginXM + local[0]) * 100.0).roundToInt(),
-                    ((regionOriginYM + local[1]) * 100.0).roundToInt(),
-                    (local[2] * 100.0f).roundToInt()
-                )
+            fun fromLocal(regionOriginXM: Double, regionOriginYM: Double, local: FloatArray): GlobalPos = GlobalPos(
+                ((regionOriginXM + local[0]) * 100.0).roundToInt(),
+                ((regionOriginYM + local[1]) * 100.0).roundToInt(),
+                (local[2] * 100.0f).roundToInt(),
+            )
 
             /** Region handle + local metres -> global centimetres without allocating a FloatArray. */
             fun fromRegionHandle(regionHandle: Long, localX: Float, localY: Float, localZ: Float): GlobalPos {
@@ -91,8 +92,10 @@ object SlData {
             val IDENTITY = Heading(0, 0, 0, 100)
 
             fun fromQuaternion(q: FloatArray): Heading = Heading(
-                (q[0] * 100f).roundToInt(), (q[1] * 100f).roundToInt(),
-                (q[2] * 100f).roundToInt(), (q[3] * 100f).roundToInt()
+                (q[0] * 100f).roundToInt(),
+                (q[1] * 100f).roundToInt(),
+                (q[2] * 100f).roundToInt(),
+                (q[3] * 100f).roundToInt(),
             )
 
             /** Z-up yaw quaternion (0 faces +X east, +PI/2 faces +Y north). */
@@ -136,8 +139,7 @@ object SlData {
     // Outbound frames
     // ------------------------------------------------------------------
 
-    fun joinFrame(primary: Boolean): String =
-        if (primary) "{\"j\":{\"p\":true}}" else "{\"j\":{\"p\":false}}"
+    fun joinFrame(primary: Boolean): String = if (primary) "{\"j\":{\"p\":true}}" else "{\"j\":{\"p\":false}}"
 
     fun leaveFrame(): String = "{\"l\":true}"
 
@@ -158,8 +160,7 @@ object SlData {
         return sb.toString()
     }
 
-    fun muteFrame(agentId: UUID, muted: Boolean): String =
-        "{\"m\":{\"$agentId\":$muted}}"
+    fun muteFrame(agentId: UUID, muted: Boolean): String = "{\"m\":{\"$agentId\":$muted}}"
 
     /**
      * Per-peer gain frame. [initialJoin] selects the viewer's join scale
@@ -193,8 +194,7 @@ object SlData {
         return (LEVEL_START_POINT + powerRaw * LEVEL_SCALE).coerceIn(0f, 1f)
     }
 
-    fun isSpeaking(level: Float, vad: Boolean): Boolean =
-        vad || level >= SPEAKING_AUDIO_LEVEL
+    fun isSpeaking(level: Float, vad: Boolean): Boolean = vad || level >= SPEAKING_AUDIO_LEVEL
 
     // ------------------------------------------------------------------
     // Inbound frames
@@ -228,7 +228,9 @@ object SlData {
         for ((key, value) in root) {
             when (key) {
                 "m" -> parseUuidBoolMap(value) { id, muted -> events.add(Inbound.ModeratorMute(id, muted)) }
+
                 "ug" -> parseUuidIntMap(value) { id, gain -> events.add(Inbound.ModeratorGain(id, gain)) }
+
                 else -> {
                     val agentId = parseUuidOrNull(key) ?: continue
                     val peer = try {

@@ -377,6 +377,7 @@ enum class TopCenterBannerKind {
     RENDER_FALLBACK,
     AUTOPILOT,
     CAPTURE_STATUS,
+    CAMERA_RESET,
 }
 
 /** Pure, JVM-testable priority resolver for the World HUD top-center banner slot. */
@@ -389,6 +390,7 @@ object WorldHudBannerQueue {
         renderFallbackVisible: Boolean = false,
         autopilotActive: Boolean = false,
         captureStatusVisible: Boolean = false,
+        cameraDecoupled: Boolean = false,
     ): TopCenterBannerKind? = when {
         hudAdjustActive -> TopCenterBannerKind.HUD_ADJUST
         diagnosticPickActive -> TopCenterBannerKind.DIAGNOSTIC_PICK
@@ -397,6 +399,7 @@ object WorldHudBannerQueue {
         renderFallbackVisible -> TopCenterBannerKind.RENDER_FALLBACK
         autopilotActive -> TopCenterBannerKind.AUTOPILOT
         captureStatusVisible -> TopCenterBannerKind.CAPTURE_STATUS
+        cameraDecoupled -> TopCenterBannerKind.CAMERA_RESET
         else -> null
     }
 }
@@ -606,6 +609,7 @@ object WorldHudSlotLayout {
         useDpad: Boolean = false,
         movementPadRevealed: Boolean = true,
         isSeated: Boolean = false,
+        isGroundSitting: Boolean = false,
         isFlying: Boolean = false,
         hasWornHud: Boolean = false,
         hudAdjustActive: Boolean = false,
@@ -647,10 +651,11 @@ object WorldHudSlotLayout {
         }
 
         // Opposing action cluster width & height
+        val showSitChip = !isGroundSitting && !isFlying
         val (actionWidth, actionHeight) = if (compactActionRows) {
             // Narrow phone (< 430dp): max 2 chips per row (<= 166dp wide) and worn-HUD scale/pan collapsed behind Adjust HUD
             var rows = 1 // [Cam, Fly]
-            if ((!isSeated && !isFlying) || hasWornHud) rows++ // [Sit, HUD]
+            if (showSitChip || hasWornHud) rows++ // [Sit, HUD]
             if (!isSeated) rows++ // [Jump/Up, Crouch/Down]
             if (hasWornHud) {
                 rows++ // [Adjust HUD]
@@ -667,7 +672,7 @@ object WorldHudSlotLayout {
                 hasWornHud -> 162f
 
                 // Cam + Fly / HUD
-                else -> 156f // Cam + Fly
+                else -> 156f // Cam + Fly / Sit
             }
             maxRowWidth to (rows * 48f + (rows - 1).coerceAtLeast(0) * 6f)
         } else {
@@ -677,8 +682,9 @@ object WorldHudSlotLayout {
             if (hasWornHud) rows++
             val wideWidth = when {
                 !isSeated && hasWornHud -> 312f
-                !isSeated && !isFlying -> 228f
-                else -> 160f
+                (!isSeated && showSitChip) || (showSitChip && hasWornHud) -> 228f
+                !isSeated || showSitChip || hasWornHud -> 160f
+                else -> 96f
             }
             wideWidth to (rows * 48f + (rows - 1).coerceAtLeast(0) * 6f)
         }

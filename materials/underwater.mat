@@ -28,6 +28,7 @@ material {
     culling : none,
     depthWrite : false,
     depthCulling : true,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
     variables : [
         world
     ],
@@ -117,6 +118,6 @@ fragment {
         float facing = max(-viewDir.z, 0.12);
         float opacity = clamp(1.0 - exp(-materialParams.uFogDensity * 0.6 / facing), 0.45, 0.97);
         // Premultiply RGB by alpha for Filament's transparent (ONE, ONE_MINUS_SRC_ALPHA) blend mode.
-        material.baseColor = vec4(color * opacity, opacity);
+        material.baseColor = vec4(color * getExposure() * opacity, opacity);
     }
 }

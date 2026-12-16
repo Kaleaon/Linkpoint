@@ -8,15 +8,15 @@ import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.net.WireWriter
 import app.linkpoint.core.scene.LlMesh
 import app.linkpoint.core.scene.MeshUploadEncoder
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.UUID
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
 
 class ProfileEstateAndMeshUploadTest {
 
@@ -98,11 +98,19 @@ class ProfileEstateAndMeshUploadTest {
     fun glbBinaryModelEncodesToLlMeshAndDecodesViaLlMesh() {
         val binBuf = ByteBuffer.allocate(36 + 6).order(ByteOrder.LITTLE_ENDIAN)
         // 3 vertices (9 floats = 36 bytes)
-        binBuf.putFloat(0f); binBuf.putFloat(0f); binBuf.putFloat(0f)
-        binBuf.putFloat(2f); binBuf.putFloat(0f); binBuf.putFloat(0f)
-        binBuf.putFloat(0f); binBuf.putFloat(2f); binBuf.putFloat(1f)
+        binBuf.putFloat(0f)
+        binBuf.putFloat(0f)
+        binBuf.putFloat(0f)
+        binBuf.putFloat(2f)
+        binBuf.putFloat(0f)
+        binBuf.putFloat(0f)
+        binBuf.putFloat(0f)
+        binBuf.putFloat(2f)
+        binBuf.putFloat(1f)
         // 3 indices (u16 = 6 bytes, padded to 4-byte alignment -> 8 bytes total with 2 pad)
-        binBuf.putShort(0); binBuf.putShort(1); binBuf.putShort(2)
+        binBuf.putShort(0)
+        binBuf.putShort(1)
+        binBuf.putShort(2)
         val rawBin = binBuf.array().copyOf(44) // 44 is 4-byte aligned
 
         val jsonStr = """{"asset":{"version":"2.0"},"meshes":[{"name":"QuadTri","primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}]}"""
@@ -113,8 +121,10 @@ class ProfileEstateAndMeshUploadTest {
         val totalLen = 12 + 8 + paddedJson.size + 8 + rawBin.size
         val glb = ByteArrayOutputStream(totalLen)
         fun writeU32Le(v: Int) {
-            glb.write(v and 0xFF); glb.write((v ushr 8) and 0xFF)
-            glb.write((v ushr 16) and 0xFF); glb.write((v ushr 24) and 0xFF)
+            glb.write(v and 0xFF)
+            glb.write((v ushr 8) and 0xFF)
+            glb.write((v ushr 16) and 0xFF)
+            glb.write((v ushr 24) and 0xFF)
         }
         writeU32Le(0x46546C67) // "glTF"
         writeU32Le(2)
@@ -344,5 +354,3 @@ class ProfileEstateAndMeshUploadTest {
         assertEquals(150, ar.s32())
     }
 }
-
-

@@ -6,20 +6,28 @@ import app.linkpoint.core.diagnostics.RayTestableEntity
 import app.linkpoint.core.diagnostics.SceneObjectCategory
 import app.linkpoint.core.diagnostics.SceneObjectDiagnostics
 import app.linkpoint.core.image.J2kImage
+import app.linkpoint.core.image.TextureData
+import app.linkpoint.core.image.TextureEviction
 import app.linkpoint.core.image.TextureFetcher
+import app.linkpoint.core.image.TexturePixelFormat
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.*
 import app.linkpoint.viewer.world.shared.BackgroundFramePrepWorker
+import app.linkpoint.viewer.world.shared.PriorityTextureLoadQueue
 import app.linkpoint.viewer.world.shared.SharedGeometryKey
 import app.linkpoint.viewer.world.shared.SharedHudControlCoordinator
 import app.linkpoint.viewer.world.shared.SharedPendingRayTarget
 import app.linkpoint.viewer.world.shared.SharedPredictivePreloadCoordinator
 import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
 import app.linkpoint.viewer.world.shared.SharedSurfaceFrameRateApplier
+import app.linkpoint.viewer.world.shared.SharedTextureCacheCoordinator
+import app.linkpoint.viewer.world.shared.SharedTextureEntry
 import app.linkpoint.viewer.world.shared.SharedViewportPickCoordinator
 import app.linkpoint.viewer.world.shared.SharedWorldPickingSupport
 import app.linkpoint.viewer.world.shared.SharedWornHudTracker
+import app.linkpoint.viewer.world.shared.TextureCacheBackend
+import app.linkpoint.viewer.world.shared.TextureColorSpace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -451,7 +459,6 @@ class SharedWorldHelpersTest {
             sharedPool = pool,
             textureFetcher = fetcher,
             peekMaterial = { null },
-            prepareTopDownSlab = false,
             maxWarmQueueSize = 4,
         )
 
@@ -513,6 +520,501 @@ class SharedWorldHelpersTest {
         }
     }
 
+    @Test
+    fun `SharedPredictivePreloadCoordinator propagates usage hints to recordPrefetchUsageHint and warmPreviewMipWithUsageHint`() {
+        val worker = BackgroundFramePrepWorker("test-shared-preload-hints")
+        val preloader = PredictiveTexturePreloader(minIntervalMs = 0L)
+        val pool = SharedRenderResourcePool()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val http = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+        }
+        val fetcher = TextureFetcher(http, scope, { "https://sim.test/GetTexture" }, maxDimension = 64)
+        val scene = SceneStore()
+        val pose = CameraPose(Vec3(0f, 0f, 20f), Vec3(1f, 0f, 20f), Vec3(0f, 0f, 1f), 60f)
+
+        val litTex = UUID.randomUUID()
+        val normalTex = UUID.randomUUID()
+        val matId = UUID.randomUUID()
+        scene.putForTest(
+            SimObject(
+                localId = 1L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(-8f, 0f, 20f),
+                textures =
+                TextureEntry(
+                    default = FaceAppearance(litTex, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f, fullbright = false),
+                    faces = emptyMap(),
+                ),
+                materialIds = listOf(matId),
+            ),
+        )
+        val material = GltfMaterial(textures = mapOf(TextureSlot.NORMAL to normalTex))
+
+        val coordinator = SharedPredictivePreloadCoordinator(
+            bgPrepWorker = worker,
+            preloader = preloader,
+            scene = scene,
+            selfIdProvider = { null },
+            sharedPool = pool,
+            textureFetcher = fetcher,
+            peekMaterial = { id -> if (id == matId) material else null },
+            maxWarmQueueSize = 8,
+        )
+
+        try {
+            val recordedHints = HashMap<UUID, PredictiveTextureUsageHint>()
+            val warmedWithHints = HashMap<UUID, PredictiveTextureUsageHint>()
+
+            // Pass 1 schedules the background worker pass.
+            coordinator.scheduleAsync(
+                nowNanos = 1_000_000L,
+                allowed = true,
+                enabled = true,
+                pose = pose,
+                aspect = 1.5f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFull = { false },
+            )
+            assertTrue(worker.awaitPredictivePreloadIdleForTest(3_000L))
+
+            // Pass 2 drains queued requests and passes hints to both recordPrefetchUsageHint and warmPreviewMipWithUsageHint.
+            val warmed = coordinator.run(
+                nowNanos = 2_000_000L,
+                allowed = false,
+                enabled = true,
+                pose = pose,
+                aspect = 1.5f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFull = { false },
+                warmReadyPrefetches = { 0 },
+                warmPreviewMip = { false },
+                isResident = { false },
+                recordPrefetchUsageHint = { id, hint -> recordedHints[id] = hint },
+                warmPreviewMipWithUsageHint = { id, hint ->
+                    warmedWithHints[id] = hint
+                    true
+                },
+            )
+
+            assertEquals(2, warmed)
+            assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, recordedHints[litTex])
+            assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, recordedHints[normalTex])
+            assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, warmedWithHints[litTex])
+            assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, warmedWithHints[normalTex])
+        } finally {
+            coordinator.clearAll()
+            worker.shutdown()
+            pool.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `SharedPredictivePreloadCoordinator propagates color hints for Filament and keeps LINEAR for GLES with zero duplicate uploads`() {
+        data class FakeTex(val id: Int, val isPreview: Boolean, val dim: Int)
+        val nextHandle = java.util.concurrent.atomic.AtomicInteger(1)
+        fun recordingBackend(uploads: MutableList<Triple<UUID, TextureColorSpace, Boolean>>) = object : TextureCacheBackend<FakeTex> {
+            override fun isPreviewMip(texture: FakeTex): Boolean = texture.isPreview
+            override fun targetMaxDimension(texture: FakeTex): Int = texture.dim
+            override fun supportsFormat(format: TexturePixelFormat): Boolean = format == TexturePixelFormat.RGBA8
+            override fun estimateBytes(data: TextureData): Long = TextureEviction.gpuBytes(data)
+            override fun upload(id: UUID, data: TextureData, entry: SharedTextureEntry?): FakeTex = FakeTex(nextHandle.getAndIncrement(), data.isPreviewMip, data.targetMaxDimension)
+
+            override fun upload(
+                id: UUID,
+                data: TextureData,
+                entry: SharedTextureEntry?,
+                colorSpace: TextureColorSpace,
+                allowCompactRgb565: Boolean,
+            ): FakeTex {
+                uploads += Triple(id, colorSpace, allowCompactRgb565)
+                return upload(id, data, entry)
+            }
+
+            override fun createMediaTexture(width: Int, height: Int, backgroundColorArgb: Int): FakeTex = FakeTex(nextHandle.getAndIncrement(), false, maxOf(width, height))
+
+            override fun uploadMediaSubRect(texture: FakeTex, frame: ObjectMediaPlayback.MediaFrame) {}
+            override fun destroyPromotedPreview(id: UUID, oldTexture: FakeTex, replacement: FakeTex) {}
+            override fun destroyReplacedMedia(id: UUID, oldTexture: FakeTex, replacement: FakeTex) {}
+            override fun destroyPrunedMedia(id: UUID, oldTexture: FakeTex) {}
+            override fun destroyEvictedTexture(id: UUID, oldTexture: FakeTex) {}
+            override fun destroyOnTeardown(texture: FakeTex) {}
+        }
+
+        val http = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+        }
+        val previewData = TextureData(
+            width = 32,
+            height = 32,
+            hasAlpha = false,
+            levels = listOf(ByteArray(32 * 32 * 4) { 0x55 }),
+            isPreviewMip = true,
+            targetMaxDimension = 32,
+        )
+
+        val pose = CameraPose(Vec3(0f, 0f, 20f), Vec3(1f, 0f, 20f), Vec3(0f, 0f, 1f), 60f)
+        val avatarBakedId = UUID.randomUUID()
+        val diffuseId = UUID.randomUUID()
+        val normalId = UUID.randomUUID()
+        val mrId = UUID.randomUUID()
+        val matId = UUID.randomUUID()
+        val pbrMat = GltfMaterial(
+            textures = mapOf(
+                TextureSlot.NORMAL to normalId,
+                TextureSlot.METALLIC_ROUGHNESS to mrId,
+            ),
+        )
+
+        fun buildScene(): SceneStore {
+            val s = SceneStore()
+            s.putForTest(
+                SimObject(
+                    localId = 1L,
+                    fullId = UUID.randomUUID(),
+                    pcode = PCode.AVATAR,
+                    position = Vec3(-6f, 0f, 20f),
+                    textures = TextureEntry(
+                        default = FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                        faces = mapOf(
+                            AvatarTextureSlots.HEAD_BAKED to FaceAppearance(
+                                avatarBakedId,
+                                floatArrayOf(1f, 1f, 1f, 1f),
+                                1f,
+                                1f,
+                                0f,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            s.putForTest(
+                SimObject(
+                    localId = 2L,
+                    position = Vec3(-8f, 0f, 20f),
+                    textures = TextureEntry(
+                        default = FaceAppearance(diffuseId, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                        faces = emptyMap(),
+                    ),
+                    materialIds = listOf(matId),
+                ),
+            )
+            return s
+        }
+
+        // --- Filament path (useSrgbForColorTextures = true) ---
+        val filamentWorker = BackgroundFramePrepWorker("test-filament-preload-hints")
+        val filamentPreloader = PredictiveTexturePreloader(minIntervalMs = 0L)
+        val filamentPool = SharedRenderResourcePool()
+        val filamentScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = TextureFetcher(http, filamentScope, { "https://sim.test/GetTexture" }, maxDimension = 64)
+            val filamentUploads = ArrayList<Triple<UUID, TextureColorSpace, Boolean>>()
+            val texCache = SharedTextureCacheCoordinator(
+                fetcher = fetcher,
+                sharedPool = filamentPool,
+                backend = recordingBackend(filamentUploads),
+                maxUploadsPerFrame = 8,
+                clockNs = { 1_000_000L },
+            )
+            val coordinator = SharedPredictivePreloadCoordinator(
+                bgPrepWorker = filamentWorker,
+                preloader = filamentPreloader,
+                scene = buildScene(),
+                selfIdProvider = { null },
+                sharedPool = filamentPool,
+                textureFetcher = fetcher,
+                peekMaterial = { id -> if (id == matId) pbrMat else null },
+                maxWarmQueueSize = 16,
+                useSrgbForColorTextures = true,
+            )
+
+            // Pass 1: schedule off-thread preload discovery.
+            coordinator.scheduleAsync(
+                nowNanos = 1_000_000L,
+                allowed = true,
+                enabled = true,
+                pose = pose,
+                aspect = 1.0f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFullForColorSpace = { id, cs -> texCache.isResidentFull(id, cs) },
+            )
+            assertTrue(filamentWorker.awaitPredictivePreloadIdleForTest(3_000L))
+
+            // Simulate decoded preview mips arriving in the shared pool + readyForGpuQueue.
+            for (id in listOf(avatarBakedId, diffuseId, normalId, mrId)) {
+                val _ = filamentPool.putTexture(id, previewData)
+                val _ = filamentPool.enqueueReadyForGpuIfPooled(
+                    id = id,
+                    priorityTier = PriorityTextureLoadQueue.TIER_PREVIEW_MIP,
+                    distanceSq = 64f,
+                    highPriority = false,
+                )
+            }
+
+            // Two render-thread preload passes (2 items per pass) drain all 4 preloaded preview mips.
+            repeat(2) { pass ->
+                texCache.beginFrameBudget()
+                val _ = coordinator.run(
+                    nowNanos = 2_000_000L + pass * 1_000_000L,
+                    allowed = false,
+                    enabled = true,
+                    pose = pose,
+                    aspect = 1.0f,
+                    fovDegrees = 60f,
+                    drawDistanceMeters = 96f,
+                    batterySaver = false,
+                    warmReadyPrefetches = { maxItems -> texCache.warmReadyPrefetches(maxItems, TextureColorSpace.SRGB) },
+                    isResidentFullForColorSpace = { id, cs -> texCache.isResidentFull(id, cs) },
+                    recordPrefetchHint = { id, cs, allowRgb565 -> texCache.recordHint(id, cs, allowRgb565) },
+                    warmPreviewMipWithHint = { id, cs, allowRgb565 -> texCache.warmPreviewMip(id, cs, allowRgb565) },
+                    isResidentForColorSpace = { id, cs -> texCache.peekResident(id, cs) != null },
+                )
+            }
+
+            val byId = filamentUploads.associateBy { it.first }
+            assertEquals(Triple(avatarBakedId, TextureColorSpace.SRGB, true), byId[avatarBakedId])
+            assertEquals(Triple(diffuseId, TextureColorSpace.SRGB, true), byId[diffuseId])
+            assertEquals(Triple(normalId, TextureColorSpace.LINEAR, false), byId[normalId])
+            assertEquals(Triple(mrId, TextureColorSpace.LINEAR, false), byId[mrId])
+
+            // Viewport entry: requesting each slot in its expected color space must hit with ZERO duplicate uploads.
+            val uploadCountBeforeViewport = filamentUploads.size
+            assertNotNull(texCache.get(avatarBakedId, targetMaxDimension = 32, colorSpace = TextureColorSpace.SRGB))
+            assertNotNull(texCache.get(diffuseId, targetMaxDimension = 32, colorSpace = TextureColorSpace.SRGB))
+            assertNotNull(
+                texCache.get(normalId, targetMaxDimension = 32, colorSpace = TextureColorSpace.LINEAR, allowCompactRgb565 = false),
+            )
+            assertNotNull(
+                texCache.get(mrId, targetMaxDimension = 32, colorSpace = TextureColorSpace.LINEAR, allowCompactRgb565 = false),
+            )
+            assertEquals(
+                "Preloaded textures must hit on first viewport lookup without duplicate GPU uploads",
+                uploadCountBeforeViewport,
+                filamentUploads.size,
+            )
+        } finally {
+            filamentWorker.shutdown()
+            filamentPool.shutdown()
+            filamentScope.cancel()
+        }
+
+        // --- GLES path (useSrgbForColorTextures = false) ---
+        val glesWorker = BackgroundFramePrepWorker("test-gles-preload-hints")
+        val glesPreloader = PredictiveTexturePreloader(minIntervalMs = 0L)
+        val glesPool = SharedRenderResourcePool()
+        val glesScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = TextureFetcher(http, glesScope, { "https://sim.test/GetTexture" }, maxDimension = 64)
+            val glesUploads = ArrayList<Triple<UUID, TextureColorSpace, Boolean>>()
+            val texCache = SharedTextureCacheCoordinator(
+                fetcher = fetcher,
+                sharedPool = glesPool,
+                backend = recordingBackend(glesUploads),
+                maxUploadsPerFrame = 8,
+                clockNs = { 1_000_000L },
+                // Match GlesTextureCache: GLES always samples LINEAR, so usage hints
+                // must not add SRGB variants of the color textures.
+                forceLinearColorSpace = true,
+            )
+            val coordinator = SharedPredictivePreloadCoordinator(
+                bgPrepWorker = glesWorker,
+                preloader = glesPreloader,
+                scene = buildScene(),
+                selfIdProvider = { null },
+                sharedPool = glesPool,
+                textureFetcher = fetcher,
+                peekMaterial = { id -> if (id == matId) pbrMat else null },
+                maxWarmQueueSize = 16,
+                useSrgbForColorTextures = false,
+            )
+
+            coordinator.scheduleAsync(
+                nowNanos = 1_000_000L,
+                allowed = true,
+                enabled = true,
+                pose = pose,
+                aspect = 1.0f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFull = texCache::isResidentFull,
+            )
+            assertTrue(glesWorker.awaitPredictivePreloadIdleForTest(3_000L))
+
+            for (id in listOf(avatarBakedId, diffuseId, normalId, mrId)) {
+                val _ = glesPool.putTexture(id, previewData)
+                val _ = glesPool.enqueueReadyForGpuIfPooled(
+                    id = id,
+                    priorityTier = PriorityTextureLoadQueue.TIER_PREVIEW_MIP,
+                    distanceSq = 64f,
+                    highPriority = false,
+                )
+            }
+
+            repeat(2) { pass ->
+                texCache.beginFrameBudget()
+                val _ = coordinator.run(
+                    nowNanos = 2_000_000L + pass * 1_000_000L,
+                    allowed = false,
+                    enabled = true,
+                    pose = pose,
+                    aspect = 1.0f,
+                    fovDegrees = 60f,
+                    drawDistanceMeters = 96f,
+                    batterySaver = false,
+                    isResidentFull = texCache::isResidentFull,
+                    warmReadyPrefetches = { maxItems -> texCache.warmReadyPrefetches(maxItems, TextureColorSpace.LINEAR) },
+                    warmPreviewMip = texCache::warmPreviewMip,
+                    isResident = { texCache.peekResident(it) != null },
+                    recordPrefetchHint = { id, _, allowRgb565 -> texCache.recordHint(id, TextureColorSpace.LINEAR, allowRgb565) },
+                )
+            }
+
+            assertEquals(4, glesUploads.size)
+            assertTrue(
+                "GLES must keep all predictive preview mips in TextureColorSpace.LINEAR",
+                glesUploads.all { it.second == TextureColorSpace.LINEAR },
+            )
+            val uploadCountBeforeGlesViewport = glesUploads.size
+            for (id in listOf(avatarBakedId, diffuseId, normalId, mrId)) {
+                assertNotNull(texCache.get(id, targetMaxDimension = 32))
+            }
+            assertEquals(uploadCountBeforeGlesViewport, glesUploads.size)
+        } finally {
+            glesWorker.shutdown()
+            glesPool.shutdown()
+            glesScope.cancel()
+        }
+
+        // --- Color-space-aware residency: existing LINEAR variant must not suppress warming SRGB preview mip ---
+        val resWorker = BackgroundFramePrepWorker("test-srgb-residency-check")
+        val resPreloader = PredictiveTexturePreloader(minIntervalMs = 0L)
+        val resPool = SharedRenderResourcePool()
+        val resScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = TextureFetcher(http, resScope, { "https://sim.test/GetTexture" }, maxDimension = 64)
+            val uploads = ArrayList<Triple<UUID, TextureColorSpace, Boolean>>()
+            val texCache = SharedTextureCacheCoordinator(
+                fetcher = fetcher,
+                sharedPool = resPool,
+                backend = recordingBackend(uploads),
+                maxUploadsPerFrame = 8,
+                clockNs = { 1_000_000L },
+            )
+            val sharedTexId = UUID.randomUUID()
+            val fullData = TextureData(
+                width = 32,
+                height = 32,
+                hasAlpha = false,
+                levels = listOf(ByteArray(32 * 32 * 4) { 0x44 }),
+                isPreviewMip = false,
+                targetMaxDimension = 32,
+            )
+            val _ = resPool.putTexture(sharedTexId, fullData)
+            texCache.beginFrameBudget()
+            assertNotNull(texCache.get(sharedTexId, colorSpace = TextureColorSpace.LINEAR))
+            assertTrue(texCache.isResidentFull(sharedTexId, TextureColorSpace.LINEAR))
+            assertFalse(texCache.isResidentFull(sharedTexId, TextureColorSpace.SRGB))
+            val _ = resPool.removeTexture(sharedTexId)
+
+            val sceneWithSharedTex = SceneStore()
+            sceneWithSharedTex.putForTest(
+                SimObject(
+                    localId = 99L,
+                    position = Vec3(-8f, 0f, 20f),
+                    textures = TextureEntry(
+                        default = FaceAppearance(sharedTexId, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                        faces = emptyMap(),
+                    ),
+                ),
+            )
+            val coordinator = SharedPredictivePreloadCoordinator(
+                bgPrepWorker = resWorker,
+                preloader = resPreloader,
+                scene = sceneWithSharedTex,
+                selfIdProvider = { null },
+                sharedPool = resPool,
+                textureFetcher = fetcher,
+                peekMaterial = { null },
+                maxWarmQueueSize = 8,
+                useSrgbForColorTextures = true,
+            )
+
+            coordinator.scheduleAsync(
+                nowNanos = 1_000_000L,
+                allowed = true,
+                enabled = true,
+                pose = pose,
+                aspect = 1.0f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFullForColorSpace = { id, cs -> texCache.isResidentFull(id, cs) },
+            )
+            assertTrue(resWorker.awaitPredictivePreloadIdleForTest(3_000L))
+
+            val _ = resPool.putTexture(sharedTexId, previewData)
+            texCache.beginFrameBudget()
+            val warmed = coordinator.run(
+                nowNanos = 2_000_000L,
+                allowed = false,
+                enabled = true,
+                pose = pose,
+                aspect = 1.0f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                warmReadyPrefetches = { maxItems -> texCache.warmReadyPrefetches(maxItems, TextureColorSpace.SRGB) },
+                isResidentFullForColorSpace = { id, cs -> texCache.isResidentFull(id, cs) },
+                recordPrefetchHint = { id, cs, allowRgb565 -> texCache.recordHint(id, cs, allowRgb565) },
+                warmPreviewMipWithHint = { id, cs, allowRgb565 -> texCache.warmPreviewMip(id, cs, allowRgb565) },
+                isResidentForColorSpace = { id, cs -> texCache.peekResident(id, cs) != null },
+            )
+            assertEquals("Existing LINEAR variant must not suppress warming SRGB preview mip", 1, warmed)
+            assertNotNull(texCache.peekResident(sharedTexId, TextureColorSpace.SRGB))
+        } finally {
+            resWorker.shutdown()
+            resPool.shutdown()
+            resScope.cancel()
+        }
+    }
+
     // ---- SharedViewportPickCoordinator ----
 
     private fun testHudControls(
@@ -533,9 +1035,9 @@ class SharedWorldHelpersTest {
         pickHud = { _, _, _, _, _ -> null },
         onTap = onTap,
         activateVirtualPrim = { _, _, _, _, _ -> false },
-        beginTouchObject = { _, _, _, _, _ -> true },
-        updateTouchObject = { _, _, _, _, _ -> },
-        endTouchObject = { _, _, _, _, _ -> },
+        beginTouchObject = { _, _, _, _, _, _, _ -> true },
+        updateTouchObject = { _, _, _, _, _, _, _ -> },
+        endTouchObject = { _, _, _, _, _, _, _ -> },
     )
 
     private fun sampleDiagnosticObject(localId: Long, pos: Vec3, scale: Vec3 = Vec3(1f, 1f, 1f)): SceneObjectDiagnostics = SceneObjectDiagnostics(
@@ -618,13 +1120,21 @@ class SharedWorldHelpersTest {
             assertTrue(queued.isEmpty())
             hudControls.hudEditLayoutMode = false
 
-            // 4. HUD miss falls through to 3D ray picking and delivers PickHit
+            // 4. HUD miss falls through to 3D ray picking and delivers PickHit with tap screen coordinates
             hudHitResult = false
             assertTrue(coordinator.dispatchViewportTap(null, 500f, 500f, 1000, 1000) { it() })
             assertEquals(1, queued.size)
             queued.removeFirst().run()
             assertEquals(1, worldHits.size)
             assertEquals(101L, worldHits[0].obj.localId)
+            assertEquals(500f, worldHits[0].screenX)
+            assertEquals(500f, worldHits[0].screenY)
+
+            // 5. pickCenter leaves screenX/screenY null so radial menu centers in viewport
+            val centerHit = coordinator.pickCenter(1000, 1000, 1f)
+            assertEquals(101L, centerHit?.obj?.localId)
+            assertNull(centerHit?.screenX)
+            assertNull(centerHit?.screenY)
         } finally {
             pool.shutdown()
         }

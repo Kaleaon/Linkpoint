@@ -69,7 +69,7 @@ class ProfileIntegrationTest {
         val src = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/ProfileExtrasDialog.kt").readText()
         val supportSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/ProfileExtrasSupport.kt").readText()
         val pickerSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/ProfileInventoryTexturePicker.kt").readText()
-        assertTrue("Must use theme-adaptive ThemedToolPanel", src.contains("ThemedToolPanel"))
+        assertTrue("Must use theme-adaptive ThemedDialog", src.contains("ThemedDialog"))
         assertFalse("Dialog must not hardcode Color(...) literals", Regex("""\bColor\s*\(""").containsMatchIn(src))
         assertFalse("Support must not hardcode Color(...) literals", Regex("""\bColor\s*\(""").containsMatchIn(supportSrc))
         assertFalse("Picker must not hardcode Color(...) literals", Regex("""\bColor\s*\(""").containsMatchIn(pickerSrc))
@@ -144,8 +144,8 @@ class ProfileIntegrationTest {
         val shellHeaderOrActions = Regex("""(ShellHeaderRow\(\s*state\s*=\s*state|HeaderActionIcons\(\s*state\s*\))""")
         val rootShellsSrc = rootSrc.substringAfter("private fun PolishedGlassShell(")
         assertEquals(
-            "All 8 Root Layout Pack shells must render ShellHeaderRow or HeaderActionIcons(state)",
-            8,
+            "All Root Layout Pack shell branches (including LcarsSplitFrameShell wide + compact) must render ShellHeaderRow or HeaderActionIcons(state)",
+            9,
             shellHeaderOrActions.findAll(rootShellsSrc).count(),
         )
         val designShellsSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/DesignPackShells.kt").readText()
@@ -161,7 +161,8 @@ class ProfileIntegrationTest {
             shellHeaderOrActions.findAll(classicShellsSrc).count(),
         )
 
-        val moreSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt").readText()
+        val moreSrc = listOf("MoreScreens.kt", "ContactsScreen.kt", "ProfileScreen.kt")
+            .joinToString("\n") { resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/$it").readText() }
         assertTrue("MoreScreen must expose My Profile entry", moreSrc.contains("more_item_my_profile"))
         assertTrue("MoreScreen My Profile entry must call host.openOwnProfile()", moreSrc.contains("host.openOwnProfile()"))
         assertTrue("ContactsScreen must expose Open Profile button", moreSrc.contains("contact_open_profile_"))
@@ -205,7 +206,23 @@ class ProfileIntegrationTest {
         assertTrue("GridSearchScreen must allow teleporting to classifieds", searchSrc.contains("grid_search_classified_teleport"))
         assertTrue("GridSearchScreen must allow opening classified creator profile", searchSrc.contains("grid_search_classified_creator_profile"))
         assertTrue("GridSearchScreen must support Land Sales tab", searchSrc.contains("GridSearchTab.LAND_SALES"))
-        assertTrue("GridSearchScreen must expose inline filter drawer", searchSrc.contains("grid_search_filter_drawer"))
+        assertTrue(
+            "GridSearchScreen must scope advanced filter drawer to Land Sales",
+            searchSrc.contains("grid_search_filter_drawer") &&
+                searchSrc.contains("val supportsAdvancedFilters = tab == GridSearchTab.LAND_SALES"),
+        )
+        assertFalse(
+            "GridSearchScreen must not duplicate maturity controls inside filter drawer",
+            searchSrc.contains("grid_search_filter_maturity_"),
+        )
+        assertFalse(
+            "GridSearchScreen must not duplicate category chip strip inside filter drawer",
+            searchSrc.contains("CategoryChipStrip"),
+        )
+        assertFalse(
+            "GridSearchScreen must not stack top-level SkeletonCardList above LinkpointAsyncStateContainer",
+            searchSrc.contains("SkeletonCardList"),
+        )
         assertTrue("GridSearchScreen must expose pagination controls", searchSrc.contains("grid_search_pagination"))
         assertTrue("GridSearchScreen place dialog must expose Show on Map", searchSrc.contains("grid_search_place_show_on_map"))
         assertTrue("GridSearchScreen event dialog must expose Show on Map", searchSrc.contains("grid_search_event_show_on_map"))

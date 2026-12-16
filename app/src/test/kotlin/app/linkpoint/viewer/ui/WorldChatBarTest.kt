@@ -374,11 +374,11 @@ class WorldChatBarTest {
 
         val chatBar = read("src/main/kotlin/app/linkpoint/viewer/ui/WorldChatBar.kt")
         val manifest = read("src/main/AndroidManifest.xml")
-        val settings = read("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val settings = read("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt")
 
         assertTrue("WorldChatBar must create ChatVoiceDictationController", chatBar.contains("ChatVoiceDictationController("))
         assertTrue("WorldChatBar must gate mic button on recognition availability", chatBar.contains("isRecognitionAvailable("))
-        assertTrue("WorldChatBar must request RECORD_AUDIO permission", chatBar.contains("Manifest.permission.RECORD_AUDIO"))
+        assertTrue("WorldChatBar must request RECORD_AUDIO permission via shared controller", chatBar.contains("rememberMicrophonePermissionRequester("))
         assertTrue("WorldChatBar must expose world_chat_dictate mic button", chatBar.contains("testTag(\"world_chat_dictate\")"))
         assertTrue("WorldChatBar must expose world_chat_dictate_status listening indicator", chatBar.contains("testTag(\"world_chat_dictate_status\")"))
         assertTrue("WorldChatBar must read host.autoSendDictatedChat", chatBar.contains("host.autoSendDictatedChat"))

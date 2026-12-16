@@ -62,9 +62,17 @@ class DynamicSHTest {
         assertEquals(0.0, out[3], 1e-9)
         assertEquals(0.630784, out[6], 1e-9)
         DynamicSH.basis(1.0, 0.0, 0.0, out)
-        assertEquals(0.488603, out[3], 1e-9)
+        assertEquals(-0.488603, out[3], 1e-9)
         assertEquals(0.546274, out[8], 1e-9)
         assertEquals(-0.315392, out[6], 1e-9)
+        DynamicSH.basis(0.0, 1.0, 0.0, out)
+        assertEquals(-0.488603, out[1], 1e-9)
+        assertEquals(-0.546274, out[8], 1e-9)
+        val diag = Math.sqrt(0.5)
+        DynamicSH.basis(diag, 0.0, diag, out)
+        assertEquals(-1.092548 * 0.5, out[7], 1e-9)
+        DynamicSH.basis(0.0, diag, diag, out)
+        assertEquals(-1.092548 * 0.5, out[5], 1e-9)
     }
 
     @Test fun srgbPins() {
@@ -72,6 +80,17 @@ class DynamicSHTest {
         assertEquals(1.0, DynamicSH.srgbToLinear(1.0), 1e-12)
         assertEquals(0.04045 / 12.92, DynamicSH.srgbToLinear(0.04045), 1e-9)
         assertEquals(0.2140, DynamicSH.srgbToLinear(0.5), 0.001)
+
+        assertEquals(0.0, DynamicSH.linearToSrgb(0.0), 1e-12)
+        assertEquals(0.0, DynamicSH.linearToSrgb(-0.25), 1e-12)
+        assertEquals(0.0, DynamicSH.linearToSrgb(Double.NaN), 1e-12)
+        assertEquals(1.0, DynamicSH.linearToSrgb(1.0), 1e-12)
+        assertEquals(12.92 * 0.0031308, DynamicSH.linearToSrgb(0.0031308), 1e-9)
+        assertEquals(0.735356983, DynamicSH.linearToSrgb(0.5), 1e-6)
+        assertEquals(0.484529204, DynamicSH.linearToSrgb(0.2), 1e-6)
+        for (srgb in doubleArrayOf(0.0, 0.02, 0.04045, 0.1, 0.25, 0.5, 0.75, 1.0)) {
+            assertEquals(srgb, DynamicSH.linearToSrgb(DynamicSH.srgbToLinear(srgb)), 1e-6)
+        }
     }
 
     @Test fun uniformProjection() {
@@ -125,14 +144,85 @@ class DynamicSHTest {
     @Test fun horizonSunMovesLobe() {
         val sky = Env.DEFAULT_SKY
         val noon = DynamicSH.computeSH(sky, Env.skyState(sky))
-        // Sun due east (+X): the lobe must move from +Z (L10) to +X (L11). The pre-scale
-        // A[3] is NEGATIVE, so a +X lobe is a NEGATIVE pre-scaled L11.
+        // Sun due east (+X): the lobe must move from +Z (L10) to +X (L11). Both basis[3]
+        // and PRE_SCALE_A[3] carry the Condon-Shortley minus sign, so a +X lobe is a
+        // POSITIVE pre-scaled L11 matching Filament's positive-sign shader evaluation.
         val eastSky = skyWith(sunRotation = doubleArrayOf(0.0, 0.0, 0.0, 1.0))
         val east = DynamicSH.computeSH(eastSky, Env.skyState(eastSky))
         val dL10 = east[2 * 3 + 2] - noon[2 * 3 + 2]
         val dL11 = east[3 * 3 + 2] - noon[3 * 3 + 2]
         assertTrue("dL10 $dL10", dL10 < 0)
-        assertTrue("dL11 $dL11", dL11 < 0)
+        assertTrue("dL11 $dL11", dL11 > 0)
+    }
+
+    /**
+     * Exact Filament `Irradiance_SphericalHarmonics(vec3 n)` formula from `prim_lit.filamat`:
+     * all nine pre-scaled `iblSH` terms evaluated with positive signs, clamped at 0.
+     */
+    private fun filamentIrradianceSh(sh: FloatArray, n: DoubleArray): DoubleArray {
+        val x = n[0]
+        val y = n[1]
+        val z = n[2]
+        return DoubleArray(3) { c ->
+            val v = sh[0 * 3 + c] +
+                sh[1 * 3 + c] * y +
+                sh[2 * 3 + c] * z +
+                sh[3 * 3 + c] * x +
+                sh[4 * 3 + c] * (x * y) +
+                sh[5 * 3 + c] * (y * z) +
+                sh[6 * 3 + c] * (3.0 * z * z - 1.0) +
+                sh[7 * 3 + c] * (x * z) +
+                sh[8 * 3 + c] * (x * x - y * y)
+            maxOf(0.0, v)
+        }
+    }
+
+    @Test fun directionalSunIrradianceMatchesFilamentShader() {
+        val sky = Env.DEFAULT_SKY
+        val moonDown = doubleArrayOf(0.0, 0.0, -1.0)
+        val diag = Math.sqrt(0.5)
+
+        data class SunCase(
+            val label: String,
+            val sunDir: DoubleArray,
+            val mirroredDir: DoubleArray,
+            val positiveCoeffIndex: Int,
+        )
+
+        val cases = listOf(
+            SunCase("+X", doubleArrayOf(1.0, 0.0, 0.0), doubleArrayOf(-1.0, 0.0, 0.0), 3),
+            SunCase("+Y", doubleArrayOf(0.0, 1.0, 0.0), doubleArrayOf(0.0, -1.0, 0.0), 1),
+            SunCase("XZ", doubleArrayOf(diag, 0.0, diag), doubleArrayOf(-diag, 0.0, diag), 7),
+            SunCase("YZ", doubleArrayOf(0.0, diag, diag), doubleArrayOf(0.0, -diag, diag), 5),
+        )
+
+        for (tc in cases) {
+            val state = Env.skyState(sky, sun = tc.sunDir, moon = moonDown)
+            val sh = DynamicSH.computeSH(sky, state)
+
+            // The Condon-Shortley term aligned with the sun direction must be positive.
+            for (c in 0 until 3) {
+                assertTrue(
+                    "${tc.label} sh[${tc.positiveCoeffIndex}][$c] = ${sh[tc.positiveCoeffIndex * 3 + c]} should be > 0",
+                    sh[tc.positiveCoeffIndex * 3 + c] > 0f,
+                )
+            }
+
+            // Filament's positive-sign shader must produce brighter diffuse IBL on the
+            // sun-facing normal than on the horizontally mirrored normal (same elevation z).
+            val facing = filamentIrradianceSh(sh, tc.sunDir)
+            val away = filamentIrradianceSh(sh, tc.mirroredDir)
+            val facingViaApi = DynamicSH.irradianceAt(sh, tc.sunDir)
+            val awayViaApi = DynamicSH.irradianceAt(sh, tc.mirroredDir)
+            for (c in 0 until 3) {
+                assertTrue(
+                    "${tc.label} channel $c facing ${facing[c]} should exceed away ${away[c]}",
+                    facing[c] > away[c],
+                )
+                assertEquals(facing[c] * Math.PI, facingViaApi[c], 1e-6)
+                assertEquals(away[c] * Math.PI, awayViaApi[c], 1e-6)
+            }
+        }
     }
 
     @Test fun nightShape() {

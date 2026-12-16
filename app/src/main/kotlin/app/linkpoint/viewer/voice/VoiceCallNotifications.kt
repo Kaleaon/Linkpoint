@@ -10,16 +10,21 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import app.linkpoint.core.voice.IncomingVoiceCall
 import app.linkpoint.viewer.LocalizedContextProvider
 import app.linkpoint.viewer.MainActivity
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ViewerService
 import app.linkpoint.viewer.VoiceCallAcceptActivity
+import app.linkpoint.viewer.data.Prefs
 import java.util.UUID
 
 /**
@@ -29,10 +34,16 @@ import java.util.UUID
  * - Ongoing active-call notification actions (Mute/Unmute, Hang Up) and tap-to-open Voice UI.
  */
 object VoiceCallNotifications {
+    private const val TAG = "VoiceCallNotifications"
+
     internal const val LEGACY_CHANNEL_INCOMING_CALL = "voice_incoming_call"
+    const val DEFAULT_INCOMING_CALL_CHANNEL_REVISION = Prefs.DEFAULT_INCOMING_VOICE_CALL_CHANNEL_REVISION
     const val CHANNEL_INCOMING_CALL = "voice_incoming_call_v2"
     const val CHANNEL_ACTIVE_CALL = "voice_active_call"
     const val CHANNEL_MISSED_CALL = "voice_missed_call"
+
+    /** Returns the versioned incoming voice call channel ID (`voice_incoming_call_v<revision>`). */
+    fun incomingCallChannelId(revision: Int = DEFAULT_INCOMING_CALL_CHANNEL_REVISION): String = "${LEGACY_CHANNEL_INCOMING_CALL}_v${revision.coerceAtLeast(DEFAULT_INCOMING_CALL_CHANNEL_REVISION)}"
 
     /** Dedicated ID well outside ViewerService (1) and message notifications (2000..3023). */
     const val NOTIFICATION_ID_INCOMING_CALL = 4101
@@ -42,6 +53,7 @@ object VoiceCallNotifications {
     const val ACTION_REJECT_INCOMING_CALL = "app.linkpoint.viewer.action.VOICE_REJECT_CALL"
     const val ACTION_CALL_BACK_MISSED_CALL = "app.linkpoint.viewer.action.VOICE_CALL_BACK"
     const val ACTION_TOGGLE_MUTE = "app.linkpoint.viewer.action.VOICE_TOGGLE_MUTE"
+    const val ACTION_TOGGLE_SPEAKER = "app.linkpoint.viewer.action.VOICE_TOGGLE_SPEAKER"
     const val ACTION_HANG_UP = "app.linkpoint.viewer.action.VOICE_HANG_UP"
     const val ACTION_OPEN_VOICE_UI = "app.linkpoint.viewer.action.VOICE_OPEN_UI"
 
@@ -57,6 +69,7 @@ object VoiceCallNotifications {
     private const val REQUEST_CODE_REJECT_CALL = 4103
     private const val REQUEST_CODE_TOGGLE_MUTE = 4104
     private const val REQUEST_CODE_HANG_UP = 4105
+    private const val REQUEST_CODE_TOGGLE_SPEAKER = 4106
     private const val REQUEST_CODE_CALL_BACK_BASE = 4200
 
     fun openVoiceUiIntent(context: Context): Intent = Intent(context, MainActivity::class.java).apply {
@@ -100,6 +113,7 @@ object VoiceCallNotifications {
             ACTION_ACCEPT_INCOMING_CALL -> REQUEST_CODE_ACCEPT_CALL
             ACTION_REJECT_INCOMING_CALL -> REQUEST_CODE_REJECT_CALL
             ACTION_TOGGLE_MUTE -> REQUEST_CODE_TOGGLE_MUTE
+            ACTION_TOGGLE_SPEAKER -> REQUEST_CODE_TOGGLE_SPEAKER
             ACTION_HANG_UP -> REQUEST_CODE_HANG_UP
             else -> REQUEST_CODE_OPEN_VOICE_UI
         }
@@ -115,27 +129,36 @@ object VoiceCallNotifications {
         )
     }
 
-    fun buildIncomingChannelSettingsIntent(packageName: String): Intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+    fun buildIncomingChannelSettingsIntent(
+        packageName: String,
+        revision: Int = DEFAULT_INCOMING_CALL_CHANNEL_REVISION,
+    ): Intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
         putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-        putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL_INCOMING_CALL)
+        putExtra(Settings.EXTRA_CHANNEL_ID, incomingCallChannelId(revision))
     }
 
-    fun ensureChannels(context: Context, nm: NotificationManager) {
+    fun ensureChannels(
+        context: Context,
+        nm: NotificationManager,
+        incomingRevision: Int? = null,
+        incomingToneUri: String? = null,
+    ) {
         val localized = LocalizedContextProvider.wrap(context)
-        val ringtoneAudioAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        val incoming = NotificationChannel(
-            CHANNEL_INCOMING_CALL,
-            localized.getString(R.string.voice_incoming_channel),
-            NotificationManager.IMPORTANCE_HIGH,
-        ).apply {
-            setSound(ringtoneUri, ringtoneAudioAttributes)
-            enableVibration(true)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        val resolvedRevision = (
+            incomingRevision ?: runCatching { Prefs(context).incomingVoiceCallChannelRevision }
+                .getOrDefault(DEFAULT_INCOMING_CALL_CHANNEL_REVISION)
+            ).coerceAtLeast(DEFAULT_INCOMING_CALL_CHANNEL_REVISION)
+        val resolvedToneUri = if (incomingRevision != null) {
+            incomingToneUri
+        } else {
+            incomingToneUri ?: runCatching { Prefs(context).incomingVoiceCallRingtoneUri }.getOrNull()
         }
+        val incoming = createIncomingCallChannel(
+            localized = localized,
+            channelId = incomingCallChannelId(resolvedRevision),
+            toneUri = resolvedToneUri,
+            priorChannel = null,
+        )
         val active = NotificationChannel(
             CHANNEL_ACTIVE_CALL,
             localized.getString(R.string.voice_active_channel),
@@ -160,14 +183,125 @@ object VoiceCallNotifications {
         )
     }
 
+    /**
+     * Rotates the incoming voice call Android `NotificationChannel` from [previousRevision] to
+     * [newRevision] with [toneUri] and `USAGE_NOTIFICATION_RINGTONE`, preserving user OS
+     * customizations and deleting the superseded channel ID.
+     */
+    fun rotateIncomingCallChannel(
+        context: Context,
+        previousRevision: Int,
+        newRevision: Int,
+        toneUri: String?,
+    ): String {
+        val localized = LocalizedContextProvider.wrap(context)
+        val nm = localized.getSystemService(NotificationManager::class.java)
+            ?: return incomingCallChannelId(newRevision)
+        val priorId = incomingCallChannelId(previousRevision)
+        val priorChannel = runCatching { nm.getNotificationChannel(priorId) }.getOrNull()
+        return rotateIncomingCallChannel(
+            previousRevision = previousRevision,
+            nextRevision = newRevision,
+            toneUri = toneUri,
+            deleteChannel = { oldId -> nm.deleteNotificationChannel(oldId) },
+            createChannel = { versionedId, uri ->
+                nm.createNotificationChannel(
+                    createIncomingCallChannel(
+                        localized = localized,
+                        channelId = versionedId,
+                        toneUri = uri,
+                        priorChannel = priorChannel,
+                    ),
+                )
+            },
+        )
+    }
+
+    /**
+     * Returns `true` when the active incoming voice call `NotificationChannel` at [revision]
+     * already matches the expected ringtone sound for [expectedToneUri] (or when OS channel
+     * inspection is unavailable).
+     */
+    fun currentIncomingCallChannelSoundMatches(
+        context: Context,
+        revision: Int,
+        expectedToneUri: String?,
+    ): Boolean {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return true
+        val channelId = incomingCallChannelId(revision)
+        val existing = runCatching { nm.getNotificationChannel(channelId) }.getOrNull() ?: return true
+        val expectedSound = resolveIncomingRingtoneSoundUri(context, expectedToneUri)
+        return existing.sound == expectedSound
+    }
+
+    private fun createIncomingCallChannel(
+        localized: Context,
+        channelId: String,
+        toneUri: String?,
+        priorChannel: NotificationChannel?,
+    ): NotificationChannel {
+        val ringtoneAudioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val importance = priorChannel?.importance ?: NotificationManager.IMPORTANCE_HIGH
+        return NotificationChannel(
+            channelId,
+            localized.getString(R.string.voice_incoming_channel),
+            importance,
+        ).apply {
+            if (priorChannel != null) {
+                enableVibration(priorChannel.shouldVibrate())
+                if (priorChannel.vibrationPattern != null) {
+                    vibrationPattern = priorChannel.vibrationPattern
+                }
+                lightColor = priorChannel.lightColor
+                enableLights(priorChannel.shouldShowLights())
+                lockscreenVisibility = priorChannel.lockscreenVisibility
+                setShowBadge(priorChannel.canShowBadge())
+                setBypassDnd(priorChannel.canBypassDnd())
+            } else {
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            if (Prefs.isSilentNotificationTone(toneUri)) {
+                setSound(null, null)
+            } else {
+                setSound(resolveIncomingRingtoneSoundUri(localized, toneUri), ringtoneAudioAttributes)
+            }
+        }
+    }
+
+    internal fun resolveIncomingRingtoneSoundUri(
+        context: Context,
+        toneUri: String?,
+    ): Uri? {
+        if (Prefs.isSilentNotificationTone(toneUri)) return null
+        val defaultUri = runCatching {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        }.getOrNull() ?: Settings.System.DEFAULT_RINGTONE_URI
+        val normalized = Prefs.normalizeNotificationToneUri(toneUri) ?: return defaultUri
+        val parsed = runCatching { normalized.toUri() }.getOrNull() ?: return defaultUri
+        val playable = runCatching { RingtoneManager.getRingtone(context, parsed) != null }.getOrDefault(false)
+        return if (playable) parsed else defaultUri
+    }
+
     fun canPostNotifications(context: Context): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
 
-    fun buildIncomingCallNotification(context: Context, call: IncomingVoiceCall): Notification {
+    fun buildIncomingCallNotification(
+        context: Context,
+        call: IncomingVoiceCall,
+        channelRevision: Int? = null,
+    ): Notification {
         val localized = LocalizedContextProvider.wrap(context)
+        val activeChannelId = incomingCallChannelId(
+            channelRevision ?: runCatching { Prefs(context).incomingVoiceCallChannelRevision }
+                .getOrDefault(DEFAULT_INCOMING_CALL_CHANNEL_REVISION),
+        )
         val text = formatIncomingCallNotificationText(
             call = call,
             incomingCallTitle = localized.getString(R.string.voice_incoming_call_title),
@@ -186,7 +320,7 @@ object VoiceCallNotifications {
             action = ACTION_REJECT_INCOMING_CALL,
             callId = call.callId,
         )
-        val notification = NotificationCompat.Builder(localized, CHANNEL_INCOMING_CALL)
+        val notification = NotificationCompat.Builder(localized, activeChannelId)
             .setContentTitle(text.title)
             .setContentText(text.subtitle)
             .setSmallIcon(android.R.drawable.sym_action_call)
@@ -201,32 +335,142 @@ object VoiceCallNotifications {
         return notification
     }
 
-    fun showIncomingCall(context: Context, call: IncomingVoiceCall): Boolean {
+    fun showIncomingCall(
+        context: Context,
+        call: IncomingVoiceCall,
+        channelRevision: Int? = null,
+        toneUri: String? = null,
+    ): Boolean {
         if (!canPostNotifications(context)) return false
         val nm = context.getSystemService(NotificationManager::class.java) ?: return false
-        ensureChannels(context, nm)
-        val notification = buildIncomingCallNotification(context, call)
-        return runCatching {
-            nm.notify(NOTIFICATION_ID_INCOMING_CALL, notification)
-            true
-        }.getOrDefault(false)
+        val resolvedRevision = (
+            channelRevision ?: runCatching { Prefs(context).incomingVoiceCallChannelRevision }
+                .getOrDefault(DEFAULT_INCOMING_CALL_CHANNEL_REVISION)
+            ).coerceAtLeast(DEFAULT_INCOMING_CALL_CHANNEL_REVISION)
+        ensureChannels(
+            context = context,
+            nm = nm,
+            incomingRevision = resolvedRevision,
+            incomingToneUri = if (channelRevision != null) {
+                toneUri
+            } else {
+                toneUri ?: runCatching { Prefs(context).incomingVoiceCallRingtoneUri }.getOrNull()
+            },
+        )
+        return routeIncomingCallNotification(
+            isServiceAvailable = { ViewerService.isRunning && ViewerService.activeInstance != null },
+            buildCallStyle = { buildIncomingCallNotification(context, call, channelRevision = resolvedRevision) },
+            showInService = { notification -> ViewerService.showIncomingCallNotification(notification) },
+            buildFallback = { buildIncomingCallFallbackNotification(context, call, channelRevision = resolvedRevision) },
+            postFallback = { notification ->
+                nm.notify(NOTIFICATION_ID_INCOMING_CALL, notification)
+                true
+            },
+        )
     }
 
     fun dismissIncomingCall(context: Context) {
+        val _ = ViewerService.dismissIncomingCallNotification()
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val _ = runCatching { nm.cancel(NOTIFICATION_ID_INCOMING_CALL) }
+    }
+
+    /**
+     * Builds a standard high-priority incoming-call notification without `CallStyle` for use
+     * when [ViewerService] is unavailable so Android 14+ does not reject the alert.
+     */
+    fun buildIncomingCallFallbackNotification(
+        context: Context,
+        call: IncomingVoiceCall,
+        channelRevision: Int? = null,
+    ): Notification {
+        val localized = LocalizedContextProvider.wrap(context)
+        val activeChannelId = incomingCallChannelId(
+            channelRevision ?: runCatching { Prefs(context).incomingVoiceCallChannelRevision }
+                .getOrDefault(DEFAULT_INCOMING_CALL_CHANNEL_REVISION),
+        )
+        val text = formatIncomingCallNotificationText(
+            call = call,
+            incomingCallTitle = localized.getString(R.string.voice_incoming_call_title),
+            incomingGroupCallTitle = localized.getString(R.string.voice_incoming_group_call_title),
+        )
+        val acceptPending = acceptIncomingCallPendingIntent(
+            context = context,
+            callId = call.callId,
+        )
+        val rejectPending = actionBroadcastPendingIntent(
+            context = context,
+            action = ACTION_REJECT_INCOMING_CALL,
+            callId = call.callId,
+        )
+        val notification = NotificationCompat.Builder(localized, activeChannelId)
+            .setContentTitle(text.title)
+            .setContentText(text.subtitle)
+            .setSmallIcon(android.R.drawable.sym_action_call)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setContentIntent(openVoiceUiPendingIntent(context))
+            .addAction(
+                android.R.drawable.ic_menu_call,
+                localized.getString(R.string.social_voice_call_accept),
+                acceptPending,
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                localized.getString(R.string.social_voice_call_decline),
+                rejectPending,
+            )
+            .build()
+        notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        return notification
+    }
+
+    internal fun routeIncomingCallNotification(
+        isServiceAvailable: () -> Boolean,
+        buildCallStyle: () -> Notification,
+        showInService: (Notification) -> Boolean,
+        buildFallback: () -> Notification,
+        postFallback: (Notification) -> Boolean,
+        logWarning: (String, Throwable?) -> Unit = { message, error ->
+            val _ = runCatching {
+                if (error != null) Log.w(TAG, message, error) else Log.w(TAG, message)
+            }
+        },
+    ): Boolean {
+        if (isServiceAvailable()) {
+            val hosted = runCatching {
+                showInService(buildCallStyle())
+            }.getOrElse { error ->
+                logWarning("ViewerService incoming CallStyle promotion failed; falling back", error)
+                false
+            }
+            if (hosted) return true
+        }
+        return runCatching {
+            val posted = postFallback(buildFallback())
+            if (!posted) {
+                logWarning("Failed to post incoming call notification via ViewerService and fallback", null)
+            }
+            posted
+        }.getOrElse { error ->
+            logWarning("Failed to post incoming call notification via ViewerService and fallback", error)
+            false
+        }
     }
 
     /** Deterministic notification ID for a missed voice call keyed by session ID. */
     fun missedCallNotificationId(sessionKey: String): Int = NOTIFICATION_ID_MISSED_CALL_BASE + ((sessionKey.hashCode() and 0x7FFF) % 1000)
 
-    /** Builds a MainActivity PendingIntent that starts a return call for a missed voice call. */
+    /** Builds a non-exported trampoline PendingIntent that starts a return call for a missed voice call. */
     fun callBackMissedCallPendingIntent(
         context: Context,
         call: IncomingVoiceCall,
     ): PendingIntent {
         val sessionKey = call.sessionId.toString()
-        val intent = Intent(context, MainActivity::class.java).apply {
+        val intent = Intent(context, VoiceCallAcceptActivity::class.java).apply {
             action = ACTION_CALL_BACK_MISSED_CALL
             putExtra(EXTRA_VOICE_SESSION_ID, sessionKey)
             call.callerId?.let { putExtra(EXTRA_VOICE_CALLER_ID, it.toString()) }
@@ -378,6 +622,7 @@ internal class VoiceCallActionDispatcher(
     private val onToggleMute: () -> Unit,
     private val onHangUp: () -> Unit,
     private val onDismissIncomingNotification: () -> Unit,
+    private val onToggleSpeaker: () -> Unit = {},
 ) {
     fun dispatch(action: String?, callId: String?): Boolean = when (action) {
         VoiceCallNotifications.ACTION_ACCEPT_INCOMING_CALL -> {
@@ -395,6 +640,11 @@ internal class VoiceCallActionDispatcher(
 
         VoiceCallNotifications.ACTION_TOGGLE_MUTE -> {
             onToggleMute()
+            true
+        }
+
+        VoiceCallNotifications.ACTION_TOGGLE_SPEAKER -> {
+            onToggleSpeaker()
             true
         }
 
@@ -426,4 +676,28 @@ internal fun registerVoiceCallChannels(
     createIncomingChannel()
     createActiveChannel()
     createMissedChannel()
+}
+
+/**
+ * Pure-Kotlin helper rotating the incoming voice call channel ID from [previousRevision] to
+ * [nextRevision] with [toneUri], creating the new revision before deleting the superseded ID.
+ */
+internal fun rotateIncomingCallChannel(
+    previousRevision: Int,
+    nextRevision: Int,
+    toneUri: String?,
+    deleteChannel: (String) -> Unit,
+    createChannel: (String, String?) -> Unit,
+): String {
+    val priorId = VoiceCallNotifications.incomingCallChannelId(previousRevision)
+    val nextId = VoiceCallNotifications.incomingCallChannelId(nextRevision)
+    createChannel(nextId, toneUri)
+    if (priorId != nextId) {
+        try {
+            deleteChannel(priorId)
+        } catch (_: Exception) {
+            // Ignore OEM NotificationManager failures when deleting prior channel revision.
+        }
+    }
+    return nextId
 }

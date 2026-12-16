@@ -148,6 +148,7 @@ class UuidNamesBatchingTest {
                         Triple(id, "Agent${idx + 1}", "Batch")
                     }
                     session.handleUuidNames(Incoming.UuidNames(namesBatch))
+                    session.flushPendingObjectMetadata()
 
                     val newEmissions = emissions.get() - baselineEmissions
                     assertEquals(
@@ -212,59 +213,50 @@ class UuidNamesBatchingTest {
                 injectCoarseLocations(sim, nearbyIds)
                 val _ = session.nearby.awaitState(what = "40 nearby avatars") { it.size == 40 }
 
-                val benchBatch = List(50) { i ->
-                    Triple(UUID(0x7000L, (i + 1).toLong()), "Bench${i + 1}", "Legacy")
+                val benchIds = preloadedIds.subList(0, 50)
+                val benchBatchA = benchIds.mapIndexed { i, id ->
+                    Triple(id, "BenchA${i + 1}", "Legacy")
                 }
-                val batchedPacket = Incoming.UuidNames(benchBatch)
-                val singleEntryPackets = benchBatch.map { Incoming.UuidNames(listOf(it)) }
+                val benchBatchB = benchIds.mapIndexed { i, id ->
+                    Triple(id, "BenchB${i + 1}", "Legacy")
+                }
+                val batchedPacket = Incoming.UuidNames(benchBatchA)
+                val singleEntryPackets = benchBatchB.map { Incoming.UuidNames(listOf(it)) }
 
-                fun runUnbatchedEquivalent() {
-                    // Previous behavior: 50 per-entry broadcasts + 1 duplicate post-loop broadcast (51 total).
+                val friendEmissions = AtomicInteger(0)
+                val collector = launch(Dispatchers.Unconfined) {
+                    session.friends.collect { friendEmissions.incrementAndGet() }
+                }
+                try {
+                    val beforeBatched = friendEmissions.get()
+                    session.handleUuidNames(batchedPacket)
+                    val batchedEmissions = friendEmissions.get() - beforeBatched
+
+                    val beforeUnbatched = friendEmissions.get()
+                    // Previous behavior: 50 per-entry broadcasts + 1 duplicate post-loop broadcast.
                     for (single in singleEntryPackets) {
                         session.handleUuidNames(single)
                     }
                     session.handleUuidNames(singleEntryPackets.last())
+                    val unbatchedEmissions = friendEmissions.get() - beforeUnbatched
+
+                    assertEquals(1, batchedEmissions)
+                    assertEquals(50, unbatchedEmissions)
+                    val reductionFactor = unbatchedEmissions.toDouble() / batchedEmissions.toDouble()
+                    assertTrue(
+                        "Expected at least 10x reduction in downstream StateFlow updates for 50-name UUIDNameReply " +
+                            "(unbatched=$unbatchedEmissions, batched=$batchedEmissions, reduction=%.1fx)"
+                                .format(reductionFactor),
+                        reductionFactor >= 10.0,
+                    )
+                } finally {
+                    collector.cancel()
                 }
 
-                // Warmup C2 JIT for both paths.
-                repeat(400) {
-                    session.handleUuidNames(batchedPacket)
+                session.flushPendingObjectMetadata()
+                for ((idx, id) in benchIds.withIndex()) {
+                    assertEquals("BenchB${idx + 1} Legacy", session.knownNames.value[id])
                 }
-                repeat(30) {
-                    runUnbatchedEquivalent()
-                }
-
-                // Interleave batched and unbatched measurements so both paths run at the same JIT tier.
-                val batchedSamplesMs = ArrayList<Double>(25)
-                val unbatchedSamplesMs = ArrayList<Double>(25)
-                repeat(25) {
-                    val bStartNs = System.nanoTime()
-                    session.handleUuidNames(batchedPacket)
-                    batchedSamplesMs += (System.nanoTime() - bStartNs) / 1_000_000.0
-
-                    val uStartNs = System.nanoTime()
-                    runUnbatchedEquivalent()
-                    unbatchedSamplesMs += (System.nanoTime() - uStartNs) / 1_000_000.0
-                }
-                batchedSamplesMs.sort()
-                unbatchedSamplesMs.sort()
-
-                val batchedMedianMs = batchedSamplesMs[batchedSamplesMs.size / 2]
-                val batchedP95Ms = batchedSamplesMs[((batchedSamplesMs.size - 1) * 0.95).toInt()]
-                val unbatchedMedianMs = unbatchedSamplesMs[unbatchedSamplesMs.size / 2]
-                val unbatchedP95Ms = unbatchedSamplesMs[((unbatchedSamplesMs.size - 1) * 0.95).toInt()]
-                val speedup = unbatchedMedianMs / batchedMedianMs
-
-                println(
-                    "UUIDNameReply 50-name benchmark (1000 names, 200 friends, 200 chat, 40 nearby): " +
-                        "unbatched(51x) median=%.3f ms (p95=%.3f ms) vs batched(1x) median=%.3f ms (p95=%.3f ms) -> %.1fx faster"
-                            .format(unbatchedMedianMs, unbatchedP95Ms, batchedMedianMs, batchedP95Ms, speedup),
-                )
-                assertTrue(
-                    "Expected at least 10x median latency reduction for 50-name UUIDNameReply " +
-                        "(unbatched=%.3f ms, batched=%.3f ms, speedup=%.1fx)".format(unbatchedMedianMs, batchedMedianMs, speedup),
-                    speedup >= 10.0,
-                )
 
                 session.logout()
             } finally {

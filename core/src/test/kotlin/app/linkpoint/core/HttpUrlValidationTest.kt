@@ -2,21 +2,20 @@ package app.linkpoint.core
 
 import app.linkpoint.core.net.UrlConnectionHttp
 import com.sun.net.httpserver.HttpServer
-import java.net.InetSocketAddress
-import java.net.MalformedURLException
-import java.net.URISyntaxException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.net.InetSocketAddress
+import java.net.MalformedURLException
+import java.net.URISyntaxException
 
 class HttpUrlValidationTest {
     private val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
 
-    private fun Throwable.hasCause(predicate: (Throwable) -> Boolean): Boolean =
-        generateSequence(cause) { it.cause }.any(predicate)
+    private fun Throwable.hasCause(predicate: (Throwable) -> Boolean): Boolean = generateSequence(cause) { it.cause }.any(predicate)
 
     private suspend inline fun <reified T : Throwable> assertThrowsSuspend(
         urlDescription: String,

@@ -33,6 +33,7 @@ class WorldToolHostSplitTest {
             ActiveWorldTool.QUICK_PREFS,
             ActiveWorldTool.AO,
             ActiveWorldTool.BODY_SHAPE,
+            ActiveWorldTool.OUTFITS,
             ActiveWorldTool.PHOTOTOOLS,
             ActiveWorldTool.EEP_EDITOR,
             ActiveWorldTool.POSER,
@@ -185,7 +186,7 @@ class WorldToolHostSplitTest {
                 dockedBlock.contains("testTag(\"world_cam_bottom_sheet\")") &&
                 dockedBlock.contains("testTag(\"world_camera_controls_panel\")"),
         )
-        for (tool in listOf("QUICK_PREFS", "AO", "PHOTOTOOLS", "EEP_EDITOR", "POSER", "BODY_SHAPE", "BUILD_STUDIO")) {
+        for (tool in listOf("QUICK_PREFS", "AO", "PHOTOTOOLS", "EEP_EDITOR", "POSER", "BODY_SHAPE", "OUTFITS", "BUILD_STUDIO")) {
             assertTrue("Docked host must route ActiveWorldTool.$tool", dockedBlock.contains("ActiveWorldTool.$tool"))
         }
 

@@ -31,8 +31,7 @@ class VoiceApmConfigTest {
     }
 
     @Test fun echoOffDisablesEchoCancellerOnly() {
-        val plan = VoiceApmConfig.fromSettings(
-            VoiceProcessingSettings(echoCancellation = false))
+        val plan = VoiceApmConfig.fromSettings(VoiceProcessingSettings(echoCancellation = false))
         assertFalse(plan.echoCancellerEnabled)
         assertTrue(plan.gainController2Enabled)
         assertTrue(plan.noiseSuppressionEnabled)
@@ -40,8 +39,7 @@ class VoiceApmConfigTest {
     }
 
     @Test fun agcOffDisablesGainController2Only() {
-        val plan = VoiceApmConfig.fromSettings(
-            VoiceProcessingSettings(automaticGainControl = false))
+        val plan = VoiceApmConfig.fromSettings(VoiceProcessingSettings(automaticGainControl = false))
         assertFalse(plan.gainController2Enabled)
         assertTrue(plan.echoCancellerEnabled)
         assertTrue(plan.noiseSuppressionEnabled)
@@ -50,8 +48,7 @@ class VoiceApmConfigTest {
     }
 
     @Test fun noiseNoneDisablesSuppressionWithNoLevel() {
-        val plan = VoiceApmConfig.fromSettings(
-            VoiceProcessingSettings(noiseSuppressionLevel = VoiceProcessingSettings.NS_NONE))
+        val plan = VoiceApmConfig.fromSettings(VoiceProcessingSettings(noiseSuppressionLevel = VoiceProcessingSettings.NS_NONE))
         assertFalse(plan.noiseSuppressionEnabled)
         assertNull(plan.noiseSuppressionLevel)
         assertTrue(plan.echoCancellerEnabled)
@@ -66,8 +63,7 @@ class VoiceApmConfigTest {
             VoiceProcessingSettings.NS_VERY_HIGH to VoiceApmConfig.NoiseSuppressionLevel.VERY_HIGH,
         )
         for ((level, native) in expected) {
-            val plan = VoiceApmConfig.fromSettings(
-                VoiceProcessingSettings(noiseSuppressionLevel = level))
+            val plan = VoiceApmConfig.fromSettings(VoiceProcessingSettings(noiseSuppressionLevel = level))
             assertTrue(plan.noiseSuppressionEnabled)
             assertEquals("level $level", native, plan.noiseSuppressionLevel)
         }
@@ -78,7 +74,9 @@ class VoiceApmConfigTest {
             VoiceProcessingSettings(
                 echoCancellation = false,
                 automaticGainControl = false,
-                noiseSuppressionLevel = VoiceProcessingSettings.NS_NONE))
+                noiseSuppressionLevel = VoiceProcessingSettings.NS_NONE,
+            ),
+        )
         assertFalse(plan.echoCancellerEnabled)
         assertFalse(plan.gainController2Enabled)
         assertFalse(plan.noiseSuppressionEnabled)
@@ -98,12 +96,10 @@ class VoiceApmConfigTest {
     }
 
     @Test fun outOfRangeLevelCoercesInsteadOfCrashing() {
-        val high = VoiceApmConfig.fromSettings(
-            VoiceProcessingSettings(noiseSuppressionLevel = 99))
+        val high = VoiceApmConfig.fromSettings(VoiceProcessingSettings(noiseSuppressionLevel = 99))
         assertTrue(high.noiseSuppressionEnabled)
         assertEquals(VoiceApmConfig.NoiseSuppressionLevel.VERY_HIGH, high.noiseSuppressionLevel)
-        val low = VoiceApmConfig.fromSettings(
-            VoiceProcessingSettings(noiseSuppressionLevel = -3))
+        val low = VoiceApmConfig.fromSettings(VoiceProcessingSettings(noiseSuppressionLevel = -3))
         assertFalse(low.noiseSuppressionEnabled)
         assertNull(low.noiseSuppressionLevel)
     }
@@ -112,7 +108,8 @@ class VoiceApmConfigTest {
         val settings = VoiceProcessingSettings(
             echoCancellation = false,
             automaticGainControl = true,
-            noiseSuppressionLevel = VoiceProcessingSettings.NS_HIGH)
+            noiseSuppressionLevel = VoiceProcessingSettings.NS_HIGH,
+        )
         val parsed = VoiceProcessingSettings.parse(settings.serialize())
         val plan = VoiceApmConfig.fromSettings(parsed)
         assertFalse(plan.echoCancellerEnabled)

@@ -18,11 +18,16 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -171,12 +176,13 @@ class InventoryBatchFetchTest {
                 assertEquals(listOf("Item3"), inv.items[f3].orEmpty().map { it.name })
                 assertEquals(listOf("Item4"), inv.items[f4].orEmpty().map { it.name })
 
-                // First POST asks for all 4 deduplicated folders; f1 succeeds and only f2, f3, f4 retry individually.
+                // First POST asks for all 4 deduplicated folders; f1 succeeds and only f2, f3, f4 retry concurrently.
                 assertEquals(4, grid.inventoryFetchBatchRequests.size)
                 assertEquals(listOf(f1, f2, f3, f4), grid.inventoryFetchBatchRequests[0])
-                assertEquals(listOf(f2), grid.inventoryFetchBatchRequests[1])
-                assertEquals(listOf(f3), grid.inventoryFetchBatchRequests[2])
-                assertEquals(listOf(f4), grid.inventoryFetchBatchRequests[3])
+                assertEquals(
+                    setOf(listOf(f2), listOf(f3), listOf(f4)),
+                    grid.inventoryFetchBatchRequests.drop(1).toSet(),
+                )
 
                 session.logout()
             } finally {
@@ -633,6 +639,373 @@ class InventoryBatchFetchTest {
                 assertTrue(folderB in batchResult2.loadedIds)
                 assertEquals("Manual + batch for folderB must issue only 1 fetch", 1, folderRequestCounts[folderB]?.get())
                 assertTrue(folderB in session.inventory.value.loaded)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `multi-chunk fetchInventoryFolders and fetchInventoryFoldersBatch bound concurrency to INVENTORY_FETCH_CONCURRENCY`(): Unit = runBlocking {
+        val folderCount = ViewerSession.INVENTORY_FETCH_BATCH_SIZE * (ViewerSession.INVENTORY_FETCH_CONCURRENCY + 1)
+        val groupA = (0 until folderCount).map { idx -> UUID(0, 7000L + idx) }
+        val groupB = (0 until folderCount).map { idx -> UUID(0, 7200L + idx) }
+        val grid = MockGrid().apply {
+            extraSkeletonFolders += (groupA + groupB).mapIndexed { idx, id ->
+                MockGrid.MockInventoryFolderSpec(id, MockGrid.INV_ROOT, "ConcFolder$idx")
+            }
+        }
+        grid.start().use {
+            val baseHttp = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    baseHttp,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "bounded-concurrency"),
+                )
+                val inFlight = AtomicInteger(0)
+                val maxInFlight = AtomicInteger(0)
+                var barrierReached = CompletableDeferred<Unit>()
+                var releaseBarrier = CompletableDeferred<Unit>()
+
+                val interceptHttp = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = baseHttp.get(url, headers, timeoutMs, maxResponseBytes)
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse {
+                        if (url.endsWith("/inv")) {
+                            val current = inFlight.incrementAndGet()
+                            maxInFlight.accumulateAndGet(current, ::maxOf)
+                            try {
+                                if (current >= ViewerSession.INVENTORY_FETCH_CONCURRENCY) {
+                                    val _ = barrierReached.complete(Unit)
+                                }
+                                withTimeout(2_000L) { releaseBarrier.await() }
+                                return baseHttp.post(url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                            } finally {
+                                val _ = inFlight.decrementAndGet()
+                            }
+                        }
+                        return baseHttp.post(url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                    }
+                }
+
+                val session = ViewerSession(interceptHttp, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                awaitCapabilities(session)
+
+                // 1. fetchInventoryFolders across 5 chunks (60 folders)
+                val fetchJob = async { session.fetchInventoryFolders(groupA) }
+                withTimeout(2_000L) { barrierReached.await() }
+                delay(40)
+                assertEquals(
+                    "fetchInventoryFolders must reach and never exceed INVENTORY_FETCH_CONCURRENCY",
+                    ViewerSession.INVENTORY_FETCH_CONCURRENCY,
+                    maxInFlight.get(),
+                )
+                val _ = releaseBarrier.complete(Unit)
+                fetchJob.await()
+                assertEquals(ViewerSession.INVENTORY_FETCH_CONCURRENCY, maxInFlight.get())
+                assertTrue(groupA.all { it in session.inventory.value.loaded })
+
+                // 2. fetchInventoryFoldersBatch(requireAllRequested = false) across 5 chunks (60 folders)
+                maxInFlight.set(0)
+                barrierReached = CompletableDeferred()
+                releaseBarrier = CompletableDeferred()
+                val batchJob = async { session.fetchInventoryFoldersBatch(groupB, requireAllRequested = false) }
+                withTimeout(2_000L) { barrierReached.await() }
+                delay(40)
+                assertEquals(
+                    "fetchInventoryFoldersBatch must reach and never exceed INVENTORY_FETCH_CONCURRENCY",
+                    ViewerSession.INVENTORY_FETCH_CONCURRENCY,
+                    maxInFlight.get(),
+                )
+                val _ = releaseBarrier.complete(Unit)
+                val batchResult = batchJob.await()
+                assertEquals(ViewerSession.INVENTORY_FETCH_CONCURRENCY, maxInFlight.get())
+                assertEquals(groupB.toSet(), batchResult.loadedIds)
+                assertTrue(groupB.all { it in session.inventory.value.loaded })
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `multi-chunk and omitted-folder retry loads emit a single inventory state update`(): Unit = runBlocking {
+        val directIds = (0 until 48).map { idx -> UUID(0, 7400L + idx) }
+        val retryGroupIds = (0 until 16).map { idx -> UUID(0, 7500L + idx) }
+        val omitFirstAttempt = retryGroupIds.take(4).toSet()
+        val bestEffortIds = (0 until 48).map { idx -> UUID(0, 7600L + idx) }
+
+        val grid = MockGrid().apply {
+            extraSkeletonFolders += (directIds + retryGroupIds + bestEffortIds).mapIndexed { idx, id ->
+                MockGrid.MockInventoryFolderSpec(id, MockGrid.INV_ROOT, "EmitFolder$idx")
+            }
+        }
+        grid.start().use {
+            val baseHttp = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    baseHttp,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "single-commit-emit"),
+                )
+                val attempts = ConcurrentHashMap<UUID, AtomicInteger>()
+                val interceptHttp = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = baseHttp.get(url, headers, timeoutMs, maxResponseBytes)
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse {
+                        if (url.endsWith("/inv")) {
+                            val req = Llsd.parseXml(body) as? Map<*, *>
+                            val requested = (req?.get("folders") as? List<*>).orEmpty().mapNotNull { entry ->
+                                val fm = entry as? Map<*, *>
+                                when (val raw = fm?.get("folder_id")) {
+                                    is UUID -> raw
+                                    is String -> runCatching { UUID.fromString(raw) }.getOrNull()
+                                    else -> null
+                                }
+                            }
+                            if (requested.any { it in omitFirstAttempt }) {
+                                val foldersOut = requested.mapNotNull { fid ->
+                                    val attempt = attempts.computeIfAbsent(fid) { AtomicInteger(0) }.incrementAndGet()
+                                    if (fid in omitFirstAttempt && attempt == 1) {
+                                        null
+                                    } else {
+                                        mapOf(
+                                            "folder_id" to fid,
+                                            "version" to 1,
+                                            "descendents" to 0,
+                                            "categories" to emptyList<Any>(),
+                                            "items" to emptyList<Any>(),
+                                        )
+                                    }
+                                }
+                                return HttpResponse(200, Llsd.toXml(mapOf("folders" to foldersOut)).toByteArray())
+                            }
+                        }
+                        return baseHttp.post(url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                    }
+                }
+
+                val session = ViewerSession(interceptHttp, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                awaitCapabilities(session)
+                // Let initial post-login UDP/capability inventory settles finish before counting emissions.
+                delay(100)
+
+                // 1. Multi-chunk fetchInventoryFolders (4 chunks -> 1 emission)
+                val directEmissions = AtomicInteger(0)
+                val directCollector = launch(Dispatchers.Unconfined) {
+                    session.inventory.drop(1).collect { val _ = directEmissions.incrementAndGet() }
+                }
+                session.fetchInventoryFolders(directIds)
+                directCollector.cancel()
+                assertEquals("4-chunk fetchInventoryFolders must commit in 1 _inventory emission", 1, directEmissions.get())
+                assertTrue(directIds.all { it in session.inventory.value.loaded })
+
+                // 2. Multi-chunk + omitted-folder retries (2 chunks + 4 concurrent retries -> 1 emission)
+                val retryEmissions = AtomicInteger(0)
+                val retryCollector = launch(Dispatchers.Unconfined) {
+                    session.inventory.drop(1).collect { val _ = retryEmissions.incrementAndGet() }
+                }
+                session.fetchInventoryFolders(retryGroupIds)
+                retryCollector.cancel()
+                assertEquals("Multi-chunk + retry fetchInventoryFolders must commit in 1 _inventory emission", 1, retryEmissions.get())
+                assertTrue(retryGroupIds.all { it in session.inventory.value.loaded })
+                assertTrue(omitFirstAttempt.all { attempts[it]?.get() == 2 })
+
+                // 3. Multi-chunk fetchInventoryFoldersBatch(requireAllRequested = false) (4 chunks -> 1 emission)
+                val batchEmissions = AtomicInteger(0)
+                val batchCollector = launch(Dispatchers.Unconfined) {
+                    session.inventory.drop(1).collect { val _ = batchEmissions.incrementAndGet() }
+                }
+                val batchResult = session.fetchInventoryFoldersBatch(bestEffortIds, requireAllRequested = false)
+                batchCollector.cancel()
+                assertEquals("4-chunk fetchInventoryFoldersBatch must commit in 1 _inventory emission", 1, batchEmissions.get())
+                assertEquals(bestEffortIds.toSet(), batchResult.loadedIds)
+                assertTrue(bestEffortIds.all { it in session.inventory.value.loaded })
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `fetchInventoryFolders throws IOException on missing folder while committing already-parsed batches`(): Unit = runBlocking {
+        val okFolders = (0 until 13).map { idx -> UUID(0, 7700L + idx) }
+        val alwaysMissingId = UUID(0, 7798L)
+        val badFolderId = UUID(0, 7799L)
+
+        val grid = MockGrid().apply {
+            extraSkeletonFolders += (okFolders + alwaysMissingId + badFolderId).mapIndexed { idx, id ->
+                MockGrid.MockInventoryFolderSpec(id, MockGrid.INV_ROOT, "MissingTest$idx")
+            }
+        }
+        grid.start().use {
+            val baseHttp = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    baseHttp,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "missing-partial-commit"),
+                )
+                val interceptHttp = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = baseHttp.get(url, headers, timeoutMs, maxResponseBytes)
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse {
+                        if (url.endsWith("/inv")) {
+                            val req = Llsd.parseXml(body) as? Map<*, *>
+                            val requested = (req?.get("folders") as? List<*>).orEmpty().mapNotNull { entry ->
+                                val fm = entry as? Map<*, *>
+                                when (val raw = fm?.get("folder_id")) {
+                                    is UUID -> raw
+                                    is String -> runCatching { UUID.fromString(raw) }.getOrNull()
+                                    else -> null
+                                }
+                            }
+                            val foldersOut = ArrayList<Map<String, Any>>()
+                            val badOut = ArrayList<Map<String, Any>>()
+                            for (fid in requested) {
+                                when (fid) {
+                                    alwaysMissingId -> {
+                                        // Persistently omitted from responses.
+                                    }
+
+                                    badFolderId -> {
+                                        badOut += mapOf("folder_id" to fid, "error" to "Folder inaccessible")
+                                    }
+
+                                    else -> {
+                                        foldersOut += mapOf(
+                                            "folder_id" to fid,
+                                            "version" to 1,
+                                            "descendents" to 0,
+                                            "categories" to emptyList<Any>(),
+                                            "items" to emptyList<Any>(),
+                                        )
+                                    }
+                                }
+                            }
+                            val payload = buildMap<String, Any> {
+                                put("folders", foldersOut)
+                                if (badOut.isNotEmpty()) {
+                                    put("bad_folders", badOut)
+                                }
+                            }
+                            return HttpResponse(200, Llsd.toXml(payload).toByteArray())
+                        }
+                        return baseHttp.post(url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                    }
+                }
+
+                val session = ViewerSession(interceptHttp, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                awaitCapabilities(session)
+
+                // Multi-chunk request where 1 folder is persistently omitted: must throw IOException AND commit the 13 valid folders.
+                try {
+                    session.fetchInventoryFolders(okFolders + alwaysMissingId)
+                    fail("Expected IOException when a requested folder is persistently omitted")
+                } catch (expected: IOException) {
+                    assertTrue(expected.message.orEmpty().contains("did not return"))
+                }
+                val loadedAfterPartial = session.inventory.value.loaded
+                assertTrue("Already-parsed folders must be committed before throwing", okFolders.all { it in loadedAfterPartial })
+                assertFalse("Missing folder must remain unloaded", alwaysMissingId in loadedAfterPartial)
+
+                // Single-folder request reported in bad_folders: must preserve throwOnSingleBadFolder = true error path.
+                try {
+                    session.fetchInventoryFolders(listOf(badFolderId))
+                    fail("Expected IOException when single requested folder is in bad_folders")
+                } catch (expected: IOException) {
+                    assertTrue(expected.message.orEmpty().contains("Folder inaccessible"))
+                }
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `parallel multi-chunk fetchInventoryFolders beats sequential 100ms RTT waterfall`(): Unit = runBlocking {
+        val folderIds = (0 until 48).map { idx -> UUID(0, 7800L + idx) }
+        val grid = MockGrid().apply {
+            extraSkeletonFolders += folderIds.mapIndexed { idx, id ->
+                MockGrid.MockInventoryFolderSpec(id, MockGrid.INV_ROOT, "BenchFolder$idx")
+            }
+        }
+        grid.start().use {
+            val baseHttp = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    baseHttp,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "rtt-bench"),
+                )
+                val rttMs = 100L
+                val delayedHttp = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = baseHttp.get(url, headers, timeoutMs, maxResponseBytes)
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse {
+                        if (url.endsWith("/inv")) {
+                            delay(rttMs)
+                        }
+                        return baseHttp.post(url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                    }
+                }
+
+                val session = ViewerSession(delayedHttp, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                awaitCapabilities(session)
+                grid.inventoryFetchBatchRequests.clear()
+
+                val startNs = System.nanoTime()
+                session.fetchInventoryFolders(folderIds)
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+                assertEquals(4, grid.inventoryFetchBatchRequests.size)
+                assertTrue(folderIds.all { it in session.inventory.value.loaded })
+                // Sequential 4 chunks * 100 ms RTT takes >= 400 ms; 4-way parallel completes in ~1 RTT.
+                assertTrue(
+                    "Expected parallel 4-chunk fetch at ${rttMs}ms RTT to beat sequential 400ms floor, took ${elapsedMs}ms",
+                    elapsedMs < 350L,
+                )
 
                 session.logout()
             } finally {

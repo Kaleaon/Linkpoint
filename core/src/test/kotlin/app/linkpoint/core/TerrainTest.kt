@@ -1,9 +1,16 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.mock.TerrainEncoder
+import app.linkpoint.core.model.TerrainInfo
+import app.linkpoint.core.net.Incoming
+import app.linkpoint.core.net.Messages
+import app.linkpoint.core.net.Msg
+import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.terrain.*
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -113,6 +120,28 @@ class TerrainTest {
         val clearedDirty = h.consumeDirtyPatches()
         assertEquals(Heightmap.PATCHES_PER_EDGE * Heightmap.PATCHES_PER_EDGE, clearedDirty.count { it })
         assertFalse(h.isPatchDirty(0, 0))
+    }
+
+    @Test fun heightmapSnapshotHeightsCopiesWithoutConsumingDirtyPatches() {
+        val h = Heightmap()
+        h.put(TerrainPatch(2, 4, FloatArray(256) { 33.25f }))
+        assertTrue(h.isPatchDirty(2, 4))
+
+        val snapshot = h.snapshotHeights()
+        assertEquals(Heightmap.SIZE * Heightmap.SIZE, snapshot.size)
+        val sampleIndex = (4 * 16) * Heightmap.SIZE + (2 * 16)
+        assertEquals(33.25f, snapshot[sampleIndex], 0f)
+
+        // Dirty flags must remain untouched for the 3D terrain mesh builder.
+        assertTrue(h.isPatchDirty(2, 4))
+
+        // Mutating the returned copy or subsequent puts must not alias each other.
+        snapshot[sampleIndex] = -999f
+        assertEquals(33.25f, h.at(2 * 16f, 4 * 16f)!!, 0f)
+        h.put(TerrainPatch(2, 4, FloatArray(256) { 48.5f }))
+        assertEquals(-999f, snapshot[sampleIndex], 0f)
+        assertEquals(48.5f, h.snapshotHeights()[sampleIndex], 0f)
+        assertTrue(h.isPatchDirty(2, 4))
     }
 
     @Test fun compositionRisesWithHeight() {
@@ -286,5 +315,150 @@ class TerrainTest {
         // Post-completion terraforming in the new region is throttled again.
         h.put(TerrainPatch(3, 3, FloatArray(256) { 30f }))
         assertFalse(throttle.shouldRebuild(h, nowNanos = 1_700_000_000L))
+    }
+
+    private fun buildRegionHandshakePrefix(
+        regionName: String,
+        simOwner: UUID,
+        detailIds: List<UUID>,
+        starts: FloatArray,
+        ranges: FloatArray,
+    ): WireWriter {
+        val w = WireWriter()
+            .u32(0x1234L)
+            .u8(13)
+            .str1(regionName)
+            .uuid(simOwner)
+            .bool(true)
+            .f32(20f)
+            .f32(1f)
+            .uuid(UUID.randomUUID())
+        repeat(4) { val _ = w.uuid(Messages.NULL_UUID) }
+        detailIds.forEach { val _ = w.uuid(it) }
+        starts.forEach { val _ = w.f32(it) }
+        ranges.forEach { val _ = w.f32(it) }
+        return w
+    }
+
+    @Test fun regionHandshakeDecodesLegacyOnlyPayloadWithoutRegressions() {
+        val owner = UUID.fromString("00000000-0000-0000-0000-000000000001")
+        val regionId = UUID.fromString("00000000-0000-0000-0000-000000000002")
+        val details = listOf(
+            UUID.fromString("10000000-0000-0000-0000-000000000001"),
+            UUID.fromString("10000000-0000-0000-0000-000000000002"),
+            UUID.fromString("10000000-0000-0000-0000-000000000003"),
+            UUID.fromString("10000000-0000-0000-0000-000000000004"),
+        )
+        val starts = floatArrayOf(10f, 11f, 12f, 13f)
+        val ranges = floatArrayOf(40f, 41f, 42f, 43f)
+
+        // Legacy payload stopping right after RegionInfo.
+        val legacyOnly = buildRegionHandshakePrefix("LegacySim", owner, details, starts, ranges).toByteArray()
+        val decodedLegacy = Messages.parse(Msg.RegionHandshake, legacyOnly) as Incoming.RegionHandshake
+        assertEquals("LegacySim", decodedLegacy.regionName)
+        assertEquals(details, decodedLegacy.terrainDetail)
+        assertArrayEquals(starts, decodedLegacy.terrainStartHeights, 0f)
+        assertArrayEquals(ranges, decodedLegacy.terrainHeightRanges, 0f)
+        assertNull(decodedLegacy.regionId)
+        assertTrue(decodedLegacy.terrainMaterialIds.isEmpty())
+        assertTrue(decodedLegacy.terrainMaterialTransforms.isEmpty())
+
+        val legacyInfo = TerrainInfo(
+            decodedLegacy.terrainDetail,
+            decodedLegacy.terrainStartHeights!!,
+            decodedLegacy.terrainHeightRanges!!,
+        )
+        assertFalse(legacyInfo.hasPbrMaterials)
+        assertEquals(listOf(null, null, null, null), legacyInfo.materialIds)
+
+        // Standard SL payload through RegionInfo4 (no trailing PBR block).
+        val withInfo4 = buildRegionHandshakePrefix("StandardSim", owner, details, starts, ranges)
+            .uuid(regionId)
+            .s32(7)
+            .s32(1)
+            .str1("AWS")
+            .str1("SKU")
+            .str1("Mainland")
+            .u8(1)
+            .u64(0x1234L)
+            .u64(0x1L)
+            .toByteArray()
+        val decodedInfo4 = Messages.parse(Msg.RegionHandshake, withInfo4) as Incoming.RegionHandshake
+        assertEquals(regionId, decodedInfo4.regionId)
+        assertEquals(details, decodedInfo4.terrainDetail)
+        assertTrue(decodedInfo4.terrainMaterialIds.isEmpty())
+    }
+
+    @Test fun regionHandshakeDecodesPbrMaterialIdsAndTransforms() {
+        val owner = UUID.fromString("00000000-0000-0000-0000-000000000010")
+        val regionId = UUID.fromString("00000000-0000-0000-0000-000000000020")
+        val details = List(4) { UUID.fromString("20000000-0000-0000-0000-00000000000${it + 1}") }
+        val starts = floatArrayOf(5f, 6f, 7f, 8f)
+        val ranges = floatArrayOf(30f, 31f, 32f, 33f)
+        val mat0 = UUID.fromString("30000000-0000-0000-0000-000000000001")
+        val mat2 = UUID.fromString("30000000-0000-0000-0000-000000000003")
+
+        val w = buildRegionHandshakePrefix("PbrSim", owner, details, starts, ranges)
+            .uuid(regionId)
+            .s32(7)
+            .s32(1)
+            .str1("Colo")
+            .str1("SKU")
+            .str1("PBR Mainland")
+            .u8(1)
+            .u64(0L)
+            .u64(1L)
+            // Trailing PBR terrain block: count = 1, 4 material UUIDs, 4 TextureTransforms.
+            .u8(1)
+            .uuid(mat0)
+            .uuid(Messages.NULL_UUID)
+            .uuid(mat2)
+            .uuid(Messages.NULL_UUID)
+            // Transform 0
+            .f32(0.25f)
+            .f32(0.5f)
+            .f32(2f)
+            .f32(3f)
+            .f32(0.75f)
+            // Transform 1 (identity)
+            .f32(0f)
+            .f32(0f)
+            .f32(1f)
+            .f32(1f)
+            .f32(0f)
+            // Transform 2 (non-finite values sanitized)
+            .f32(Float.NaN)
+            .f32(Float.POSITIVE_INFINITY)
+            .f32(Float.NaN)
+            .f32(4f)
+            .f32(Float.NEGATIVE_INFINITY)
+            // Transform 3
+            .f32(-0.1f)
+            .f32(0.2f)
+            .f32(0.5f)
+            .f32(0.5f)
+            .f32(1.5f)
+
+        val decoded = Messages.parse(Msg.RegionHandshake, w.toByteArray()) as Incoming.RegionHandshake
+        assertEquals("PbrSim", decoded.regionName)
+        assertEquals(regionId, decoded.regionId)
+        assertEquals(listOf(mat0, null, mat2, null), decoded.terrainMaterialIds)
+        assertEquals(4, decoded.terrainMaterialTransforms.size)
+        assertEquals(TextureTransform(0.25f, 0.5f, 2f, 3f, 0.75f), decoded.terrainMaterialTransforms[0])
+        assertEquals(TextureTransform(), decoded.terrainMaterialTransforms[1])
+        assertEquals(TextureTransform(0f, 0f, 1f, 4f, 0f), decoded.terrainMaterialTransforms[2])
+        assertEquals(TextureTransform(-0.1f, 0.2f, 0.5f, 0.5f, 1.5f), decoded.terrainMaterialTransforms[3])
+
+        val terrainInfo = TerrainInfo(
+            detailTextureIds = decoded.terrainDetail,
+            startHeights = decoded.terrainStartHeights!!,
+            heightRanges = decoded.terrainHeightRanges!!,
+            materialIds = decoded.terrainMaterialIds,
+            materialTransforms = decoded.terrainMaterialTransforms,
+        )
+        assertTrue(terrainInfo.hasPbrMaterials)
+        assertEquals(mat0, terrainInfo.materialIds[0])
+        assertNull(terrainInfo.materialIds[1])
+        assertEquals(mat2, terrainInfo.materialIds[2])
     }
 }

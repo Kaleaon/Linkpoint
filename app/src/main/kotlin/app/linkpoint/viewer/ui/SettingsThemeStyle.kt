@@ -232,7 +232,7 @@ fun SettingsHeroBanner(
     val accent = SettingsThemeStyle.sectionAccent(SettingsSectionRole.OVERVIEW, group, cs, lp)
 
     ThemedToolPanel(
-        title = "Linkpoint Settings",
+        title = stringResource(R.string.settings_brand_header_title),
         subtitle = "${layout.name} · ${palette.name} · ${group.label}",
         accentColor = accent,
     ) {

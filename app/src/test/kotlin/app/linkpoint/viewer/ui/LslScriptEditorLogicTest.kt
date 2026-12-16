@@ -111,10 +111,171 @@ class LslScriptEditorLogicTest {
     }
 
     @Test
-    fun isNewScriptAssetDetectsNullAndZeroUuids() {
-        assertTrue(LslScriptEditorLogic.isNewScriptAsset(null))
-        assertTrue(LslScriptEditorLogic.isNewScriptAsset(UUID(0L, 0L)))
-        assertFalse(LslScriptEditorLogic.isNewScriptAsset(UUID.fromString("12345678-1234-4123-8123-123456789abc")))
+    fun canSaveBlocksWhenReadOnlyOrSourceNotLoaded() {
+        assertFalse(
+            LslScriptEditorLogic.canSave(
+                saving = false,
+                loading = false,
+                loadError = null,
+                hasLoadedSource = false,
+                readOnly = false,
+            ),
+        )
+        assertFalse(
+            LslScriptEditorLogic.canSave(
+                saving = false,
+                loading = false,
+                loadError = null,
+                hasLoadedSource = true,
+                readOnly = true,
+            ),
+        )
+        assertFalse(
+            LslScriptEditorLogic.canSave(
+                saving = false,
+                loading = false,
+                loadError = "Simulator denied access",
+                hasLoadedSource = false,
+                readOnly = false,
+            ),
+        )
+        assertTrue(
+            LslScriptEditorLogic.canSave(
+                saving = false,
+                loading = false,
+                loadError = null,
+                hasLoadedSource = true,
+                readOnly = false,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveLoadModeRoutesMaskedTaskScriptsToTransferAndGatesNoModifyScripts() {
+        val concreteAsset = UUID.fromString("12345678-1234-4123-8123-123456789abc")
+
+        assertTrue(LslScriptEditorLogic.isMaskedOrMissingAssetId(null))
+        assertTrue(LslScriptEditorLogic.isMaskedOrMissingAssetId(UUID(0L, 0L)))
+        assertFalse(LslScriptEditorLogic.isMaskedOrMissingAssetId(concreteAsset))
+
+        // Existing modifiable task scripts with masked asset IDs must fetch via SIM_INV_ITEM transfer,
+        // NEVER falling back to NEW_SCRIPT_TEMPLATE.
+        assertEquals(
+            LslScriptLoadMode.TASK_TRANSFER,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = null,
+                isNewScript = false,
+                readOnly = false,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.TASK_TRANSFER,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = UUID(0L, 0L),
+                isNewScript = false,
+                readOnly = false,
+            ),
+        )
+
+        // Existing non-modifiable task scripts open in restricted read-only mode regardless of asset ID.
+        assertEquals(
+            LslScriptLoadMode.TASK_RESTRICTED_READ_ONLY,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = null,
+                isNewScript = false,
+                readOnly = true,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.TASK_RESTRICTED_READ_ONLY,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = UUID(0L, 0L),
+                isNewScript = false,
+                readOnly = true,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.TASK_RESTRICTED_READ_ONLY,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = concreteAsset,
+                isNewScript = false,
+                readOnly = true,
+            ),
+        )
+
+        // Full-perm task scripts and personal inventory scripts with real asset IDs still use ViewerAsset.
+        assertEquals(
+            LslScriptLoadMode.VIEWER_ASSET,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = concreteAsset,
+                isNewScript = false,
+                readOnly = false,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.VIEWER_ASSET,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = false,
+                assetId = concreteAsset,
+                isNewScript = false,
+                readOnly = false,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.VIEWER_ASSET,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = false,
+                assetId = concreteAsset,
+                isNewScript = false,
+                readOnly = true,
+            ),
+        )
+
+        // Existing non-task scripts with a missing/zero asset ID fail closed rather than injecting boilerplate.
+        assertEquals(
+            LslScriptLoadMode.MISSING_ASSET_ERROR,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = false,
+                assetId = null,
+                isNewScript = false,
+                readOnly = false,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.MISSING_ASSET_ERROR,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = false,
+                assetId = UUID(0L, 0L),
+                isNewScript = false,
+                readOnly = false,
+            ),
+        )
+
+        // Only explicitly created brand-new editable scripts seed DEFAULT_LSL_SOURCE.
+        assertEquals(
+            LslScriptLoadMode.NEW_SCRIPT_TEMPLATE,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = true,
+                assetId = null,
+                isNewScript = true,
+                readOnly = false,
+            ),
+        )
+        assertEquals(
+            LslScriptLoadMode.NEW_SCRIPT_TEMPLATE,
+            LslScriptEditorLogic.resolveLoadMode(
+                isTaskScript = false,
+                assetId = null,
+                isNewScript = true,
+                readOnly = false,
+            ),
+        )
     }
 
     @Test

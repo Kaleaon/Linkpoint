@@ -258,10 +258,13 @@ class ParticleEmitter(val params: ParticleParams, seed: Long = System.nanoTime()
         return Vec3(r * cos(a), r * sin(a), z)
     }
 
-    /** Directions between the inner and outer cone angles around +Z. */
+    /** Directions between the inner and outer cone angles (in radians) around +Z. */
     private fun cone(): Vec3 {
-        val theta = params.innerAngle * PI.toFloat() + rand() * (params.outerAngle - params.innerAngle).coerceAtLeast(0f) * PI.toFloat()
-        val phi = rand() * 2 * PI.toFloat()
+        val maxPi = PI.toFloat()
+        val minAngle = minOf(params.innerAngle, params.outerAngle).coerceIn(0f, maxPi)
+        val maxAngle = maxOf(params.innerAngle, params.outerAngle).coerceIn(0f, maxPi)
+        val theta = minAngle + rand() * (maxAngle - minAngle)
+        val phi = rand() * 2 * maxPi
         return Vec3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta))
     }
 

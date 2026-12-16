@@ -1,9 +1,9 @@
 package app.linkpoint.core.voice
 
 import app.linkpoint.core.llsd.Llsd
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * The U-62 moderation eligibility predicate, the parcel-view builder,
@@ -62,8 +62,8 @@ class VoiceModerationTest {
             VoiceModeration.isNearbyChatModerator(
                 ctx(parcel = groupParcel, hasGroupPower = { id, power ->
                     id == group && power == VoiceModeration.GP_SESSION_MODERATOR
-                })
-            )
+                }),
+            ),
         )
         assertFalse(VoiceModeration.isNearbyChatModerator(ctx(parcel = groupParcel)))
     }
@@ -101,7 +101,9 @@ class VoiceModerationTest {
         val both = VoiceModeration.ParcelView.fromFlags(
             7,
             VoiceModeration.PARCEL_FLAG_ALLOW_VOICE_CHAT or VoiceModeration.PARCEL_FLAG_USE_ESTATE_VOICE_CHAN,
-            self, null, false,
+            self,
+            null,
+            false,
         )!!
         assertTrue(both.allowsVoice)
         assertFalse(both.voiceRestricted)

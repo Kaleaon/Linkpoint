@@ -1,8 +1,58 @@
 package app.linkpoint.core.scene
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.env.AuroraAtmosphereFrame
 import app.linkpoint.core.env.AuroraRenderSettings
+import kotlin.math.abs
+import kotlin.math.pow
+
+/**
+ * Unified Filament runtime power-and-load guard state combining Battery Saver, GPU load step-down,
+ * non-normal thermal headroom / throttling, and adaptive frame-governor `CONSERVE` mode.
+ *
+ * Pure Kotlin model in `:core` so post-processing (Bloom, Depth of Field, view quality), offscreen
+ * water refraction, and dynamic sky IBL rebuilds share one source of truth independently of
+ * Android JNI bindings.
+ */
+data class FilamentPowerLoadPolicy(
+    val batterySaverEnabled: Boolean = false,
+    val gpuOverloaded: Boolean = false,
+    val thermalThrottling: Boolean = false,
+    val conserveMode: Boolean = false,
+) {
+    /** True whenever any power, thermal, GPU overload, or budget conservation guard is active. */
+    val isConstrained: Boolean
+        get() = batterySaverEnabled || gpuOverloaded || thermalThrottling || conserveMode
+
+    /** Optional post-processing passes (Bloom, Depth of Field) run only under normal headroom. */
+    val allowOptionalPostFx: Boolean
+        get() = !isConstrained
+
+    /** Offscreen water refraction requires normal power, thermal, GPU, and budget headroom. */
+    val allowWaterRefraction: Boolean
+        get() = !isConstrained
+
+    /** Background `DynamicCubemap` rebuilds and 7-mip uploads pause under any constraint. */
+    val allowDynamicIblRebuilds: Boolean
+        get() = !isConstrained
+
+    /** Amortized local reflection probe cubemap captures pause under any power/thermal constraint. */
+    val allowLocalProbeCapture: Boolean
+        get() = !isConstrained
+
+    /** Ongoing dynamic reflection probe recaptures pause under any power/thermal constraint. */
+    val allowDynamicProbeRecapture: Boolean
+        get() = !isConstrained
+
+    /** Dedicated offscreen planar mirror passes pause under any power/thermal constraint. */
+    val allowPlanarMirrors: Boolean
+        get() = !isConstrained
+
+    /** View-level quality upgrades (MSAA, SSAO, SSR, DPCF/PCSS shadows) step down when constrained. */
+    val allowHighViewQuality: Boolean
+        get() = !isConstrained
+}
 
 /**
  * Resolved Filament 1.81 post-processing & bloom configuration.
@@ -58,6 +108,7 @@ enum class FilamentShadowType {
 data class FilamentViewQualityPlan(
     val antiAliasing: FilamentAntiAliasing,
     val dithering: FilamentDithering,
+    val hdrColorBufferQuality: FilamentQualityLevel = FilamentQualityLevel.MEDIUM,
     val msaaEnabled: Boolean,
     val msaaSampleCount: Int,
     val ssaoEnabled: Boolean,
@@ -66,6 +117,9 @@ data class FilamentViewQualityPlan(
     val ssaoRadius: Float,
     val ssaoIntensity: Float,
     val ssaoBilateralThreshold: Float,
+    val ssaoUpsampling: FilamentQualityLevel = FilamentQualityLevel.LOW,
+    val ssaoBentNormals: Boolean = false,
+    val ssaoSsctEnabled: Boolean = false,
     val ssrEnabled: Boolean,
     val ssrThickness: Float,
     val ssrBias: Float,
@@ -113,10 +167,65 @@ data class WaterAabb(
 )
 
 /**
+ * Resolved Filament `Camera.setExposure(aperture, shutterSpeed, sensitivity)` parameters for
+ * dynamic adaptive exposure.
+ *
+ * Calibrated around Filament's normalized `exposure = 1.0f` baseline (`f/1.0`, `1.2s`, `100 ISO`)
+ * so Linkpoint's non-physical light intensities (`SUN_INTENSITY = 3.0f`, noon IBL `~1.5`) preserve
+ * their baseline brightness when `adaptiveExposureEv = 0f`.
+ *
+ * Keeps [aperture] decoupled from [adaptiveExposureEv] (fixed to the active DoF f-stop or default
+ * `1.0f`) and varies only [sensitivity] so Depth of Field Circle of Confusion stays invariant while
+ * adaptive exposure ramps.
+ */
+data class FilamentCameraExposurePlan(
+    val aperture: Float,
+    val shutterSpeed: Float,
+    val sensitivity: Float,
+    val exposureMultiplier: Float,
+    val adaptiveExposureEv: Float,
+)
+
+/**
+ * Resolved Filament `Camera.setExposure(aperture, shutterSpeed, sensitivity)` parameters.
+ *
+ * Pure Kotlin model in `:core` so unit tests can verify EV100-preserving aperture/shutter pairings
+ * independently of Android JNI bindings.
+ */
+data class FilamentCameraExposure(
+    val aperture: Float,
+    val shutterSpeed: Float,
+    val sensitivity: Float,
+)
+
+/**
  * Pure policy resolvers for Filament-specific post-processing, atmospheric view fog,
  * and reversed-Z sky-dome clipping invariants.
  */
 object FilamentRenderPolicy {
+    /** Filament baseline aperture (f-stop) when DoF is inactive, matching `Camera.setExposure(1.0f)`. */
+    const val DEFAULT_CAMERA_APERTURE_FSTOP: Float = 1.0f
+
+    /** Filament baseline shutter speed (seconds) matching `Camera.setExposure(1.0f)`. */
+    const val BASELINE_CAMERA_SHUTTER_SPEED_SECONDS: Float = 1.2f
+
+    /** Filament baseline sensitivity (ISO) at `f/1.0` and `1.2s` giving `exposure = 1.0f`. */
+    const val BASELINE_CAMERA_SENSITIVITY_ISO: Float = 100.0f
+
+    /** Filament `Camera.setExposure` valid aperture range (f-stops). */
+    const val MIN_CAMERA_APERTURE_FSTOP: Float = 0.5f
+    const val MAX_CAMERA_APERTURE_FSTOP: Float = 64.0f
+
+    /** Filament `Camera.setExposure` valid sensitivity range (ISO). */
+    const val MIN_CAMERA_SENSITIVITY_ISO: Float = 10.0f
+    const val MAX_CAMERA_SENSITIVITY_ISO: Float = 204_800.0f
+
+    /** Minimum sensitivity delta (ISO) before re-issuing `Camera.setExposure`. */
+    const val CAMERA_EXPOSURE_SENSITIVITY_EPSILON: Float = 0.05f
+
+    /** Minimum aperture or shutter speed delta before re-issuing `Camera.setExposure`. */
+    const val CAMERA_EXPOSURE_APERTURE_EPSILON: Float = 0.001f
+
     /**
      * Filament 1.81 uses a reversed-Z depth buffer (`1.0` = near plane, `0.0` = far plane).
      * Sky-dome, cloud, star, and aurora shaders must pin clip-space Z to `0.0` (far plane),
@@ -136,18 +245,172 @@ object FilamentRenderPolicy {
     /** Conservative cap on additive crepuscular god-ray intensity in Filament so it cannot wash out the screen. */
     const val MAX_FILAMENT_GOD_RAYS_STRENGTH: Float = 0.45f
 
+    /** Filament `Camera` default aperture (f/16). */
+    const val DEFAULT_CAMERA_APERTURE: Float = 16f
+
+    /** Filament `Camera` default shutter speed (1/125 s). */
+    const val DEFAULT_CAMERA_SHUTTER_SPEED: Float = 1f / 125f
+
+    /** Filament `Camera` default sensor sensitivity (ISO 100). */
+    const val DEFAULT_CAMERA_SENSITIVITY: Float = 100f
+
+    /** Filament `Camera` default EV100 exposure settings (`f/16`, `1/125s`, `ISO 100`). */
+    val DEFAULT_CAMERA_EXPOSURE: FilamentCameraExposure = FilamentCameraExposure(
+        aperture = DEFAULT_CAMERA_APERTURE,
+        shutterSpeed = DEFAULT_CAMERA_SHUTTER_SPEED,
+        sensitivity = DEFAULT_CAMERA_SENSITIVITY,
+    )
+
+    /**
+     * Resolve Filament `Camera.setExposure` parameters for a requested Depth of Field [apertureFStop]
+     * while preserving Filament's default EV100 (`f/16`, `1/125s`, `ISO 100`).
+     *
+     * Non-finite inputs fall back to [DEFAULT_CAMERA_APERTURE] (`f/16`), and finite values are
+     * clamped to `1.4f..16f` so the compensating shutter speed stays finite and safely inside
+     * Filament's supported range.
+     */
+    fun resolveDofCameraExposure(apertureFStop: Float): FilamentCameraExposure {
+        val safeFStop = if (apertureFStop.isFinite()) {
+            apertureFStop.coerceIn(1.4f, DEFAULT_CAMERA_APERTURE)
+        } else {
+            DEFAULT_CAMERA_APERTURE
+        }
+        val ratio = safeFStop / DEFAULT_CAMERA_APERTURE
+        val shutterSpeed = ratio * ratio / 125f
+        return FilamentCameraExposure(
+            aperture = safeFStop,
+            shutterSpeed = shutterSpeed,
+            sensitivity = DEFAULT_CAMERA_SENSITIVITY,
+        )
+    }
+
+    /**
+     * Resolve the unified Filament runtime power-and-load guard policy from Battery Saver,
+     * GPU load step-down, thermal throttling / non-normal thermal headroom, and `CONSERVE` budget
+     * tier.
+     */
+    fun resolvePowerLoadPolicy(
+        batterySaverEnabled: Boolean = false,
+        gpuOverloaded: Boolean = false,
+        thermalThrottling: Boolean = false,
+        conserveMode: Boolean = false,
+    ): FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(
+        batterySaverEnabled = batterySaverEnabled,
+        gpuOverloaded = gpuOverloaded,
+        thermalThrottling = thermalThrottling,
+        conserveMode = conserveMode,
+    )
+
+    /**
+     * Map a [ToneMapperCurve] to its canonical telemetry label for [RenderPipelineTelemetry].
+     *
+     * [ToneMapperCurve.NEUTRAL] binds Filament's `ToneMapper.Generic()` HDR curve (`"GENERIC"`),
+     * while explicit Phototools selections report `"ACES"`, `"FILMIC"`, or `"LINEAR"`.
+     */
+    fun toneMappingLabel(toneMapper: ToneMapperCurve): String = when (toneMapper) {
+        ToneMapperCurve.NEUTRAL -> "GENERIC"
+        ToneMapperCurve.ACES -> "ACES"
+        ToneMapperCurve.FILMIC -> "FILMIC"
+        ToneMapperCurve.LINEAR -> "LINEAR"
+    }
+
+    /**
+     * Resolve Filament `Camera.setExposure(aperture, shutterSpeed, sensitivity)` parameters for
+     * dynamic adaptive exposure without mutating [ResolvedCinematicGrade].
+     *
+     * - When [adaptiveExposureEnabled] is `false`, [adaptiveExposureEv] is ignored (`0f`) and
+     *   [FilamentCameraExposurePlan.exposureMultiplier] is `1.0f`.
+     * - When [adaptiveExposureEnabled] is `true`, [adaptiveExposureEv] is sanitized and clamped to
+     *   `[AdaptiveExposure.MIN_EV, AdaptiveExposure.MAX_EV]` (`-1.2f..1.0f`), producing
+     *   `exposureMultiplier = 2^ev`.
+     * - `aperture` stays fixed to [dofApertureFStop] when [dofEnabled] is `true`, or
+     *   [DEFAULT_CAMERA_APERTURE_FSTOP] (`1.0f`) otherwise, so Depth of Field Circle of Confusion
+     *   is never altered by adaptive exposure changes.
+     * - `sensitivity` scales by `aperture^2 * exposureMultiplier` around
+     *   [BASELINE_CAMERA_SENSITIVITY_ISO] (`100 ISO`) at [BASELINE_CAMERA_SHUTTER_SPEED_SECONDS]
+     *   (`1.2s`), so Filament's photometric exposure `(shutterSpeed * sensitivity) / (120 * aperture^2)`
+     *   equals `exposureMultiplier` (`1.0f` at `EV = 0f`).
+     */
+    fun resolveCameraExposure(
+        adaptiveExposureEnabled: Boolean,
+        adaptiveExposureEv: Float,
+        dofEnabled: Boolean = false,
+        dofApertureFStop: Float = DEFAULT_CAMERA_APERTURE_FSTOP,
+    ): FilamentCameraExposurePlan {
+        val aperture = if (dofEnabled && dofApertureFStop.isFinite()) {
+            dofApertureFStop.coerceIn(1.4f, 16.0f)
+        } else {
+            DEFAULT_CAMERA_APERTURE_FSTOP
+        }.coerceIn(MIN_CAMERA_APERTURE_FSTOP, MAX_CAMERA_APERTURE_FSTOP)
+        val clampedEv = if (adaptiveExposureEnabled && adaptiveExposureEv.isFinite()) {
+            adaptiveExposureEv.coerceIn(AdaptiveExposure.MIN_EV, AdaptiveExposure.MAX_EV)
+        } else {
+            0f
+        }
+        val exposureMultiplier = 2.0.pow(clampedEv.toDouble()).toFloat()
+        val baselineSensitivity = BASELINE_CAMERA_SENSITIVITY_ISO * aperture * aperture
+        val sensitivity = (baselineSensitivity * exposureMultiplier).coerceIn(
+            MIN_CAMERA_SENSITIVITY_ISO,
+            MAX_CAMERA_SENSITIVITY_ISO,
+        )
+        return FilamentCameraExposurePlan(
+            aperture = aperture,
+            shutterSpeed = BASELINE_CAMERA_SHUTTER_SPEED_SECONDS,
+            sensitivity = sensitivity,
+            exposureMultiplier = exposureMultiplier,
+            adaptiveExposureEv = clampedEv,
+        )
+    }
+
+    /**
+     * Return `true` when [next] differs from [previous] beyond the camera exposure update epsilon,
+     * skipping redundant `Camera.setExposure` JNI calls when adaptive exposure is steady.
+     */
+    fun shouldUpdateCameraExposure(
+        previous: FilamentCameraExposurePlan?,
+        next: FilamentCameraExposurePlan,
+    ): Boolean {
+        if (previous == null) return true
+        return abs(previous.aperture - next.aperture) >= CAMERA_EXPOSURE_APERTURE_EPSILON ||
+            abs(previous.shutterSpeed - next.shutterSpeed) >= CAMERA_EXPOSURE_APERTURE_EPSILON ||
+            abs(previous.sensitivity - next.sensitivity) >= CAMERA_EXPOSURE_SENSITIVITY_EPSILON
+    }
+
+    /**
+     * Preserve [baseGrade] unchanged for static `ColorGrading` LUT construction.
+     *
+     * Dynamic adaptive exposure is now driven through [resolveCameraExposure] and Filament's
+     * `Camera.setExposure(aperture, shutterSpeed, sensitivity)` rather than mutating
+     * [ResolvedCinematicGrade.exposureEv], avoiding synchronous 3D LUT rebuilds during lighting
+     * transitions.
+     */
+    fun applyAdaptiveExposure(
+        baseGrade: ResolvedCinematicGrade,
+        adaptiveExposureEnabled: Boolean,
+        adaptiveExposureEv: Float,
+    ): ResolvedCinematicGrade {
+        val _ = adaptiveExposureEnabled
+        val _ = adaptiveExposureEv
+        return baseGrade
+    }
+
     /**
      * Resolve safe Filament post-processing and bloom options from viewer glow settings,
-     * Aurora frame parameters, and live 3D diagnostic overrides.
+     * Aurora frame parameters, live 3D diagnostic overrides, the shared power-and-load policy,
+     * and the active tone mapper curve.
      */
     fun resolvePostProcess(
         glowOn: Boolean,
         auroraSettings: AuroraRenderSettings,
         auroraFrame: AuroraAtmosphereFrame?,
         filter: RenderDebugFilter = RenderDebugFilter(),
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(),
+        toneMapper: ToneMapperCurve = ToneMapperCurve.NEUTRAL,
     ): FilamentPostProcessPlan {
+        val toneMappingLabel = toneMappingLabel(toneMapper)
         val requestedStrength = auroraFrame?.bloomStrength ?: auroraSettings.bloomStrength
         val bloomActive = glowOn &&
+            powerPolicy.allowOptionalPostFx &&
             filter.showFilamentBloom &&
             auroraSettings.bloomStrength > 0.01f &&
             requestedStrength > 0.01f
@@ -163,7 +426,7 @@ object FilamentRenderPolicy {
                 bloomAnamorphism = 1.0f,
                 bloomLensFlare = false,
                 bloomAdditive = true,
-                toneMappingLabel = "LINEAR",
+                toneMappingLabel = toneMappingLabel,
             )
         }
         val safeStrength = (requestedStrength * 0.35f).coerceIn(0.02f, MAX_FILAMENT_BLOOM_STRENGTH)
@@ -179,7 +442,7 @@ object FilamentRenderPolicy {
             bloomAnamorphism = 1.0f,
             bloomLensFlare = false,
             bloomAdditive = base.blendAdditive,
-            toneMappingLabel = "LINEAR",
+            toneMappingLabel = toneMappingLabel,
         )
     }
 
@@ -200,13 +463,25 @@ object FilamentRenderPolicy {
         batterySaver: Boolean = false,
         gpuOverloaded: Boolean = false,
         thermalThrottling: Boolean = false,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(
+            batterySaverEnabled = batterySaver,
+            gpuOverloaded = gpuOverloaded,
+            thermalThrottling = thermalThrottling,
+        ),
     ): FilamentViewQualityPlan {
-        val throttled = batterySaver || gpuOverloaded || thermalThrottling
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        val throttled = !powerPolicy.allowHighViewQuality ||
+            batterySaver ||
+            gpuOverloaded ||
+            thermalThrottling ||
+            !tierPolicy.allowHeavyPostAndAa
         val tier = presetLevel.coerceIn(0, 6)
         if (throttled) {
             return FilamentViewQualityPlan(
                 antiAliasing = FilamentAntiAliasing.FXAA,
-                dithering = FilamentDithering.TEMPORAL,
+                dithering = tierPolicy.dithering,
+                hdrColorBufferQuality = FilamentQualityLevel.MEDIUM,
                 msaaEnabled = false,
                 msaaSampleCount = 1,
                 ssaoEnabled = false,
@@ -215,6 +490,9 @@ object FilamentRenderPolicy {
                 ssaoRadius = 0.30f,
                 ssaoIntensity = 0f,
                 ssaoBilateralThreshold = 0.08f,
+                ssaoUpsampling = FilamentQualityLevel.LOW,
+                ssaoBentNormals = false,
+                ssaoSsctEnabled = false,
                 ssrEnabled = false,
                 ssrThickness = 0.10f,
                 ssrBias = 0.01f,
@@ -222,6 +500,14 @@ object FilamentRenderPolicy {
                 ssrStride = 2.0f,
                 shadowType = FilamentShadowType.PCF,
             )
+        }
+        val hdrColorBufferQuality = if (
+            tier >= 4 &&
+            tierPolicy.hdrColorBufferQuality >= FilamentQualityLevel.HIGH
+        ) {
+            FilamentQualityLevel.HIGH
+        } else {
+            FilamentQualityLevel.MEDIUM
         }
         val msaaSamples = when (tier) {
             0, 1, 2 -> 1
@@ -236,6 +522,13 @@ object FilamentRenderPolicy {
             else -> FilamentQualityLevel.ULTRA
         }
         val ssaoResolution = if (tier >= 4) 1.0f else 0.5f
+        val ssaoUpsampling = if (ssaoEnabled && ssaoResolution < 1.0f) {
+            FilamentQualityLevel.HIGH
+        } else {
+            FilamentQualityLevel.LOW
+        }
+        val ssaoBentNormals = ssaoEnabled && tier >= 4
+        val ssaoSsctEnabled = ssaoEnabled && tier >= 5 && deviceTier != DeviceTier.CONSTRAINED
         val ssaoRadius = when (tier) {
             0, 1 -> 0.30f
             2, 3 -> 0.35f
@@ -263,6 +556,7 @@ object FilamentRenderPolicy {
         return FilamentViewQualityPlan(
             antiAliasing = FilamentAntiAliasing.FXAA,
             dithering = FilamentDithering.TEMPORAL,
+            hdrColorBufferQuality = hdrColorBufferQuality,
             msaaEnabled = msaaSamples > 1,
             msaaSampleCount = msaaSamples,
             ssaoEnabled = ssaoEnabled,
@@ -271,6 +565,9 @@ object FilamentRenderPolicy {
             ssaoRadius = ssaoRadius,
             ssaoIntensity = ssaoIntensity,
             ssaoBilateralThreshold = ssaoBilateralThreshold,
+            ssaoUpsampling = ssaoUpsampling,
+            ssaoBentNormals = ssaoBentNormals,
+            ssaoSsctEnabled = ssaoSsctEnabled,
             ssrEnabled = ssrEnabled,
             ssrThickness = 0.10f,
             ssrBias = 0.01f,
@@ -343,8 +640,9 @@ object FilamentRenderPolicy {
         rawStrength: Float,
         showSky: Boolean,
         filter: RenderDebugFilter = RenderDebugFilter(),
+        capOptionalPostFx: Boolean = false,
     ): Float {
-        if (!showSky || !filter.showSky || !filter.showGodRays || filter.isolatedLocalId != null) return 0f
+        if (capOptionalPostFx || !showSky || !filter.showSky || !filter.showGodRays || filter.isolatedLocalId != null) return 0f
         if (!rawStrength.isFinite() || rawStrength <= 0.005f) return 0f
         return (rawStrength * 0.65f).coerceIn(0f, MAX_FILAMENT_GOD_RAYS_STRENGTH)
     }
@@ -354,8 +652,9 @@ object FilamentRenderPolicy {
         rawStrength: Float,
         showSky: Boolean,
         filter: RenderDebugFilter = RenderDebugFilter(),
+        capOptionalPostFx: Boolean = false,
     ): Float {
-        if (!showSky || !filter.showSky || !filter.showSkyAurora || filter.isolatedLocalId != null) return 0f
+        if (capOptionalPostFx || !showSky || !filter.showSky || !filter.showSkyAurora || filter.isolatedLocalId != null) return 0f
         if (!rawStrength.isFinite() || rawStrength <= 0.005f) return 0f
         return rawStrength.coerceIn(0f, 1f)
     }
@@ -413,11 +712,18 @@ object FilamentRenderPolicy {
         shadowDetail: Int,
         batterySaver: Boolean,
         gpuOverloaded: Boolean,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(
+            batterySaverEnabled = batterySaver,
+            gpuOverloaded = gpuOverloaded,
+        ),
     ): Boolean {
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        if (!tierPolicy.allowWaterRefraction) return false
         if (!showWater || isolatedObject || isUnderwater) return false
-        if (batterySaver || gpuOverloaded) return false
-        // Low preset (shadowDetail == 0) uses fast analytic water unless custom water prims are present.
-        if (shadowDetail <= 0 && !hasWaterPrims) return false
+        if (batterySaver || gpuOverloaded || !powerPolicy.allowWaterRefraction) return false
+        // Low preset (shadowDetail <= 0) always uses fast analytic water, even with custom water prims.
+        if (shadowDetail <= 0) return false
         if (!hasWaterPrims) {
             val altitudeAboveWater = cameraZ - regionWaterHeight
             if (altitudeAboveWater > REFRACTION_MAX_ALTITUDE_METERS) return false
@@ -425,6 +731,17 @@ object FilamentRenderPolicy {
         }
         return true
     }
+
+    /**
+     * Decide whether inactive offscreen [RefractionPass] targets should be released to reclaim VRAM.
+     * Releases when `LOW` preset (`shadowDetail <= 0`) or the shared power/load policy disables
+     * offscreen refraction (Battery Saver, GPU overload, thermal throttling, or `CONSERVE` mode),
+     * while keeping targets allocated across transient frustum culls or brief camera tilts.
+     */
+    fun shouldReleaseRefractionTarget(
+        shadowDetail: Int,
+        powerPolicy: FilamentPowerLoadPolicy,
+    ): Boolean = shadowDetail <= 0 || !powerPolicy.allowWaterRefraction
 
     // --- Offscreen Refraction Pass Adaptive Cadence & Camera-Delta Throttling ---
 
@@ -504,6 +821,12 @@ object FilamentRenderPolicy {
     /** Minimum projector frustum scalar delta (`tanHalfFov`, `aspect`, `near`, `far`) before triggering a shadow redraw. */
     const val PROJECTOR_SHADOW_FRUSTUM_EPSILON: Float = 1e-4f
 
+    /** Offscreen projector shadow redraw cadence during in-cone motion (every 3 frames). */
+    const val PROJECTOR_SHADOW_MOTION_CADENCE_FRAMES: Int = 3
+
+    /** Reduced offscreen projector shadow redraw cadence under moderate load (every 6 frames). */
+    const val PROJECTOR_SHADOW_MODERATE_LOAD_CADENCE_FRAMES: Int = 6
+
     /** Maximum frames to hold a cached projector shadow map before refreshing for subtle dynamic content. */
     const val PROJECTOR_SHADOW_MAX_STALE_FRAMES: Int = 30
 
@@ -536,8 +859,11 @@ object FilamentRenderPolicy {
      * projector shadows are active, or reuse the previously rendered 512x512 depth map.
      *
      * Camera motion alone does not alter light-space occlusion, so stationary scenes skip
-     * offscreen shadow renders until the projector pose/frustum changes, scene geometry or
-     * avatars move, or [framesSinceLastRedraw] reaches [maxStaleFrames].
+     * offscreen shadow renders until [framesSinceLastRedraw] reaches [maxStaleFrames]. Projector
+     * pose/frustum changes, structural scene changes, invalid targets, and first-active frames
+     * redraw immediately; in-cone scene or avatar motion is throttled to
+     * [PROJECTOR_SHADOW_MOTION_CADENCE_FRAMES] (or [PROJECTOR_SHADOW_MODERATE_LOAD_CADENCE_FRAMES]
+     * when [moderateLoad] is true).
      */
     fun shouldRedrawProjectorShadowPass(
         hasValidTarget: Boolean,
@@ -548,18 +874,184 @@ object FilamentRenderPolicy {
         structuralVersionChanged: Boolean,
         hasSceneMotion: Boolean,
         avatarMoved: Boolean,
+        moderateLoad: Boolean = false,
         maxStaleFrames: Int = PROJECTOR_SHADOW_MAX_STALE_FRAMES,
     ): Boolean {
         if (!hasValidTarget || !wasActivePreviousFrame || previousProjector == null) {
             return true
         }
-        if (structuralVersionChanged || hasSceneMotion || avatarMoved) {
+        if (structuralVersionChanged || hasProjectorShadowPoseChanged(previousProjector, currentProjector)) {
             return true
         }
-        if (hasProjectorShadowPoseChanged(previousProjector, currentProjector)) {
-            return true
+        if (hasSceneMotion || avatarMoved) {
+            val cadence = if (moderateLoad) {
+                PROJECTOR_SHADOW_MODERATE_LOAD_CADENCE_FRAMES
+            } else {
+                PROJECTOR_SHADOW_MOTION_CADENCE_FRAMES
+            }
+            return framesSinceLastRedraw >= minOf(cadence, maxStaleFrames)
         }
         return framesSinceLastRedraw >= maxStaleFrames
+    }
+
+    // --- Amortized Local Reflection Probe Cubemap Capture & Planar Mirror Pass Gating ---
+
+    /** Dynamic local reflection probe face recapture cadence under normal load (1 face every 2 frames). */
+    const val LOCAL_PROBE_DYNAMIC_FACE_CADENCE_NORMAL_FRAMES: Int = 2
+
+    /** Dynamic local reflection probe face recapture cadence under moderate load (1 face every 4 frames). */
+    const val LOCAL_PROBE_DYNAMIC_FACE_CADENCE_MODERATE_FRAMES: Int = 4
+
+    /** Minimum eye translation (meters) before a stationary camera triggers a planar mirror redraw. */
+    const val PLANAR_MIRROR_CAMERA_POS_EPSILON_METERS: Float = 0.04f
+
+    /** Minimum forward-direction delta (`1 - dot`) before a stationary camera triggers a mirror redraw. */
+    const val PLANAR_MIRROR_CAMERA_DIR_EPSILON: Float = 0.0002f
+
+    /** Large camera jump (meters) that bypasses mirror cadence throttling. */
+    const val PLANAR_MIRROR_CAMERA_SNAP_METERS: Float = 1.5f
+
+    /** Large camera rotation (`1 - dot`) that bypasses mirror cadence throttling. */
+    const val PLANAR_MIRROR_CAMERA_SNAP_DIR_DELTA: Float = 0.04f
+
+    /** Planar mirror redraw cadence during steady camera motion (every frame under FULL budget). */
+    const val PLANAR_MIRROR_STEADY_CADENCE_FRAMES: Int = 1
+
+    /** Reduced planar mirror redraw cadence under moderate load (every 2nd frame). */
+    const val PLANAR_MIRROR_MODERATE_LOAD_CADENCE_FRAMES: Int = 2
+
+    /** Maximum frames to hold a cached planar mirror target while stationary before refreshing animated content. */
+    const val PLANAR_MIRROR_MAX_STALE_FRAMES: Int = 15
+
+    /**
+     * Face-capture cadence (frames between consecutive faces) for ongoing refreshes of a
+     * dynamic (`probe.isDynamic == true`) local reflection probe.
+     */
+    fun localProbeDynamicFaceCadenceFrames(moderateLoad: Boolean): Int = if (moderateLoad) {
+        LOCAL_PROBE_DYNAMIC_FACE_CADENCE_MODERATE_FRAMES
+    } else {
+        LOCAL_PROBE_DYNAMIC_FACE_CADENCE_NORMAL_FRAMES
+    }
+
+    /**
+     * Decide whether amortized local reflection probe cubemap capture should run on the current
+     * frame. Disabled when dynamic sky IBL is off, an object is isolated in diagnostics, on
+     * [DeviceTier.CONSTRAINED], when [powerPolicy] is constrained, or when the active frame
+     * governor budget sets [allowLocalProbeCapture] to `false`.
+     */
+    fun shouldRunLocalProbeCapture(
+        dynamicSkyIbl: Boolean,
+        isolatedObject: Boolean = false,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(),
+        allowLocalProbeCapture: Boolean = true,
+    ): Boolean {
+        if (!dynamicSkyIbl || isolatedObject || !allowLocalProbeCapture) return false
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        if (!tierPolicy.allowLocalProbeCapture) return false
+        return powerPolicy.allowLocalProbeCapture
+    }
+
+    /**
+     * Decide whether inactive local reflection probe offscreen cubemap targets should be released
+     * to reclaim VRAM.
+     */
+    fun shouldReleaseLocalProbeTargets(
+        dynamicSkyIbl: Boolean,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(),
+        allowLocalProbeCapture: Boolean = true,
+    ): Boolean {
+        if (!dynamicSkyIbl || !allowLocalProbeCapture) return true
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        return !tierPolicy.allowLocalProbeCapture || !powerPolicy.allowLocalProbeCapture
+    }
+
+    /**
+     * Decide whether the dedicated offscreen `PlanarMirrorPass` should run on the current frame.
+     * Disabled on [DeviceTier.CONSTRAINED], low preset (`shadowDetail <= 0`), object isolation,
+     * whenever [powerPolicy] is constrained, or when the active frame governor budget sets
+     * [allowPlanarMirrors] to `false`.
+     */
+    fun shouldRunPlanarMirrorPass(
+        isolatedObject: Boolean = false,
+        shadowDetail: Int = 2,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(),
+        allowPlanarMirrors: Boolean = true,
+    ): Boolean {
+        if (isolatedObject || shadowDetail <= 0 || !allowPlanarMirrors) return false
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        if (!tierPolicy.allowPlanarMirrors) return false
+        return powerPolicy.allowPlanarMirrors
+    }
+
+    /**
+     * Decide whether inactive offscreen `PlanarMirrorPass` targets should be released to reclaim VRAM.
+     */
+    fun shouldReleasePlanarMirrorTarget(
+        shadowDetail: Int,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        powerPolicy: FilamentPowerLoadPolicy = FilamentPowerLoadPolicy(),
+        allowPlanarMirrors: Boolean = true,
+    ): Boolean {
+        if (shadowDetail <= 0 || !allowPlanarMirrors) return true
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        return !tierPolicy.allowPlanarMirrors || !powerPolicy.allowPlanarMirrors
+    }
+
+    /**
+     * Decide whether to re-render the offscreen `PlanarMirrorPass` on the current frame or reuse
+     * the previously rendered reflection texture. Stationary cameras reuse the cached mirror target
+     * until [PLANAR_MIRROR_MAX_STALE_FRAMES] or a structural scene change occurs; mirror switches,
+     * invalid targets, and large camera snaps redraw immediately.
+     */
+    fun shouldRedrawPlanarMirrorPass(
+        hasValidTarget: Boolean,
+        wasActivePreviousFrame: Boolean,
+        framesSinceLastRedraw: Int,
+        previousMirrorLocalId: Long?,
+        currentMirrorLocalId: Long,
+        previousPose: CameraPose?,
+        currentPose: CameraPose,
+        structuralVersionChanged: Boolean = false,
+        moderateLoad: Boolean = false,
+    ): Boolean {
+        if (!hasValidTarget ||
+            !wasActivePreviousFrame ||
+            previousPose == null ||
+            previousMirrorLocalId != currentMirrorLocalId ||
+            structuralVersionChanged
+        ) {
+            return true
+        }
+        val dx = currentPose.eye.x - previousPose.eye.x
+        val dy = currentPose.eye.y - previousPose.eye.y
+        val dz = currentPose.eye.z - previousPose.eye.z
+        val posDeltaSq = dx * dx + dy * dy + dz * dz
+        val prevFwd = (previousPose.center - previousPose.eye).normalized()
+        val currFwd = (currentPose.center - currentPose.eye).normalized()
+        val dirDelta = 1f - prevFwd.dot(currFwd).coerceIn(-1f, 1f)
+
+        if (posDeltaSq >= PLANAR_MIRROR_CAMERA_SNAP_METERS * PLANAR_MIRROR_CAMERA_SNAP_METERS ||
+            dirDelta >= PLANAR_MIRROR_CAMERA_SNAP_DIR_DELTA
+        ) {
+            return true
+        }
+
+        val cameraMoved = posDeltaSq >= PLANAR_MIRROR_CAMERA_POS_EPSILON_METERS * PLANAR_MIRROR_CAMERA_POS_EPSILON_METERS ||
+            dirDelta >= PLANAR_MIRROR_CAMERA_DIR_EPSILON
+
+        if (!cameraMoved) {
+            return framesSinceLastRedraw >= PLANAR_MIRROR_MAX_STALE_FRAMES
+        }
+
+        val cadence = if (moderateLoad) {
+            PLANAR_MIRROR_MODERATE_LOAD_CADENCE_FRAMES
+        } else {
+            PLANAR_MIRROR_STEADY_CADENCE_FRAMES
+        }
+        return framesSinceLastRedraw >= cadence
     }
 
     /** Half-thickness (meters) of the region-water slab tested against the camera frustum. */
@@ -629,8 +1121,10 @@ object FilamentRenderPolicy {
         gpuOverloaded: Boolean = false,
         batterySaver: Boolean = false,
         cascadeReduction: Int = 0,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
     ): Int {
         if (shadowDetail <= 0) return 0
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
         val baseCascades = when (shadowDetail) {
             1 -> 2
             2 -> 3
@@ -642,11 +1136,12 @@ object FilamentRenderPolicy {
             else -> baseCascades
         }
         val safeReduction = cascadeReduction.coerceAtLeast(0)
-        return if (safeReduction > 0) {
+        val resolved = if (safeReduction > 0) {
             minOf(reduced, (baseCascades - safeReduction).coerceAtLeast(1))
         } else {
             reduced
         }
+        return resolved.coerceAtMost(tierPolicy.maxSunShadowCascades)
     }
 
     /**
@@ -656,11 +1151,16 @@ object FilamentRenderPolicy {
         shadowDetail: Int,
         gpuOverloaded: Boolean = false,
         batterySaver: Boolean = false,
-    ): Int = when {
-        gpuOverloaded || batterySaver -> 1024
-        shadowDetail <= 1 -> 1024
-        shadowDetail == 2 -> 1536
-        else -> 2048
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+    ): Int {
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        val base = when {
+            gpuOverloaded || batterySaver -> 1024
+            shadowDetail <= 1 -> 1024
+            shadowDetail == 2 -> 1536
+            else -> 2048
+        }
+        return base.coerceAtMost(tierPolicy.maxShadowMapSize)
     }
 
     /** Filament's `LightManager.ShadowOptions.setCascadeSplitPositions` always reads 3 floats (`float[3]`). */

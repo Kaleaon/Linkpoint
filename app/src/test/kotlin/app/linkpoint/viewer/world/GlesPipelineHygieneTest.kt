@@ -13,6 +13,8 @@ import app.linkpoint.viewer.world.gles.GlesOffscreenFormatPolicy
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
 import app.linkpoint.viewer.world.gles.GlesSkyColorPolicy
+import app.linkpoint.viewer.world.gles.GlesSurfaceCallbackPolicy
+import app.linkpoint.viewer.world.shared.SharedFramePacingCoordinator
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -151,6 +153,32 @@ class GlesPipelineHygieneTest {
         val es2 = GlesOffscreenFormatPolicy.selectColorTarget(isEs3 = false) { true }
         assertEquals(GlesOffscreenFormatPolicy.SPEC_RGBA_ES2, es2)
         assertFalse(es2!!.isHdrFloat)
+    }
+
+    @Test
+    fun offscreenColorFormatPolicySelectsRgba8WhenHdrIsNotRequired() {
+        assertEquals(
+            listOf(GlesOffscreenFormatPolicy.SPEC_RGBA8),
+            GlesOffscreenFormatPolicy.colorTargetCandidates(isEs3 = true, requireHdr = false),
+        )
+        assertEquals(
+            listOf(GlesOffscreenFormatPolicy.SPEC_RGBA_ES2),
+            GlesOffscreenFormatPolicy.colorTargetCandidates(isEs3 = false, requireHdr = false),
+        )
+
+        val probedEs3Sdr = mutableListOf<String>()
+        val sdrTarget =
+            GlesOffscreenFormatPolicy.selectColorTarget(isEs3 = true, requireHdr = false) { spec ->
+                probedEs3Sdr += spec.label
+                true
+            }
+        assertEquals(GlesOffscreenFormatPolicy.SPEC_RGBA8, sdrTarget)
+        assertFalse(sdrTarget!!.isHdrFloat)
+        assertEquals(listOf(GlesOffscreenFormatPolicy.SPEC_RGBA8.label), probedEs3Sdr)
+
+        val hdrTarget = GlesOffscreenFormatPolicy.selectColorTarget(isEs3 = true, requireHdr = true) { true }
+        assertEquals(GlesOffscreenFormatPolicy.SPEC_RGBA16F, hdrTarget)
+        assertTrue(hdrTarget!!.isHdrFloat)
     }
 
     @Test
@@ -296,6 +324,38 @@ class GlesPipelineHygieneTest {
     }
 
     @Test
+    fun shadowProgramRoutingSeparatesMaskedCastersAndFallsBackCleanlyDuringWarmup() {
+        val solidStatic = baseDrawItem()
+        val maskedStatic = baseDrawItem().copy(alphaCutoff = 0.5f)
+        val solidRigged = baseDrawItem(isRigged = true, boneMatrices = FloatArray(16)).copy(boneCount = 1)
+        val maskedRigged = baseDrawItem(isRigged = true, boneMatrices = FloatArray(16)).copy(boneCount = 1, alphaCutoff = 0.5f)
+
+        assertEquals(GlesShaderProgramId.SHADOW_DEPTH, GlesDrawListPlanner.resolveShadowProgramId(solidStatic))
+        assertEquals(GlesShaderProgramId.SHADOW_DEPTH_MASKED, GlesDrawListPlanner.resolveShadowProgramId(maskedStatic))
+        assertEquals(GlesShaderProgramId.SHADOW_RIGGED, GlesDrawListPlanner.resolveShadowProgramId(solidRigged))
+        assertEquals(GlesShaderProgramId.SHADOW_RIGGED_MASKED, GlesDrawListPlanner.resolveShadowProgramId(maskedRigged))
+
+        // Early warmup fallback: missing masked shaders fall back cleanly to unmasked shadow shaders.
+        assertEquals(
+            GlesShaderProgramId.SHADOW_DEPTH,
+            GlesDrawListPlanner.resolveShadowProgramId(maskedStatic, maskedStaticAvailable = false),
+        )
+        assertEquals(
+            GlesShaderProgramId.SHADOW_RIGGED,
+            GlesDrawListPlanner.resolveShadowProgramId(maskedRigged, maskedRiggedAvailable = false),
+        )
+        assertEquals(
+            GlesShaderProgramId.SHADOW_DEPTH,
+            GlesDrawListPlanner.resolveShadowProgramId(
+                maskedRigged,
+                riggedAvailable = false,
+                maskedStaticAvailable = false,
+                maskedRiggedAvailable = false,
+            ),
+        )
+    }
+
+    @Test
     fun skyColorPolicyUsesLinearRadianceOffscreenToneMapDirectAndSunDiffuseForSunColor() {
         val baseSample = RegionEnvironment(cycle = null, dayLength = 14400.0, dayOffset = 0.0).sample(0.0)
         // Construct a night-like state where lightDiffuse is cool moonlight while sunDiffuse is warm sunlight.
@@ -421,5 +481,191 @@ class GlesPipelineHygieneTest {
         assertTrue(postSrc.contains("GLES20.glEnable(GLES20.GL_CULL_FACE)"))
         assertTrue(texSrc.contains("GLES20.glActiveTexture(GLES20.GL_TEXTURE0)"))
         assertTrue(texSrc.contains("GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)"))
+    }
+
+    @Test
+    fun thermalAndOsBatterySaverUpdatesAtConstantRefreshTriggerVsyncDownscaling() {
+        val coordinator = SharedFramePacingCoordinator()
+        val normalTelemetry = DisplayPowerTelemetry(
+            refreshRateHz = 60f,
+            powerState = DevicePowerState(
+                isCharging = true,
+                batteryPercent = 100,
+                osPowerSaveMode = false,
+                thermalThrottling = false,
+            ),
+        )
+
+        // Initial sync establishes appliedDisplayTelemetry at 60 Hz.
+        val first = coordinator.syncDisplayTelemetry(
+            telemetry = normalTelemetry,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = true,
+        )
+        assertTrue(first.telemetryChanged)
+        assertTrue(first.vsyncDirty)
+        assertEquals(60f, first.decision.targetFps, 0.01f)
+        assertEquals(1, first.decision.vsyncInterval)
+        assertEquals(normalTelemetry, coordinator.appliedDisplayTelemetry)
+
+        // Unchanged telemetry with forceSync = false is a no-op fast path.
+        val steady = coordinator.syncDisplayTelemetry(
+            telemetry = normalTelemetry,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = false,
+        )
+        assertFalse(steady.telemetryChanged)
+        assertFalse(steady.vsyncDirty)
+        assertFalse(steady.budgetTierChanged)
+
+        // Thermal throttling at the exact same 60 Hz refresh rate with forceSync = false must downscale.
+        val thermalTelemetry = normalTelemetry.copy(
+            powerState = normalTelemetry.powerState.copy(thermalThrottling = true),
+        )
+        val thermalSync = coordinator.syncDisplayTelemetry(
+            telemetry = thermalTelemetry,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = false,
+        )
+        assertTrue(thermalSync.telemetryChanged)
+        assertTrue(thermalSync.vsyncDirty)
+        assertEquals(30f, thermalSync.decision.targetFps, 0.01f)
+        assertEquals(2, thermalSync.decision.vsyncInterval)
+        assertEquals(thermalTelemetry, coordinator.appliedDisplayTelemetry)
+
+        // Returning to normal thermal state at constant 60 Hz restores full refresh rate.
+        val recoveredSync = coordinator.syncDisplayTelemetry(
+            telemetry = normalTelemetry,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = false,
+        )
+        assertTrue(recoveredSync.telemetryChanged)
+        assertTrue(recoveredSync.vsyncDirty)
+        assertEquals(60f, recoveredSync.decision.targetFps, 0.01f)
+        assertEquals(1, recoveredSync.decision.vsyncInterval)
+        assertEquals(normalTelemetry, coordinator.appliedDisplayTelemetry)
+
+        // OS Battery Saver at constant 60 Hz with forceSync = false must also downscale immediately.
+        val batterySaverTelemetry = normalTelemetry.copy(
+            powerState = normalTelemetry.powerState.copy(osPowerSaveMode = true),
+        )
+        val batterySaverSync = coordinator.syncDisplayTelemetry(
+            telemetry = batterySaverTelemetry,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = false,
+        )
+        assertTrue(batterySaverSync.telemetryChanged)
+        assertTrue(batterySaverSync.vsyncDirty)
+        assertEquals(30f, batterySaverSync.decision.targetFps, 0.01f)
+        assertEquals(2, batterySaverSync.decision.vsyncInterval)
+        assertEquals(batterySaverTelemetry, coordinator.appliedDisplayTelemetry)
+
+        // Explicit forceSync = true (e.g. reattaching an already-valid Surface) still re-applies frame rate.
+        val dirtyReapply = coordinator.syncDisplayTelemetry(
+            telemetry = batterySaverTelemetry,
+            vsyncMode = VSyncMode.ADAPTIVE,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = true,
+        )
+        assertFalse(dirtyReapply.telemetryChanged)
+        assertTrue(dirtyReapply.vsyncDirty)
+        assertEquals(30f, dirtyReapply.decision.targetFps, 0.01f)
+        assertEquals(2, dirtyReapply.decision.vsyncInterval)
+    }
+
+    @Test
+    fun surfaceReattachRemovesPriorCallbackDeduplicatesAndRejectsStaleCallbacks() {
+        class FakeHolder(val name: String) {
+            var callbackCount: Int = 0
+        }
+        class FakeSurfaceView(val holder: FakeHolder)
+
+        val holderA = FakeHolder("A")
+        val holderB = FakeHolder("B")
+        val viewA = FakeSurfaceView(holderA)
+        val viewB = FakeSurfaceView(holderB)
+
+        var attached: FakeSurfaceView? = null
+        var replaceCount = 0
+        var activeEglSurfaceAttached = false
+        val events = mutableListOf<String>()
+
+        fun attachView(sv: FakeSurfaceView) {
+            GlesSurfaceCallbackPolicy.attach(
+                previousSurface = attached,
+                newSurface = sv,
+                holderOf = { it.holder },
+                removeCallback = { h ->
+                    if (h.callbackCount > 0) h.callbackCount--
+                    events += "remove:${h.name}"
+                },
+                addCallback = { h ->
+                    h.callbackCount++
+                    events += "add:${h.name}:attached=${attached?.holder?.name}"
+                },
+                onReplaceSurface = {
+                    replaceCount++
+                    activeEglSurfaceAttached = false
+                    events += "replace"
+                },
+                onAttachSurface = { next ->
+                    attached = next
+                    events += "attach:${next.holder.name}"
+                },
+            )
+        }
+
+        // First attach registers callback once on viewA without running replacement cleanup.
+        attachView(viewA)
+        assertSame(viewA, attached)
+        assertEquals(0, replaceCount)
+        assertEquals(1, holderA.callbackCount)
+
+        // Repeated attach with the same view does not trigger replacement or duplicate callbacks.
+        attachView(viewA)
+        assertEquals(0, replaceCount)
+        assertEquals(1, holderA.callbackCount)
+
+        // Active holder's surfaceCreated attaches EGL surface.
+        assertTrue(GlesSurfaceCallbackPolicy.shouldHandleCallback(destroyed = false, callbackHolder = holderA, attachedHolder = attached?.holder))
+        activeEglSurfaceAttached = true
+
+        // Reattaching to viewB removes callback from holderA, detaches prior surface, sets attached=viewB, then adds callback on holderB.
+        events.clear()
+        attachView(viewB)
+        assertSame(viewB, attached)
+        assertEquals(1, replaceCount)
+        assertEquals(0, holderA.callbackCount)
+        assertEquals(1, holderB.callbackCount)
+        assertFalse(activeEglSurfaceAttached)
+        assertEquals(
+            listOf("remove:A", "replace", "attach:B", "remove:B", "add:B:attached=B"),
+            events,
+        )
+
+        // New holderB creates its EGL surface.
+        assertTrue(GlesSurfaceCallbackPolicy.shouldHandleCallback(destroyed = false, callbackHolder = holderB, attachedHolder = attached?.holder))
+        activeEglSurfaceAttached = true
+
+        // Late surfaceCreated / surfaceChanged / surfaceDestroyed from stale holderA must be ignored, leaving holderB's surface attached.
+        assertFalse(GlesSurfaceCallbackPolicy.shouldHandleCallback(destroyed = false, callbackHolder = holderA, attachedHolder = attached?.holder))
+        if (GlesSurfaceCallbackPolicy.shouldHandleCallback(destroyed = false, callbackHolder = holderA, attachedHolder = attached?.holder)) {
+            activeEglSurfaceAttached = false
+        }
+        assertTrue(activeEglSurfaceAttached)
+
+        // After destroy(), even callbacks for the active holderB are rejected.
+        assertFalse(GlesSurfaceCallbackPolicy.shouldHandleCallback(destroyed = true, callbackHolder = holderB, attachedHolder = attached?.holder))
     }
 }

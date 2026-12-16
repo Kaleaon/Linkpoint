@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
@@ -23,21 +25,34 @@ import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonColors
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.MenuItemColors
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +62,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -94,6 +110,7 @@ fun ThemedButton(
     border: BorderStroke? = null,
     contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
     interactionSource: MutableInteractionSource? = null,
+    playInteractionSound: Boolean = true,
     content: @Composable RowScope.() -> Unit,
 ) {
     val look = LocalLinkpointLook.current
@@ -215,7 +232,9 @@ fun ThemedButton(
             },
         )
     val wrappedOnClick = {
-        performUiAudio(UiInteractionSound.BUTTON_TAP)
+        if (playInteractionSound) {
+            performUiAudio(UiInteractionSound.BUTTON_TAP)
+        }
         onClick()
     }
 
@@ -389,11 +408,28 @@ fun ThemedAlertDialog(
     textContentColor: Color = AlertDialogDefaults.textContentColor,
     tonalElevation: Dp = AlertDialogDefaults.TonalElevation,
     properties: DialogProperties = DialogProperties(),
+    playTransitionSound: Boolean = true,
 ) {
     val look = LocalLinkpointLook.current
     val resolvedShape = shape ?: look.panelShape
+    val performUiAudio = rememberUiAudioPerformer()
+    var openCueEmitted by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (playTransitionSound && !openCueEmitted) {
+            openCueEmitted = true
+            performUiAudio(UiInteractionSound.DRAWER_OPEN)
+        }
+    }
+    var closeCueEmitted by remember { mutableStateOf(false) }
+    val handleDismissRequest: () -> Unit = {
+        if (playTransitionSound && !closeCueEmitted) {
+            closeCueEmitted = true
+            performUiAudio(UiInteractionSound.DRAWER_CLOSE)
+        }
+        onDismissRequest()
+    }
     AlertDialog(
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = handleDismissRequest,
         confirmButton = {
             Box(
                 modifier = Modifier.defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT),
@@ -447,8 +483,10 @@ fun ThemedChip(
     leadingIcon: (@Composable () -> Unit)? = null,
     shape: Shape? = null,
     playInteractionSound: Boolean = true,
+    respectLookChips: Boolean = false,
 ) {
     val look = LocalLinkpointLook.current
+    if (respectLookChips && !look.chipsEnabled) return
     val performUiAudio = rememberUiAudioPerformer()
     val resolvedShape = shape ?: look.chipShape
     val interactionSource = remember { MutableInteractionSource() }
@@ -779,32 +817,233 @@ fun ThemedCard(
 /**
  * Semantic look-driven content column that enforces the active layout pack's reading
  * [app.linkpoint.viewer.theme.ResolvedLook.measure] (centered max width when non-null, such as
- * Press's 520dp column) and [app.linkpoint.viewer.theme.ResolvedLook.listSpacing] vertical spacing.
+ * Press's 520dp column), [app.linkpoint.viewer.theme.ResolvedLook.spacingUnit] default padding,
+ * [app.linkpoint.viewer.theme.ResolvedLook.listSpacing] vertical spacing, and optional tonal
+ * [recessed] (`surfaceDim`) or [highlighted] (`surfaceBright`) backdrop.
  */
 @Composable
 fun ThemedContentColumn(
     modifier: Modifier = Modifier,
-    contentPadding: PaddingValues = PaddingValues(0.dp),
+    contentPadding: PaddingValues? = null,
     verticalSpacing: Dp? = null,
     horizontalAlignment: Alignment.Horizontal = Alignment.Start,
+    recessed: Boolean = false,
+    highlighted: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val look = LocalLinkpointLook.current
+    val resolvedPadding = contentPadding ?: PaddingValues(look.spacingUnit)
     val resolvedSpacing = verticalSpacing ?: look.listSpacing
     val maxMeasure = look.measure
+    val backdropModifier = when {
+        highlighted -> Modifier.background(look.highlightedSurface)
+        recessed -> Modifier.background(look.recessedSurface)
+        else -> Modifier
+    }
 
     Box(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .then(backdropModifier),
         contentAlignment = Alignment.TopCenter,
     ) {
         Column(
             modifier = Modifier
                 .then(if (maxMeasure != null) Modifier.widthIn(max = maxMeasure) else Modifier)
                 .fillMaxWidth()
-                .padding(contentPadding),
+                .padding(resolvedPadding),
             verticalArrangement = Arrangement.spacedBy(resolvedSpacing),
             horizontalAlignment = horizontalAlignment,
             content = content,
+        )
+    }
+}
+
+/**
+ * Focus-ring-aware wrapper around Material 3 [IconButton].
+ *
+ * Material 3 [IconButton] manages its own ripple indication internally and ignores
+ * `LocalIndication`. This wrapper wires a shared [MutableInteractionSource] into both the
+ * underlying [IconButton] and [Modifier.linkpointFocusRingIndicator] with [CircleShape] while
+ * enforcing a >= 48.dp touch target (WCAG 2.2 SC 2.4.7, 1.4.11, 2.4.13, 2.5.8).
+ */
+@Composable
+fun ThemedIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    colors: IconButtonColors = IconButtonDefaults.iconButtonColors(),
+    interactionSource: MutableInteractionSource? = null,
+    playInteractionSound: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val performUiAudio = rememberUiAudioPerformer()
+    val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
+    val sizedModifier = modifier
+        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+        .minimumInteractiveComponentSize()
+        .linkpointFocusRingIndicator(resolvedInteractionSource, shape = CircleShape)
+
+    CompositionLocalProvider(LocalFocusRingShape provides CircleShape) {
+        IconButton(
+            onClick = {
+                if (playInteractionSound) {
+                    performUiAudio(UiInteractionSound.BUTTON_TAP)
+                }
+                onClick()
+            },
+            modifier = sizedModifier,
+            enabled = enabled,
+            colors = colors,
+            interactionSource = resolvedInteractionSource,
+            content = content,
+        )
+    }
+}
+
+/**
+ * Focus-ring-aware wrapper around Material 3 [FilledTonalIconButton].
+ *
+ * Wires a shared [MutableInteractionSource] into both [FilledTonalIconButton] and
+ * [Modifier.linkpointFocusRingIndicator] with [shape] (defaulting to [CircleShape]) while
+ * enforcing a >= 48.dp touch target (WCAG 2.2 SC 2.4.7, 1.4.11, 2.4.13, 2.5.8).
+ */
+@Composable
+fun ThemedFilledTonalIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = CircleShape,
+    colors: IconButtonColors = IconButtonDefaults.filledTonalIconButtonColors(),
+    interactionSource: MutableInteractionSource? = null,
+    playInteractionSound: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val performUiAudio = rememberUiAudioPerformer()
+    val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
+    val sizedModifier = modifier
+        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+        .minimumInteractiveComponentSize()
+        .linkpointFocusRingIndicator(resolvedInteractionSource, shape = shape)
+
+    CompositionLocalProvider(LocalFocusRingShape provides shape) {
+        FilledTonalIconButton(
+            onClick = {
+                if (playInteractionSound) {
+                    performUiAudio(UiInteractionSound.BUTTON_TAP)
+                }
+                onClick()
+            },
+            modifier = sizedModifier,
+            enabled = enabled,
+            shape = shape,
+            colors = colors,
+            interactionSource = resolvedInteractionSource,
+            content = content,
+        )
+    }
+}
+
+/**
+ * Focus-ring-aware wrapper around Material 3 [DropdownMenuItem].
+ *
+ * Wires a shared [MutableInteractionSource] into both [DropdownMenuItem] and
+ * [Modifier.linkpointFocusRingIndicator] using the active look's [app.linkpoint.viewer.theme.ResolvedLook.tileShape]
+ * while enforcing a >= 48.dp minimum height (WCAG 2.2 SC 2.4.7, 1.4.11, 2.4.13, 2.5.8).
+ */
+@Composable
+fun ThemedDropdownMenuItem(
+    text: @Composable () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    enabled: Boolean = true,
+    colors: MenuItemColors = MenuDefaults.itemColors(),
+    contentPadding: PaddingValues = MenuDefaults.DropdownMenuItemContentPadding,
+    interactionSource: MutableInteractionSource? = null,
+    playInteractionSound: Boolean = true,
+) {
+    val look = LocalLinkpointLook.current
+    val performUiAudio = rememberUiAudioPerformer()
+    val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
+    val sizedModifier = modifier
+        .defaultMinSize(minHeight = 48.dp)
+        .minimumInteractiveComponentSize()
+        .linkpointFocusRingIndicator(resolvedInteractionSource, shape = look.tileShape)
+
+    CompositionLocalProvider(LocalFocusRingShape provides look.tileShape) {
+        DropdownMenuItem(
+            text = text,
+            onClick = {
+                if (playInteractionSound) {
+                    performUiAudio(UiInteractionSound.BUTTON_TAP)
+                }
+                onClick()
+            },
+            modifier = sizedModifier,
+            leadingIcon = leadingIcon,
+            trailingIcon = trailingIcon,
+            enabled = enabled,
+            colors = colors,
+            contentPadding = contentPadding,
+            interactionSource = resolvedInteractionSource,
+        )
+    }
+}
+
+/**
+ * Focus-ring-aware wrapper around Material 3 clickable [Surface].
+ *
+ * Wires a shared [MutableInteractionSource] into both clickable [Surface] and
+ * [Modifier.linkpointFocusRingIndicator] using [shape] while enforcing a >= 48.dp touch target
+ * and resetting [LocalFocusRingShape] for nested children (WCAG 2.2 SC 2.4.7, 1.4.11, 2.4.13).
+ */
+@Composable
+fun ThemedClickableSurface(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = RectangleShape,
+    color: Color = MaterialTheme.colorScheme.surface,
+    contentColor: Color = contentColorFor(color),
+    tonalElevation: Dp = 0.dp,
+    shadowElevation: Dp = 0.dp,
+    border: BorderStroke? = null,
+    interactionSource: MutableInteractionSource? = null,
+    playInteractionSound: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val look = LocalLinkpointLook.current
+    val performUiAudio = rememberUiAudioPerformer()
+    val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
+    val sizedModifier = modifier
+        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+        .minimumInteractiveComponentSize()
+        .linkpointFocusRingIndicator(resolvedInteractionSource, shape = shape)
+
+    CompositionLocalProvider(LocalFocusRingShape provides shape) {
+        Surface(
+            onClick = {
+                if (playInteractionSound) {
+                    performUiAudio(UiInteractionSound.BUTTON_TAP)
+                }
+                onClick()
+            },
+            modifier = sizedModifier,
+            enabled = enabled,
+            shape = shape,
+            color = color,
+            contentColor = contentColor,
+            tonalElevation = tonalElevation,
+            shadowElevation = shadowElevation,
+            border = border,
+            interactionSource = resolvedInteractionSource,
+            content = {
+                CompositionLocalProvider(LocalFocusRingShape provides look.tileShape) {
+                    content()
+                }
+            },
         )
     }
 }

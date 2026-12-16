@@ -79,6 +79,7 @@ class ShoppingSheetsAndUnpackTest {
         val infoSrc = readAppSource("app/linkpoint/viewer/ui/InfoScreens.kt")
         val buildSrc = readAppSource("app/linkpoint/viewer/ui/BuildStudioSheet.kt")
         val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
+        val coordinatorSrc = readAppSource("app/linkpoint/viewer/BoxUnpackCoordinator.kt")
 
         val hexColorRegex = Regex("""Color\s*\(\s*0x[0-9A-Fa-f]+""")
         for ((name, src) in listOf(
@@ -103,9 +104,9 @@ class ShoppingSheetsAndUnpackTest {
         assertTrue(infoSrc.contains("inventory_sheet_rez_in_world"))
         assertTrue(infoSrc.contains("rezInventoryItem"))
 
-        // unpackBoxItem verifies live inventoryDeliveries before deleting rezzed box
-        assertTrue(hostSrc.contains("inventoryDeliveries"))
-        assertTrue(hostSrc.contains("UnpackProgressState.Unconfirmed"))
+        // BoxUnpackCoordinator verifies live inventoryDeliveries before returning rezzed box
+        assertTrue(coordinatorSrc.contains("inventoryDeliveries"))
+        assertTrue(coordinatorSrc.contains("UnpackProgressState.Unconfirmed"))
 
         // BuildStudioTab.CONTENTS provides Copy to Inventory, Copy & Wear, per-item Copy, and delete confirm
         assertTrue(buildSrc.contains("contents_copy_to_inventory"))
@@ -114,6 +115,7 @@ class ShoppingSheetsAndUnpackTest {
         assertTrue(buildSrc.contains("contents_delete_confirm"))
         assertTrue(buildSrc.contains("host.unpackRezzedObject(selectedObject, boxName, alsoWear = true)"))
         assertTrue(hostSrc.contains("wearFolderOutfitItems"))
+        assertTrue(coordinatorSrc.contains("wearFolderOutfitItems"))
         assertTrue(buildSrc.contains("linkpointPoliteStatus"))
     }
 
@@ -169,17 +171,76 @@ class ShoppingSheetsAndUnpackTest {
     }
 
     @Test
+    fun objectBuySheetLogicOffersBuyLindenOnlyOnShortfallWithValidatedUrl() {
+        val validUrl = "https://secondlife.com/my/lindex/buy.php"
+
+        assertTrue(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = true,
+                insufficientBalanceError = false,
+                buyCurrencyUrl = validUrl,
+            ),
+        )
+        assertTrue(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = false,
+                insufficientBalanceError = true,
+                buyCurrencyUrl = validUrl,
+            ),
+        )
+        assertTrue(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = true,
+                insufficientBalanceError = true,
+                buyCurrencyUrl = validUrl,
+            ),
+        )
+        assertFalse(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = false,
+                insufficientBalanceError = false,
+                buyCurrencyUrl = validUrl,
+            ),
+        )
+        assertFalse(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = true,
+                insufficientBalanceError = false,
+                buyCurrencyUrl = null,
+            ),
+        )
+        assertFalse(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = true,
+                insufficientBalanceError = true,
+                buyCurrencyUrl = "   ",
+            ),
+        )
+        assertFalse(
+            ObjectBuySheetLogic.shouldOfferBuyLinden(
+                unaffordable = false,
+                insufficientBalanceError = true,
+                buyCurrencyUrl = null,
+            ),
+        )
+    }
+
+    @Test
     fun errorStatesAndHonestWearableCopyContractsHoldAcrossScreens() {
         val buySheetSrc = readAppSource("app/linkpoint/viewer/ui/ObjectBuySheet.kt")
         val infoSrc = readAppSource("app/linkpoint/viewer/ui/InfoScreens.kt")
         val gridSplashSrc = readAppSource("app/linkpoint/viewer/ui/GridSplashPanel.kt")
         val notifSrc = readAppSource("app/linkpoint/viewer/ui/NotificationCenterUi.kt")
 
-        // ObjectBuySheet: bounded timeout, retry UI, and Confirm Buy gating
+        // ObjectBuySheet: bounded timeout, retry UI, Confirm Buy gating, and Buy L$ shortfall recovery
         assertTrue(buySheetSrc.contains("withTimeoutOrNull(ObjectBuySheetLogic.LOAD_TIMEOUT_MS)"))
         assertTrue(buySheetSrc.contains("object_buy_contents_error"))
         assertTrue(buySheetSrc.contains("object_buy_contents_retry"))
         assertTrue(buySheetSrc.contains("ObjectBuySheetLogic.canConfirmPurchase("))
+        assertTrue(buySheetSrc.contains("ObjectBuySheetLogic.shouldOfferBuyLinden("))
+        assertTrue(buySheetSrc.contains("BuyLandModalDefaults.validatedHttpsUrl("))
+        assertTrue(buySheetSrc.contains("launchValidatedHttpsUrl("))
+        assertTrue(buySheetSrc.contains("object_buy_buy_l_button"))
 
         // InfoScreens: Edit Notecard gates editor on fetchNotecardText success, and Add Layer is gated on unknown or stackable slots
         assertFalse(infoSrc.contains("getOrDefault(\"\")"))

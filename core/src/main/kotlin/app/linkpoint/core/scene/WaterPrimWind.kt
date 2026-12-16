@@ -73,8 +73,7 @@ object WaterPrimWind {
     }
 
     /** Elapsed time scaled by S (null = key absent = 1, no change). */
-    fun scaledTime(timeSeconds: Float, timeScale: Float?): Float =
-        timeSeconds * (timeScale?.coerceIn(0f, 4f) ?: 1f)
+    fun scaledTime(timeSeconds: Float, timeScale: Float?): Float = timeSeconds * (timeScale?.coerceIn(0f, 4f) ?: 1f)
 
     /**
      * One direction through the chain: prim-local → world (the prim's

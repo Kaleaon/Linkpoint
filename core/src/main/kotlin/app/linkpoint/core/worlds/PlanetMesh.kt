@@ -47,12 +47,17 @@ class PlanetMesh(
                         val dir = (n + tu * a + tv * b).normalized(n)
                         val r = params.radius + session.heightAt(dir)
                         val p = dir * r
-                        positions[vp] = p.x.toFloat(); positions[vp + 1] = p.y.toFloat(); positions[vp + 2] = p.z.toFloat()
+                        positions[vp] = p.x.toFloat()
+                        positions[vp + 1] = p.y.toFloat()
+                        positions[vp + 2] = p.z.toFloat()
                         // Radial normal: exact for the height function to first
                         // order and smooth across face seams (no seam shading).
-                        normals[vp] = dir.x.toFloat(); normals[vp + 1] = dir.y.toFloat(); normals[vp + 2] = dir.z.toFloat()
+                        normals[vp] = dir.x.toFloat()
+                        normals[vp + 1] = dir.y.toFloat()
+                        normals[vp + 2] = dir.z.toFloat()
                         vp += 3
-                        uvs[up] = i.toFloat() / resolution; uvs[up + 1] = j.toFloat() / resolution
+                        uvs[up] = i.toFloat() / resolution
+                        uvs[up + 1] = j.toFloat() / resolution
                         up += 2
                     }
                 }
@@ -67,8 +72,12 @@ class PlanetMesh(
                         val b = a + 1
                         val c = a + row
                         val d = c + 1
-                        indices[ip++] = a; indices[ip++] = b; indices[ip++] = c
-                        indices[ip++] = b; indices[ip++] = d; indices[ip++] = c
+                        indices[ip++] = a
+                        indices[ip++] = b
+                        indices[ip++] = c
+                        indices[ip++] = b
+                        indices[ip++] = d
+                        indices[ip++] = c
                     }
                 }
             }

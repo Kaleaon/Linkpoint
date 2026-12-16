@@ -8,6 +8,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,7 +44,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
@@ -89,7 +89,6 @@ fun SkinSwitchIndicator(
                 Text(
                     text = if (checked) "[ ON ]" else "[OFF]",
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = fg,
                     maxLines = 1,
@@ -142,19 +141,18 @@ fun SkinSwitchIndicator(
             Row(
                 modifier = modifier
                     .alpha(disabledAlpha)
-                    .size(width = 64.dp, height = 28.dp)
+                    .defaultMinSize(minWidth = 64.dp, minHeight = 28.dp)
                     .clip(pillShape)
                     .background(trackBg)
                     .border(1.dp, if (checked) cs.primary else cs.outlineVariant, pillShape)
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
             ) {
                 if (checked) {
                     Text(
                         text = "ON",
                         style = MaterialTheme.typography.labelSmall,
-                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = trackFg,
                         modifier = Modifier.testTag("skin_switch_lcars"),
@@ -175,7 +173,6 @@ fun SkinSwitchIndicator(
                     Text(
                         text = "OFF",
                         style = MaterialTheme.typography.labelSmall,
-                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = trackFg,
                         modifier = Modifier.testTag("skin_switch_lcars"),
@@ -226,7 +223,6 @@ fun SkinSwitchIndicator(
                 Text(
                     text = if (checked) "ON" else "OFF",
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (checked) cs.primary else cs.onSurfaceVariant,
                 )
@@ -246,7 +242,6 @@ fun SkinSwitchIndicator(
                 Text(
                     text = if (checked) "ON" else "OFF",
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (checked) cs.onPrimaryContainer else cs.onSurface,
                 )

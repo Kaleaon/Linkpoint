@@ -110,7 +110,7 @@ class LookTokenAndControlContractTest {
         assertEquals(HeadStyle.STACK, LayoutPacks.WIN95.look.head)
         assertEquals(CardStyle.BOX, LayoutPacks.WIN95.look.card)
         assertEquals(SegStyle.FILL, LayoutPacks.WIN95.look.seg)
-        assertFalse(LayoutPacks.WIN95.look.chips)
+        assertTrue(LayoutPacks.WIN95.look.chips)
         assertEquals(8.dp, LayoutPacks.WIN95.look.gap)
     }
 
@@ -365,6 +365,10 @@ class LookTokenAndControlContractTest {
                 "$path must not iterate over legacy 5-item Tab.entries; use NavDestination.ALL_ITEMS / COMPACT_ITEMS",
                 tabEntriesPattern.containsMatchIn(src),
             )
+            assertFalse(
+                "$path must not reference removed LocalTabBadges; read state.badgeCount(dest)",
+                src.contains("LocalTabBadges"),
+            )
         }
 
         val canonical = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/CanonicalPackShells.kt")
@@ -379,18 +383,18 @@ class LookTokenAndControlContractTest {
             Regex("""NavDestination\.COMPACT_ITEMS\.forEach""").findAll(canonical).count(),
         )
         assertEquals(
-            "Compact bottom bars must highlight More via compactSelection()",
-            2,
+            "All 4 compact bottom bars must highlight More via compactSelection()",
+            4,
             Regex("""state\.selectedDestination\.compactSelection\(\)\s*==\s*dest""").findAll(canonical).count(),
         )
         assertEquals(
-            "All 6 canonical shell nav loops must invoke state.onSelectDestination(dest)",
-            6,
+            "All 8 canonical shell nav loops must invoke state.onSelectDestination(dest)",
+            8,
             Regex("""state\.onSelectDestination\(dest\)""").findAll(canonical).count(),
         )
         assertEquals(
-            "All 6 canonical shell nav loops must tag items with nav_tab_\${dest.testTagKey}",
-            6,
+            "All 8 canonical shell nav loops must tag items with nav_tab_\${dest.testTagKey}",
+            8,
             Regex("""testTag\("nav_tab_\$\{dest\.testTagKey\}"\)""").findAll(canonical).count(),
         )
     }
@@ -518,7 +522,7 @@ class LookTokenAndControlContractTest {
         val worldScreen = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
         assertTrue("WorldScreen must read LocalLinkpointLook", worldScreen.contains("LocalLinkpointLook.current"))
         assertTrue("WorldScreen must use look.buttonShape on HUD buttons", worldScreen.contains("shape = look.buttonShape"))
-        assertTrue("WorldScreen must use layout.dragHandleShape() on docked tool handle", worldScreen.contains("layout.dragHandleShape()"))
+        assertTrue("WorldScreen must use ThemedDockedSheetSurface on docked tool host", worldScreen.contains("ThemedDockedSheetSurface("))
 
         val skinControls = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/components/SkinNativeControls.kt")
         val checkboxBody = skinControls.substringAfter("fun SkinCheckboxIndicator(").substringBefore("fun SkinRadioIndicator(")

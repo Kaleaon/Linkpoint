@@ -68,8 +68,10 @@ class HaloRainbowMaterialTest {
     @Test fun opticDIsTheViewDirectionDottedWithTheLight() {
         // skyF.glsl:141, :204 — optic_d = rel_pos_lightnorm_dot. The trunk's
         // uLightNorm is already the light direction (sun if up, else moon).
-        assertTrue("optic_d",
-            src.contains("float optic_d = dot(dir, normalize(materialParams.uLightNorm));"))
+        assertTrue(
+            "optic_d",
+            src.contains("float optic_d = dot(dir, normalize(materialParams.uLightNorm));"),
+        )
         assertTrue("terms share one optic_d", src.contains("if (materialParams.uUseRainbowTexture > 0.5 || materialParams.uUseHaloTexture > 0.5) {"))
     }
 
@@ -77,36 +79,60 @@ class HaloRainbowMaterialTest {
         // skyF.glsl:79-96 — d = clamp(-0.575 - d, 0, 1); interior =
         // max(0, d - 0.25) * 4.2857; d = clamp(d, 0, 0.25) + interior;
         // rad = (droplet_radius - 5) / 1024; pow(texture(..., vec2(rad + 0.5, d)).rgb, 1.8) * moisture.
-        assertTrue("rainbow remap",
-            src.contains("float rd = clamp(-0.575 - optic_d, 0.0, 1.0);"))
-        assertTrue("rainbow stretch",
-            src.contains("float interior = max(0.0, rd - 0.25) * 4.2857;"))
-        assertTrue("rainbow coord",
-            src.contains("float rcoord = clamp(rd, 0.0, 0.25) + interior;"))
-        assertTrue("droplet column",
-            src.contains("float rad = (materialParams.uDropletRadius - 5.0) / 1024.0;"))
-        assertTrue("rainbow sample",
-            src.contains("vec3 rainbowTex = texture(materialParams_uRainbowTexture, vec2(rad + 0.5, rcoord)).rgb;"))
-        assertTrue("rainbow pow and moisture",
-            src.contains("color += pow(rainbowTex, vec3(1.8)) * materialParams.uMoistureLevel;"))
-        assertTrue("rainbow gated on fetch flag",
-            src.contains("if (materialParams.uUseRainbowTexture > 0.5) {"))
+        assertTrue(
+            "rainbow remap",
+            src.contains("float rd = clamp(-0.575 - optic_d, 0.0, 1.0);"),
+        )
+        assertTrue(
+            "rainbow stretch",
+            src.contains("float interior = max(0.0, rd - 0.25) * 4.2857;"),
+        )
+        assertTrue(
+            "rainbow coord",
+            src.contains("float rcoord = clamp(rd, 0.0, 0.25) + interior;"),
+        )
+        assertTrue(
+            "droplet column",
+            src.contains("float rad = (materialParams.uDropletRadius - 5.0) / 1024.0;"),
+        )
+        assertTrue(
+            "rainbow sample",
+            src.contains("vec3 rainbowTex = texture(materialParams_uRainbowTexture, vec2(rad + 0.5, rcoord)).rgb;"),
+        )
+        assertTrue(
+            "rainbow pow and moisture",
+            src.contains("color += pow(rainbowTex, vec3(1.8)) * materialParams.uMoistureLevel;"),
+        )
+        assertTrue(
+            "rainbow gated on fetch flag",
+            src.contains("if (materialParams.uUseRainbowTexture > 0.5) {"),
+        )
     }
 
     @Test fun haloIsTheViewersSineSample() {
         // skyF.glsl:98-103 — d = clamp(d, 0.1, 1.0); v = sqrt(1 - d²);
         // texture(halo_map, vec2(0, v)).rgb * ice_level. No pow, and no 22°
         // constant anywhere in the file — the ring is in the texture.
-        assertTrue("halo clamp",
-            src.contains("float hd = clamp(optic_d, 0.1, 1.0);"))
-        assertTrue("halo sine",
-            src.contains("float hv = sqrt(clamp(1.0 - hd * hd, 0.0, 1.0));"))
-        assertTrue("halo sample",
-            src.contains("vec3 haloTex = texture(materialParams_uHaloTexture, vec2(0.0, hv)).rgb;"))
-        assertTrue("halo ice level",
-            src.contains("color += haloTex * materialParams.uIceLevel;"))
-        assertTrue("halo gated on fetch flag",
-            src.contains("if (materialParams.uUseHaloTexture > 0.5) {"))
+        assertTrue(
+            "halo clamp",
+            src.contains("float hd = clamp(optic_d, 0.1, 1.0);"),
+        )
+        assertTrue(
+            "halo sine",
+            src.contains("float hv = sqrt(clamp(1.0 - hd * hd, 0.0, 1.0));"),
+        )
+        assertTrue(
+            "halo sample",
+            src.contains("vec3 haloTex = texture(materialParams_uHaloTexture, vec2(0.0, hv)).rgb;"),
+        )
+        assertTrue(
+            "halo ice level",
+            src.contains("color += haloTex * materialParams.uIceLevel;"),
+        )
+        assertTrue(
+            "halo gated on fetch flag",
+            src.contains("if (materialParams.uUseHaloTexture > 0.5) {"),
+        )
         assertFalse("no 22-degree constant", src.contains("22.0"))
         // The viewer's ×2/clamp-5 post-scale is not reproduced — the trunk
         // tone-maps instead. Assert on the statement, not the comment (the

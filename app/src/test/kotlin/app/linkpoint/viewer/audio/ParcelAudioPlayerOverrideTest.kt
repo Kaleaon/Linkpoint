@@ -176,4 +176,67 @@ class ParcelAudioPlayerOverrideTest {
         assertTrue(ParcelAudioState(mediaStatus = StreamStatus.PREPARING).isMediaPlaying)
         assertFalse(ParcelAudioState(mediaWanted = false, mediaStatus = StreamStatus.PAUSED).isMediaPlaying)
     }
+
+    @Test
+    fun meteredGatePausesParcelMusicAndMediaUntilUserOverrides() {
+        // Data saver active with no user override -> gate blocks both music and audio media
+        val blocked = ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
+            dataSaverActive = true,
+            meteredOverrideActive = false,
+        )
+        assertTrue(blocked)
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldPlayMusic(
+                allowMusicHere = true,
+                effectiveMusicOn = true,
+                effectiveMusicUrl = "https://radio.example/stream.mp3",
+                stoppedMusicUrl = null,
+                meteredBlocked = blocked,
+            ),
+        )
+        assertFalse(
+            ParcelMediaOverrideLogic.shouldPlayMedia(
+                connected = true,
+                mediaOn = true,
+                hasAudioMedia = true,
+                simulatorState = MediaState.PLAYING,
+                override = MediaUserOverride.FOLLOW_SIMULATOR,
+                meteredBlocked = blocked,
+            ),
+        )
+
+        // User taps "Play anyway" (session-scoped override) -> gate lifts for both music and media
+        val unblockedByOverride = ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
+            dataSaverActive = true,
+            meteredOverrideActive = true,
+        )
+        assertFalse(unblockedByOverride)
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldPlayMusic(
+                allowMusicHere = true,
+                effectiveMusicOn = true,
+                effectiveMusicUrl = "https://radio.example/stream.mp3",
+                stoppedMusicUrl = null,
+                meteredBlocked = unblockedByOverride,
+            ),
+        )
+        assertTrue(
+            ParcelMediaOverrideLogic.shouldPlayMedia(
+                connected = true,
+                mediaOn = true,
+                hasAudioMedia = true,
+                simulatorState = MediaState.PLAYING,
+                override = MediaUserOverride.FOLLOW_SIMULATOR,
+                meteredBlocked = unblockedByOverride,
+            ),
+        )
+
+        // Returning to Wi-Fi (dataSaverActive = false) -> gate lifts even without override
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
+                dataSaverActive = false,
+                meteredOverrideActive = false,
+            ),
+        )
+    }
 }

@@ -24,6 +24,7 @@ internal class GlesDrawnObject(
     val ownsFaces: Boolean = false,
     val isRiggedAttachment: Boolean = false,
     val isAnimesh: Boolean = false,
+    val animeshRootLocalId: Long? = null,
     val ownerAvatarLocalId: Long? = null,
     val riggedDecoded: LlMesh.Decoded? = null,
     val baseFlexMesh: List<MeshFace>? = null,
@@ -54,6 +55,9 @@ internal class GlesDrawnObject(
     val appliedIsBom = BooleanArray(faces.size)
     val appliedFaceAlpha = FloatArray(faces.size) { 1f }
     val appliedTextureIds = arrayOfNulls<UUID>(faces.size)
+    val appliedNormalIds = arrayOfNulls<UUID>(faces.size)
+    val appliedMrIds = arrayOfNulls<UUID>(faces.size)
+    val appliedEmissiveIds = arrayOfNulls<UUID>(faces.size)
     val appliedPbrAlphaMode = arrayOfNulls<String>(faces.size)
     var hasTransparentFace: Boolean = false
 

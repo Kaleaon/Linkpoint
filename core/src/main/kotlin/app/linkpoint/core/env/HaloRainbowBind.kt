@@ -91,9 +91,15 @@ fun haloCoord(d: Double): Double {
 
 /** Decide the halo/rainbow texture bind from the ids, their readiness, and which body is up. */
 fun resolveHaloRainbowBind(
-    rainbowId: UUID, rainbowReady: Boolean, moistureLevel: Double, dropletRadius: Double,
-    haloId: UUID, haloReady: Boolean, iceLevel: Double,
-    sunUp: Boolean, moonUp: Boolean,
+    rainbowId: UUID,
+    rainbowReady: Boolean,
+    moistureLevel: Double,
+    dropletRadius: Double,
+    haloId: UUID,
+    haloReady: Boolean,
+    iceLevel: Double,
+    sunUp: Boolean,
+    moonUp: Boolean,
 ): HaloRainbowBind {
     // The hobble (lldrawpoolwlsky.cpp:197-202): no light in the sky, no
     // rainbow and no halo — both levels zero. droplet_radius is deliberately
@@ -104,9 +110,12 @@ fun resolveHaloRainbowBind(
     val moisture = if (anyLightUp) moistureLevel else 0.0
     val ice = if (anyLightUp) iceLevel else 0.0
     return HaloRainbowBind(
-        bindRainbow = rainbowReady, rainbowId = if (rainbowReady) rainbowId else null,
-        moistureLevel = moisture, dropletRadius = dropletRadius,
-        bindHalo = haloReady, haloId = if (haloReady) haloId else null,
+        bindRainbow = rainbowReady,
+        rainbowId = if (rainbowReady) rainbowId else null,
+        moistureLevel = moisture,
+        dropletRadius = dropletRadius,
+        bindHalo = haloReady,
+        haloId = if (haloReady) haloId else null,
         iceLevel = ice,
     )
 }

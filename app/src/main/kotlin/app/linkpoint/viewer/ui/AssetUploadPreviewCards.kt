@@ -68,9 +68,12 @@ import app.linkpoint.viewer.ui.components.SkeletonDetail
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
+import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import java.util.UUID
 
 /** Record of a completed upload in the current studio session. */
@@ -390,9 +393,8 @@ internal fun ColladaToGltfPipelineCard(
                         ) {
                             Text(
                                 text = conv.gltfJson,
-                                style = MaterialTheme.typography.bodySmall.copy(
+                                style = MaterialTheme.typography.labelSmall.copy(
                                     fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
                                 ),
                                 color = cs.onSurface,
                                 modifier = Modifier
@@ -536,7 +538,7 @@ internal fun NonMeshAssetInspectionCard(
             when (inspection) {
                 is AssetInspection.Image -> {
                     ThemedSectionTitle("Image / Texture Pre-Flight")
-                    if (imagePreviewBitmap != null) {
+                    if (imagePreviewBitmap != null && !imagePreviewBitmap.isRecycled) {
                         Image(
                             bitmap = imagePreviewBitmap.asImageBitmap(),
                             contentDescription = "Selected image preview",
@@ -1008,43 +1010,33 @@ internal fun ServerFeeQuoteTray(
                     text = quoteState.message,
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.error,
-                    modifier = Modifier.testTag("quote_error_text"),
+                    modifier = Modifier
+                        .linkpointPoliteStatus()
+                        .testTag("quote_error_text"),
                 )
             } else if (quoteState is UploadQuoteState.Expired) {
                 Text(
                     text = quoteState.message,
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.error,
-                    modifier = Modifier.testTag("quote_error_text"),
+                    modifier = Modifier
+                        .linkpointPoliteStatus()
+                        .testTag("quote_error_text"),
                 )
             }
 
             if (shortfall > 0 || needsBalanceForPaidQuote) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = cs.errorContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, cs.error.copy(alpha = 0.6f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("quote_insufficient_balance_banner"),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = if (shortfall > 0) {
-                                "Insufficient L$ balance (shortfall: ${AssetUploadLogic.formatLindenOrPlaceholder(shortfall)})"
-                            } else {
-                                "Live L$ balance unavailable — refresh before paying"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.onErrorContainer,
-                            modifier = Modifier.weight(1f),
-                        )
+                val shortfallMessage = if (shortfall > 0) {
+                    "Insufficient L$ balance (shortfall: ${AssetUploadLogic.formatLindenOrPlaceholder(shortfall)})"
+                } else {
+                    "Live L$ balance unavailable — refresh before paying"
+                }
+                ThemedInlineStatusBanner(
+                    message = shortfallMessage,
+                    icon = null,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.testTag("quote_insufficient_balance_banner"),
+                    trailingAction = {
                         ThemedButton(
                             onClick = onRefreshBalance,
                             variant = ThemedButtonVariant.TEXT,
@@ -1056,13 +1048,14 @@ internal fun ServerFeeQuoteTray(
                             Spacer(Modifier.width(4.dp))
                             Text(stringResource(R.string.commerce_upload_refresh_balance))
                         }
-                    }
-                }
+                    },
+                )
             }
 
-            Row(
+            ThemedFlowActionRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalSpacing = 8.dp,
+                verticalSpacing = 8.dp,
             ) {
                 ThemedButton(
                     onClick = onRequestQuote,
@@ -1087,17 +1080,12 @@ internal fun ServerFeeQuoteTray(
                     onClick = onConfirmUpload,
                     enabled = canConfirmUpload && hasUploadCap && !quoting && !uploading,
                     modifier = Modifier
-                        .weight(1f)
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("upload_submit_btn"),
                 ) {
                     Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = confirmLabel,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text(text = confirmLabel)
                 }
             }
         }

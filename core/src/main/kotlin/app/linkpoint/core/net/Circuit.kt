@@ -1,17 +1,18 @@
 package app.linkpoint.core.net
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -53,7 +54,7 @@ class Circuit @JvmOverloads constructor(
     private val socketLock = Any()
     private val pingLock = Any()
 
-    @Volatile private var socket = DatagramSocket().apply { soTimeout = 500 }
+    @Volatile private var socket = DatagramSocket()
     private val sequence = AtomicInteger(0)
     private val pingId = AtomicInteger(0)
     private val packetsSentCount = AtomicLong(0L)
@@ -71,15 +72,18 @@ class Circuit @JvmOverloads constructor(
     private class Pending(var bytes: ByteArray, var sentAt: Long, var tries: Int, val id: Int)
     private val pending = ConcurrentHashMap<Int, Pending>()
     private val toAck = java.util.Collections.synchronizedList(ArrayList<Int>())
+    private var ackDeadlineAt: Long = Long.MAX_VALUE
     private val seen = LinkedHashSet<Int>()
     private val sendQueue = Channel<ByteArray>(Channel.UNLIMITED)
+    private val maintenanceWake = Channel<Unit>(Channel.CONFLATED)
+    private val _maintenanceWakeCount = AtomicLong(0L)
     private val jobs = CopyOnWriteArrayList<Job>()
-
-    @Volatile private var scopeCompletionHandle: DisposableHandle? = null
 
     @Volatile private var closed = false
     internal val isClosed: Boolean get() = closed
     internal val isSocketClosed: Boolean get() = synchronized(socketLock) { socket.isClosed }
+    internal val currentSocketTimeoutMs: Int get() = synchronized(socketLock) { socket.soTimeout }
+    internal val maintenanceWakeCount: Long get() = _maintenanceWakeCount.get()
 
     @Volatile var lastReceivedAt: Long = monotonicClock()
         private set
@@ -139,13 +143,15 @@ class Circuit @JvmOverloads constructor(
             unansweredPings = 0
             isTimedOut = false
         }
-        scopeCompletionHandle?.dispose()
-        scopeCompletionHandle = scope.coroutineContext[Job]?.invokeOnCompletion {
-            close()
+        jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                close()
+            }
         }
         if (closed) {
-            scopeCompletionHandle?.dispose()
-            scopeCompletionHandle = null
+            jobs.forEach { it.cancel() }
             return
         }
         jobs += scope.launch(Dispatchers.IO) { sendLoop() }
@@ -167,7 +173,7 @@ class Circuit @JvmOverloads constructor(
         val old: DatagramSocket
         synchronized(socketLock) {
             if (closed) return false
-            val fresh = DatagramSocket().apply { soTimeout = 500 }
+            val fresh = DatagramSocket()
             old = socket
             socket = fresh
             lastReceivedOnCurrentSocketAt = 0L
@@ -185,6 +191,7 @@ class Circuit @JvmOverloads constructor(
             p.sentAt = now
             transmit(p.bytes)
         }
+        wakeMaintenance()
         return true
     }
 
@@ -197,7 +204,10 @@ class Circuit @JvmOverloads constructor(
         } else {
             PacketCodec.encode(seq, flags, msg.id, msg.body)
         }
-        if (msg.reliable) pending[seq] = Pending(bytes, monotonicClock(), 0, msg.id)
+        if (msg.reliable) {
+            pending[seq] = Pending(bytes, monotonicClock(), 0, msg.id)
+            wakeMaintenance()
+        }
         packetsSentCount.incrementAndGet()
         transmit(bytes)
     }
@@ -229,8 +239,6 @@ class Circuit @JvmOverloads constructor(
             val s = socket
             try {
                 s.receive(dp)
-            } catch (_: java.net.SocketTimeoutException) {
-                continue
             } catch (_: java.io.IOException) {
                 if (closed || !scope.isActive) return else continue
             }
@@ -248,28 +256,45 @@ class Circuit @JvmOverloads constructor(
             synchronized(socketLock) {
                 if (socket === s) lastReceivedOnCurrentSocketAt = if (now == 0L) 1L else now
             }
-            handle(packet, now)
-            synchronized(pingLock) {
+            val handleRequestedWake = handle(packet, now)
+            val pingRequestedWake = synchronized(pingLock) {
+                val shouldWake = isTimedOut ||
+                    (
+                        pingIntervalMs > 0L &&
+                            unansweredPings > 0 &&
+                            now + effectivePingSilenceMs < lastPingSentAt + pingTimeoutMs.coerceAtLeast(1L)
+                        )
                 pingSilenceAnchorAt = now
                 lastPingSentAt = 0L
                 awaitingPong = false
                 unansweredPings = 0
                 isTimedOut = false
+                shouldWake
+            }
+            if (handleRequestedWake || pingRequestedWake) {
+                wakeMaintenance()
             }
         }
     }
 
-    private fun handle(p: Packet, now: Long) {
+    private fun handle(p: Packet, now: Long): Boolean {
         for (a in p.acks) pending.remove(a)
+        var shouldWake = false
         if (p.reliable) {
-            toAck.add(p.sequence)
+            synchronized(toAck) {
+                if (toAck.isEmpty()) {
+                    ackDeadlineAt = now + ackIntervalMs.coerceAtLeast(0L)
+                    shouldWake = true
+                }
+                toAck.add(p.sequence)
+            }
             // Duplicate suppression: a resent packet is acked again but delivered once.
             val fresh = synchronized(seen) {
                 val added = seen.add(p.sequence)
                 if (seen.size > 2048) seen.remove(seen.first())
                 added
             }
-            if (!fresh) return
+            if (!fresh) return shouldWake
         }
         when (p.messageId) {
             Msg.PacketAck -> {
@@ -281,35 +306,87 @@ class Circuit @JvmOverloads constructor(
 
             Msg.StartPingCheck -> if (p.body.isNotEmpty()) send(Messages.completePingCheck(p.body[0].toInt() and 0xFF))
 
-            Msg.CompletePingCheck -> if (p.body.isNotEmpty()) handleCompletePingCheck(p.body[0].toInt() and 0xFF, now)
+            Msg.CompletePingCheck -> if (p.body.isNotEmpty() && handleCompletePingCheck(p.body[0].toInt() and 0xFF, now)) {
+                shouldWake = true
+            }
 
             else -> _messages.tryEmit(Received(p.messageId, p.body))
         }
+        return shouldWake
     }
 
-    private fun handleCompletePingCheck(pingId: Int, now: Long) {
-        synchronized(pingLock) {
-            lastPongAt = now
-            if (awaitingPong && pingId == lastPingId) {
-                lastPingRttMs = (now - lastPingSentAt).coerceAtLeast(0L)
-            }
-            awaitingPong = false
-            unansweredPings = 0
-            isTimedOut = false
+    private fun handleCompletePingCheck(pingId: Int, now: Long): Boolean = synchronized(pingLock) {
+        val shouldWake = isTimedOut ||
+            (
+                pingIntervalMs > 0L &&
+                    unansweredPings > 0 &&
+                    now + effectivePingSilenceMs < lastPingSentAt + pingTimeoutMs.coerceAtLeast(1L)
+                )
+        lastPongAt = now
+        if (awaitingPong && pingId == lastPingId) {
+            lastPingRttMs = (now - lastPingSentAt).coerceAtLeast(0L)
+        }
+        awaitingPong = false
+        unansweredPings = 0
+        isTimedOut = false
+        shouldWake
+    }
+
+    internal fun wakeMaintenance() {
+        if (!closed) {
+            val _ = maintenanceWake.trySend(Unit)
         }
     }
 
-    private suspend fun maintenanceLoop() {
-        var sinceResend = 0L
-        while (scope.isActive && !closed) {
-            delay(ackIntervalMs)
-            flushAcks()
-            sinceResend += ackIntervalMs
-            if (sinceResend >= resendIntervalMs / 2) {
-                sinceResend = 0
-                resend()
+    internal fun nextMaintenanceDeadlineAt(): Long {
+        var next = Long.MAX_VALUE
+        synchronized(toAck) {
+            if (toAck.isNotEmpty() && ackDeadlineAt < next) {
+                next = ackDeadlineAt
             }
-            checkPing(monotonicClock())
+        }
+        val effectiveResendMs = resendIntervalMs.coerceAtLeast(1L)
+        for (p in pending.values) {
+            val resendAt = p.sentAt + effectiveResendMs
+            if (resendAt < next) next = resendAt
+        }
+        if (pingIntervalMs > 0L) {
+            synchronized(pingLock) {
+                if (!isTimedOut) {
+                    val pingAt = if (unansweredPings == 0) {
+                        pingSilenceAnchorAt + effectivePingSilenceMs
+                    } else {
+                        lastPingSentAt + pingTimeoutMs.coerceAtLeast(1L)
+                    }
+                    if (pingAt < next) next = pingAt
+                }
+            }
+        }
+        return next
+    }
+
+    private suspend fun maintenanceLoop() {
+        while (scope.isActive && !closed) {
+            val now = monotonicClock()
+            val deadline = nextMaintenanceDeadlineAt()
+            if (deadline == Long.MAX_VALUE) {
+                val result = maintenanceWake.receiveCatching()
+                if (result.isClosed || closed || !scope.isActive) return
+            } else {
+                val waitMs = deadline - now
+                if (waitMs > 0L) {
+                    val _ = withTimeoutOrNull(waitMs) {
+                        maintenanceWake.receiveCatching()
+                    }
+                    if (closed || !scope.isActive) return
+                }
+            }
+            if (closed || !scope.isActive) return
+            _maintenanceWakeCount.incrementAndGet()
+            val tickNow = monotonicClock()
+            flushAcksIfDue(tickNow)
+            resend(tickNow)
+            checkPing(tickNow)
         }
     }
 
@@ -354,11 +431,18 @@ class Circuit @JvmOverloads constructor(
         if (toAck.isEmpty()) return emptyList()
         val batch = ArrayList(toAck)
         toAck.clear()
+        ackDeadlineAt = Long.MAX_VALUE
         batch
     }
 
-    private fun flushAcks() {
-        val batch = drainPendingAcks()
+    private fun flushAcksIfDue(now: Long) {
+        val batch: List<Int> = synchronized(toAck) {
+            if (toAck.isEmpty() || now < ackDeadlineAt) return
+            val c = ArrayList(toAck)
+            toAck.clear()
+            ackDeadlineAt = Long.MAX_VALUE
+            c
+        }
         for (chunk in batch.chunked(255)) send(Messages.packetAck(chunk))
     }
 
@@ -398,10 +482,10 @@ class Circuit @JvmOverloads constructor(
         }
     }
 
-    private fun resend() {
-        val now = monotonicClock()
+    private fun resend(now: Long) {
+        val effectiveResendMs = resendIntervalMs.coerceAtLeast(1L)
         for ((seq, p) in pending) {
-            if (now - p.sentAt < resendIntervalMs) continue
+            if (now - p.sentAt < effectiveResendMs) continue
             if (p.tries >= maxResends) {
                 pending.remove(seq)
                 packetsLostCount.incrementAndGet()
@@ -419,9 +503,8 @@ class Circuit @JvmOverloads constructor(
 
     fun close() {
         closed = true
-        scopeCompletionHandle?.dispose()
-        scopeCompletionHandle = null
         sendQueue.close()
+        maintenanceWake.close()
         jobs.forEach { it.cancel() }
         synchronized(socketLock) {
             flushAcksDirectlyLocked(socket)

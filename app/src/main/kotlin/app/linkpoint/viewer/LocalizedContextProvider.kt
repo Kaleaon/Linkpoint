@@ -1,90 +1,43 @@
 package app.linkpoint.viewer
 
-import android.app.LocaleManager
 import android.content.Context
-import android.content.res.Configuration
 import android.os.Build
-import android.os.LocaleList
-import app.linkpoint.viewer.data.Prefs
-import java.util.Locale
+import app.linkpoint.viewer.locale.AppLocaleController
 
 /**
  * Shared helper that wraps any Android [Context] with the active per-app locale without
- * requiring `androidx.appcompat` or migrating [MainActivity] away from `ComponentActivity`.
+ * requiring `androidx.appcompat` or migrating [MainActivity] away from `FragmentActivity`
+ * or [BubbleChatActivity] away from `ComponentActivity`.
  *
- * - On Android 8–12 (API 26–32), reads the stored app locale tags from [Prefs] and applies them
- *   via [Context.createConfigurationContext] with a [LocaleList].
- * - On Android 13+ (API 33+), delegates to system [LocaleManager] and reads the active per-app
- *   locale without manual configuration overrides.
+ * Delegates all locale reads, writes, platform reconciliation, and context wrapping to
+ * [AppLocaleController] backed canonically by `Prefs.KEY_APP_LANGUAGE_TAG`.
  */
 object LocalizedContextProvider {
-    private const val PREFS_NAME = "linkpoint"
-
     /**
      * Wraps [context] with the stored per-app locale on API 26–32, or returns [context]
-     * unchanged on API 33+ where the platform [LocaleManager] already propagates per-app locales.
+     * unchanged on API 33+ where the platform `LocaleManager` already propagates per-app locales.
      */
-    fun wrap(context: Context): Context = wrapInternal(
-        context = context,
-        sdkInt = Build.VERSION.SDK_INT,
-        storedLocaleTagsProvider = { readStoredLocaleTags(context) },
-        createConfigContext = { base, tags ->
-            val localeList = LocaleList.forLanguageTags(tags)
-            if (localeList.isEmpty) {
-                base
-            } else {
-                val baseConfig = base.resources?.configuration ?: return@wrapInternal base
-                val config = Configuration(baseConfig).apply {
-                    setLocales(localeList)
-                }
-                base.createConfigurationContext(config) ?: base
-            }
-        },
-    )
+    fun wrap(context: Context): Context = AppLocaleController.wrapContext(context)
 
     /**
      * Resolves the active locale tag string for [context] (used for locale-change detection and
      * notification channel re-registration).
      */
-    fun activeLocaleTag(context: Context): String = activeLocaleTagInternal(
-        sdkInt = Build.VERSION.SDK_INT,
-        systemLocaleManagerTagsProvider = { readLocaleManagerTags(context) },
-        storedLocaleTagsProvider = { readStoredLocaleTags(context) },
-        contextConfigTagsProvider = { readContextConfigTags(context) },
-        defaultLocaleTagProvider = { Locale.getDefault().toLanguageTag() },
-    )
+    fun activeLocaleTag(context: Context): String = AppLocaleController.activeLocaleTag(context)
 
     /**
-     * Persists a new in-app locale selection and triggers [LocaleRefreshCoordinator.refresh]
-     * so notification channels, active foreground notifications, the Glance widget, and
-     * Quick Settings tiles update immediately.
+     * Persists a new in-app locale selection through [AppLocaleController] and coordinates
+     * [LocaleRefreshCoordinator.refresh] so notification channels, active foreground notifications,
+     * the Glance widget, and Quick Settings tiles update with the new locale.
      *
      * Pass `null` or a blank string to revert to the system default language.
      */
     fun setAppLocale(context: Context, languageTags: String?) {
-        val normalized = normalizeLanguageTags(languageTags)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val _ = runCatching {
-                val lm = context.getSystemService(LocaleManager::class.java)
-                lm?.applicationLocales = if (normalized.isEmpty()) {
-                    LocaleList.getEmptyLocaleList()
-                } else {
-                    LocaleList.forLanguageTags(normalized)
-                }
-            }
-        }
-        val _ = runCatching {
-            Prefs(context.applicationContext ?: context).appLocaleTags = normalized
-        }
-        LocaleRefreshCoordinator.refresh(context)
+        AppLocaleController.setAppLocale(context, languageTags)
     }
 
-    /** Reads the stored app locale tags (empty string means follow system default). */
-    fun readStoredLocaleTags(context: Context): String = runCatching {
-        val sp = (context.applicationContext ?: context)
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        normalizeLanguageTags(sp?.getString(Prefs.KEY_APP_LOCALE_TAGS, ""))
-    }.getOrDefault("")
+    /** Reads the stored canonical app locale tag (empty string means follow system default). */
+    fun readStoredLocaleTags(context: Context): String = AppLocaleController.readStoredTag(context)
 
     internal fun normalizeLanguageTags(raw: String?): String = raw
         ?.split(',')
@@ -127,16 +80,4 @@ object LocalizedContextProvider {
         if (configTags.isNotEmpty()) return configTags
         return normalizeLanguageTags(defaultLocaleTagProvider()).ifEmpty { "und" }
     }
-
-    private fun readLocaleManagerTags(context: Context): String {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ""
-        return runCatching {
-            val lm = context.getSystemService(LocaleManager::class.java)
-            lm?.applicationLocales?.toLanguageTags().orEmpty()
-        }.getOrDefault("")
-    }
-
-    private fun readContextConfigTags(context: Context): String = runCatching {
-        context.resources?.configuration?.locales?.toLanguageTags().orEmpty()
-    }.getOrDefault("")
 }

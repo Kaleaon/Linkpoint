@@ -325,11 +325,11 @@ class FilamentRendererSafetyTest {
             """instanceForWithLabel\(\s*o,\s*f,\s*liveTex,\s*pbr,\s*liveNormalTex,\s*liveMrTex,\s*liveEmissiveTex""",
         )
         assertTrue(
-            "refreshTextures must re-resolve resident textures via peekResident before instanceForWithLabel",
-            normalized.contains("val liveTex = effectiveId?.let { gpuTextures.peekResident(it, baseColorSpace) } ?: tex") &&
-                normalized.contains("val liveNormalTex = normalId?.let { gpuTextures.peekResident(it, TextureColorSpace.LINEAR) } ?: normalTex") &&
-                normalized.contains("val liveMrTex = mrId?.let { gpuTextures.peekResident(it, TextureColorSpace.LINEAR) } ?: mrTex") &&
-                normalized.contains("val liveEmissiveTex = emissiveId?.let { gpuTextures.peekResident(it, TextureColorSpace.SRGB) } ?: emissiveTex") &&
+            "refreshTextures must re-resolve resident textures via peekResident without falling back to evicted handles",
+            normalized.contains("val liveTex = effectiveId?.let { gpuTextures.peekResident(it, baseColorSpace) }") &&
+                normalized.contains("val liveNormalTex = normalId?.let { gpuTextures.peekResident(it, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL) }") &&
+                normalized.contains("val liveMrTex = mrId?.let { gpuTextures.peekResident(it, TextureColorSpace.LINEAR) }") &&
+                normalized.contains("val liveEmissiveTex = emissiveId?.let { gpuTextures.peekResident(it, TextureColorSpace.SRGB) }") &&
                 liveCallPattern.containsMatchIn(worldSrc),
         )
     }

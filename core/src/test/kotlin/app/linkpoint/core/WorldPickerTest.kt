@@ -75,27 +75,37 @@ class WorldPickerTest {
         assertEquals(9f, sideHit.worldPoint.x, 1e-4f)
         assertEquals(20.5f, sideHit.worldPoint.y, 1e-4f)
         assertEquals(30.6f, sideHit.worldPoint.z, 1e-4f)
-        assertTrue("UV should be within [0,1]: ${sideHit.uv}", sideHit.uv.x in 0f..1f && sideHit.uv.y in 0f..1f)
+        assertTrue("ST should be within [0,1]: ${sideHit.st}", sideHit.st.x in 0f..1f && sideHit.st.y in 0f..1f)
 
-        val expectedSt = HudLayout.stCoords(sideHit.uv.x, sideHit.uv.y, textures.face(sideHit.faceIndex))
-        assertEquals(expectedSt.x, sideHit.st.x, 1e-5f)
-        assertEquals(expectedSt.y, sideHit.st.y, 1e-5f)
+        val expectedUv = HudLayout.stCoords(sideHit.st.x, sideHit.st.y, textures.face(sideHit.faceIndex))
+        assertEquals(expectedUv.x, sideHit.uv.x, 1e-5f)
+        assertEquals(expectedUv.y, sideHit.uv.y, 1e-5f)
+        assertEquals(-1f, sideHit.normal.x, 1e-4f)
+        assertEquals(0f, sideHit.normal.y, 1e-4f)
+        assertEquals(0f, sideHit.normal.z, 1e-4f)
+        assertEquals(1f, sideHit.binormal.length(), 1e-4f)
+        assertEquals(0f, sideHit.normal.dot(sideHit.binormal), 1e-4f)
 
-        // Specifically verify a face with non-trivial repeat/offset/rotation transforms ST away from UV.
+        // Specifically verify a face with non-trivial repeat/offset/rotation transforms UV away from ST.
         val customBox = box.copy(textures = TextureEntry(defaultFace, mapOf(sideHit.faceIndex to customFaceTex)))
         val customHit = WorldPicker.pick(rayFromMinusX, sceneOf(customBox))!!
-        val transformedSt = HudLayout.stCoords(customHit.uv.x, customHit.uv.y, customFaceTex)
-        assertEquals(transformedSt.x, customHit.st.x, 1e-5f)
-        assertEquals(transformedSt.y, customHit.st.y, 1e-5f)
-        assertNotEquals("TE repeat/offset/rotation must transform ST", customHit.uv.x, customHit.st.x, 1e-3f)
+        val transformedUv = HudLayout.stCoords(customHit.st.x, customHit.st.y, customFaceTex)
+        assertEquals(transformedUv.x, customHit.uv.x, 1e-5f)
+        assertEquals(transformedUv.y, customHit.uv.y, 1e-5f)
+        assertNotEquals("TE repeat/offset/rotation must transform UV", customHit.st.x, customHit.uv.x, 1e-3f)
 
-        // Approach from +Z straight down onto top center: face 0, UV ~ (0.5, 0.5).
+        // Approach from +Z straight down onto top center: face 0, ST ~ (0.5, 0.5), normal = +Z.
         val rayFromTop = Ray3(origin = Vec3(10f, 20f, 40f), dir = Vec3(0f, 0f, -1f))
         val topHit = WorldPicker.pick(rayFromTop, store)!!
         assertEquals(0, topHit.faceIndex)
         assertEquals(33f, topHit.worldPoint.z, 1e-4f)
-        assertEquals(0.5f, topHit.uv.x, 1e-3f)
-        assertEquals(0.5f, topHit.uv.y, 1e-3f)
+        assertEquals(0.5f, topHit.st.x, 1e-3f)
+        assertEquals(0.5f, topHit.st.y, 1e-3f)
+        assertEquals(0f, topHit.normal.x, 1e-4f)
+        assertEquals(0f, topHit.normal.y, 1e-4f)
+        assertEquals(1f, topHit.normal.z, 1e-4f)
+        assertEquals(1f, topHit.binormal.length(), 1e-4f)
+        assertEquals(0f, topHit.normal.dot(topHit.binormal), 1e-4f)
     }
 
     @Test
@@ -362,5 +372,291 @@ class WorldPickerTest {
         assertNotNull("Ray must intersect negative-scale mesh at mirrored x=8", hit)
         assertEquals(88L, hit!!.obj.localId)
         assertEquals(8f, hit.worldPoint.x, 1e-3f)
+    }
+
+    @Test
+    fun intersectMeshFacesAndPickEnforceNearPlaneThresholds() {
+        val quad =
+            MeshFace(
+                faceIndex = 3,
+                // Quad on local plane x = 0 spanning [-0.5..0.5] in Y and Z.
+                positions =
+                floatArrayOf(
+                    0f,
+                    -0.5f,
+                    -0.5f,
+                    0f,
+                    0.5f,
+                    -0.5f,
+                    0f,
+                    0.5f,
+                    0.5f,
+                    0f,
+                    -0.5f,
+                    0.5f,
+                ),
+                normals = floatArrayOf(-1f, 0f, 0f, -1f, 0f, 0f, -1f, 0f, 0f, -1f, 0f, 0f),
+                uvs = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f),
+                indices = intArrayOf(0, 1, 2, 0, 2, 3),
+            )
+        val faces = listOf(quad)
+        val scale = Vec3(2f, 2f, 2f)
+        val dir = Vec3(1f, 0f, 0f)
+
+        // At distance 0.03f (between 0.01f and 0.05f): default 0.05f rejects, 0.01f accepts.
+        val origin03 = Vec3(-0.03f, 0f, 0f)
+        assertNull(
+            "Default minDist (0.05f) must reject hit at t=0.03f",
+            WorldPicker.intersectMeshFaces(origin03, dir, scale, faces, maxT = 10f),
+        )
+        val diagHit = WorldPicker.intersectMeshFaces(origin03, dir, scale, faces, maxT = 10f, minDist = 0.01f)
+        assertNotNull("minDist=0.01f must accept hit at t=0.03f", diagHit)
+        assertEquals(0.03f, diagHit!!.t, 1e-4f)
+        assertEquals(3, diagHit.faceIndex)
+
+        // Below 0.01f: both thresholds reject.
+        val origin005 = Vec3(-0.005f, 0f, 0f)
+        assertNull(
+            "minDist=0.01f must reject hit at t=0.005f",
+            WorldPicker.intersectMeshFaces(origin005, dir, scale, faces, maxT = 10f, minDist = 0.01f),
+        )
+
+        // At 0.06f: default 0.05f accepts.
+        val origin06 = Vec3(-0.06f, 0f, 0f)
+        val defaultHit = WorldPicker.intersectMeshFaces(origin06, dir, scale, faces, maxT = 10f)
+        assertNotNull("Default minDist (0.05f) must accept hit at t=0.06f", defaultHit)
+        assertEquals(0.06f, defaultHit!!.t, 1e-4f)
+
+        // WorldPicker.pick also enforces the 0.05f near-plane threshold on mesh faces.
+        val assetId = UUID(0x77, 1L)
+        val meshObj =
+            SimObject(
+                localId = 77L,
+                fullId = UUID(0x77, 77L),
+                pcode = PCode.PRIM,
+                position = Vec3(0f, 0f, 0f),
+                scale = scale,
+                sculpt = SculptInfo(assetId, type = 5),
+            )
+        val store = sceneOf(meshObj)
+        val provider: (SimObject, Float) -> List<MeshFace> = { _, _ -> faces }
+
+        assertNull(
+            "WorldPicker.pick must reject mesh hit at t=0.03f (< 0.05f)",
+            WorldPicker.pick(Ray3(origin = origin03, dir = dir), store, geometryProvider = provider),
+        )
+        val picked = WorldPicker.pick(Ray3(origin = origin06, dir = dir), store, geometryProvider = provider)
+        assertNotNull("WorldPicker.pick must accept mesh hit at t=0.06f (>= 0.05f)", picked)
+        assertEquals(0.06f, picked!!.distance, 1e-4f)
+        assertEquals(3, picked.faceIndex)
+    }
+
+    @Test
+    fun intersectMeshFacesClampsNearZeroPositiveAndNegativeScalePreservingSign() {
+        val offsetQuad =
+            MeshFace(
+                faceIndex = 2,
+                // Quad at unit x = +0.5 spanning [-0.5..0.5] in Y and Z.
+                positions =
+                floatArrayOf(
+                    0.5f,
+                    -0.5f,
+                    -0.5f,
+                    0.5f,
+                    0.5f,
+                    -0.5f,
+                    0.5f,
+                    0.5f,
+                    0.5f,
+                    0.5f,
+                    -0.5f,
+                    0.5f,
+                ),
+                normals = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f),
+                uvs = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f),
+                indices = intArrayOf(0, 1, 2, 0, 2, 3),
+            )
+        val faces = listOf(offsetQuad)
+        val rayOrigin = Vec3(-1f, 0f, 0f)
+        val rayDir = Vec3(1f, 0f, 0f)
+
+        // Zero scale on X clamps to +0.001f -> unit x=+0.5 maps to local x=+0.0005 -> t = 1.0005f.
+        val zeroHit = WorldPicker.intersectMeshFaces(rayOrigin, rayDir, Vec3(0f, 2f, 2f), faces, maxT = 10f)
+        assertNotNull("Zero scale must clamp to +0.001f instead of producing NaN", zeroHit)
+        assertEquals(1.0005f, zeroHit!!.t, 1e-4f)
+        assertEquals(2, zeroHit.faceIndex)
+
+        // Negative near-zero scale on X clamps to -0.001f -> unit x=+0.5 maps to local x=-0.0005 -> t = 0.9995f.
+        val negTinyHit = WorldPicker.intersectMeshFaces(rayOrigin, rayDir, Vec3(-0.0001f, 2f, 2f), faces, maxT = 10f)
+        assertNotNull("Negative near-zero scale must clamp to -0.001f preserving sign", negTinyHit)
+        assertEquals(0.9995f, negTinyHit!!.t, 1e-4f)
+        assertEquals(2, negTinyHit.faceIndex)
+    }
+
+    @Test
+    fun octreeBroadphasePreservesParityForShearedRadiusOffsetRiggedAnimeshOverflowAndAttachments() {
+        // 1. Sheared prim hit near the 0.65f padded OBB boundary (x offset = 2.4m on scale.x = 4m -> > 0.5*4=2.0m, < 0.65*4=2.6m).
+        val sheared = SimObject(
+            localId = 501L,
+            fullId = UUID(0x501, 1L),
+            pcode = PCode.PRIM,
+            position = Vec3(10f, 20f, 25f),
+            scale = Vec3(4f, 4f, 4f),
+            params = PrimParams(shearX = 0.5f),
+        )
+        val shearedHit = WorldPicker.pick(
+            ray = Ray3(origin = Vec3(12.4f, 10f, 25f), dir = Vec3(0f, 1f, 0f)),
+            scene = sceneOf(sheared),
+            geometryProvider = { _, _ -> null },
+        )
+        assertNotNull("Sheared prim must be hit within 0.65f padded OBB", shearedHit)
+        assertEquals(501L, shearedHit!!.obj.localId)
+
+        // 2. radiusOffset prim hit near the 0.65f padded OBB boundary.
+        val radiusOffsetPrim = SimObject(
+            localId = 502L,
+            fullId = UUID(0x502, 2L),
+            pcode = PCode.PRIM,
+            position = Vec3(10f, 20f, 25f),
+            scale = Vec3(4f, 4f, 4f),
+            params = PrimParams(radiusOffset = 0.4f),
+        )
+        val radiusOffsetHit = WorldPicker.pick(
+            ray = Ray3(origin = Vec3(12.4f, 10f, 25f), dir = Vec3(0f, 1f, 0f)),
+            scene = sceneOf(radiusOffsetPrim),
+            geometryProvider = { _, _ -> null },
+        )
+        assertNotNull("radiusOffset prim must be hit within 0.65f padded OBB", radiusOffsetHit)
+        assertEquals(502L, radiusOffsetHit!!.obj.localId)
+
+        // 3. Small-scale rigged animesh hit near Vec3(1.5f, 1.5f, 1.8f) rigged envelope (requires 2.8f octree floor).
+        val animesh = SimObject(
+            localId = 503L,
+            fullId = UUID(0x503, 3L),
+            pcode = PCode.PRIM,
+            position = Vec3(128f, 140f, 25f),
+            scale = Vec3(0.4f, 0.4f, 0.4f),
+            sculpt = SculptInfo(UUID(0x503, 99L), type = 5),
+            isAnimesh = true,
+        )
+        val animeshHit = WorldPicker.pick(
+            ray = Ray3(origin = Vec3(129.3f, 130f, 26.5f), dir = Vec3(0f, 1f, 0f)),
+            scene = sceneOf(animesh),
+            geometryProvider = { _, _ -> null },
+            isRiggedProvider = { it.isAnimesh },
+        )
+        assertNotNull("Small-scale rigged animesh must be hit via 2.8f octree radius floor", animeshHit)
+        assertEquals(503L, animeshHit!!.obj.localId)
+
+        // 4. Overflow-bucket skybox prim (z = 5000f > DEFAULT_MAX_Z = 4608f).
+        val skybox = SimObject(
+            localId = 504L,
+            fullId = UUID(0x504, 4L),
+            pcode = PCode.PRIM,
+            position = Vec3(128f, 128f, 5000f),
+            scale = Vec3(4f, 4f, 4f),
+        )
+        val skyboxHit = WorldPicker.pick(
+            ray = Ray3(origin = Vec3(128f, 128f, 4980f), dir = Vec3(0f, 0f, 1f)),
+            scene = sceneOf(skybox),
+        )
+        assertNotNull("Overflow skybox prim must be hittable", skyboxHit)
+        assertEquals(504L, skyboxHit!!.obj.localId)
+
+        // 5. Bone-posed body attachment via custom transformProvider, ignoreLocalId, and derenderedIds.
+        val avatar = SimObject(
+            localId = 600L,
+            fullId = UUID(0x600, 1L),
+            pcode = PCode.AVATAR,
+            position = Vec3(100f, 100f, 25f),
+            scale = Vec3(0.5f, 0.6f, 1.8f),
+        )
+        val bodyAttach = SimObject(
+            localId = 601L,
+            fullId = UUID(0x601, 2L),
+            pcode = PCode.PRIM,
+            parentId = 600L,
+            attachmentPoint = 5, // Left Hand
+            position = Vec3(0f, 0f, 0f),
+            scale = Vec3(1f, 1f, 1f),
+        )
+        val rearPrim = SimObject(
+            localId = 602L,
+            fullId = UUID(0x602, 3L),
+            pcode = PCode.PRIM,
+            position = Vec3(105f, 115f, 25f),
+            scale = Vec3(2f, 2f, 2f),
+        )
+        val store = sceneOf(avatar, bodyAttach, rearPrim)
+        val posedAttachPos = Vec3(105f, 108f, 25f)
+        val transformProvider: (SimObject) -> Pair<Vec3, Quat>? = { obj ->
+            if (obj.localId == 601L) posedAttachPos to Quat.IDENTITY else store.worldTransform(obj)
+        }
+        val attachRay = Ray3(origin = Vec3(105f, 100f, 25f), dir = Vec3(0f, 1f, 0f))
+
+        val attachHit = WorldPicker.pick(attachRay, store, transformProvider = transformProvider)
+        assertNotNull(attachHit)
+        assertEquals("Bone-posed body attachment must be hit in front of rear prim", 601L, attachHit!!.obj.localId)
+
+        val ignoredSelfHit = WorldPicker.pick(attachRay, store, ignoreLocalId = 600L, transformProvider = transformProvider)
+        assertNotNull(ignoredSelfHit)
+        assertEquals("Ignoring avatar must also ignore its body attachments", 602L, ignoredSelfHit!!.obj.localId)
+
+        val derenderedHit = WorldPicker.pick(
+            attachRay,
+            store,
+            transformProvider = transformProvider,
+            derenderedIds = setOf(bodyAttach.fullId!!),
+        )
+        assertNotNull(derenderedHit)
+        assertEquals("Derendered body attachment must be skipped", 602L, derenderedHit!!.obj.localId)
+
+        // 6. Ray starting inside an object's bounding box still hits the exit face.
+        val insideHit = WorldPicker.pick(
+            ray = Ray3(origin = Vec3(105f, 115f, 25f), dir = Vec3(0f, 1f, 0f)),
+            scene = sceneOf(rearPrim),
+        )
+        assertNotNull("Ray starting inside prim must hit its exit face", insideHit)
+        assertEquals(602L, insideHit!!.obj.localId)
+    }
+
+    @Test
+    fun denseRegionQueryPickCandidatesPrunesBroadphaseAndMatchesExactTarget() {
+        val store = SceneStore()
+        for (i in 1..15_000) {
+            val gx = ((i * 73) % 250) + 3f
+            val gy = ((i * 137) % 250) + 3f
+            val gz = 22f + ((i * 19) % 40)
+            val adjX = if (kotlin.math.abs(gx - 128f) < 3f && gy in 115f..145f) gx + 8f else gx
+            store.putForTest(
+                SimObject(
+                    localId = i.toLong(),
+                    fullId = UUID(0x25000L, i.toLong()),
+                    pcode = PCode.PRIM,
+                    position = Vec3(adjX, gy, gz),
+                    scale = Vec3(1.2f, 1.2f, 1.2f),
+                ),
+            )
+        }
+        val target = SimObject(
+            localId = 88_888L,
+            fullId = UUID(0x25000L, 88_888L),
+            pcode = PCode.PRIM,
+            position = Vec3(128f, 134f, 25f),
+            scale = Vec3(1.5f, 1.5f, 1.5f),
+        )
+        store.putForTest(target)
+
+        val ray = Ray3(origin = Vec3(128f, 122f, 25f), dir = Vec3(0f, 1f, 0f))
+        val candidates = store.queryPickCandidates(ray, minDistance = 0.05f, maxDistance = 256f)
+        assertTrue(
+            "Octree ray query must prune >95% of 15,001 objects before OBB evaluation (got ${candidates.size})",
+            candidates.size < 500,
+        )
+        assertTrue("Target must be present in ray candidates", candidates.any { it.localId == 88_888L })
+
+        val hit = WorldPicker.pick(ray, store)
+        assertNotNull(hit)
+        assertEquals(88_888L, hit!!.obj.localId)
     }
 }

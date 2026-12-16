@@ -215,4 +215,48 @@ class SculptTest {
         assertTrue("mirror should face outward", radialDotMean(mirrored) > 0.8f)
         assertTrue("mirror+invert should face inward", radialDotMean(mirroredInverted) < -0.8f)
     }
+
+    @Test fun maxGridStepsPreserveSeamsFlagsAndReduceTriangles() {
+        val gridSizes = listOf(6, 8, 16, 32)
+        val sphere = sphereMap(32, duplicateSeamX = false)
+        val torus = torusMap(32, duplicateSeamX = false, duplicateSeamY = false)
+        val cylinder = cylinderMap(32, duplicateSeamX = false)
+        val plane = planeMap(32)
+
+        var prevSphereTris = 0
+        for (g in gridSizes) {
+            val sf = Sculpt.build(sphere, 1, maxGrid = g)
+            assertEquals((g + 1) * g, sf.vertexCount)
+            assertEquals(g * (g - 1) * 6, sf.indices.size)
+            assertTrue(sf.normals.all { it.isFinite() })
+            assertMonotonicTriangleUvs(sf, maxStepU = 1f / g + 1e-4f, maxStepV = 1f / (g - 1f) + 1e-4f)
+            assertTrue("sphere triangles must grow with maxGrid", sf.indices.size / 3 > prevSphereTris)
+            prevSphereTris = sf.indices.size / 3
+
+            val tf = Sculpt.build(torus, 2, maxGrid = g)
+            assertEquals((g + 1) * (g + 1), tf.vertexCount)
+            assertEquals(g * g * 6, tf.indices.size)
+            assertMonotonicTriangleUvs(tf, maxStepU = 1f / g + 1e-4f, maxStepV = 1f / g + 1e-4f)
+
+            val pf = Sculpt.build(plane, 3, maxGrid = g)
+            assertEquals(g * g, pf.vertexCount)
+            assertEquals((g - 1) * (g - 1) * 6, pf.indices.size)
+
+            val cf = Sculpt.build(cylinder, 4, maxGrid = g)
+            val cfInv = Sculpt.build(cylinder, 4 or 0x40, maxGrid = g)
+            val cfMir = Sculpt.build(cylinder, 4 or 0x80, maxGrid = g)
+            assertEquals(cf.vertexCount, cfInv.vertexCount)
+            assertEquals(cf.vertexCount, cfMir.vertexCount)
+            for (i in 0 until cf.vertexCount) {
+                assertEquals(-cf.normals[i * 3], cfInv.normals[i * 3], 1e-4f)
+                assertEquals(-cf.positions[i * 3], cfMir.positions[i * 3], 1e-6f)
+            }
+        }
+
+        // Default maxGrid matches explicit maxGrid = 32.
+        val defaultSphere = Sculpt.build(sphere, 1)
+        val explicit32 = Sculpt.build(sphere, 1, maxGrid = 32)
+        assertEquals(explicit32.vertexCount, defaultSphere.vertexCount)
+        assertEquals(explicit32.indices.size, defaultSphere.indices.size)
+    }
 }

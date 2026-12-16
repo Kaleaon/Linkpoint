@@ -34,10 +34,10 @@ import androidx.core.net.toUri
 import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.ViewerHost
-import java.nio.ByteBuffer
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.util.UUID
 
 /** Standard Second Life / OpenSim profile and classified bitflags. */
 object ProfileFlagBits {
@@ -63,8 +63,7 @@ enum class ClassifiedCategory(val id: Int, val label: String) {
     ;
 
     companion object {
-        fun fromId(id: Int): ClassifiedCategory =
-            entries.firstOrNull { it.id == id } ?: SHOPPING
+        fun fromId(id: Int): ClassifiedCategory = entries.firstOrNull { it.id == id } ?: SHOPPING
     }
 }
 
@@ -109,12 +108,11 @@ internal fun formatGlobalLocation(simName: String, posGlobalX: Double, posGlobal
     return "$simName (${lx.toInt()}, ${ly.toInt()}, ${lz.toInt()})"
 }
 
-internal fun copyTextToClipboard(context: Context, label: String, text: String): Boolean =
-    runCatching {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        true
-    }.getOrDefault(false)
+internal fun copyTextToClipboard(context: Context, label: String, text: String): Boolean = runCatching {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    true
+}.getOrDefault(false)
 
 /**
  * Decodes and renders an in-world Second Life texture (profile portrait, First Life photo,

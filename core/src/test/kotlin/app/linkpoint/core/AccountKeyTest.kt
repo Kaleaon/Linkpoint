@@ -11,6 +11,7 @@ class AccountKeyTest {
         assertEquals(k, AccountKey.of("agni", " Test_Resident "))
         assertEquals(k, AccountKey.of("agni", "test"))
     }
+
     @Test fun gridsAndAccountsDiffer() {
         assertNotEquals(AccountKey.of("agni", "a b"), AccountKey.of("aditi", "a b"))
         assertNotEquals(AccountKey.of("agni", "a b"), AccountKey.of("agni", "a c"))

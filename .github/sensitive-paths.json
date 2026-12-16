@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "default_owners": [
+    "@Kaleaon"
+  ],
+  "categories": {
+    "core_protocol": {
+      "description": "Core Second Life/OpenSim protocol, session lifecycle, networking, login, simulation, voice, inventory, and appearance.",
+      "owners": [
+        "@Kaleaon"
+      ],
+      "paths": [
+        "core/src/main/kotlin/app/linkpoint/core/net/",
+        "core/src/main/kotlin/app/linkpoint/core/login/",
+        "core/src/main/kotlin/app/linkpoint/core/sim/",
+        "core/src/main/kotlin/app/linkpoint/core/voice/",
+        "core/src/main/kotlin/app/linkpoint/core/inventory/",
+        "core/src/main/kotlin/app/linkpoint/core/appearance/",
+        "core/src/main/kotlin/app/linkpoint/core/ViewerSession.kt"
+      ]
+    },
+    "filament_rendering": {
+      "description": "Filament 3D world rendering, shader/material sources, compiled .filamat assets, and native C++/JNI rendering code.",
+      "owners": [
+        "@Kaleaon"
+      ],
+      "paths": [
+        "app/src/main/kotlin/app/linkpoint/viewer/world/",
+        "materials/",
+        "app/src/main/assets/materials/",
+        "app/src/main/cpp/"
+      ]
+    },
+    "security": {
+      "description": "Security controls, cryptographic update verification, secret storage, endpoint/media guards, MCP bridges, manifests, CI/CD workflows, rulesets, and dependency verification.",
+      "owners": [
+        "@Kaleaon"
+      ],
+      "paths": [
+        "app/src/main/kotlin/app/linkpoint/viewer/security/",
+        ".github/workflows/",
+        ".github/rulesets/",
+        "tools/ci/",
+        "gradle/verification-metadata.xml",
+        "gradle/verification-keyring.keys",
+        "gradle/libs.versions.toml",
+        "gradle.properties",
+        "app/build.gradle.kts",
+        ".github/CODEOWNERS",
+        ".github/sensitive-paths.json",
+        "**/AndroidManifest.xml",
+        "app/src/main/res/xml/network_security_config.xml",
+        "app/src/debug/res/xml/network_security_config.xml",
+        "app/src/main/res/xml/data_extraction_rules.xml",
+        "app/src/main/res/xml/file_paths.xml",
+        "app/src/main/kotlin/app/linkpoint/viewer/data/SecretStore.kt",
+        "core/src/main/kotlin/app/linkpoint/core/net/EndpointPolicy.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/diagnostics/AutoBugReporter.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/update/UpdateSigner.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/update/UpdateChecker.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/update/UpdateInstaller.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/net/ParcelMediaHttpGuard.kt",
+        "core/src/main/kotlin/app/linkpoint/core/login/AccountKey.kt",
+        "core/src/main/kotlin/app/linkpoint/core/mcp/",
+        "**/Mcp*.kt"
+      ]
+    }
+  }
+}

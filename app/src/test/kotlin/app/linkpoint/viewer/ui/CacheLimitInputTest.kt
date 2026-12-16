@@ -41,5 +41,15 @@ class CacheLimitInputTest {
         assertEquals("1,5", germanFormatted)
         assertEquals(1536, CacheLimitInputCodec.parseToMb(germanFormatted, inGb = true))
         assertEquals("2", CacheLimitInputCodec.formatForInput(2048, inGb = true, locale = Locale.GERMANY))
+
+        // Arabic-Indic digits and Arabic decimal separator
+        assertEquals(1536, CacheLimitInputCodec.parseToMb("١٫٥", inGb = true))
+        assertEquals(256, CacheLimitInputCodec.parseToMb("٢٥٦", inGb = false))
+        val arabicFormatted = CacheLimitInputCodec.formatForInput(1536, inGb = true, locale = Locale.forLanguageTag("ar-EG"))
+        assertEquals(1536, CacheLimitInputCodec.parseToMb(arabicFormatted, inGb = true))
+
+        // Multiple decimal separators rejected
+        assertNull(CacheLimitInputCodec.parseToMb("1,2,3", inGb = true))
+        assertNull(CacheLimitInputCodec.parseToMb("1.2,3", inGb = true))
     }
 }

@@ -134,6 +134,15 @@ class WorldMapSimInfoAndLandmarksUiTest {
             description = "Main square",
             assetId = UUID.randomUUID(),
         )
+        val offscreenItem = InventoryItem(
+            id = offscreenId,
+            parentId = folderId,
+            name = "Far Island",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
         val resolvedMap = mapOf(
             favId to ResolvedLandmark(
                 itemId = favId,
@@ -152,9 +161,9 @@ class WorldMapSimInfoAndLandmarksUiTest {
             ),
             offscreenId to ResolvedLandmark(
                 itemId = offscreenId,
-                assetId = UUID.randomUUID(),
-                name = "Far Island",
-                description = "",
+                assetId = offscreenItem.assetId,
+                name = offscreenItem.name,
+                description = offscreenItem.description,
                 isFavorite = false,
                 regionHandle = MapTiles.regionHandle(5000, 5000),
                 regionName = "Faraway",
@@ -167,7 +176,7 @@ class WorldMapSimInfoAndLandmarksUiTest {
         val display = WorldMapLandmarksLogic.buildDisplayList(
             resolved = resolvedMap,
             favorites = listOf(favItem),
-            allLandmarks = listOf(regularItem, favItem),
+            allLandmarks = listOf(regularItem, favItem, offscreenItem),
             inv = InventoryState(),
         )
         assertEquals(3, display.size)
@@ -190,6 +199,71 @@ class WorldMapSimInfoAndLandmarksUiTest {
         )
         assertEquals(1, visiblePins.size)
         assertEquals(favId, visiblePins.first().itemId)
+    }
+
+    @Test
+    fun buildDisplayListReflectsLiveRenamesAndDropsTrashedEntriesImmediately() {
+        val folderId = UUID.randomUUID()
+        val keptId = UUID.randomUUID()
+        val deletedId = UUID.randomUUID()
+        val keptAsset = UUID.randomUUID()
+
+        val staleResolved = mapOf(
+            keptId to ResolvedLandmark(
+                itemId = keptId,
+                assetId = keptAsset,
+                name = "Old Name",
+                description = "Old Description",
+                isFavorite = false,
+                regionHandle = MapTiles.regionHandle(1000, 1002),
+                regionName = "Ahern",
+                gridX = 1000,
+                gridY = 1002,
+                localX = 64f,
+                localY = 96f,
+                localZ = 28f,
+                status = ResolvedLandmark.Status.RESOLVED,
+            ),
+            deletedId to ResolvedLandmark(
+                itemId = deletedId,
+                assetId = UUID.randomUUID(),
+                name = "Trashed Spot",
+                description = "Should disappear",
+                isFavorite = false,
+                regionHandle = MapTiles.regionHandle(1001, 1001),
+                regionName = "Morris",
+                gridX = 1001,
+                gridY = 1001,
+                status = ResolvedLandmark.Status.RESOLVED,
+            ),
+        )
+
+        val renamedItem = InventoryItem(
+            id = keptId,
+            parentId = folderId,
+            name = "Renamed Plaza",
+            assetType = 3,
+            invType = 3,
+            description = "Updated description",
+            assetId = keptAsset,
+        )
+
+        val display = WorldMapLandmarksLogic.buildDisplayList(
+            resolved = staleResolved,
+            favorites = emptyList(),
+            allLandmarks = listOf(renamedItem),
+            inv = InventoryState(),
+        )
+
+        assertEquals(1, display.size)
+        val entry = display.single()
+        assertEquals(keptId, entry.itemId)
+        assertEquals("Renamed Plaza", entry.name)
+        assertEquals("Updated description", entry.description)
+        assertEquals("Ahern", entry.regionName)
+        assertEquals(1000, entry.gridX)
+        assertEquals(1002, entry.gridY)
+        assertEquals(ResolvedLandmark.Status.RESOLVED, entry.status)
     }
 
     @Test

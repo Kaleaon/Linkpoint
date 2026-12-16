@@ -284,6 +284,41 @@ class GpuTexturesColorSpaceTest {
     }
 
     @Test
+    fun uncompressedMipPlanEnablesGenMipmappableOnlyWhenFormatIsMipmappable() {
+        val mipmappableMulti = GpuTextures.resolveUncompressedMipPlan(
+            requestedLevels = 9,
+            formatMipmappable = true,
+        )
+        assertEquals(9, mipmappableMulti.levels)
+        assertEquals(Texture.Usage.DEFAULT or Texture.Usage.GEN_MIPMAPPABLE, mipmappableMulti.usage)
+        assertTrue(mipmappableMulti.generateGpuMipmaps)
+
+        val nonMipmappableMulti = GpuTextures.resolveUncompressedMipPlan(
+            requestedLevels = 9,
+            formatMipmappable = false,
+        )
+        assertEquals(1, nonMipmappableMulti.levels)
+        assertEquals(Texture.Usage.DEFAULT, nonMipmappableMulti.usage)
+        assertFalse(nonMipmappableMulti.generateGpuMipmaps)
+
+        val singleLevel = GpuTextures.resolveUncompressedMipPlan(
+            requestedLevels = 1,
+            formatMipmappable = true,
+        )
+        assertEquals(1, singleLevel.levels)
+        assertEquals(Texture.Usage.DEFAULT, singleLevel.usage)
+        assertFalse(singleLevel.generateGpuMipmaps)
+
+        val zeroRequested = GpuTextures.resolveUncompressedMipPlan(
+            requestedLevels = 0,
+            formatMipmappable = true,
+        )
+        assertEquals(1, zeroRequested.levels)
+        assertEquals(Texture.Usage.DEFAULT, zeroRequested.usage)
+        assertFalse(zeroRequested.generateGpuMipmaps)
+    }
+
+    @Test
     fun gpuTexturesHasZeroUnpooledAllocateDirectCalls() {
         val candidates = listOf(
             File("src/main/kotlin/app/linkpoint/viewer/world/GpuTextures.kt"),

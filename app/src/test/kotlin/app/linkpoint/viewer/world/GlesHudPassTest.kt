@@ -1,7 +1,13 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.scene.AlphaMode
+import app.linkpoint.core.scene.AlphaResolver
 import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.FaceAppearance
+import app.linkpoint.core.scene.ResolvedPbr
+import app.linkpoint.core.scene.TextureAnimParams
+import app.linkpoint.core.scene.TextureSlot
+import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.viewer.world.gles.GlesHudDrawOps
 import app.linkpoint.viewer.world.gles.GlesHudDrawPlanner
 import app.linkpoint.viewer.world.gles.GlesHudFaceCandidate
@@ -162,5 +168,313 @@ class GlesHudPassTest {
         assertTrue("glDepthMask(true) must be restored before returning", depthMask)
         assertFalse("GL_BLEND must be disabled before returning", blendEnabled)
         assertEquals(listOf("depthMask(true)", "disableBlend"), events.takeLast(2))
+    }
+
+    @Test
+    fun textureAnimUpdatesHudDrawCommandUvRepeatOffsetAndRotationAtElapsedTime() {
+        val texId = UUID.randomUUID()
+        val baseApp = FaceAppearance(
+            textureId = texId,
+            color = floatArrayOf(1f, 1f, 1f, 1f),
+            repeatU = 1f,
+            repeatV = 1f,
+            glow = 0f,
+            offsetU = 0.1f,
+            offsetV = 0.2f,
+            rotation = 0.25f,
+        )
+        val slideAnim = TextureAnimParams(
+            mode = TextureAnimParams.ANIM_ON or TextureAnimParams.LOOP or TextureAnimParams.SMOOTH,
+            face = 0,
+            sizeX = 1,
+            sizeY = 1,
+            start = 0f,
+            length = 1f,
+            rate = 0.5f,
+        )
+        val rotateAnim = TextureAnimParams(
+            mode = TextureAnimParams.ANIM_ON or TextureAnimParams.LOOP or TextureAnimParams.SMOOTH or TextureAnimParams.ROTATE,
+            face = TextureAnimParams.ALL_SIDES,
+            sizeX = 1,
+            sizeY = 1,
+            start = 0.5f,
+            length = 1f,
+            rate = 2.0f,
+        )
+        val spriteAnim = TextureAnimParams(
+            mode = TextureAnimParams.ANIM_ON or TextureAnimParams.LOOP,
+            face = 2,
+            sizeX = 4,
+            sizeY = 2,
+            start = 0f,
+            length = 8f,
+            rate = 2.0f,
+        )
+
+        val elapsedSeconds = 1.5f
+        val plan = GlesHudDrawPlanner.plan(
+            candidates = listOf(
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "slide-face-0", baseApp, faceIndex = 0, textureAnim = slideAnim),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "static-face-1", baseApp, faceIndex = 1, textureAnim = slideAnim),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "rotate-face", baseApp, faceIndex = 0, textureAnim = rotateAnim),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "sprite-face-2", baseApp, faceIndex = 2, textureAnim = spriteAnim),
+            ),
+            whiteTextureId = 1,
+            resolveTexture = { GlesTexture(glId = 55, hasAlpha = false, width = 64, height = 64) },
+            elapsedSeconds = elapsedSeconds,
+        )
+
+        val byMesh = plan.opaque.associateBy { it.mesh }
+        val expectedSlide = slideAnim.applyTo(baseApp, 0, elapsedSeconds)
+        val slideCmd = byMesh["slide-face-0"]!!
+        assertEquals(expectedSlide.offsetU, slideCmd.offsetU, 1e-5f)
+        assertEquals(expectedSlide.offsetV, slideCmd.offsetV, 1e-5f)
+
+        // Face 1 is unaffected by face-0-only animation.
+        val staticCmd = byMesh["static-face-1"]!!
+        assertEquals(baseApp.offsetU, staticCmd.offsetU, 1e-5f)
+        assertEquals(baseApp.rotation, staticCmd.rotation, 1e-5f)
+
+        val expectedRotate = rotateAnim.applyTo(baseApp, 0, elapsedSeconds)
+        val rotateCmd = byMesh["rotate-face"]!!
+        assertEquals(expectedRotate.rotation, rotateCmd.rotation, 1e-5f)
+
+        val expectedSprite = spriteAnim.applyTo(baseApp, 2, elapsedSeconds)
+        val spriteCmd = byMesh["sprite-face-2"]!!
+        assertEquals(expectedSprite.repeatU, spriteCmd.repeatU, 1e-5f)
+        assertEquals(expectedSprite.repeatV, spriteCmd.repeatV, 1e-5f)
+        assertEquals(expectedSprite.offsetU, spriteCmd.offsetU, 1e-5f)
+        assertEquals(expectedSprite.offsetV, spriteCmd.offsetV, 1e-5f)
+    }
+
+    @Test
+    fun mediaTextureIdTakesPrecedenceOverFaceTextureAndFallsBackOnNullIdOrMissingFrame() {
+        val faceTexId = UUID.randomUUID()
+        val mediaTexId = UUID.randomUUID()
+        val pendingMediaTexId = UUID.randomUUID()
+        val whiteTextureId = 777
+        val resolvedIds = ArrayList<UUID>()
+
+        val texturedFace = faceApp(faceTexId)
+        val untexturedFace = faceApp(FaceAppearance.NULL_ID)
+
+        // Preload: mediaTextureId wins over face texture (and works when face has no texture).
+        assertEquals(mediaTexId, GlesHudDrawPlanner.preloadTextureId(texturedFace, mediaTexId))
+        assertEquals(mediaTexId, GlesHudDrawPlanner.preloadTextureId(untexturedFace, mediaTexId))
+        assertEquals(mediaTexId, GlesHudDrawPlanner.preloadTextureId(null, mediaTexId))
+        // Preload: FaceAppearance.NULL_ID falls back to face texture (or null when untextured).
+        assertEquals(faceTexId, GlesHudDrawPlanner.preloadTextureId(texturedFace, FaceAppearance.NULL_ID))
+        assertNull(GlesHudDrawPlanner.preloadTextureId(untexturedFace, FaceAppearance.NULL_ID))
+        // Preload: invisible sentinel media texture is skipped even when face texture is valid.
+        assertNull(GlesHudDrawPlanner.preloadTextureId(texturedFace, AvatarTextureSlots.IMG_INVISIBLE))
+        assertNull(GlesHudDrawPlanner.preloadTextureId(texturedFace, AvatarTextureSlots.IMG_TRANSPARENT))
+
+        val plan = GlesHudDrawPlanner.plan(
+            candidates = listOf(
+                GlesHudFaceCandidate(0, 0.0f, identityMatrix, "media-over-face", texturedFace, mediaTextureId = mediaTexId),
+                GlesHudFaceCandidate(0, 0.0f, identityMatrix, "media-over-null-app", null, mediaTextureId = mediaTexId),
+                GlesHudFaceCandidate(0, 0.0f, identityMatrix, "null-media-fallback", texturedFace, mediaTextureId = FaceAppearance.NULL_ID),
+                GlesHudFaceCandidate(0, 0.0f, identityMatrix, "pending-media-white", texturedFace, mediaTextureId = pendingMediaTexId),
+                GlesHudFaceCandidate(0, 0.0f, identityMatrix, "invisible-media", texturedFace, mediaTextureId = AvatarTextureSlots.IMG_INVISIBLE),
+                GlesHudFaceCandidate(0, 0.0f, identityMatrix, "transparent-media", texturedFace, mediaTextureId = AvatarTextureSlots.IMG_TRANSPARENT),
+            ),
+            whiteTextureId = whiteTextureId,
+            resolveTexture = { id ->
+                resolvedIds += id
+                when (id) {
+                    mediaTexId -> GlesTexture(glId = 101, hasAlpha = false, width = 256, height = 256)
+                    faceTexId -> GlesTexture(glId = 202, hasAlpha = false, width = 64, height = 64)
+                    else -> null
+                }
+            },
+        )
+
+        assertEquals(listOf(mediaTexId, mediaTexId, faceTexId, pendingMediaTexId), resolvedIds)
+        assertTrue(plan.blended.isEmpty())
+        val byMesh = plan.opaque.associateBy { it.mesh }
+        assertEquals(setOf("media-over-face", "media-over-null-app", "null-media-fallback", "pending-media-white"), byMesh.keys)
+        assertEquals(101, byMesh["media-over-face"]!!.glTextureId)
+        assertEquals(101, byMesh["media-over-null-app"]!!.glTextureId)
+        assertEquals(202, byMesh["null-media-fallback"]!!.glTextureId)
+        assertEquals(whiteTextureId, byMesh["pending-media-white"]!!.glTextureId)
+    }
+
+    private fun pbrMaterial(
+        baseColor: FloatArray = floatArrayOf(1f, 1f, 1f, 1f),
+        alphaMode: AlphaMode = AlphaMode.OPAQUE,
+        alphaCutoff: Float = 0.5f,
+        textures: Map<TextureSlot, UUID> = emptyMap(),
+        transforms: Map<TextureSlot, TextureTransform> = emptyMap(),
+    ): ResolvedPbr = ResolvedPbr(
+        baseColor = baseColor,
+        metallic = 0f,
+        roughness = 1f,
+        emissive = floatArrayOf(0f, 0f, 0f),
+        alphaMode = alphaMode,
+        alphaCutoff = alphaCutoff,
+        doubleSided = false,
+        textures = textures,
+        transforms = transforms,
+    )
+
+    @Test
+    fun pbrBaseColorTexturePrecedenceInvisibleSentinelsAndKhrTransformPropagation() {
+        val faceTexId = UUID.randomUUID()
+        val pbrTexId = UUID.randomUUID()
+        val mediaTexId = UUID.randomUUID()
+        val khrTransform = TextureTransform(offsetU = 0.25f, offsetV = -0.1f, scaleU = 2f, scaleV = 0.5f, rotation = 0.75f)
+        val faceApp = FaceAppearance(
+            textureId = faceTexId,
+            color = floatArrayOf(0.8f, 0.5f, 0.25f, 1f),
+            repeatU = 1f,
+            repeatV = 1f,
+            glow = 0f,
+        )
+
+        val pbrWithBaseTex = pbrMaterial(
+            baseColor = floatArrayOf(0.5f, 0.4f, 0.8f, 1f),
+            alphaMode = AlphaMode.OPAQUE,
+            textures = mapOf(TextureSlot.BASE_COLOR to pbrTexId),
+            transforms = mapOf(TextureSlot.BASE_COLOR to khrTransform),
+        )
+        val pbrWithoutBaseTex = pbrMaterial(
+            baseColor = floatArrayOf(0.5f, 0.5f, 0.5f, 1f),
+            alphaMode = AlphaMode.OPAQUE,
+            textures = emptyMap(),
+            transforms = mapOf(TextureSlot.BASE_COLOR to khrTransform),
+        )
+        val pbrInvisibleBase = pbrMaterial(
+            alphaMode = AlphaMode.OPAQUE,
+            textures = mapOf(TextureSlot.BASE_COLOR to AvatarTextureSlots.IMG_INVISIBLE),
+        )
+        val pbrTransparentBase = pbrMaterial(
+            alphaMode = AlphaMode.OPAQUE,
+            textures = mapOf(TextureSlot.BASE_COLOR to AvatarTextureSlots.IMG_TRANSPARENT),
+        )
+
+        // Preload precedence: media > PBR BASE_COLOR > face texture; invisible PBR sentinels skipped.
+        assertEquals(pbrTexId, GlesHudDrawPlanner.preloadTextureId(faceApp, pbr = pbrWithBaseTex))
+        assertEquals(mediaTexId, GlesHudDrawPlanner.preloadTextureId(faceApp, mediaTextureId = mediaTexId, pbr = pbrWithBaseTex))
+        assertEquals(faceTexId, GlesHudDrawPlanner.preloadTextureId(faceApp, pbr = pbrWithoutBaseTex))
+        assertNull(GlesHudDrawPlanner.preloadTextureId(faceApp, pbr = pbrInvisibleBase))
+        assertNull(GlesHudDrawPlanner.preloadTextureId(faceApp, pbr = pbrTransparentBase))
+
+        val plan = GlesHudDrawPlanner.plan(
+            candidates = listOf(
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-base-tex", faceApp, pbr = pbrWithBaseTex),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-no-base-tex", faceApp, pbr = pbrWithoutBaseTex),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-invisible", faceApp, pbr = pbrInvisibleBase),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "pbr-transparent", faceApp, pbr = pbrTransparentBase),
+            ),
+            whiteTextureId = 999,
+            resolveTexture = { id ->
+                when (id) {
+                    pbrTexId -> GlesTexture(glId = 301, hasAlpha = false, width = 128, height = 128)
+                    faceTexId -> GlesTexture(glId = 302, hasAlpha = false, width = 64, height = 64)
+                    else -> null
+                }
+            },
+        )
+
+        assertTrue(plan.blended.isEmpty())
+        val byMesh = plan.opaque.associateBy { it.mesh }
+        assertEquals(setOf("pbr-base-tex", "pbr-no-base-tex"), byMesh.keys)
+
+        // PBR BASE_COLOR wins over face texture, multiplies tint, and attaches KHR_texture_transform.
+        val pbrCmd = byMesh["pbr-base-tex"]!!
+        assertEquals(301, pbrCmd.glTextureId)
+        assertEquals(0.4f, pbrCmd.r, 1e-5f)
+        assertEquals(0.2f, pbrCmd.g, 1e-5f)
+        assertEquals(0.2f, pbrCmd.b, 1e-5f)
+        assertEquals(1f, pbrCmd.a, 1e-5f)
+        assertEquals(khrTransform, pbrCmd.khrBase)
+
+        // Without PBR BASE_COLOR texture, face texture is used and stray KHR transform is NOT attached.
+        val fallbackCmd = byMesh["pbr-no-base-tex"]!!
+        assertEquals(302, fallbackCmd.glTextureId)
+        assertEquals(0.4f, fallbackCmd.r, 1e-5f)
+        assertEquals(0.25f, fallbackCmd.g, 1e-5f)
+        assertEquals(0.125f, fallbackCmd.b, 1e-5f)
+        assertNull(fallbackCmd.khrBase)
+    }
+
+    @Test
+    fun pbrAlphaModesOpaqueMaskAndBlendRouteHudCommandsAndFilamentShadersCorrectly() {
+        val alphaTexId = UUID.randomUUID()
+        val transparentTexId = UUID.randomUUID()
+        val solidTexId = UUID.randomUUID()
+
+        val opaquePbr = pbrMaterial(
+            baseColor = floatArrayOf(1f, 0.8f, 0.6f, 0.2f),
+            alphaMode = AlphaMode.OPAQUE,
+            textures = mapOf(TextureSlot.BASE_COLOR to transparentTexId),
+        )
+        val maskPbr = pbrMaterial(
+            baseColor = floatArrayOf(0.9f, 0.9f, 0.9f, 0.8f),
+            alphaMode = AlphaMode.MASK,
+            alphaCutoff = 0.42f,
+            textures = mapOf(TextureSlot.BASE_COLOR to alphaTexId),
+        )
+        val blendPbr = pbrMaterial(
+            baseColor = floatArrayOf(1f, 1f, 1f, 0.5f),
+            alphaMode = AlphaMode.BLEND,
+            textures = mapOf(TextureSlot.BASE_COLOR to solidTexId),
+        )
+
+        val plan = GlesHudDrawPlanner.plan(
+            candidates = listOf(
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-opaque", faceApp(FaceAppearance.NULL_ID, alpha = 0.0f), pbr = opaquePbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-mask", faceApp(FaceAppearance.NULL_ID, alpha = 0.5f), pbr = maskPbr),
+                GlesHudFaceCandidate(0, 0f, identityMatrix, "hud-pbr-blend", faceApp(FaceAppearance.NULL_ID, alpha = 0.6f), pbr = blendPbr),
+            ),
+            whiteTextureId = 888,
+            resolveTexture = { id ->
+                when (id) {
+                    transparentTexId -> GlesTexture(glId = 401, hasAlpha = true, isFullyTransparent = true, width = 64, height = 64)
+                    alphaTexId -> GlesTexture(glId = 402, hasAlpha = true, width = 64, height = 64)
+                    solidTexId -> GlesTexture(glId = 403, hasAlpha = false, width = 64, height = 64)
+                    else -> null
+                }
+            },
+        )
+
+        val opaqueByMesh = plan.opaque.associateBy { it.mesh }
+        assertEquals(setOf("hud-pbr-opaque", "hud-pbr-mask"), opaqueByMesh.keys)
+
+        // AlphaMode.OPAQUE stays in opaque list with alphaCutoff=0 and clamped alpha=1 even when texture/color alpha is 0.
+        val opaqueCmd = opaqueByMesh["hud-pbr-opaque"]!!
+        assertEquals(401, opaqueCmd.glTextureId)
+        assertEquals(0f, opaqueCmd.alphaCutoff, 1e-6f)
+        assertEquals(1f, opaqueCmd.a, 1e-6f)
+
+        // AlphaMode.MASK emits in opaque list (depth writes on) with exact glTF alphaCutoff and multiplied alpha.
+        val maskCmd = opaqueByMesh["hud-pbr-mask"]!!
+        assertEquals(402, maskCmd.glTextureId)
+        assertEquals(0.42f, maskCmd.alphaCutoff, 1e-6f)
+        assertEquals(0.4f, maskCmd.a, 1e-5f)
+
+        // AlphaMode.BLEND emits in blended list with multiplied alpha and 0.01f discard threshold.
+        assertEquals(listOf("hud-pbr-blend"), plan.blended.map { it.mesh })
+        val blendCmd = plan.blended.single()
+        assertEquals(403, blendCmd.glTextureId)
+        assertEquals(0.01f, blendCmd.alphaCutoff, 1e-6f)
+        assertEquals(0.3f, blendCmd.a, 1e-5f)
+
+        // Verify Filament shader selection routes HUD MASK to UNLIT_BLEND and HUD OPAQUE to UNLIT_OPAQUE.
+        val resolvedOpaque = AlphaResolver.resolve(hud = true, pbrAlphaMode = AlphaMode.OPAQUE)
+        val resolvedMask = AlphaResolver.resolve(hud = true, pbrAlphaMode = AlphaMode.MASK, pbrAlphaCutoff = 0.42f)
+        val resolvedBlend = AlphaResolver.resolve(hud = true, pbrAlphaMode = AlphaMode.BLEND)
+        assertEquals(
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_OPAQUE,
+            WorldRenderOptimization.selectFilamentFaceShader(resolvedOpaque, fullbright = false, hud = true),
+        )
+        assertEquals(
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_BLEND,
+            WorldRenderOptimization.selectFilamentFaceShader(resolvedMask, fullbright = false, hud = true),
+        )
+        assertEquals(
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_BLEND,
+            WorldRenderOptimization.selectFilamentFaceShader(resolvedBlend, fullbright = false, hud = true),
+        )
     }
 }

@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -121,7 +120,7 @@ fun SearchableTeleportHistoryDropdown(
                 animationSpec = if (reducedMotion) snap() else tween(durationMillis = 180, easing = FastOutSlowInEasing),
                 label = "teleportHistoryChevron",
             )
-            Surface(
+            ThemedClickableSurface(
                 onClick = { setExpanded(!isExpanded) },
                 shape = look.cardShape,
                 color = if (isExpanded) cs.primaryContainer.copy(alpha = 0.55f) else cs.surfaceContainerHigh.copy(alpha = 0.78f),
@@ -244,7 +243,7 @@ fun SearchableTeleportHistoryDropdown(
                             },
                             trailingIcon = {
                                 if (searchQuery.isNotEmpty()) {
-                                    IconButton(
+                                    ThemedIconButton(
                                         onClick = { searchQuery = "" },
                                         modifier = Modifier
                                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -263,7 +262,7 @@ fun SearchableTeleportHistoryDropdown(
                             textStyle = MaterialTheme.typography.bodySmall,
                         )
                         if (onClearHistory != null && entries.isNotEmpty()) {
-                            IconButton(
+                            ThemedIconButton(
                                 onClick = onClearHistory,
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -279,7 +278,7 @@ fun SearchableTeleportHistoryDropdown(
                             }
                         }
                         if (!showTrigger) {
-                            IconButton(
+                            ThemedIconButton(
                                 onClick = { setExpanded(false) },
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)

@@ -1,10 +1,12 @@
 package app.linkpoint.viewer.world
 
 import android.os.Handler
+import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.MemoryTrimTier
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -137,25 +139,127 @@ internal class RenderThreadTrimDispatcher(
 }
 
 /**
- * Weak, thread-safe holder for the currently active [WorldRenderEngine] so [app.linkpoint.viewer.ViewerHost]
- * can forward `trimMemory` signals without retaining destroyed engines or clobbering a newly
+ * Lightweight memory-trim contract implemented by both Second Life [WorldRenderEngine]
+ * backends and Linkpoint Worlds [PlanetRenderSurface] renderers so [app.linkpoint.viewer.ViewerHost]
+ * can forward Android `onTrimMemory` / `onLowMemory` signals without coupling Worlds to SL.
+ */
+interface RenderMemoryTrimmable {
+    fun trimMemory(tier: MemoryTrimTier)
+}
+
+/**
+ * Thread-safe coalescing signal for runtime [MemoryBudgetProfile] updates arriving from Android's
+ * UI thread so GPU texture eviction, geometry cache resizing, and Filament material reclamation
+ * always execute on the owning Filament or OpenGL ES render thread.
+ */
+internal class PendingBudgetSignal {
+    private val pending = AtomicReference<MemoryBudgetProfile?>(null)
+
+    fun request(budget: MemoryBudgetProfile) {
+        pending.set(budget)
+    }
+
+    /** Atomically consumes and clears the pending budget update, or returns `null` if none is pending. */
+    fun consume(): MemoryBudgetProfile? = pending.getAndSet(null)
+
+    val isPending: Boolean get() = pending.get() != null
+}
+
+/**
+ * Thread-safe coalescing signal for runtime [app.linkpoint.core.DeviceTier] updates arriving from
+ * background GPU probes or Compose UI so Filament `View`/`Materials` mutations and OpenGL ES
+ * surface scaling always execute on the owning render or GL thread.
+ */
+internal class PendingDeviceTierSignal {
+    private val pending = AtomicReference<app.linkpoint.core.DeviceTier?>(null)
+
+    fun request(tier: app.linkpoint.core.DeviceTier) {
+        pending.set(tier)
+    }
+
+    /** Atomically consumes and clears the pending device tier update, or returns `null` if none is pending. */
+    fun consume(): app.linkpoint.core.DeviceTier? = pending.getAndSet(null)
+
+    val isPending: Boolean get() = pending.get() != null
+}
+
+/**
+ * Thread-safe coalescing signal for live GPU cache invalidation requests arriving from
+ * [app.linkpoint.viewer.ViewerHost] cache clears or grid switches so texture and geometry
+ * destruction always executes on the owning render or GL thread.
+ *
+ * Requests OR-coalesce `FLUSH_TEXTURES` and `FLUSH_GEOMETRY` bits so back-to-back Settings
+ * clears while `WorldScreen` is paused never lose either flag before the next frame.
+ */
+internal class PendingGpuCacheFlushSignal {
+    data class Request(
+        val flushTextures: Boolean,
+        val flushGeometry: Boolean,
+    )
+
+    private val bits = AtomicInteger(NONE)
+
+    fun request(flushTextures: Boolean, flushGeometry: Boolean) {
+        var mask = NONE
+        if (flushTextures) mask = mask or FLUSH_TEXTURES
+        if (flushGeometry) mask = mask or FLUSH_GEOMETRY
+        if (mask == NONE) return
+        while (true) {
+            val current = bits.get()
+            val next = current or mask
+            if (next == current) return
+            if (bits.compareAndSet(current, next)) return
+        }
+    }
+
+    /**
+     * Atomically consumes and clears the pending flush request.
+     * Returns `null` if no flush is pending.
+     */
+    fun consume(): Request? {
+        val mask = bits.getAndSet(NONE)
+        if (mask == NONE) return null
+        return Request(
+            flushTextures = (mask and FLUSH_TEXTURES) != 0,
+            flushGeometry = (mask and FLUSH_GEOMETRY) != 0,
+        )
+    }
+
+    /** Clears any pending flush request (e.g. after EGL context loss already discarded GPU caches). */
+    fun clear() {
+        bits.set(NONE)
+    }
+
+    val isPending: Boolean get() = bits.get() != NONE
+
+    private companion object {
+        const val NONE = 0
+        const val FLUSH_TEXTURES = 1 shl 0
+        const val FLUSH_GEOMETRY = 1 shl 1
+    }
+}
+
+/**
+ * Weak, thread-safe holder for the currently active [RenderMemoryTrimmable] renderer so
+ * [app.linkpoint.viewer.ViewerHost] can forward `trimMemory` (and `invalidateGpuCaches` for
+ * [WorldRenderEngine] instances) without retaining destroyed engines or clobbering a newly
  * swapped backend during in-place engine transitions.
  */
 internal class ActiveRenderEngineRegistry {
-    private val ref = AtomicReference<WeakReference<WorldRenderEngine>?>(null)
+    private val ref = AtomicReference<WeakReference<RenderMemoryTrimmable>?>(null)
 
-    fun register(engine: WorldRenderEngine) {
+    fun register(engine: RenderMemoryTrimmable) {
         ref.set(WeakReference(engine))
     }
 
-    fun unregister(engine: WorldRenderEngine) {
+    fun unregister(engine: RenderMemoryTrimmable) {
         ref.updateAndGet { current ->
             val held = current?.get()
             if (held == null || held === engine) null else current
         }
     }
 
-    fun current(): WorldRenderEngine? {
+    fun current(): RenderMemoryTrimmable? {
         val currentRef = ref.get() ?: return null
         val held = currentRef.get()
         if (held == null) {
@@ -171,7 +275,44 @@ internal class ActiveRenderEngineRegistry {
         engine.trimMemory(tier)
         return true
     }
+
+    fun dispatchInvalidateGpuCaches(
+        flushTextures: Boolean = true,
+        flushGeometry: Boolean = true,
+    ): Boolean {
+        if (!flushTextures && !flushGeometry) return false
+        val engine = current() as? WorldRenderEngine ?: return false
+        engine.invalidateGpuCaches(flushTextures = flushTextures, flushGeometry = flushGeometry)
+        return true
+    }
+
+    fun dispatchUpdateDeviceTier(tier: app.linkpoint.core.DeviceTier): Boolean {
+        val engine = current() as? WorldRenderEngine ?: return false
+        engine.updateDeviceTier(tier)
+        return true
+    }
 }
+
+/**
+ * Lookup key for Filament GPU-skinned rigged mesh buffers stored in [BoundedGpuGeometryCache].
+ */
+internal data class RiggedMeshCacheKey(
+    val assetId: UUID,
+    val lod: String,
+    val maxBoneIndex: Int,
+    val maxBonesLimit: Int = 255,
+)
+
+/**
+ * Lookup key for OpenGL ES GPU-skinned rigged mesh buffers stored in [BoundedGpuGeometryCache].
+ */
+internal data class GlesRiggedMeshCacheKey(
+    val assetId: UUID,
+    val lod: String,
+    val maxBoneIndex: Int,
+    val maxBonesLimit: Int,
+    val isEs3: Boolean,
+)
 
 /**
  * Access-order LRU cache for GPU geometry face lists (Filament `GpuFace` or GLES `GlesMeshBuffer`)
@@ -182,14 +323,20 @@ internal class ActiveRenderEngineRegistry {
  * buffer still bound to a world or HUD renderable is ever destroyed prematurely.
  */
 internal class BoundedGpuGeometryCache<K, F>(
-    val maxEntries: Int,
-    val maxEstimatedBytes: Long,
+    maxEntries: Int,
+    maxEstimatedBytes: Long,
+    private val onEvictKey: ((K) -> Unit)? = null,
     private val estimateFaceBytes: (F) -> Long,
 ) {
     private data class Entry<F>(
         val faces: List<F>,
         val estimatedBytes: Long,
     )
+
+    var maxEntries: Int = maxEntries.coerceAtLeast(1)
+        private set
+    var maxEstimatedBytes: Long = maxEstimatedBytes.coerceAtLeast(1L)
+        private set
 
     private val lru = LinkedHashMap<K, Entry<F>>(64, 0.75f, true)
     private val pendingRetirement: MutableSet<F> = Collections.newSetFromMap(IdentityHashMap())
@@ -201,6 +348,15 @@ internal class BoundedGpuGeometryCache<K, F>(
     val pendingRetirementCount: Int get() = pendingRetirement.size
 
     operator fun get(key: K): List<F>? = lru[key]?.faces
+
+    inline fun getOrPut(key: K, upload: () -> List<F>?): List<F>? {
+        get(key)?.let { return it }
+        val uploaded = upload() ?: return null
+        if (uploaded.isNotEmpty()) {
+            put(key, uploaded)
+        }
+        return uploaded
+    }
 
     operator fun set(key: K, faces: List<F>) {
         put(key, faces)
@@ -225,6 +381,42 @@ internal class BoundedGpuGeometryCache<K, F>(
     }
 
     /**
+     * Update entry-count and estimated-byte ceilings at runtime and immediately retire excess
+     * inactive entries into [pendingRetirement] while preserving any entry referencing [activeFaces].
+     */
+    fun resize(
+        newMaxEntries: Int,
+        newMaxEstimatedBytes: Long,
+        activeFaces: Set<F> = emptySet(),
+    ) {
+        maxEntries = newMaxEntries.coerceAtLeast(1)
+        maxEstimatedBytes = newMaxEstimatedBytes.coerceAtLeast(1L)
+        if (lru.isEmpty()) return
+        val it = lru.entries.iterator()
+        while (it.hasNext() && (lru.size > maxEntries || totalEstimatedBytes > maxEstimatedBytes)) {
+            val entry = it.next()
+            if (activeFaces.isNotEmpty() && entry.value.faces.any { it in activeFaces }) {
+                continue
+            }
+            totalEstimatedBytes = (totalEstimatedBytes - entry.value.estimatedBytes).coerceAtLeast(0L)
+            pendingRetirement.addAll(entry.value.faces)
+            val evictedKey = entry.key
+            it.remove()
+            onEvictKey?.invoke(evictedKey)
+        }
+    }
+
+    /**
+     * Update entry and byte limits (e.g. from [app.linkpoint.viewer.MemoryBudgetProfile] when
+     * `setVramBudgetMb` is called) and queue overflow entries for deferred retirement.
+     */
+    fun updateLimits(newMaxEntries: Int, newMaxEstimatedBytes: Long) {
+        maxEntries = newMaxEntries.coerceAtLeast(1)
+        maxEstimatedBytes = newMaxEstimatedBytes.coerceAtLeast(1L)
+        evictToLimits(protectedKey = null, entryLimit = maxEntries, byteLimit = maxEstimatedBytes)
+    }
+
+    /**
      * Retire cached entries under memory pressure or on region transitions.
      *
      * When [aggressive] is true, every cached entry whose faces are not referenced by [activeFaces]
@@ -242,7 +434,9 @@ internal class BoundedGpuGeometryCache<K, F>(
                 if (!hasActiveFace) {
                     totalEstimatedBytes = (totalEstimatedBytes - entry.value.estimatedBytes).coerceAtLeast(0L)
                     pendingRetirement.addAll(entry.value.faces)
+                    val evictedKey = entry.key
                     it.remove()
+                    onEvictKey?.invoke(evictedKey)
                 }
             }
         } else {
@@ -281,11 +475,26 @@ internal class BoundedGpuGeometryCache<K, F>(
         return destroyed
     }
 
+    /**
+     * Evict every cached entry into [pendingRetirement] and reset [totalEstimatedBytes].
+     * Callers must invoke [sweepPending] on the owning render/GL thread to destroy detached faces.
+     */
+    fun evictAll() {
+        if (lru.isEmpty()) return
+        for (entry in lru.entries) {
+            pendingRetirement.addAll(entry.value.faces)
+            onEvictKey?.invoke(entry.key)
+        }
+        lru.clear()
+        totalEstimatedBytes = 0L
+    }
+
     /** Destroy all unique cached and pending faces during renderer teardown. */
     fun destroyAll(destroyFace: (F) -> Unit) {
         val allFaces: MutableSet<F> = Collections.newSetFromMap(IdentityHashMap())
-        for (entry in lru.values) {
-            allFaces.addAll(entry.faces)
+        for (entry in lru.entries) {
+            allFaces.addAll(entry.value.faces)
+            onEvictKey?.invoke(entry.key)
         }
         allFaces.addAll(pendingRetirement)
         lru.clear()
@@ -303,7 +512,9 @@ internal class BoundedGpuGeometryCache<K, F>(
             if (protectedKey != null && entry.key == protectedKey) continue
             totalEstimatedBytes = (totalEstimatedBytes - entry.value.estimatedBytes).coerceAtLeast(0L)
             pendingRetirement.addAll(entry.value.faces)
+            val evictedKey = entry.key
             it.remove()
+            onEvictKey?.invoke(evictedKey)
         }
     }
 
@@ -312,6 +523,8 @@ internal class BoundedGpuGeometryCache<K, F>(
         const val DEFAULT_MAX_PRIM_BYTES: Long = 8L * 1024 * 1024
         const val DEFAULT_MAX_MESH_ENTRIES: Int = 512
         const val DEFAULT_MAX_MESH_BYTES: Long = 32L * 1024 * 1024
+        const val DEFAULT_MAX_RIGGED_MESH_ENTRIES: Int = 256
+        const val DEFAULT_MAX_RIGGED_MESH_BYTES: Long = 24L * 1024 * 1024
         const val DEFAULT_MAX_SCULPT_ENTRIES: Int = 192
         const val DEFAULT_MAX_SCULPT_BYTES: Long = 8L * 1024 * 1024
     }
@@ -324,9 +537,12 @@ internal class BoundedGpuGeometryCache<K, F>(
  * into `Materials.retireFromCache` so texture-rebind tracking stays intact until detachment).
  */
 internal class BoundedMaterialCache<K, MI>(
-    val maxEntries: Int,
+    maxEntries: Int,
     private val onEvict: (K, MI) -> Unit,
 ) {
+    var maxEntries: Int = maxEntries.coerceAtLeast(1)
+        private set
+
     private val map = LinkedHashMap<K, MI>(64, 0.75f, true)
 
     val size: Int get() = map.size
@@ -350,6 +566,12 @@ internal class BoundedMaterialCache<K, MI>(
             return true
         }
         return false
+    }
+
+    /** Update [maxEntries] at runtime and immediately retire oldest excess entries via [onEvict]. */
+    fun resize(newMaxEntries: Int) {
+        maxEntries = newMaxEntries.coerceAtLeast(1)
+        evictOldestTo(maxEntries)
     }
 
     fun evictOldestTo(targetSize: Int) {

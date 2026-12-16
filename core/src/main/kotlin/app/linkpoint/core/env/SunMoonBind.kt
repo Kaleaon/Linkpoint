@@ -60,6 +60,7 @@ data class SunMoonBind(
 
 /** Tangent of the sun disc's angular half-size at scale 1, overhead: `HEAVENLY_BODY_FACTOR (0.1) * SUN_DISK_RADIUS (0.5)`. */
 const val SUN_DISK_HALF_TAN = 0.05
+
 /** Tangent of the moon disc's angular half-size at scale 1, overhead: `0.1 * MOON_DISK_RADIUS (0.45)`. */
 const val MOON_DISK_HALF_TAN = 0.045
 
@@ -92,7 +93,9 @@ fun discEnlargement(bodyDirZ: Double): DoubleArray {
  */
 fun discUv(dir: DoubleArray, bodyDir: DoubleArray, halfTanX: Double, halfTanY: Double): DoubleArray {
     fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(
-        a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
     )
     fun norm(v: DoubleArray): DoubleArray {
         val n = sqrt(v.sumOf { it * it })
@@ -114,9 +117,15 @@ fun discUv(dir: DoubleArray, bodyDir: DoubleArray, halfTanX: Double, halfTanY: D
 
 /** Decide the sun/moon disc-texture bind from the ids, their readiness, and which body is up. */
 fun resolveSunMoonBind(
-    sunCurrentId: UUID?, sunNextId: UUID?, sunCurrentReady: Boolean, sunNextReady: Boolean,
-    sunUp: Boolean, skyBlend: Double,
-    moonCurrentId: UUID, moonCurrentReady: Boolean, moonUp: Boolean,
+    sunCurrentId: UUID?,
+    sunNextId: UUID?,
+    sunCurrentReady: Boolean,
+    sunNextReady: Boolean,
+    sunUp: Boolean,
+    skyBlend: Double,
+    moonCurrentId: UUID,
+    moonCurrentReady: Boolean,
+    moonUp: Boolean,
 ): SunMoonBind {
     // Sun: the current id binds with the next alongside it and the bracket blend;
     // a null current id falls through to the next texture (the viewer's tex_b-only

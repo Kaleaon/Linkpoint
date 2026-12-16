@@ -10,11 +10,11 @@ import kotlin.math.sqrt
  * inverts the shape and 0x80 mirrors it across X. Port of decodeSculpt in core/sl-asset-decoder.cjs.
  */
 object Sculpt {
-    private const val GRID = 32
+    const val DEFAULT_MAX_GRID = 32
     private const val SEAM_EPSILON = 0.02f
 
     /** [image] is top-row-first, as [J2kImage] delivers it. */
-    fun build(image: J2kImage, sculptType: Int): MeshFace {
+    fun build(image: J2kImage, sculptType: Int, maxGrid: Int = DEFAULT_MAX_GRID): MeshFace {
         val baseType = sculptType and 7
         val mirror = sculptType and 0x80 != 0
         val invert = sculptType and 0x40 != 0
@@ -22,8 +22,9 @@ object Sculpt {
         val w = image.width
         val h = image.height
         val ch = image.components
-        val columns = maxOf(2, minOf(GRID, w))
-        val rows = maxOf(2, minOf(GRID, h))
+        val gridLimit = maxGrid.coerceIn(2, DEFAULT_MAX_GRID)
+        val columns = maxOf(2, minOf(gridLimit, w))
+        val rows = maxOf(2, minOf(gridLimit, h))
         val sampledPos = FloatArray(columns * rows * 3)
         for (y in 0 until rows) {
             val imageRow = h - 1 - Math.round(y * (h - 1).toFloat() / (rows - 1))

@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.annotation.StringRes
@@ -43,8 +42,16 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Live runtime status of Linkpoint's embedded MCP Server. */
 sealed interface McpRuntimeStatus {
-    data object Stopped : McpRuntimeStatus
-    data object Starting : McpRuntimeStatus
+    val wireName: String
+
+    data object Stopped : McpRuntimeStatus {
+        override val wireName: String get() = "Stopped"
+    }
+
+    data object Starting : McpRuntimeStatus {
+        override val wireName: String get() = "Starting"
+    }
+
     data class Running(
         val endpointUrl: String,
         val lanEnabled: Boolean,
@@ -55,8 +62,13 @@ sealed interface McpRuntimeStatus {
         val relayUrl: String? = null,
         val tlsEnabled: Boolean = false,
         val tlsCertFingerprintSha256: String? = null,
-    ) : McpRuntimeStatus
-    data class Failed(val message: String) : McpRuntimeStatus
+    ) : McpRuntimeStatus {
+        override val wireName: String get() = "Running"
+    }
+
+    data class Failed(val message: String) : McpRuntimeStatus {
+        override val wireName: String get() = "Failed"
+    }
 }
 
 /**
@@ -631,16 +643,12 @@ open class McpBridgeService : Service() {
 
     internal open fun startForegroundNow(text: String) {
         ensureNotificationChannel(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification(text),
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(text), 0)
-        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification(text),
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
     }
 
     internal open fun updateNotification(text: String) {

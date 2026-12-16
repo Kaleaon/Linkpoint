@@ -166,16 +166,15 @@ object WaterPrimRender {
     }
 
     /** Untortured box: square profile (low nibble 1, no hole), line path, everything else at default. */
-    fun isUntorturedBox(p: PrimParams): Boolean =
-        p.pathCurve == 0x10 && p.profileCurve == 1 &&
-            p.pathBegin == 0f && p.pathEnd == 1f &&
-            p.pathScaleX == 1f && p.pathScaleY == 1f &&
-            p.shearX == 0f && p.shearY == 0f &&
-            p.twist == 0f && p.twistBegin == 0f &&
-            p.radiusOffset == 0f &&
-            p.taperX == 0f && p.taperY == 0f &&
-            p.revolutions == 1f && p.skew == 0f &&
-            p.profileBegin == 0f && p.profileEnd == 1f && p.profileHollow == 0f
+    fun isUntorturedBox(p: PrimParams): Boolean = p.pathCurve == 0x10 && p.profileCurve == 1 &&
+        p.pathBegin == 0f && p.pathEnd == 1f &&
+        p.pathScaleX == 1f && p.pathScaleY == 1f &&
+        p.shearX == 0f && p.shearY == 0f &&
+        p.twist == 0f && p.twistBegin == 0f &&
+        p.radiusOffset == 0f &&
+        p.taperX == 0f && p.taperY == 0f &&
+        p.revolutions == 1f && p.skew == 0f &&
+        p.profileBegin == 0f && p.profileEnd == 1f && p.profileHollow == 0f
 
     /** True when the rotation is about the vertical (Z) axis only. */
     fun isYawOnly(q: Quat): Boolean = abs(q.x) < EPS && abs(q.y) < EPS
@@ -240,7 +239,9 @@ object WaterPrimRender {
             for (vi in idx) {
                 val local = Vec3(face.positions[vi * 3], face.positions[vi * 3 + 1], face.positions[vi * 3 + 2])
                 val world = worldPosition + worldRotation.rotate(scaled(local, scale))
-                positions += world.x; positions += world.y; positions += 0f
+                positions += world.x
+                positions += world.y
+                positions += 0f
             }
         }
         val out = positions.toFloatArray()
@@ -307,29 +308,40 @@ object WaterPrimRender {
         val normals = ArrayList<Float>()
         val uvs = ArrayList<Float>()
         for ((from, to) in walls) {
-            val c0 = footprint[from]; val c1 = footprint[to]
+            val c0 = footprint[from]
+            val c1 = footprint[to]
             // Skip a degenerate wall (zero width): it has no visible area
             // and its outward normal would be undefined.
-            val wdx = c1.x - c0.x; val wdy = c1.y - c0.y
+            val wdx = c1.x - c0.x
+            val wdy = c1.y - c0.y
             if (wdx * wdx + wdy * wdy < 1e-12f) continue
             val midX = (c0.x + c1.x) / 2f
             val midY = (c0.y + c1.y) / 2f
-            var nx = midX - cx; var ny = midY - cy
+            var nx = midX - cx
+            var ny = midY - cy
             val len = sqrt(nx * nx + ny * ny)
             if (len < 1e-6f) continue
-            nx /= len; ny /= len
+            nx /= len
+            ny /= len
             // (bottom-left, bottom-right, top-right, top-left) as
             // (bl, br, tr, tl); triangles (bl, br, tr) + (bl, tr, tl).
             val verts = arrayOf(
-                Triple(c0.x, c0.y, bottomZ), Triple(c1.x, c1.y, bottomZ),
-                Triple(c1.x, c1.y, topZ), Triple(c0.x, c0.y, topZ),
+                Triple(c0.x, c0.y, bottomZ),
+                Triple(c1.x, c1.y, bottomZ),
+                Triple(c1.x, c1.y, topZ),
+                Triple(c0.x, c0.y, topZ),
             )
             val vertUvs = arrayOf(0f to 0f, 1f to 0f, 1f to 1f, 0f to 1f)
             for (vi in intArrayOf(0, 1, 2, 0, 2, 3)) {
                 val v = verts[vi]
-                positions += v.first; positions += v.second; positions += v.third
-                normals += nx; normals += ny; normals += 0f
-                uvs += vertUvs[vi].first; uvs += vertUvs[vi].second
+                positions += v.first
+                positions += v.second
+                positions += v.third
+                normals += nx
+                normals += ny
+                normals += 0f
+                uvs += vertUvs[vi].first
+                uvs += vertUvs[vi].second
             }
         }
         val pos = positions.toFloatArray()
@@ -400,17 +412,29 @@ object WaterPrimRender {
     /** World-space AABB of the mesh: the 8 corners of the local bounds, scaled, rotated, translated. */
     fun worldBounds(mesh: PrimMesh, scale: Vec3, worldPosition: Vec3, worldRotation: Quat): FloatArray? {
         val b = mesh.bounds() ?: return null
-        var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var minZ = Float.MAX_VALUE
-        var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
-        for (cx in 0..1) for (cy in 0..1) for (cz in 0..1) {
-            val local = Vec3(
-                if (cx == 0) b[0] else b[3],
-                if (cy == 0) b[1] else b[4],
-                if (cz == 0) b[2] else b[5],
-            )
-            val w = worldPosition + worldRotation.rotate(scaled(local, scale))
-            if (w.x < minX) minX = w.x; if (w.y < minY) minY = w.y; if (w.z < minZ) minZ = w.z
-            if (w.x > maxX) maxX = w.x; if (w.y > maxY) maxY = w.y; if (w.z > maxZ) maxZ = w.z
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var minZ = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        var maxZ = -Float.MAX_VALUE
+        for (cx in 0..1) {
+            for (cy in 0..1) {
+                for (cz in 0..1) {
+                    val local = Vec3(
+                        if (cx == 0) b[0] else b[3],
+                        if (cy == 0) b[1] else b[4],
+                        if (cz == 0) b[2] else b[5],
+                    )
+                    val w = worldPosition + worldRotation.rotate(scaled(local, scale))
+                    if (w.x < minX) minX = w.x
+                    if (w.y < minY) minY = w.y
+                    if (w.z < minZ) minZ = w.z
+                    if (w.x > maxX) maxX = w.x
+                    if (w.y > maxY) maxY = w.y
+                    if (w.z > maxZ) maxZ = w.z
+                }
+            }
         }
         return floatArrayOf(minX, minY, minZ, maxX, maxY, maxZ)
     }
@@ -454,7 +478,8 @@ object WaterPrimRender {
         val b = worldBounds(mesh, scale, worldPosition, worldRotation) ?: return null
         return DisplacerCutGeometry(
             rect = floatArrayOf(b[0], b[1], b[3], b[4]),
-            zMin = b[2], zMax = b[5],
+            zMin = b[2],
+            zMax = b[5],
             cut = settings.displacerCut,
             wakeStrength = settings.wakeStrength ?: 0f,
         )
@@ -473,13 +498,12 @@ object WaterPrimRender {
         waterLevel: Float,
         want: DisplacerCut,
         max: Int = MAX_DISPLACERS,
-    ): List<DisplacerCutGeometry> =
-        cuts.filter { c ->
-            (want == DisplacerCut.REGION && (c.cut == DisplacerCut.REGION || c.cut == DisplacerCut.BOTH)) ||
-                (want == DisplacerCut.PRIMS && (c.cut == DisplacerCut.PRIMS || c.cut == DisplacerCut.BOTH))
-        }.filter { it.zMin < waterLevel && it.zMax > waterLevel }
-            .sortedByDescending { (it.rect[2] - it.rect[0]) * (it.rect[3] - it.rect[1]) }
-            .take(max)
+    ): List<DisplacerCutGeometry> = cuts.filter { c ->
+        (want == DisplacerCut.REGION && (c.cut == DisplacerCut.REGION || c.cut == DisplacerCut.BOTH)) ||
+            (want == DisplacerCut.PRIMS && (c.cut == DisplacerCut.PRIMS || c.cut == DisplacerCut.BOTH))
+    }.filter { it.zMin < waterLevel && it.zMax > waterLevel }
+        .sortedByDescending { (it.rect[2] - it.rect[0]) * (it.rect[3] - it.rect[1]) }
+        .take(max)
 
     /** Description tokens over EEP water; colour/clarity from face 0 (spec §2–§3). */
     fun resolveParams(settings: WaterPrimSettings, eep: Water, entry: TextureEntry?): ResolvedWaterParams {
@@ -516,9 +540,13 @@ object WaterPrimRender {
     /** Mean of the face's vertex normals, or null when the face has no vertices. */
     private fun meanNormal(face: MeshFace): Vec3? {
         if (face.vertexCount == 0) return null
-        var x = 0f; var y = 0f; var z = 0f
+        var x = 0f
+        var y = 0f
+        var z = 0f
         for (i in 0 until face.vertexCount) {
-            x += face.normals[i * 3]; y += face.normals[i * 3 + 1]; z += face.normals[i * 3 + 2]
+            x += face.normals[i * 3]
+            y += face.normals[i * 3 + 1]
+            z += face.normals[i * 3 + 2]
         }
         return Vec3(x, y, z).normalized()
     }

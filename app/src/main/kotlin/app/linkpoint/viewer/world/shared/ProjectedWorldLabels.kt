@@ -6,6 +6,7 @@ import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WaterPrim
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -333,7 +334,10 @@ object WorldLabelProjector {
         }
     }
 
-    internal fun formatDistanceMeters(distanceMeters: Float): String = String.format(Locale.US, "%.1f m", distanceMeters.coerceAtLeast(0f))
+    internal fun formatDistanceMeters(
+        distanceMeters: Float,
+        locale: Locale = Locale.getDefault(),
+    ): String = LocaleFormatters.formatMeters(distanceMeters.coerceAtLeast(0f), locale = locale)
 
     private fun projectPointWithBasis(
         worldPoint: Vec3,

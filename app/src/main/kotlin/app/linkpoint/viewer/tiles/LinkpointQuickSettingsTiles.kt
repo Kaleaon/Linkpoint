@@ -25,21 +25,7 @@ internal data class QuickSettingsTileModel(
     @param:StringRes val subtitleRes: Int,
     @param:StringRes val stateDescriptionRes: Int = subtitleRes,
     @param:DrawableRes val iconRes: Int,
-    @param:StringRes val legacyUnavailableLabelRes: Int? = null,
 )
-
-/**
- * Resolves the visible tile label resource for [sdkInt].
- *
- * On API 26–28 (where [Tile.setSubtitle] is unavailable), unavailable tiles include concise status
- * in the label so sighted users can distinguish unavailable reasons such as Offline vs Voice off.
- */
-@StringRes
-internal fun resolveTileLabelRes(model: QuickSettingsTileModel, sdkInt: Int): Int = if (sdkInt < Build.VERSION_CODES.Q && model.state == Tile.STATE_UNAVAILABLE && model.legacyUnavailableLabelRes != null) {
-    model.legacyUnavailableLabelRes
-} else {
-    model.labelRes
-}
 
 /**
  * Maps a [SessionPresenceSnapshot] into the Quick Settings tile state for **Linkpoint Voice Mute**.
@@ -57,7 +43,6 @@ internal fun mapVoiceMuteTileState(snapshot: SessionPresenceSnapshot): QuickSett
             labelRes = R.string.qs_tile_voice_mute_label,
             subtitleRes = R.string.presence_status_offline,
             iconRes = R.drawable.ic_qs_voice_mic_off,
-            legacyUnavailableLabelRes = R.string.qs_tile_voice_offline_legacy_label,
         )
     }
     if (!normalized.voiceActive) {
@@ -66,7 +51,6 @@ internal fun mapVoiceMuteTileState(snapshot: SessionPresenceSnapshot): QuickSett
             labelRes = R.string.qs_tile_voice_mute_label,
             subtitleRes = R.string.qs_tile_voice_off,
             iconRes = R.drawable.ic_qs_voice_mic_off,
-            legacyUnavailableLabelRes = R.string.qs_tile_voice_off_legacy_label,
         )
     }
     return if (normalized.voiceMuted) {
@@ -102,7 +86,6 @@ internal fun mapAwayTileState(snapshot: SessionPresenceSnapshot): QuickSettingsT
             labelRes = R.string.qs_tile_away_label,
             subtitleRes = R.string.presence_status_offline,
             iconRes = R.drawable.ic_qs_presence_away,
-            legacyUnavailableLabelRes = R.string.qs_tile_away_offline_legacy_label,
         )
     }
     return when (normalized.presenceStatus) {
@@ -190,15 +173,13 @@ private fun Tile.applyModel(context: Context, model: QuickSettingsTileModel) {
     val resolvedSubtitle = localized.getString(model.subtitleRes)
     val resolvedStateDescription = localized.getString(model.stateDescriptionRes)
     state = model.state
-    label = localized.getString(resolveTileLabelRes(model, Build.VERSION.SDK_INT))
+    label = resolvedLabel
     contentDescription = localized.getString(
         R.string.qs_tile_content_description,
         resolvedLabel,
         resolvedSubtitle,
     )
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        subtitle = resolvedSubtitle
-    }
+    subtitle = resolvedSubtitle
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         stateDescription = resolvedStateDescription
     }

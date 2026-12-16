@@ -316,4 +316,329 @@ class DisconnectAndAutoReconnectReliabilityTest {
             loginFn.contains("startOrUpdateViewerService("),
         )
     }
+
+    @Test
+    fun awaitReconnectAttemptAbortsOnPermanentFailureCodesAndRetriesAlreadyLoggedIn() = runBlocking {
+        val permanentCodes = listOf(
+            "bad_credentials",
+            "terms",
+            "update_required",
+            "critical_message",
+            "account_disabled",
+            "mfa_required",
+            "mfa_failed",
+        )
+        for (code in permanentCodes) {
+            val abortedCodes = ArrayList<String?>()
+            val timeoutCleanups = AtomicInteger(0)
+            val result = awaitReconnectAttempt(
+                isUserWantingConnected = { true },
+                connectionState = { ConnectionState.DISCONNECTED },
+                loginUiState = { LoginUi.Failed(message = "Failed: $code", code = code) },
+                onNeedsMfa = {},
+                onPermanentFailure = { failedCode -> abortedCodes += failedCode },
+                onTimeoutCleanup = { timeoutCleanups.incrementAndGet() },
+                timeoutMs = 200L,
+                pollIntervalMs = 10L,
+            )
+            assertEquals(
+                "Expected ABORT on first '$code' failure",
+                ReconnectAttemptResult.ABORT,
+                result,
+            )
+            assertEquals("Expected onPermanentFailure to run once for '$code'", listOf<String?>(code), abortedCodes)
+            assertEquals("Timeout cleanup must not run on immediate permanent failure", 0, timeoutCleanups.get())
+        }
+
+        val retryableCodes = listOf("already_logged_in", "login_failed", "transport_error")
+        for (code in retryableCodes) {
+            val aborted = AtomicInteger(0)
+            val result = awaitReconnectAttempt(
+                isUserWantingConnected = { true },
+                connectionState = { ConnectionState.DISCONNECTED },
+                loginUiState = { LoginUi.Failed(message = "Retryable: $code", code = code) },
+                onNeedsMfa = {},
+                onPermanentFailure = { aborted.incrementAndGet() },
+                onTimeoutCleanup = {},
+                timeoutMs = 200L,
+                pollIntervalMs = 10L,
+            )
+            assertEquals(
+                "Expected RETRY for '$code'",
+                ReconnectAttemptResult.RETRY,
+                result,
+            )
+            assertEquals("onPermanentFailure must not run for retryable '$code'", 0, aborted.get())
+        }
+    }
+
+    @Test
+    fun backgroundCriticalMessageNeverSetsCriticalMessageSeenOrSendsCriticalReadTrue() {
+        // Background auto-reconnect never records critical_message as seen and never sends criticalRead = true.
+        assertFalse(
+            shouldRecordCriticalMessageSeen(isAutoReconnect = true, failureCode = "critical_message"),
+        )
+        assertFalse(
+            resolveCriticalReadFlag(
+                isAutoReconnect = true,
+                criticalMessageSeenGridKey = Grid.AGNI.key,
+                gridKey = Grid.AGNI.key,
+            ),
+        )
+        assertFalse(
+            resolveCriticalReadFlag(
+                isAutoReconnect = true,
+                criticalMessageSeenGridKey = null,
+                gridKey = Grid.AGNI.key,
+            ),
+        )
+
+        // Interactive login records critical_message when shown to the user and only then sends criticalRead = true.
+        assertTrue(
+            shouldRecordCriticalMessageSeen(isAutoReconnect = false, failureCode = "critical_message"),
+        )
+        assertFalse(
+            shouldRecordCriticalMessageSeen(isAutoReconnect = false, failureCode = "bad_credentials"),
+        )
+        assertFalse(
+            resolveCriticalReadFlag(
+                isAutoReconnect = false,
+                criticalMessageSeenGridKey = null,
+                gridKey = Grid.AGNI.key,
+            ),
+        )
+        assertTrue(
+            resolveCriticalReadFlag(
+                isAutoReconnect = false,
+                criticalMessageSeenGridKey = Grid.AGNI.key,
+                gridKey = Grid.AGNI.key,
+            ),
+        )
+        assertFalse(
+            resolveCriticalReadFlag(
+                isAutoReconnect = false,
+                criticalMessageSeenGridKey = Grid.AGNI.key,
+                gridKey = Grid.ADITI.key,
+            ),
+        )
+
+        // Verify ViewerHost.kt wires isAutoReconnect = true from scheduleAutoReconnect() into login()
+        // and guards both criticalMessageSeenGridKey and criticalRead through these helpers.
+        val hostSrc = resolveHostFile().readText()
+        val reconnectFn = hostSrc
+            .substringAfter("private fun scheduleAutoReconnect()")
+            .substringBefore("fun handleNotificationDeepLink(")
+        assertTrue(reconnectFn.contains("isAutoReconnect = true,"))
+        assertTrue(reconnectFn.contains("onPermanentFailure = {"))
+        assertTrue(reconnectFn.contains("clearSessionNotifications()"))
+        assertTrue(reconnectFn.contains("session.clearReconnectSnapshot()"))
+
+        val loginFn = hostSrc
+            .substringAfter("fun login(")
+            .substringBefore("fun cancelLogin()")
+        assertTrue(loginFn.contains("isAutoReconnect: Boolean = false"))
+        assertTrue(loginFn.contains("resolveCriticalReadFlag("))
+        assertTrue(loginFn.contains("shouldRecordCriticalMessageSeen("))
+    }
+
+    @Test
+    fun viewerHostGuardsNotificationResetOnWillAutoReconnectAndClearsOnTerminalPaths() {
+        val hostSrc = resolveHostFile().readText()
+
+        val disconnectedBranch = hostSrc
+            .substringAfter("if (st == ConnectionState.DISCONNECTED) {")
+            .substringBefore("wasConnected = false")
+        assertTrue(
+            "DISCONNECTED handler must guard clearSessionNotifications() with !willAutoReconnect",
+            disconnectedBranch.contains("if (!willAutoReconnect)") &&
+                disconnectedBranch.contains("clearSessionNotifications()"),
+        )
+        assertFalse(
+            "DISCONNECTED handler must not unconditionally call notificationPresentation.reset()",
+            disconnectedBranch.contains("notificationPresentation.reset()"),
+        )
+        assertFalse(
+            "DISCONNECTED handler must not unconditionally call backgroundNotifications.cancelAllBackgroundNotifications()",
+            disconnectedBranch.contains("backgroundNotifications.cancelAllBackgroundNotifications()"),
+        )
+
+        val kickBlock = hostSrc
+            .substringAfter("is ViewerNotice.Disconnected -> {")
+            .substringBefore("is ViewerNotice.Teleport -> {")
+        assertTrue(kickBlock.contains("clearSessionNotifications()"))
+        assertTrue(kickBlock.contains("session.clearReconnectSnapshot()"))
+
+        val clearTransientFn = hostSrc
+            .substringAfter("private fun clearSessionTransientState(")
+            .substringBefore("fun logout()")
+        assertTrue(clearTransientFn.contains("clearSessionNotifications()"))
+    }
+
+    @Test
+    fun wifiLockStaysHeldContinuouslyAcrossDisconnectAutoReconnectAndLoginHandshake() {
+        var held = false
+        var acquireCount = 0
+        var releaseCount = 0
+        val lockManager = PowerAndWifiLockManager(
+            wifiLockFactory = {
+                object : WifiLockHandle {
+                    override val isHeld: Boolean get() = held
+                    override fun acquire() {
+                        held = true
+                        acquireCount++
+                    }
+
+                    override fun release() {
+                        held = false
+                        releaseCount++
+                    }
+                }
+            },
+            wakeLockFactory = { null },
+        )
+
+        fun sync(
+            state: ConnectionState,
+            loginInProgress: Boolean = false,
+            autoReconnectActive: Boolean = false,
+            keepWifiOn: Boolean = true,
+            voiceContinuityActive: Boolean = false,
+        ) {
+            lockManager.syncWifiLock(
+                keepWifiOn = keepWifiOn,
+                sessionActive = isEffectiveSessionActive(
+                    connectionState = state,
+                    loginInProgress = loginInProgress,
+                    autoReconnectActive = autoReconnectActive,
+                ),
+                voiceContinuityActive = voiceContinuityActive,
+            )
+        }
+
+        // 1. Connected session acquires the Wi-Fi lock.
+        sync(state = ConnectionState.CONNECTED)
+        assertTrue(lockManager.isWifiLockHeld)
+        assertEquals(1, acquireCount)
+        assertEquals(0, releaseCount)
+
+        // 2. Unexpected disconnect with willAutoReconnect = true keeps lock held without release.
+        sync(state = ConnectionState.DISCONNECTED, autoReconnectActive = true)
+        assertTrue(lockManager.isWifiLockHeld)
+        assertEquals(0, releaseCount)
+
+        // 3. WaitingForNetwork, Scheduled, and Attempting all keep lock held continuously.
+        for (reconnectState in listOf(
+            AutoReconnectState.WaitingForNetwork(attempt = 1, maxAttempts = 10),
+            AutoReconnectState.Scheduled(attempt = 1, maxAttempts = 10, delayMs = 2_000L),
+            AutoReconnectState.Attempting(attempt = 1, maxAttempts = 10),
+        )) {
+            assertTrue("Expected active auto-reconnect for $reconnectState", isAutoReconnectStateActive(reconnectState))
+            val duringLogin = reconnectState is AutoReconnectState.Attempting
+            sync(
+                state = ConnectionState.DISCONNECTED,
+                loginInProgress = duringLogin,
+                autoReconnectActive = isAutoReconnectStateActive(reconnectState),
+            )
+            assertTrue("Wi-Fi lock must remain held during $reconnectState", lockManager.isWifiLockHeld)
+            assertEquals("Wi-Fi lock must never be released during $reconnectState", 0, releaseCount)
+        }
+
+        // 4. Transport enters CONNECTING then CONNECTED; lock remains held with zero releases.
+        sync(state = ConnectionState.CONNECTING, loginInProgress = true, autoReconnectActive = true)
+        sync(state = ConnectionState.CONNECTED, loginInProgress = false, autoReconnectActive = false)
+        assertTrue(lockManager.isWifiLockHeld)
+        assertEquals(1, acquireCount)
+        assertEquals(0, releaseCount)
+    }
+
+    @Test
+    fun wifiLockHeldDuringLoginWorkingAndReleasedOnTerminalStates() {
+        var held = false
+        var releaseCount = 0
+        val lockManager = PowerAndWifiLockManager(
+            wifiLockFactory = {
+                object : WifiLockHandle {
+                    override val isHeld: Boolean get() = held
+                    override fun acquire() {
+                        held = true
+                    }
+
+                    override fun release() {
+                        held = false
+                        releaseCount++
+                    }
+                }
+            },
+            wakeLockFactory = { null },
+        )
+
+        // Interactive login starts (LoginUi.Working while session.state == DISCONNECTED).
+        lockManager.syncWifiLock(
+            keepWifiOn = true,
+            sessionActive = isEffectiveSessionActive(
+                connectionState = ConnectionState.DISCONNECTED,
+                loginInProgress = true,
+                autoReconnectActive = false,
+            ),
+        )
+        assertTrue("Wi-Fi lock must be held while LoginUi.Working is active", lockManager.isWifiLockHeld)
+
+        // Login fails/cancels without auto-reconnect -> released immediately.
+        lockManager.syncWifiLock(
+            keepWifiOn = true,
+            sessionActive = isEffectiveSessionActive(
+                connectionState = ConnectionState.DISCONNECTED,
+                loginInProgress = false,
+                autoReconnectActive = false,
+            ),
+        )
+        assertFalse("Wi-Fi lock must be released when login fails/cancels", lockManager.isWifiLockHeld)
+        assertEquals(1, releaseCount)
+
+        // Auto-reconnect Exhausted and Idle are inactive -> release lock immediately.
+        assertFalse(isAutoReconnectStateActive(AutoReconnectState.Idle))
+        assertFalse(isAutoReconnectStateActive(AutoReconnectState.Exhausted(attempts = 10)))
+
+        // Re-acquire during auto-reconnect, then verify LOGGING_OUT releases immediately.
+        lockManager.syncWifiLock(
+            keepWifiOn = true,
+            sessionActive = isEffectiveSessionActive(
+                connectionState = ConnectionState.DISCONNECTED,
+                autoReconnectActive = true,
+            ),
+        )
+        assertTrue(lockManager.isWifiLockHeld)
+        lockManager.syncWifiLock(
+            keepWifiOn = true,
+            sessionActive = isEffectiveSessionActive(
+                connectionState = ConnectionState.LOGGING_OUT,
+                loginInProgress = false,
+                autoReconnectActive = false,
+            ),
+        )
+        assertFalse("Explicit logout (LOGGING_OUT) must release Wi-Fi lock", lockManager.isWifiLockHeld)
+        assertEquals(2, releaseCount)
+
+        // Voice continuity alone also keeps lock held during auto-reconnect when keep_wifi_on is false.
+        lockManager.syncWifiLock(
+            keepWifiOn = false,
+            sessionActive = isEffectiveSessionActive(
+                connectionState = ConnectionState.DISCONNECTED,
+                autoReconnectActive = true,
+            ),
+            voiceContinuityActive = true,
+        )
+        assertTrue("Voice continuity must keep Wi-Fi lock held during auto-reconnect", lockManager.isWifiLockHeld)
+
+        // Exhausted releases lock even when voiceContinuityActive is true.
+        lockManager.syncWifiLock(
+            keepWifiOn = false,
+            sessionActive = isEffectiveSessionActive(
+                connectionState = ConnectionState.DISCONNECTED,
+                autoReconnectActive = isAutoReconnectStateActive(AutoReconnectState.Exhausted(attempts = 10)),
+            ),
+            voiceContinuityActive = true,
+        )
+        assertFalse("AutoReconnectState.Exhausted must release Wi-Fi lock", lockManager.isWifiLockHeld)
+    }
 }

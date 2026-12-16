@@ -23,6 +23,7 @@ import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.scene.WaypointTarget
 import app.linkpoint.core.voice.VoiceController
 import app.linkpoint.core.voice.VoiceSessionState
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.data.JoystickHorizontalMode
 import app.linkpoint.viewer.input.InputConfig
 import app.linkpoint.viewer.input.WorldInputController
@@ -35,6 +36,7 @@ import app.linkpoint.viewer.theme.buildLinkpointExtraColors
 import app.linkpoint.viewer.ui.JoystickDirection
 import app.linkpoint.viewer.ui.RadarAccessibility
 import app.linkpoint.viewer.ui.RadarMarkerKind
+import app.linkpoint.viewer.ui.SplitCockpitPane
 import app.linkpoint.viewer.ui.TexturePreviewAccessibility
 import app.linkpoint.viewer.ui.TouchJoystickState
 import app.linkpoint.viewer.ui.VirtualJoystickAccessibility
@@ -1357,7 +1359,11 @@ class AccessibleControlsTest {
         )
 
         val split = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/AdaptiveSplitCockpit.kt").readText()
-        assertTrue("SplitCockpitPane must expose SOUND tab", split.contains("SOUND(\"Sound\""))
+        assertEquals(
+            "SplitCockpitPane must expose SOUND tab",
+            R.string.shell_split_cockpit_pane_sound,
+            SplitCockpitPane.SOUND.labelRes,
+        )
         assertTrue(
             "AdaptiveSplitCockpitPane must render SoundScreen for SOUND",
             split.contains("SplitCockpitPane.SOUND -> SoundScreen(host)"),
@@ -2229,6 +2235,20 @@ class AccessibleControlsTest {
             AccessibleControlsDefaults.shouldRunDecorativeAnimation(
                 requested = false,
                 reducedMotion = true,
+            ),
+        )
+        assertFalse(
+            AccessibleControlsDefaults.shouldRunDecorativeAnimation(
+                requested = true,
+                reducedMotion = false,
+                decorativeMotionAllowed = false,
+            ),
+        )
+        assertTrue(
+            AccessibleControlsDefaults.shouldRunDecorativeAnimation(
+                requested = true,
+                reducedMotion = false,
+                decorativeMotionAllowed = true,
             ),
         )
     }

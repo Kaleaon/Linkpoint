@@ -26,6 +26,12 @@ interface SoundBackend {
      * distance, and listener-relative azimuth/elevation). Default is a no-op for stereo-only backends.
      */
     fun setSourcePose(channel: Int, pose: SpatialSourcePose) = Unit
+
+    /** Optional: suspends backend playback, sensors, and render threads during background pause. */
+    fun suspend() = Unit
+
+    /** Optional: resumes backend after a prior [suspend]. */
+    fun resume() = Unit
 }
 
 /** Where sound data comes from. [request] must be cheap to call repeatedly (it is called every tick for sounds not yet ready). */
@@ -116,37 +122,73 @@ class SoundScene(
 
     /** Play-once object sounds that have already played: object -> sound. Cleared when the object stops carrying that sound. */
     private val playedOnce = HashMap<UUID, UUID>()
-    private val attached = HashMap<UUID, AttachedEntry>()
-    private val gainChanges = HashMap<UUID, Float>()
+    private val attached = LinkedHashMap<UUID, AttachedEntry>()
+    private val gainChanges = LinkedHashMap<UUID, Float>()
+    private var paused: Boolean = false
 
     @Volatile private var _activeSources: List<ActiveSoundInfo> = emptyList()
 
     val activeChannels: Int get() = synchronized(lock) { channels.size }
     val activeSources: List<ActiveSoundInfo> get() = _activeSources
+    internal val pendingShotCount: Int get() = synchronized(lock) { shots.size }
 
     fun onEvent(e: SoundEvent) {
         synchronized(lock) {
             when (e) {
                 is SoundEvent.Trigger -> {
-                    shots += Shot(nextShot++, e.soundId, e.objectId, e.ownerId, e.position, e.gain, clock())
-                    assets.request(e.soundId)
-                }
-
-                is SoundEvent.Attached -> {
-                    gainChanges.remove(e.objectId)
-                    if (e.flags and SoundFlags.STOP != 0) {
-                        attached.remove(e.objectId)
-                        playedOnce.remove(e.objectId)
-                    } else {
-                        attached[e.objectId] = AttachedEntry(e, clock())
+                    if (!paused) {
+                        shots += Shot(nextShot++, e.soundId, e.objectId, e.ownerId, e.position, e.gain, clock())
                         assets.request(e.soundId)
                     }
                 }
 
-                is SoundEvent.GainChange -> gainChanges[e.objectId] = e.gain
+                is SoundEvent.Attached -> {
+                    val _ = gainChanges.remove(e.objectId)
+                    if (e.flags and SoundFlags.STOP != 0) {
+                        val _ = attached.remove(e.objectId)
+                        val _ = playedOnce.remove(e.objectId)
+                    } else {
+                        putBounded(attached, e.objectId, AttachedEntry(e, clock()))
+                        if (!paused) {
+                            assets.request(e.soundId)
+                        }
+                    }
+                }
 
-                is SoundEvent.Preload -> e.soundIds.forEach(assets::request)
+                is SoundEvent.GainChange -> putBounded(gainChanges, e.objectId, e.gain)
+
+                is SoundEvent.Preload -> {
+                    if (!paused) {
+                        e.soundIds.forEach(assets::request)
+                    }
+                }
             }
+        }
+    }
+
+    /**
+     * Suspends active 3D playback and suppresses sound asset fetches and one-shot accumulation
+     * while preserving bounded attached-sound and gain-change metadata for foreground resume.
+     */
+    fun pause() {
+        val ops = ArrayList<BackendOp>()
+        synchronized(backendLock) {
+            synchronized(lock) {
+                paused = true
+                for (c in channels.values) ops += BackendOp.Stop(c.id)
+                channels.clear()
+                channelKeys.clear()
+                shots.clear()
+                _activeSources = emptyList()
+            }
+            dispatchBackendOps(ops)
+        }
+    }
+
+    /** Resumes 3D sound event handling and allows subsequent [tick] calls to restore active loops. */
+    fun resume() {
+        synchronized(lock) {
+            paused = false
         }
     }
 
@@ -181,7 +223,7 @@ class SoundScene(
         synchronized(backendLock) {
             synchronized(lock) {
                 val master = masterVolume.coerceIn(0f, 1f)
-                if (!enabled || master <= 0f) {
+                if (paused || !enabled || master <= 0f) {
                     for (c in channels.values) ops += BackendOp.Stop(c.id)
                     channels.clear()
                     channelKeys.clear()
@@ -344,10 +386,23 @@ class SoundScene(
         }
     }
 
+    private fun <K, V> putBounded(map: LinkedHashMap<K, V>, key: K, value: V) {
+        val _ = map.remove(key)
+        map[key] = value
+        if (map.size > MAX_METADATA_ENTRIES) {
+            val it = map.entries.iterator()
+            if (it.hasNext()) {
+                val _ = it.next()
+                it.remove()
+            }
+        }
+    }
+
     private fun scale(p: SpatialParams, m: Float) = if (m >= 1f) p else p.copy(left = p.left * m, right = p.right * m, audible = p.audible && p.loudness * m >= 0.002f)
 
     companion object {
         const val ONE_SHOT_PATIENCE_MS = 8_000L
         const val ATTACHED_WAIT_TIMEOUT_MS = 60_000L
+        const val MAX_METADATA_ENTRIES = 512
     }
 }

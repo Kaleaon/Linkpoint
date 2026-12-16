@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.annotation.StringRes
@@ -39,6 +38,10 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface LocalGridStatus {
@@ -46,6 +49,18 @@ sealed interface LocalGridStatus {
     data object Starting : LocalGridStatus
     data class Hosting(val loginUrl: String, val shareable: Boolean, val inviteCode: String?) : LocalGridStatus
     data class Failed(val message: String) : LocalGridStatus
+
+    /**
+     * Explicit, reflection-free wire status label for MCP JSON payloads so status values remain
+     * stable under R8 obfuscation.
+     */
+    val wireName: String
+        get() = when (this) {
+            Stopped -> "Stopped"
+            Starting -> "Starting"
+            is Hosting -> "Hosting"
+            is Failed -> "Failed"
+        }
 }
 
 object LocalGridRuntime {
@@ -142,6 +157,10 @@ open class LocalGridService : Service() {
 
     @Volatile private var isDestroyed = false
 
+    @Volatile private var idleWatchdogExecutor: ScheduledExecutorService? = null
+
+    @Volatile private var idleWatchdogFuture: ScheduledFuture<*>? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -217,6 +236,7 @@ open class LocalGridService : Service() {
                             localizedString(R.string.local_grid_status_device_only)
                         },
                     )
+                    startIdleWatchdog()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -260,6 +280,7 @@ open class LocalGridService : Service() {
             activeInstance = null
         }
         isDestroyed = true
+        cancelIdleWatchdog()
         cancelStartupAndStopServer()
         serviceJob.cancel()
         stopForegroundNotification()
@@ -295,6 +316,7 @@ open class LocalGridService : Service() {
         updateStatusToStopped: Boolean,
         startId: Int? = null,
     ) {
+        cancelIdleWatchdog()
         cancelStartupAndStopServer()
         if (clearEnabledPref) {
             setLocalGridEnabledPref(false)
@@ -311,11 +333,58 @@ open class LocalGridService : Service() {
     }
 
     private fun cancelStartupAndStopServer() {
+        cancelIdleWatchdog()
         val _ = startupGeneration.incrementAndGet()
         startupJob?.cancel()
         startupJob = null
         stopServer()
     }
+
+    private fun startIdleWatchdog() {
+        cancelIdleWatchdog()
+        val executor = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "linkpoint-local-grid-idle-watchdog").apply { isDaemon = true }
+        }
+        idleWatchdogExecutor = executor
+        idleWatchdogFuture = executor.scheduleWithFixedDelay(
+            { val _ = runCatching { evaluateIdleWatchdogNow() } },
+            IDLE_WATCHDOG_CHECK_INTERVAL_MS,
+            IDLE_WATCHDOG_CHECK_INTERVAL_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun cancelIdleWatchdog() {
+        val _ = runCatching { idleWatchdogFuture?.cancel(false) }
+        idleWatchdogFuture = null
+        val _ = runCatching { idleWatchdogExecutor?.shutdown() }
+        idleWatchdogExecutor = null
+    }
+
+    /**
+     * Checks whether the local grid has been idle beyond its allowed foreground window and stops
+     * the service proactively to preserve Android 15+'s `dataSync` foreground service quota.
+     *
+     * @return `true` if the service was stopped due to inactivity.
+     */
+    internal fun evaluateIdleWatchdogNow(): Boolean {
+        val activeServer = server ?: return false
+        val idleMs = (nowMs() - activeServer.lastActivityAtMs).coerceAtLeast(0L)
+        val connected = activeServer.connectedPeerCount > 0
+        val thresholdMs = if (connected) IDLE_CONNECTED_TIMEOUT_MS else IDLE_DISCONNECTED_TIMEOUT_MS
+        if (idleMs < thresholdMs) return false
+
+        val _ = runCatching {
+            Log.i(
+                TAG,
+                "Local grid idle for ${idleMs / 1_000L}s (connected=$connected); stopping foreground service to conserve dataSync quota.",
+            )
+        }
+        shutdownAndStop(clearEnabledPref = true, updateStatusToStopped = true)
+        return true
+    }
+
+    internal open fun nowMs(): Long = System.currentTimeMillis()
 
     private fun stopServer() {
         val active = synchronized(serverLock) {
@@ -365,6 +434,7 @@ open class LocalGridService : Service() {
         advertisedHost = advertisedHost,
         bindAddress = bindAddress,
         inviteCode = inviteCode,
+        clock = ::nowMs,
     ).start()
 
     internal open fun lanAddress(): String {
@@ -392,16 +462,12 @@ open class LocalGridService : Service() {
 
     internal open fun startForegroundNow(text: String) {
         ensureNotificationChannel(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification(text),
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(text), 0)
-        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification(text),
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
     }
 
     internal open fun stopForegroundNotification() {
@@ -443,6 +509,9 @@ open class LocalGridService : Service() {
         private const val TAG = "LocalGridService"
         const val EXTRA_ENABLED = "local_grid_enabled"
         const val EXTRA_SHAREABLE = "local_grid_shareable"
+        internal const val IDLE_DISCONNECTED_TIMEOUT_MS = 15L * 60L * 1_000L
+        internal const val IDLE_CONNECTED_TIMEOUT_MS = 60L * 60L * 1_000L
+        private const val IDLE_WATCHDOG_CHECK_INTERVAL_MS = 60L * 1_000L
         private const val CHANNEL_ID = "local_grid"
         private const val NOTIFICATION_ID = 2
         private const val LOCAL_SECRET_LENGTH = 16

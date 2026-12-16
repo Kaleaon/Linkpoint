@@ -15,10 +15,15 @@ import app.linkpoint.core.scene.ResolvedPbr
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.TextureTransform
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -175,9 +180,8 @@ class LegacyMaterialAndAlphaResolverTest {
         fetcher.request(id1)
         fetcher.request(id2)
 
-        repeat(40) {
-            if (fetcher.peek(id1) != null && fetcher.peek(id2) != null) return@repeat
-            delay(10L)
+        val _ = fetcher.completionVersionFlow.awaitState(timeoutMs = 5_000L, what = "first batch cached") {
+            fetcher.peek(id1) != null && fetcher.peek(id2) != null
         }
         assertEquals(1, postCalls.get())
         assertEquals(LegacyMaterial(LegacyAlphaMode.MASK, 64), fetcher.peek(id1))
@@ -186,9 +190,8 @@ class LegacyMaterialAndAlphaResolverTest {
 
         // Requesting a 3rd entry evicts the least-recently-used entry to honor maxEntries = 2.
         fetcher.request(id3)
-        repeat(40) {
-            if (fetcher.peek(id3) != null) return@repeat
-            delay(10L)
+        val _ = fetcher.completionVersionFlow.awaitState(timeoutMs = 5_000L, what = "third entry cached") {
+            fetcher.peek(id3) != null
         }
         assertNotNull(fetcher.peek(id3))
         assertEquals(2, fetcher.cachedCount)
@@ -207,6 +210,329 @@ class LegacyMaterialAndAlphaResolverTest {
         assertNull(fetcher.peek(id))
         assertFalse(fetcher.isPending(id))
         assertEquals(0, calls.get())
+    }
+
+    @Test
+    fun `LegacyMaterialFetcher dispatches up to maxConcurrent batches in parallel and caches all 512 materials`() = runBlocking {
+        for (maxConcurrent in listOf(2, 4)) {
+            val batchCount = 8
+            val batchSize = 64
+            val totalMaterials = batchCount * batchSize
+            val ids = List(totalMaterials) { idx -> UUID(0x2000_0000_0000_0000L, idx.toLong() + 1L) }
+
+            val inFlightPosts = AtomicInteger(0)
+            val peakInFlightPosts = AtomicInteger(0)
+            val completedPosts = AtomicInteger(0)
+            val allPostsDone = CompletableDeferred<Unit>()
+
+            val http = FakeHttp { _, reqBody ->
+                val current = inFlightPosts.incrementAndGet()
+                peakInFlightPosts.accumulateAndGet(current, Math::max)
+                try {
+                    delay(50L)
+                    val root = Llsd.parseXml(reqBody) as Map<*, *>
+                    val zipped = root["Zipped"] as ByteArray
+                    val reqIds = (LlsdBinary.parse(LegacyMaterialCodec.zlibDecompress(zipped)).value as List<*>)
+                        .mapNotNull { LegacyMaterialCodec.bytesToUuid(it as ByteArray) }
+                    val respEntries = reqIds.map { id ->
+                        id to mapOf("DiffuseAlphaMode" to 2, "AlphaMaskCutoff" to 96)
+                    }
+                    HttpResponse(200, buildZippedRenderMaterialsXml(respEntries))
+                } finally {
+                    inFlightPosts.decrementAndGet()
+                    if (completedPosts.incrementAndGet() == batchCount) {
+                        allPostsDone.complete(Unit)
+                    }
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val fetcher = LegacyMaterialFetcher(
+                    http = http,
+                    scope = scope,
+                    capability = { "https://sim.example/cap/render_materials" },
+                    maxEntries = totalMaterials,
+                    maxConcurrent = maxConcurrent,
+                    batchDelayMs = 16L,
+                    maxBatchSize = batchSize,
+                )
+
+                val startNs = System.nanoTime()
+                for (id in ids) {
+                    fetcher.request(id)
+                }
+
+                withTimeout(5_000L) {
+                    allPostsDone.await()
+                }
+                val _ = fetcher.completionVersionFlow.awaitState(
+                    timeoutMs = 5_000L,
+                    what = "all $totalMaterials materials cached",
+                ) {
+                    fetcher.cachedCount == totalMaterials && ids.none { fetcher.isPending(it) }
+                }
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+                assertEquals(
+                    "Expected $batchCount batched POSTs for maxConcurrent=$maxConcurrent",
+                    batchCount,
+                    completedPosts.get(),
+                )
+                assertEquals(
+                    "Peak in-flight POSTs should equal maxConcurrent=$maxConcurrent",
+                    maxConcurrent,
+                    peakInFlightPosts.get(),
+                )
+                assertEquals(totalMaterials, fetcher.cachedCount)
+                for (id in ids) {
+                    assertFalse("Material $id should no longer be pending", fetcher.isPending(id))
+                    assertEquals(LegacyMaterial(LegacyAlphaMode.MASK, 96), fetcher.peek(id))
+                }
+                assertTrue(
+                    "Expected concurrent drain (maxConcurrent=$maxConcurrent) to beat 512ms serial baseline, took ${elapsedMs}ms",
+                    elapsedMs < 450L,
+                )
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `LegacyMaterialFetcher clear cancels all active concurrent workers without negative-caching`() = runBlocking {
+        val maxConcurrent = 3
+        val totalMaterials = 64 * 6
+        val ids = List(totalMaterials) { idx -> UUID(0x3000_0000_0000_0000L, idx.toLong() + 1L) }
+
+        val activeWorkers = AtomicInteger(0)
+        val cancelledWorkers = AtomicInteger(0)
+        val allWorkersActive = CompletableDeferred<Unit>()
+        val allWorkersCancelled = CompletableDeferred<Unit>()
+        val holdInFlight = CompletableDeferred<Unit>()
+        val postClearId = UUID(0x3000_0000_0000_0001L, 1L)
+
+        val http = FakeHttp { _, reqBody ->
+            val root = Llsd.parseXml(reqBody) as Map<*, *>
+            val zipped = root["Zipped"] as ByteArray
+            val reqIds = (LlsdBinary.parse(LegacyMaterialCodec.zlibDecompress(zipped)).value as List<*>)
+                .mapNotNull { LegacyMaterialCodec.bytesToUuid(it as ByteArray) }
+
+            if (reqIds.contains(postClearId)) {
+                val respEntries = reqIds.map { id ->
+                    id to mapOf("DiffuseAlphaMode" to 1, "AlphaMaskCutoff" to 128)
+                }
+                return@FakeHttp HttpResponse(200, buildZippedRenderMaterialsXml(respEntries))
+            }
+
+            if (activeWorkers.incrementAndGet() == maxConcurrent) {
+                allWorkersActive.complete(Unit)
+            }
+            try {
+                holdInFlight.await()
+                HttpResponse(200, buildZippedRenderMaterialsXml(emptyList()))
+            } catch (e: CancellationException) {
+                if (cancelledWorkers.incrementAndGet() == maxConcurrent) {
+                    allWorkersCancelled.complete(Unit)
+                }
+                throw e
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = LegacyMaterialFetcher(
+                http = http,
+                scope = scope,
+                capability = { "https://sim.example/cap/render_materials" },
+                maxEntries = totalMaterials,
+                maxConcurrent = maxConcurrent,
+                batchDelayMs = 16L,
+                maxBatchSize = 64,
+            )
+
+            for (id in ids) {
+                fetcher.request(id)
+            }
+
+            withTimeout(5_000L) {
+                allWorkersActive.await()
+            }
+
+            fetcher.clear()
+
+            withTimeout(5_000L) {
+                allWorkersCancelled.await()
+            }
+
+            assertEquals(maxConcurrent, cancelledWorkers.get())
+            assertEquals(0, fetcher.cachedCount)
+            assertTrue(ids.none { fetcher.isPending(it) })
+            assertNull(fetcher.peek(ids.first()))
+
+            // Verify fetcher remains healthy and semaphore permits were released after cancellation.
+            fetcher.request(postClearId)
+            val _ = fetcher.completionVersionFlow.awaitState(timeoutMs = 5_000L, what = "postClearId cached") {
+                fetcher.peek(postClearId) != null
+            }
+            assertEquals(LegacyMaterial(LegacyAlphaMode.BLEND, 128), fetcher.peek(postClearId))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `LegacyMaterialFetcher clamps non-positive maxConcurrent to 1`() = runBlocking {
+        val id = UUID.fromString("40000000-0000-0000-0000-000000000001")
+        val http = FakeHttp { _, _ ->
+            HttpResponse(200, buildZippedRenderMaterialsXml(listOf(id to mapOf("DiffuseAlphaMode" to 0, "AlphaMaskCutoff" to 0))))
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = LegacyMaterialFetcher(
+                http = http,
+                scope = scope,
+                capability = { "https://sim.example/cap/render_materials" },
+                maxConcurrent = 0,
+                batchDelayMs = 0L,
+            )
+            fetcher.request(id)
+            val _ = fetcher.completionVersionFlow.awaitState(timeoutMs = 5_000L, what = "clamped maxConcurrent fetch") {
+                fetcher.peek(id) != null
+            }
+            assertEquals(LegacyMaterial(LegacyAlphaMode.NONE, 0), fetcher.peek(id))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `LegacyMaterialFetcher tracks completionVersion and pending across success, HTTP failure, null capability, and clear`() = kotlinx.coroutines.test.runTest {
+        val idOk1 = UUID.fromString("50000000-0000-0000-0000-000000000001")
+        val idOk2 = UUID.fromString("50000000-0000-0000-0000-000000000002")
+        val idFail = UUID.fromString("50000000-0000-0000-0000-000000000003")
+        val idNullCap = UUID.fromString("50000000-0000-0000-0000-000000000004")
+
+        val releaseFirstBatch = CompletableDeferred<Unit>()
+        val firstBatchStarted = CompletableDeferred<Unit>()
+        var failNext = false
+        var capUrl: String? = "https://sim.example/cap/render_materials"
+
+        val http = FakeHttp { _, reqBody ->
+            val root = Llsd.parseXml(reqBody) as Map<*, *>
+            val zipped = root["Zipped"] as ByteArray
+            val reqIds = (LlsdBinary.parse(LegacyMaterialCodec.zlibDecompress(zipped)).value as List<*>)
+                .mapNotNull { LegacyMaterialCodec.bytesToUuid(it as ByteArray) }
+            if (reqIds.contains(idOk1)) {
+                firstBatchStarted.complete(Unit)
+                releaseFirstBatch.await()
+            }
+            if (failNext) {
+                HttpResponse(503, ByteArray(0))
+            } else {
+                val entries = reqIds.map { id -> id to mapOf("DiffuseAlphaMode" to 2, "AlphaMaskCutoff" to 80) }
+                HttpResponse(200, buildZippedRenderMaterialsXml(entries))
+            }
+        }
+
+        val fetcher = LegacyMaterialFetcher(
+            http = http,
+            scope = this,
+            capability = { capUrl },
+            batchDelayMs = 10L,
+        )
+
+        assertEquals(0L, fetcher.completionVersion)
+        assertEquals(0, fetcher.pending)
+
+        // Queue two materials in one batch; pending reflects both while queued/in-flight.
+        fetcher.request(idOk1)
+        fetcher.request(idOk2)
+        assertEquals(2, fetcher.pending)
+        assertEquals(0L, fetcher.completionVersion)
+
+        testScheduler.advanceUntilIdle()
+        assertTrue(firstBatchStarted.isCompleted)
+        assertEquals(2, fetcher.pending)
+        assertEquals(0L, fetcher.completionVersion)
+
+        releaseFirstBatch.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(1L, fetcher.completionVersion)
+        assertEquals(0, fetcher.pending)
+        assertEquals(LegacyMaterial(LegacyAlphaMode.MASK, 80), fetcher.peek(idOk1))
+        assertEquals(LegacyMaterial(LegacyAlphaMode.MASK, 80), fetcher.peek(idOk2))
+
+        // Negative-cached HTTP failure still increments completionVersion and clears pending.
+        failNext = true
+        fetcher.request(idFail)
+        assertEquals(1, fetcher.pending)
+        testScheduler.advanceUntilIdle()
+        assertEquals(2L, fetcher.completionVersion)
+        assertEquals(0, fetcher.pending)
+        assertNull(fetcher.peek(idFail))
+        assertFalse(fetcher.isPending(idFail))
+
+        // Null capability URL produces no extra pending entries or completionVersion bumps.
+        capUrl = null
+        fetcher.request(idNullCap)
+        assertEquals(0, fetcher.pending)
+        assertEquals(2L, fetcher.completionVersion)
+
+        // clear() increments completionVersion and resets pending/cache.
+        fetcher.clear()
+        assertEquals(3L, fetcher.completionVersion)
+        assertEquals(0, fetcher.pending)
+        assertEquals(0, fetcher.cachedCount)
+    }
+
+    @Test
+    fun `LegacyMaterialFetcher stale batch cancelled by clear does not increment completionVersion`() = runBlocking {
+        val staleId = UUID.fromString("60000000-0000-0000-0000-000000000001")
+        val workerEntered = CompletableDeferred<Unit>()
+        val releaseWorker = CompletableDeferred<Unit>()
+
+        val http = FakeHttp { _, _ ->
+            workerEntered.complete(Unit)
+            // Ignore cancellation here so the worker returns a response after clear() incremented generation.
+            try {
+                releaseWorker.await()
+            } catch (_: CancellationException) {
+                // Simulate a non-cooperative HTTP response returning after generation changed.
+            }
+            HttpResponse(
+                200,
+                buildZippedRenderMaterialsXml(listOf(staleId to mapOf("DiffuseAlphaMode" to 1, "AlphaMaskCutoff" to 0))),
+            )
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetcher = LegacyMaterialFetcher(
+                http = http,
+                scope = scope,
+                capability = { "https://sim.example/cap/render_materials" },
+                batchDelayMs = 0L,
+            )
+
+            fetcher.request(staleId)
+            assertEquals(1, fetcher.pending)
+            withTimeout(5_000L) { workerEntered.await() }
+
+            fetcher.clear()
+            val versionAfterClear = fetcher.completionVersion
+            assertEquals(1L, versionAfterClear)
+            assertEquals(0, fetcher.pending)
+
+            releaseWorker.complete(Unit)
+            delay(50L)
+
+            assertEquals(versionAfterClear, fetcher.completionVersion)
+            assertEquals(0, fetcher.cachedCount)
+            assertNull(fetcher.peek(staleId))
+        } finally {
+            scope.cancel()
+        }
     }
 
     // ---- AlphaResolver ----
@@ -315,6 +641,78 @@ class LegacyMaterialAndAlphaResolverTest {
             legacyAlphaMode = null,
         )
         assertTrue(hiddenPrim.isHidden)
+    }
+
+    @Test
+    fun `AlphaResolver honors PBR alpha modes on HUD faces while preserving invisible click-catchers`() {
+        // Explicit PBR OPAQUE stays OPAQUE even with alpha texture or low faceAlpha.
+        val hudOpaque = AlphaResolver.resolve(
+            hud = true,
+            isInvisibleTexture = false,
+            faceAlpha = 0.4f,
+            textureHasAlpha = true,
+            pbrAlphaMode = AlphaMode.OPAQUE,
+            pbrAlphaCutoff = 0.5f,
+        )
+        assertEquals(ResolvedAlphaKind.OPAQUE, hudOpaque.kind)
+        assertEquals(0f, hudOpaque.alphaCutoff, 1e-6f)
+
+        // Explicit PBR MASK preserves cutoff (clamped to [0, 1]).
+        val hudMask = AlphaResolver.resolve(
+            hud = true,
+            isInvisibleTexture = false,
+            faceAlpha = 1f,
+            textureHasAlpha = true,
+            pbrAlphaMode = AlphaMode.MASK,
+            pbrAlphaCutoff = 0.37f,
+        )
+        assertEquals(ResolvedAlphaKind.MASK, hudMask.kind)
+        assertEquals(0.37f, hudMask.alphaCutoff, 1e-6f)
+
+        val hudMaskClamped = AlphaResolver.resolve(
+            hud = true,
+            isInvisibleTexture = false,
+            faceAlpha = 1f,
+            textureHasAlpha = true,
+            pbrAlphaMode = AlphaMode.MASK,
+            pbrAlphaCutoff = 1.75f,
+        )
+        assertEquals(ResolvedAlphaKind.MASK, hudMaskClamped.kind)
+        assertEquals(1f, hudMaskClamped.alphaCutoff, 1e-6f)
+
+        // Explicit PBR BLEND routes to BLEND even with opaque face color and non-alpha texture.
+        val hudBlend = AlphaResolver.resolve(
+            hud = true,
+            isInvisibleTexture = false,
+            faceAlpha = 1f,
+            textureHasAlpha = false,
+            pbrAlphaMode = AlphaMode.BLEND,
+        )
+        assertEquals(ResolvedAlphaKind.BLEND, hudBlend.kind)
+
+        // Invisible sentinel texture always stays BLEND on HUDs (preserving click-catchers) even with PBR OPAQUE.
+        val hudInvisible = AlphaResolver.resolve(
+            hud = true,
+            isInvisibleTexture = true,
+            faceAlpha = 1f,
+            textureHasAlpha = false,
+            pbrAlphaMode = AlphaMode.OPAQUE,
+        )
+        assertEquals(ResolvedAlphaKind.BLEND, hudInvisible.kind)
+
+        // Legacy non-PBR HUD behavior remains unchanged.
+        assertEquals(
+            ResolvedAlphaKind.OPAQUE,
+            AlphaResolver.resolve(hud = true, faceAlpha = 1f, textureHasAlpha = false, pbrAlphaMode = null).kind,
+        )
+        assertEquals(
+            ResolvedAlphaKind.BLEND,
+            AlphaResolver.resolve(hud = true, faceAlpha = 0.5f, textureHasAlpha = false, pbrAlphaMode = null).kind,
+        )
+        assertEquals(
+            ResolvedAlphaKind.BLEND,
+            AlphaResolver.resolve(hud = true, faceAlpha = 1f, textureHasAlpha = true, pbrAlphaMode = null).kind,
+        )
     }
 
     // ---- LegacyMaterial Blinn-Phong channel decoding, fingerprint, and dielectric PBR conversion ----
@@ -445,5 +843,71 @@ class LegacyMaterialAndAlphaResolverTest {
         val gltfDefault = ResolvedPbr.resolve(null, null)
         assertEquals(1.0f, gltfDefault.metallic, 0f)
         assertEquals(1.0f, gltfDefault.roughness, 0f)
+        assertNull(gltfDefault.legacySpecular)
+    }
+
+    @Test
+    fun `LegacyMaterial toDielectricPbr preserves SpecMap, SpecTransform, SpecColor, SpecExp, and EnvIntensity`() {
+        val specUuid = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        val specXform = TextureTransform(offsetU = -0.15f, offsetV = 0.35f, scaleU = 4f, scaleV = 2f, rotation = -0.75f)
+        val legacy = LegacyMaterial(
+            diffuseAlphaMode = LegacyAlphaMode.NONE,
+            specMap = specUuid,
+            specTransform = specXform,
+            specColorR = 0.9f,
+            specColorG = 0.6f,
+            specColorB = 0.3f,
+            specColorA = 1.0f,
+            specExp = 192,
+            envIntensity = 128,
+        )
+
+        val pbr = legacy.toDielectricPbr()
+        val legacySpec = pbr.legacySpecular
+        assertNotNull("toDielectricPbr must preserve legacySpecular parameters", legacySpec)
+        legacySpec!!
+        assertEquals(specUuid, legacySpec.specMap)
+        assertEquals(specXform, legacySpec.specTransform)
+        assertEquals(0.9f, legacySpec.specColorR, 1e-6f)
+        assertEquals(0.6f, legacySpec.specColorG, 1e-6f)
+        assertEquals(0.3f, legacySpec.specColorB, 1e-6f)
+        assertEquals(192, legacySpec.specExp)
+        assertEquals(128, legacySpec.envIntensity)
+        assertEquals(192f / 255f, legacySpec.normalizedSpecExp, 1e-6f)
+        assertEquals(128f / 255f, legacySpec.normalizedEnvIntensity, 1e-6f)
+        assertEquals(0.0f, pbr.metallic, 0f)
+        assertTrue(
+            "Fallback dielectric roughness must respect MIN_DIELECTRIC_ROUGHNESS",
+            pbr.roughness in LegacyMaterial.MIN_DIELECTRIC_ROUGHNESS..1.0f,
+        )
+
+        // Changing any legacy specular field changes ResolvedPbr.fingerprint().
+        val baseFp = pbr.fingerprint()
+        val mutated = listOf(
+            legacy.copy(specMap = UUID.fromString("11111111-2222-3333-4444-555555555555")),
+            legacy.copy(specTransform = TextureTransform(scaleU = 8f)),
+            legacy.copy(specColorR = 0.2f),
+            legacy.copy(specExp = 64),
+            legacy.copy(envIntensity = 240),
+        )
+        for (variant in mutated) {
+            assertNotEquals("ResolvedPbr fingerprint must detect legacySpecular change", baseFp, variant.toDielectricPbr().fingerprint())
+        }
+
+        // Out-of-range inputs are clamped cleanly.
+        val clamped = LegacyMaterial(
+            specColorR = 2.0f,
+            specColorG = -0.5f,
+            specColorB = 0.5f,
+            specExp = 999,
+            envIntensity = -10,
+        ).toDielectricPbr()
+        val clampedSpec = clamped.legacySpecular!!
+        assertEquals(1.0f, clampedSpec.specColorR, 0f)
+        assertEquals(0.0f, clampedSpec.specColorG, 0f)
+        assertEquals(0.5f, clampedSpec.specColorB, 0f)
+        assertEquals(255, clampedSpec.specExp)
+        assertEquals(0, clampedSpec.envIntensity)
+        assertTrue(clamped.roughness >= LegacyMaterial.MIN_DIELECTRIC_ROUGHNESS)
     }
 }

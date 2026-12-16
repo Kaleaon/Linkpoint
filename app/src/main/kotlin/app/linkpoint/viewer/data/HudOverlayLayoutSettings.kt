@@ -41,8 +41,7 @@ enum class HudOverlayPaddingPreset(
     ;
 
     companion object {
-        fun fromKey(key: String?): HudOverlayPaddingPreset? =
-            entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+        fun fromKey(key: String?): HudOverlayPaddingPreset? = entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
     }
 }
 
@@ -127,11 +126,10 @@ data class HudOverlayLayoutSettings(
 
         val DEFAULT = HudOverlayLayoutSettings()
 
-        private fun clampPadding(value: Float): Float =
-            if (value.isFinite()) {
-                value.coerceIn(0f, minOf(MAX_PADDING, HudLayout.MAX_EDGE_PADDING))
-            } else {
-                DEFAULT_PADDING
-            }
+        private fun clampPadding(value: Float): Float = if (value.isFinite()) {
+            value.coerceIn(0f, minOf(MAX_PADDING, HudLayout.MAX_EDGE_PADDING))
+        } else {
+            DEFAULT_PADDING
+        }
     }
 }

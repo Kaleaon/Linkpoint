@@ -179,7 +179,7 @@ class LiveRegionsAndPanelFocusTest {
         val root = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/Root.kt")
         val systemDialogHost = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/SystemDialogSheetHost.kt")
         val graphics = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/GraphicsSettingsSection.kt")
-        val more = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val more = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt")
         val teleport = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/crystal/TeleportModalSheet.kt")
         val people = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/PeopleScreens.kt")
 

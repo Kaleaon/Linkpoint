@@ -7,11 +7,11 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Regression guards for Filament 1.81.0 deprecated API isolation and linear glow color grading:
- * 1. `WorldRenderer.kt` configures `ColorGrading` via non-deprecated `ToneMapper.Linear` /
- *    `ColorGrading.Builder.toneMapper(...)` instead of the deprecated no-op `View.setToneMapping`
- *    or deprecated `ColorGrading.Builder.toneMapping`, and clears `view.colorGrading` before
- *    calling `engine.destroyColorGrading` and `engine.destroyView(view)`.
+ * Regression guards for Filament 1.81.0 deprecated API isolation and ColorGrading teardown:
+ * 1. `WorldRenderer.kt` configures `ColorGrading` via non-deprecated `ToneMapper.Generic` /
+ *    `ToneMapper.Linear` / `ColorGrading.Builder.toneMapper(...)` instead of the deprecated no-op
+ *    `View.setToneMapping` or deprecated `ColorGrading.Builder.toneMapping`, and clears
+ *    `view.colorGrading` before calling `engine.destroyColorGrading` and `engine.destroyView(view)`.
  * 2. `FilamentTextureUploads.kt` is the sole file under `app/src/main/kotlin/app/linkpoint/viewer/world`
  *    that references `Texture.PixelBufferDescriptor`, isolating the single `@Suppress("DEPRECATION")`.
  */

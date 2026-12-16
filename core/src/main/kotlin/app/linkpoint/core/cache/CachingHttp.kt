@@ -31,6 +31,7 @@ class CachingHttp(
         require(maxResponseBytes >= 0) { "maxResponseBytes must be non-negative: $maxResponseBytes" }
         val cacheable = isCacheableGet(url, headers)
         val cacheKey = "$keyPrefix$url"
+        val expectedDirGen = if (cacheable) diskCache.dirGeneration() else null
         if (cacheable) {
             withContext(ioDispatcher) { diskCache.get(cacheKey) }?.let { cached ->
                 if (cached.size > maxResponseBytes) {
@@ -45,7 +46,9 @@ class CachingHttp(
         }
         val response = delegate.get(url, headers, timeoutMs, maxResponseBytes)
         if (cacheable && response.ok && response.body.isNotEmpty() && response.body.size <= maxCacheableEntryBytes) {
-            withContext(ioDispatcher) { diskCache.put(cacheKey, response.body) }
+            withContext(ioDispatcher) {
+                diskCache.put(cacheKey, response.body, expectedDirGeneration = expectedDirGen)
+            }
         }
         return response
     }
@@ -89,6 +92,10 @@ class CachingHttp(
         "PUT" -> put(url, body ?: ByteArray(0), contentType ?: "application/octet-stream", headers, timeoutMs, maxResponseBytes)
         "DELETE" -> delete(url, headers, timeoutMs, maxResponseBytes)
         else -> delegate.request(method, url, body, contentType, headers, timeoutMs, maxResponseBytes)
+    }
+
+    override fun evictIdleConnections() {
+        delegate.evictIdleConnections()
     }
 
     companion object {

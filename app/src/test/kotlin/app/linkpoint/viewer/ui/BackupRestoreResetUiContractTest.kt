@@ -17,7 +17,7 @@ class BackupRestoreResetUiContractTest {
 
     @Test
     fun settingsScreenMountsBackupRestoreResetPanelAndUsesRequiredControlsAndTags() {
-        val moreScreensSrc = resolveAppSource("app/linkpoint/viewer/ui/MoreScreens.kt")
+        val moreScreensSrc = resolveAppSource("app/linkpoint/viewer/ui/SettingsScreen.kt")
         assertTrue(
             "SettingsScreen must mount BackupRestoreResetSection",
             moreScreensSrc.contains("BackupRestoreResetSection("),
@@ -51,7 +51,8 @@ class BackupRestoreResetUiContractTest {
 
     @Test
     fun viewerHostImplementsReloadPreferencesFromStoreAcrossAllLiveSubsystems() {
-        val hostSrc = resolveAppSource("app/linkpoint/viewer/ViewerHost.kt")
+        val hostSrc = resolveAppSource("app/linkpoint/viewer/ViewerHost.kt") +
+            "\n" + resolveAppSource("app/linkpoint/viewer/ViewerHostSettingsBackupController.kt")
         assertTrue(
             "ViewerHost must define reloadPreferencesFromStore()",
             hostSrc.contains("fun reloadPreferencesFromStore()"),

@@ -7,9 +7,9 @@ import app.linkpoint.core.scene.SPOT_SHADOW_DETAIL_MIN
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.selectSpotShadowLights
 import app.linkpoint.core.scene.spotShadowPriority
-import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 /**
  * Spot shadow-map assignment (design §6, E-3 spot shadows; pinned official
@@ -21,6 +21,7 @@ import org.junit.Test
  */
 class SpotShadowTest {
     private val cam = Vec3.ZERO
+
     /** Camera looking down −Z (the at-axis used by every vector below). */
     private val camAt = Vec3(0f, 0f, -1f)
     private val texId = UUID(0x1234L, 0x5678L)

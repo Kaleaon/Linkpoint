@@ -9,6 +9,7 @@ import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.HudExtents
 import app.linkpoint.core.scene.HudLayout
 import app.linkpoint.core.scene.HudPickPrim
@@ -83,21 +84,112 @@ class HudTest {
         assertNull(HudLayout.extents(emptyList()))
     }
 
-    @Test fun fitCentresTheHudAndScalesYAndZOnly() {
+    @Test fun fitPreservesNativeSlRootOriginAndScaleWithoutBoundsNormalization() {
         val e = HudExtents(Vec3(0.02f, -0.2f, -0.1f), Vec3(0.06f, 0.35f, 0.1f))
         val m = HudLayout.fitMatrix(e, userScale = 1f, offsetH = 0f, offsetV = 0f)
-        // The bounds centre lands at the view origin, the nearest face at depth 0.
-        val centre = HudLayout.applyMatrix(m, Vec3(0.04f, e.centreY, e.centreZ))
-        assertEquals(0f, centre.x, 1e-6f)
-        assertEquals(0f, centre.y, 1e-6f)
-        val nearest = HudLayout.applyMatrix(m, Vec3(e.min.x, e.centreY, e.centreZ))
+        // Native SL origin (0, 0) lands at the attachment anchor (0, 0), and nearest face at depth 0.
+        val origin = HudLayout.applyMatrix(m, Vec3(0.04f, 0f, 0f))
+        assertEquals(0f, origin.x, 1e-6f)
+        assertEquals(0f, origin.y, 1e-6f)
+        val nearest = HudLayout.applyMatrix(m, Vec3(e.min.x, 0f, 0f))
         assertEquals(0f, nearest.z, 1e-6f)
-        // The largest dimension (y, 0.55) spans exactly 1.0 view units at scale 1:
-        // its far edge sits at +0.5, and min y (the SL-right edge) maps to +x.
-        val top = HudLayout.applyMatrix(m, Vec3(0.04f, e.centreY, e.max.z))
-        assertEquals((0.1f / 0.55f), top.y, 1e-5f)
-        val left = HudLayout.applyMatrix(m, Vec3(0.04f, e.min.y, e.centreZ))
-        assertEquals(0.5f, left.x, 1e-5f)
+        // At userScale = 1f, 1.0 SL HUD meter = 2.0 view units (full ±1 vertical viewport).
+        val top = HudLayout.applyMatrix(m, Vec3(0.04f, 0f, e.max.z))
+        assertEquals(0.2f, top.y, 1e-5f)
+        val rightEdge = HudLayout.applyMatrix(m, Vec3(0.04f, e.min.y, 0f))
+        assertEquals(0.4f, rightEdge.x, 1e-5f)
+        val leftEdge = HudLayout.applyMatrix(m, Vec3(0.04f, e.max.y, 0f))
+        assertEquals(-0.7f, leftEdge.x, 1e-5f)
+    }
+
+    @Test fun scriptedLlSetPosAndLlSetScaleShiftAndResizeProjectedBoundsAndRayPicksProportionally() {
+        val aspect = 16f / 9f
+        // Full-size HUD panel at origin: 0.4m wide (y) x 0.2m tall (z).
+        val fullPos = Vec3.ZERO
+        val fullScale = Vec3(0.05f, 0.4f, 0.2f)
+        val fullPlacement = HudPrimPlacement(
+            SimObject(localId = 10, position = fullPos, scale = fullScale),
+            fullPos,
+            Quat.IDENTITY,
+        )
+        val fullExtents = HudLayout.extents(listOf(fullPlacement))!!
+        val fullMat = HudLayout.fitMatrix(fullExtents, userScale = 1f, offsetH = 0f, offsetV = 0f, aspect = aspect)
+        val fullTop = HudLayout.applyMatrix(fullMat, Vec3(0f, fullPos.y, fullPos.z + fullScale.z * 0.5f))
+        val fullBottom = HudLayout.applyMatrix(fullMat, Vec3(0f, fullPos.y, fullPos.z - fullScale.z * 0.5f))
+        val fullHeightView = fullTop.y - fullBottom.y
+        assertEquals(0.4f, fullHeightView, 1e-5f)
+
+        // Script calls llSetPos(<0, 0.25, -0.3>) and llSetScale(<0.05, 0.1, 0.05>) to minimize into corner.
+        val minPos = Vec3(0f, 0.25f, -0.3f)
+        val minScale = Vec3(0.05f, 0.1f, 0.05f)
+        val minPlacement = HudPrimPlacement(
+            SimObject(localId = 10, position = minPos, scale = minScale),
+            minPos,
+            Quat.IDENTITY,
+        )
+        val minExtents = HudLayout.extents(listOf(minPlacement))!!
+        val minMat = HudLayout.fitMatrix(minExtents, userScale = 1f, offsetH = 0f, offsetV = 0f, aspect = aspect)
+
+        // Projected center shifts proportionally by (-2 * Δy, +2 * Δz).
+        val shiftedCenter = HudLayout.applyMatrix(minMat, minPos)
+        assertEquals(-0.5f, shiftedCenter.x, 1e-5f)
+        assertEquals(-0.6f, shiftedCenter.y, 1e-5f)
+
+        // Projected height shrinks by 4x (0.2m -> 0.05m => 0.4 -> 0.1 view units).
+        val minTop = HudLayout.applyMatrix(minMat, Vec3(0f, minPos.y, minPos.z + minScale.z * 0.5f))
+        val minBottom = HudLayout.applyMatrix(minMat, Vec3(0f, minPos.y, minPos.z - minScale.z * 0.5f))
+        assertEquals(fullHeightView * 0.25f, minTop.y - minBottom.y, 1e-5f)
+
+        // Ray pick at the new minimized center hits; tapping the old center (0, 0) now misses.
+        val minPickPrim = HudPickPrim(10, minPlacement, minScale, listOf(frontFace()))
+        val (hitOrigin, hitDir) = HudLayout.pickRay(
+            ndcX = shiftedCenter.x / aspect,
+            ndcY = shiftedCenter.y,
+            aspect = aspect,
+            extents = minExtents,
+            userScale = 1f,
+            offsetH = 0f,
+            offsetV = 0f,
+        )
+        val hit = HudLayout.pick(hitOrigin, hitDir, listOf(minPickPrim))
+        assertNotNull("Expected ray at minimized HUD center to hit", hit)
+        assertEquals(10L, hit!!.localId)
+
+        val (oldOrigin, oldDir) = HudLayout.pickRay(
+            ndcX = 0f,
+            ndcY = 0f,
+            aspect = aspect,
+            extents = minExtents,
+            userScale = 1f,
+            offsetH = 0f,
+            offsetV = 0f,
+        )
+        assertNull("Old HUD center must miss after llSetPos + llSetScale minimize", HudLayout.pick(oldOrigin, oldDir, listOf(minPickPrim)))
+    }
+
+    @Test fun extremeAndNonFiniteScriptedHudValuesClampSafelyWithoutNaN() {
+        val extreme = listOf(
+            prim(1, Vec3(Float.NaN, 1e9f, Float.POSITIVE_INFINITY), Vec3(Float.NEGATIVE_INFINITY, 1e8f, 0f)),
+        )
+        val ext = HudLayout.extents(extreme)!!
+        assertTrue(ext.min.x.isFinite() && ext.min.y.isFinite() && ext.min.z.isFinite())
+        assertTrue(ext.max.x.isFinite() && ext.max.y.isFinite() && ext.max.z.isFinite())
+
+        val mat = HudLayout.fitMatrix(ext, userScale = 0f, offsetH = Float.NaN, offsetV = Float.POSITIVE_INFINITY, aspect = 0f)
+        for (v in mat) {
+            assertTrue("Matrix entry must be finite", v.isFinite())
+        }
+        val (origin, dir) = HudLayout.pickRay(
+            ndcX = Float.NaN,
+            ndcY = Float.NEGATIVE_INFINITY,
+            aspect = Float.NaN,
+            extents = ext,
+            userScale = -5f,
+            offsetH = Float.NaN,
+            offsetV = Float.NaN,
+        )
+        assertTrue(origin.x.isFinite() && origin.y.isFinite() && origin.z.isFinite())
+        assertTrue(dir.x.isFinite() && dir.y.isFinite() && dir.z.isFinite())
     }
 
     @Test fun fitCompressesThickStackedHudsIntoDisjointZSlabs() {
@@ -138,84 +230,251 @@ class HudTest {
     }
 
     @Test fun fitMapsSlAxesToScreenAxes() {
-        // Unit extents already centred: pure axis map at scale 1.
+        // Unit extents already centred: native SL scale maps 0.5m to 1.0 view unit at userScale 1.
         val e = HudExtents(Vec3(0f, -0.5f, -0.5f), Vec3(0f, 0.5f, 0.5f))
         val m = HudLayout.fitMatrix(e, 1f, 0f, 0f)
         // SL +y is LEFT, so a point at +y appears at negative screen x; +z is up.
         val p = HudLayout.applyMatrix(m, Vec3(0f, 0.5f, 0.5f))
-        assertEquals(-0.5f, p.x, 1e-6f)
-        assertEquals(0.5f, p.y, 1e-6f)
+        assertEquals(-1.0f, p.x, 1e-6f)
+        assertEquals(1.0f, p.y, 1e-6f)
         assertEquals(0f, p.z, 1e-6f)
         // User offsets move the HUD: offsetH feeds screen x through -y, offsetV feeds screen y through z.
         val m2 = HudLayout.fitMatrix(e, 1f, offsetH = 0.25f, offsetV = -0.5f)
-        val q = HudLayout.applyMatrix(m2, Vec3(0f, e.centreY, e.centreZ))
+        val q = HudLayout.applyMatrix(m2, Vec3(0f, 0f, 0f))
         assertEquals(-0.25f, q.x, 1e-6f)
         assertEquals(-0.5f, q.y, 1e-6f)
     }
 
-    @Test fun tinyHudIsLeftUnscaled() {
-        val e = HudExtents(Vec3(0f, -0.0002f, -0.0002f), Vec3(0f, 0.0002f, 0.0002f))
-        assertEquals(1f, HudLayout.fitScale(e, userScale = 2f), 0f)
+    @Test fun nativeScaleDependsOnlyOnUserScaleAndClampsSafely() {
+        val tiny = HudExtents(Vec3(0f, -0.0002f, -0.0002f), Vec3(0f, 0.0002f, 0.0002f))
         val big = HudExtents(Vec3(0f, -1f, -1f), Vec3(0f, 1f, 1f))
-        assertEquals(0.75f, HudLayout.fitScale(big, userScale = 1.5f), 1e-6f)
+        assertEquals(4f, HudLayout.fitScale(tiny, userScale = 2f), 1e-6f)
+        assertEquals(3f, HudLayout.fitScale(big, userScale = 1.5f), 1e-6f)
+        assertEquals(HudLayout.MIN_USER_SCALE * HudLayout.NATIVE_HUD_SCALE, HudLayout.nativeScale(0f), 1e-6f)
+        assertEquals(HudLayout.MAX_USER_SCALE * HudLayout.NATIVE_HUD_SCALE, HudLayout.nativeScale(100f), 1e-6f)
     }
 
     // --- Touch conversion ---------------------------------------------------
 
-    @Test fun touchPositionNormalizesHorizontalByWidthAndVerticalByHeight() {
+    @Test fun touchPositionNormalizesBothAxesByHeightAndMatchesPickRay() {
+        val center = AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!
         val topLeft = AttachmentPoint.of(AttachmentPoint.HUD_TOP_LEFT)!!
-        // Portrait 400x800: viewport center (200, 400) reports the exact attach anchor.
-        val portraitCenter = HudLayout.touchPosition(topLeft, 200f, 400f, viewportWidth = 400f, viewportHeight = 800f)
-        assertEquals(0f, portraitCenter.x, 1e-6f)
-        assertEquals(0.5f, portraitCenter.y, 1e-6f)
-        assertEquals(0.5f, portraitCenter.z, 1e-6f)
-        // Top-left corner (0, 0) adds +0.5 on both axes, and bottom-right (400, 800) subtracts 0.5.
-        val portraitTopLeft = HudLayout.touchPosition(topLeft, 0f, 0f, viewportWidth = 400f, viewportHeight = 800f)
-        assertEquals(1.0f, portraitTopLeft.y, 1e-6f)
-        assertEquals(1.0f, portraitTopLeft.z, 1e-6f)
-        val portraitBottom = HudLayout.touchPosition(topLeft, 200f, 800f, viewportWidth = 400f, viewportHeight = 800f)
-        assertEquals(0.5f, portraitBottom.y, 1e-6f)
-        assertEquals(0.0f, portraitBottom.z, 1e-6f)
-
-        // Landscape 1600x900: center (800, 450) reports anchor, and quarter-height (800, 225) adds +0.25 vertically.
         val bottomRight = AttachmentPoint.of(AttachmentPoint.HUD_BOTTOM_RIGHT)!!
-        val landscapeCenter = HudLayout.touchPosition(bottomRight, 800f, 450f, viewportWidth = 1600f, viewportHeight = 900f)
-        assertEquals(-0.5f, landscapeCenter.y, 1e-6f)
-        assertEquals(-0.5f, landscapeCenter.z, 1e-6f)
-        val landscapeUpper = HudLayout.touchPosition(bottomRight, 800f, 225f, viewportWidth = 1600f, viewportHeight = 900f)
+
+        // Portrait 400x800 (aspect = 0.5): HUD_CENTER origin is at (200, 400); left edge (0, 400) is 0.25 * h left.
+        val portraitCenter = HudLayout.touchPosition(center, 200f, 400f, viewportWidth = 400f, viewportHeight = 800f)
+        assertEquals(0f, portraitCenter.x, 1e-6f)
+        assertEquals(0f, portraitCenter.y, 1e-6f)
+        assertEquals(0f, portraitCenter.z, 1e-6f)
+        val portraitLeftEdge = HudLayout.touchPosition(center, 0f, 400f, viewportWidth = 400f, viewportHeight = 800f)
+        assertEquals(0.25f, portraitLeftEdge.y, 1e-6f)
+        assertEquals(0f, portraitLeftEdge.z, 1e-6f)
+
+        // HUD_TOP_LEFT anchor (0.5, 0.5) projects to view (-0.5, +1.0) -> pixel (0, 0) on 400x800.
+        val portraitTopLeftAnchor = HudLayout.touchPosition(topLeft, 0f, 0f, viewportWidth = 400f, viewportHeight = 800f)
+        assertEquals(0.5f, portraitTopLeftAnchor.y, 1e-6f)
+        assertEquals(0.5f, portraitTopLeftAnchor.z, 1e-6f)
+        // Pixel (100, 200) is 100px = 0.125*h right and 200px = 0.25*h below the Top Left anchor.
+        val portraitTopLeftInset = HudLayout.touchPosition(topLeft, 100f, 200f, viewportWidth = 400f, viewportHeight = 800f)
+        assertEquals(0.375f, portraitTopLeftInset.y, 1e-6f)
+        assertEquals(0.25f, portraitTopLeftInset.z, 1e-6f)
+
+        // Landscape 1600x900 (aspect = 16/9): horizontal offset normalizes by viewportHeight (900), not width (1600).
+        val landscapeHalfHeightLeft = HudLayout.touchPosition(center, 350f, 450f, viewportWidth = 1600f, viewportHeight = 900f)
+        assertEquals(0.5f, landscapeHalfHeightLeft.y, 1e-6f)
+        assertEquals(0f, landscapeHalfHeightLeft.z, 1e-6f)
+        // HUD_BOTTOM_RIGHT anchor (-0.5, -0.5) projects to pixel (1600, 900); quarter-height up is (1600, 675).
+        val landscapeAnchor = HudLayout.touchPosition(bottomRight, 1600f, 900f, viewportWidth = 1600f, viewportHeight = 900f)
+        assertEquals(-0.5f, landscapeAnchor.y, 1e-6f)
+        assertEquals(-0.5f, landscapeAnchor.z, 1e-6f)
+        val landscapeUpper = HudLayout.touchPosition(bottomRight, 1600f, 675f, viewportWidth = 1600f, viewportHeight = 900f)
         assertEquals(-0.5f, landscapeUpper.y, 1e-6f)
         assertEquals(-0.25f, landscapeUpper.z, 1e-6f)
     }
 
+    @Test fun touchPositionIsInvariantUnderScalePanPaddingAndGuardsNonFiniteInputs() {
+        val extents = HudExtents(Vec3(-0.025f, -0.25f, -0.2f), Vec3(0.025f, 0.25f, 0.2f))
+        val sampleLocal = Vec3(extents.min.x, 0.18f, -0.12f)
+        val userScale = 1.6f
+        val offsetH = 0.22f
+        val offsetV = -0.15f
+        val paddingH = 0.1f
+        val paddingTop = 0.08f
+        val paddingBottom = 0.06f
+
+        for (point in listOf(
+            AttachmentPoint.of(AttachmentPoint.HUD_TOP_LEFT)!!,
+            AttachmentPoint.of(AttachmentPoint.HUD_BOTTOM_RIGHT)!!,
+            AttachmentPoint.of(AttachmentPoint.HUD_CENTER)!!,
+        )) {
+            for ((w, h) in listOf(400f to 800f, 1600f to 900f)) {
+                val aspect = w / h
+                val mat = HudLayout.fitMatrix(
+                    extents = extents,
+                    userScale = userScale,
+                    offsetH = offsetH,
+                    offsetV = offsetV,
+                    anchorY = point.anchorY,
+                    anchorZ = point.anchorZ,
+                    aspect = aspect,
+                    paddingH = paddingH,
+                    paddingTop = paddingTop,
+                    paddingBottom = paddingBottom,
+                )
+                val projected = HudLayout.applyMatrix(mat, sampleLocal)
+                val ndcX = projected.x / aspect
+                val ndcY = projected.y
+                val touchX = (ndcX + 1f) * 0.5f * w
+                val touchY = (1f - ndcY) * 0.5f * h
+
+                val pos = HudLayout.touchPosition(
+                    point = point,
+                    touchX = touchX,
+                    touchY = touchY,
+                    viewportWidth = w,
+                    viewportHeight = h,
+                    userScale = userScale,
+                    offsetH = offsetH,
+                    offsetV = offsetV,
+                    paddingH = paddingH,
+                    paddingTop = paddingTop,
+                    paddingBottom = paddingBottom,
+                )
+                val (rayOrigin, _) = HudLayout.pickRay(
+                    ndcX = ndcX,
+                    ndcY = ndcY,
+                    aspect = aspect,
+                    extents = extents,
+                    userScale = userScale,
+                    offsetH = offsetH,
+                    offsetV = offsetV,
+                    anchorY = point.anchorY,
+                    anchorZ = point.anchorZ,
+                    paddingH = paddingH,
+                    paddingTop = paddingTop,
+                    paddingBottom = paddingBottom,
+                )
+                assertEquals(0f, pos.x, 1e-6f)
+                assertEquals(point.anchorY + sampleLocal.y, pos.y, 1e-5f)
+                assertEquals(point.anchorZ + sampleLocal.z, pos.z, 1e-5f)
+                assertEquals(point.anchorY + rayOrigin.y, pos.y, 1e-5f)
+                assertEquals(point.anchorZ + rayOrigin.z, pos.z, 1e-5f)
+            }
+        }
+
+        val guarded = HudLayout.touchPosition(
+            point = AttachmentPoint.of(AttachmentPoint.HUD_TOP_LEFT)!!,
+            touchX = Float.NaN,
+            touchY = Float.POSITIVE_INFINITY,
+            viewportWidth = 0f,
+            viewportHeight = -10f,
+            userScale = Float.NaN,
+            offsetH = Float.NEGATIVE_INFINITY,
+            offsetV = Float.NaN,
+            paddingH = Float.NaN,
+            paddingTop = Float.POSITIVE_INFINITY,
+            paddingBottom = -5f,
+        )
+        assertTrue(guarded.x.isFinite() && guarded.y.isFinite() && guarded.z.isFinite())
+    }
+
     @Test fun fitMatrixAndPickRayApplyAttachmentPointAnchorsOnPortraitAndLandscape() {
         val e = HudExtents(Vec3(-0.025f, -0.2f, -0.1f), Vec3(0.025f, 0.2f, 0.1f))
-        val topLeft = AttachmentPoint.of(AttachmentPoint.HUD_TOP_LEFT)!!
-        val topRight = AttachmentPoint.of(AttachmentPoint.HUD_TOP_RIGHT)!!
+        val allHudPoints = listOf(
+            AttachmentPoint.HUD_CENTER_2,
+            AttachmentPoint.HUD_TOP_RIGHT,
+            AttachmentPoint.HUD_TOP,
+            AttachmentPoint.HUD_TOP_LEFT,
+            AttachmentPoint.HUD_CENTER,
+            AttachmentPoint.HUD_BOTTOM_LEFT,
+            AttachmentPoint.HUD_BOTTOM,
+            AttachmentPoint.HUD_BOTTOM_RIGHT,
+        ).map { AttachmentPoint.of(it)!! }
 
-        // Landscape (aspect = 16/9): Top Left anchor sits at (-0.5 * aspect, +0.5), Top Right at (+0.5 * aspect, +0.5).
+        // Landscape (aspect = 16/9): edge/corner anchors align with (±aspect, ±1.0) via NATIVE_HUD_SCALE.
         val landscapeAspect = 16f / 9f
-        val tlMatrix = HudLayout.fitMatrix(e, userScale = 0.5f, offsetH = 0.1f, offsetV = -0.05f, anchorY = topLeft.anchorY, anchorZ = topLeft.anchorZ, aspect = landscapeAspect)
-        val tlCenterView = HudLayout.applyMatrix(tlMatrix, Vec3(e.min.x, e.centreY, e.centreZ))
-        assertEquals(-0.1f - topLeft.anchorY * landscapeAspect, tlCenterView.x, 1e-5f)
-        assertEquals(-0.05f + topLeft.anchorZ, tlCenterView.y, 1e-5f)
+        for (point in allHudPoints) {
+            val matrix = HudLayout.fitMatrix(
+                e,
+                userScale = 0.5f,
+                offsetH = 0.1f,
+                offsetV = -0.05f,
+                anchorY = point.anchorY,
+                anchorZ = point.anchorZ,
+                aspect = landscapeAspect,
+            )
+            val centerView = HudLayout.applyMatrix(matrix, Vec3(e.min.x, e.centreY, e.centreZ))
+            assertEquals(
+                "Landscape viewX mismatch for ${point.name}",
+                -0.1f - point.anchorY * HudLayout.NATIVE_HUD_SCALE * landscapeAspect,
+                centerView.x,
+                1e-5f,
+            )
+            assertEquals(
+                "Landscape viewY mismatch for ${point.name}",
+                -0.05f + point.anchorZ * HudLayout.NATIVE_HUD_SCALE,
+                centerView.y,
+                1e-5f,
+            )
 
-        // Pick ray at the projected NDC of the anchored centre must invert back to (centreY, centreZ).
-        val ndcX = tlCenterView.x / landscapeAspect
-        val ndcY = tlCenterView.y
-        val (rayOrigin, rayDir) = HudLayout.pickRay(ndcX, ndcY, landscapeAspect, e, 0.5f, 0.1f, -0.05f, topLeft.anchorY, topLeft.anchorZ)
-        assertEquals(1f, rayDir.x, 0f)
-        assertEquals(e.centreY, rayOrigin.y, 1e-5f)
-        assertEquals(e.centreZ, rayOrigin.z, 1e-5f)
+            // Pick ray at the projected NDC of the anchored centre must invert back to (centreY, centreZ).
+            val ndcX = centerView.x / landscapeAspect
+            val ndcY = centerView.y
+            val (rayOrigin, rayDir) = HudLayout.pickRay(
+                ndcX,
+                ndcY,
+                landscapeAspect,
+                e,
+                0.5f,
+                0.1f,
+                -0.05f,
+                point.anchorY,
+                point.anchorZ,
+            )
+            assertEquals(1f, rayDir.x, 0f)
+            assertEquals("Landscape pickRay y mismatch for ${point.name}", e.centreY, rayOrigin.y, 1e-5f)
+            assertEquals("Landscape pickRay z mismatch for ${point.name}", e.centreZ, rayOrigin.z, 1e-5f)
+        }
 
-        // Portrait (aspect = 0.5): Top Right anchor sits on the right (+0.25 viewX, +0.5 viewY).
+        // Portrait (aspect = 0.5): edge/corner anchors sit on (±0.5 viewX, ±1.0 viewY), centers at (0, 0).
         val portraitAspect = 0.5f
-        val trMatrix = HudLayout.fitMatrix(e, userScale = 0.6f, offsetH = 0f, offsetV = 0f, anchorY = topRight.anchorY, anchorZ = topRight.anchorZ, aspect = portraitAspect)
-        val trCenterView = HudLayout.applyMatrix(trMatrix, Vec3(e.min.x, e.centreY, e.centreZ))
-        assertEquals(0.25f, trCenterView.x, 1e-5f)
-        assertEquals(0.5f, trCenterView.y, 1e-5f)
-        val (pOrigin, _) = HudLayout.pickRay(trCenterView.x / portraitAspect, trCenterView.y, portraitAspect, e, 0.6f, 0f, 0f, topRight.anchorY, topRight.anchorZ)
-        assertEquals(e.centreY, pOrigin.y, 1e-5f)
-        assertEquals(e.centreZ, pOrigin.z, 1e-5f)
+        for (point in allHudPoints) {
+            val matrix = HudLayout.fitMatrix(
+                e,
+                userScale = 0.6f,
+                offsetH = 0f,
+                offsetV = 0f,
+                anchorY = point.anchorY,
+                anchorZ = point.anchorZ,
+                aspect = portraitAspect,
+            )
+            val centerView = HudLayout.applyMatrix(matrix, Vec3(e.min.x, e.centreY, e.centreZ))
+            assertEquals(
+                "Portrait viewX mismatch for ${point.name}",
+                -point.anchorY * HudLayout.NATIVE_HUD_SCALE * portraitAspect,
+                centerView.x,
+                1e-5f,
+            )
+            assertEquals(
+                "Portrait viewY mismatch for ${point.name}",
+                point.anchorZ * HudLayout.NATIVE_HUD_SCALE,
+                centerView.y,
+                1e-5f,
+            )
+            val (pOrigin, _) = HudLayout.pickRay(
+                centerView.x / portraitAspect,
+                centerView.y,
+                portraitAspect,
+                e,
+                0.6f,
+                0f,
+                0f,
+                point.anchorY,
+                point.anchorZ,
+            )
+            assertEquals("Portrait pickRay y mismatch for ${point.name}", e.centreY, pOrigin.y, 1e-5f)
+            assertEquals("Portrait pickRay z mismatch for ${point.name}", e.centreZ, pOrigin.z, 1e-5f)
+        }
     }
 
     @Test fun stackedThickHudsOccupyDisjointZSlabsAndPreserveIntraHudOrder() {
@@ -354,9 +613,9 @@ class HudTest {
         assertEquals(e.min.x - 1f, origin.x, 1e-6f)
         assertEquals(0f, origin.y, 1e-5f)
         assertEquals(0f, origin.z, 1e-5f)
-        // NDC x = +0.5 at aspect 2 is view x = 1.0; inverting the fit gives SL y = -1.0 / 2.5.
+        // NDC x = +0.5 at aspect 2 is view x = 1.0; inverting native scale (2.0) gives SL y = -1.0 / 2.0.
         val (o2, _) = HudLayout.pickRay(0.5f, 0f, 2f, e, 1f, 0f, 0f)
-        assertEquals(-0.4f, o2.y, 1e-5f)
+        assertEquals(-0.5f, o2.y, 1e-5f)
     }
 
     @Test fun pickHitsTheFrontFaceWithInterpolatedUv() {
@@ -365,7 +624,16 @@ class HudTest {
             Vec3.ZERO,
             Quat.IDENTITY,
         )
-        val prim = HudPickPrim(7, placement, Vec3(0.05f, 0.4f, 0.2f), listOf(frontFace()))
+        val appearance = FaceAppearance(
+            textureId = FaceAppearance.BLANK_ID,
+            color = floatArrayOf(1f, 1f, 1f, 1f),
+            repeatU = 2f,
+            repeatV = 3f,
+            glow = 0f,
+            offsetU = 0.25f,
+            offsetV = -0.1f,
+        )
+        val prim = HudPickPrim(7, placement, Vec3(0.05f, 0.4f, 0.2f), listOf(frontFace()), listOf(appearance))
         val e = HudExtents(Vec3(-0.025f, -0.2f, -0.1f), Vec3(0.025f, 0.2f, 0.1f))
         val (origin, dir) = HudLayout.pickRay(0f, 0f, 2f, e, 1f, 0f, 0f)
         val hit = HudLayout.pick(origin, dir, listOf(prim))
@@ -373,47 +641,135 @@ class HudTest {
         assertEquals(7L, hit!!.localId)
         assertEquals(0, hit.faceIndex)
         assertEquals(-0.025f, hit.position.x, 1e-5f)
-        assertEquals(0.5f, hit.uv.x, 1e-5f)
-        assertEquals(0.5f, hit.uv.y, 1e-5f)
+        // Raw surface coordinates belong in st; TE-transformed coordinates belong in uv.
+        assertEquals(0.5f, hit.st.x, 1e-5f)
+        assertEquals(0.5f, hit.st.y, 1e-5f)
+        val expectedUv = HudLayout.stCoords(hit.st.x, hit.st.y, appearance)
+        assertEquals(expectedUv.x, hit.uv.x, 1e-5f)
+        assertEquals(expectedUv.y, hit.uv.y, 1e-5f)
+        assertEquals(-1f, hit.normal.x, 1e-5f)
+        assertEquals(0f, hit.normal.y, 1e-5f)
+        assertEquals(0f, hit.normal.z, 1e-5f)
+        assertEquals(0f, hit.binormal.x, 1e-5f)
+        assertEquals(0f, hit.binormal.y, 1e-5f)
+        assertEquals(1f, hit.binormal.z, 1e-5f)
         // A tap off the panel (above it) misses.
         val (o2, d2) = HudLayout.pickRay(0f, 0.9f, 2f, e, 1f, 0f, 0f)
         assertNull(HudLayout.pick(o2, d2, listOf(prim)))
     }
 
+    @Test fun pickComputesGeometricNormalAndOrthogonalBinormalWhenNormalsMissingAndUvsDegenerate() {
+        val face = frontFace()
+        val missingNormalsDegenerateUvFace = MeshFace(
+            faceIndex = 0,
+            positions = face.positions,
+            normals = FloatArray(0),
+            uvs = FloatArray(face.uvs.size) { 0.5f },
+            indices = face.indices,
+        )
+        val placement = HudPrimPlacement(
+            SimObject(localId = 8, scale = Vec3(0.05f, 0.4f, 0.2f)),
+            Vec3.ZERO,
+            Quat.IDENTITY,
+        )
+        val prim = HudPickPrim(8, placement, Vec3(0.05f, 0.4f, 0.2f), listOf(missingNormalsDegenerateUvFace))
+        val e = HudExtents(Vec3(-0.025f, -0.2f, -0.1f), Vec3(0.025f, 0.2f, 0.1f))
+        val (origin, dir) = HudLayout.pickRay(0f, 0f, 2f, e, 1f, 0f, 0f)
+        val hit = HudLayout.pick(origin, dir, listOf(prim))!!
+        assertEquals(1f, hit.normal.length(), 1e-5f)
+        assertEquals(1f, hit.binormal.length(), 1e-5f)
+        assertEquals(0f, hit.normal.dot(hit.binormal), 1e-5f)
+    }
+
     // --- Wire -----------------------------------------------------------------
 
     @Test fun objectGrabCarriesOneSurfaceInfoBlock() {
-        val out = Messages.objectGrab(agent, session, 4242, 3, Vec3(0f, 0.25f, -0.5f), Vec3(0.1f, 0.2f, 0f), Vec3(0.3f, 0.4f, 0f))
+        val normal = Vec3(-1f, 0f, 0f)
+        val binormal = Vec3(0f, 0f, 1f)
+        val out = Messages.objectGrab(
+            agent,
+            session,
+            4242,
+            3,
+            Vec3(0f, 0.25f, -0.5f),
+            Vec3(0.1f, 0.2f, 0f),
+            Vec3(0.3f, 0.4f, 0f),
+            normal,
+            binormal,
+        )
         assertEquals(Msg.ObjectGrab, out.id)
         assertTrue(out.reliable)
+        // AgentData (32) + ObjectData (4 + 12 = 16) + count (1) + SurfaceInfo (64) = 113 bytes.
+        assertEquals(113, out.body.size)
         val r = WireReader(out.body)
         assertEquals(agent, r.uuid())
         assertEquals(session, r.uuid())
         assertEquals(4242L, r.u32())
         r.vec3() // grab offset
         assertEquals(1, r.u8())
-        assertEquals(3, r.s32())
-        val pos = r.vec3()
-        assertEquals(0.25f, pos[1], 1e-6f)
-        assertEquals(-0.5f, pos[2], 1e-6f)
+        // Official SurfaceInfo order: UVCoord, STCoord, FaceIndex, Position, Normal, Binormal.
         val uv = r.vec3()
         assertEquals(0.1f, uv[0], 1e-6f)
         assertEquals(0.2f, uv[1], 1e-6f)
+        assertEquals(0f, uv[2], 1e-6f)
         val st = r.vec3()
         assertEquals(0.3f, st[0], 1e-6f)
         assertEquals(0.4f, st[1], 1e-6f)
-        r.vec3()
-        r.vec3() // normal, binormal
+        assertEquals(0f, st[2], 1e-6f)
+        assertEquals(3, r.s32())
+        val pos = r.vec3()
+        assertEquals(0f, pos[0], 1e-6f)
+        assertEquals(0.25f, pos[1], 1e-6f)
+        assertEquals(-0.5f, pos[2], 1e-6f)
+        val n = r.vec3()
+        assertEquals(-1f, n[0], 1e-6f)
+        assertEquals(0f, n[1], 1e-6f)
+        assertEquals(0f, n[2], 1e-6f)
+        val b = r.vec3()
+        assertEquals(0f, b[0], 1e-6f)
+        assertEquals(0f, b[1], 1e-6f)
+        assertEquals(1f, b[2], 1e-6f)
     }
 
     @Test fun objectDeGrabMirrorsTheGrabWithoutTheOffset() {
-        val out = Messages.objectDeGrab(agent, session, 99, 0, Vec3(0f, 0f, 0f), Vec3(0f, 0f, 0f), Vec3(0f, 0f, 0f))
+        val out = Messages.objectDeGrab(
+            agent,
+            session,
+            99,
+            4,
+            Vec3(1f, 2f, 3f),
+            Vec3(0.25f, 0.75f, 0f),
+            Vec3(0.5f, 0.6f, 0f),
+            Vec3(0f, 1f, 0f),
+            Vec3(0f, 0f, 1f),
+        )
         assertEquals(Msg.ObjectDeGrab, out.id)
+        // AgentData (32) + ObjectData (4) + count (1) + SurfaceInfo (64) = 101 bytes.
+        assertEquals(101, out.body.size)
         val r = WireReader(out.body)
         r.uuid()
         r.uuid()
         assertEquals(99L, r.u32())
         assertEquals(1, r.u8()) // SurfaceInfo count follows the local id directly
+        val uv = r.vec3()
+        assertEquals(0.25f, uv[0], 1e-6f)
+        assertEquals(0.75f, uv[1], 1e-6f)
+        val st = r.vec3()
+        assertEquals(0.5f, st[0], 1e-6f)
+        assertEquals(0.6f, st[1], 1e-6f)
+        assertEquals(4, r.s32())
+        val pos = r.vec3()
+        assertEquals(1f, pos[0], 1e-6f)
+        assertEquals(2f, pos[1], 1e-6f)
+        assertEquals(3f, pos[2], 1e-6f)
+        val n = r.vec3()
+        assertEquals(0f, n[0], 1e-6f)
+        assertEquals(1f, n[1], 1e-6f)
+        assertEquals(0f, n[2], 1e-6f)
+        val b = r.vec3()
+        assertEquals(0f, b[0], 1e-6f)
+        assertEquals(0f, b[1], 1e-6f)
+        assertEquals(1f, b[2], 1e-6f)
     }
 
     @Test fun objectGrabUpdateEncodesObjectDataAndSurfaceInfo() {
@@ -427,9 +783,13 @@ class HudTest {
             uv = Vec3(0.4f, 0.6f, 0f),
             st = Vec3(0.8f, 0.2f, 0f),
             timeSinceLastMs = 64L,
+            normal = Vec3(0f, -1f, 0f),
+            binormal = Vec3(0f, 0f, 1f),
         )
         assertEquals(Msg.ObjectGrabUpdate, out.id)
         assertTrue(out.reliable)
+        // AgentData (32) + ObjectData (16 + 12 + 12 + 4 = 44) + count (1) + SurfaceInfo (64) = 141 bytes.
+        assertEquals(141, out.body.size)
         val r = WireReader(out.body)
         assertEquals(agent, r.uuid())
         assertEquals(session, r.uuid())
@@ -440,18 +800,24 @@ class HudTest {
         assertEquals(-0.35f, grabPos[2], 1e-6f)
         assertEquals(64L, r.u32())
         assertEquals(1, r.u8())
-        assertEquals(2, r.s32())
-        val pos = r.vec3()
-        assertEquals(0.15f, pos[1], 1e-6f)
-        assertEquals(-0.35f, pos[2], 1e-6f)
         val uv = r.vec3()
         assertEquals(0.4f, uv[0], 1e-6f)
         assertEquals(0.6f, uv[1], 1e-6f)
         val st = r.vec3()
         assertEquals(0.8f, st[0], 1e-6f)
         assertEquals(0.2f, st[1], 1e-6f)
-        r.vec3()
-        r.vec3()
+        assertEquals(2, r.s32())
+        val pos = r.vec3()
+        assertEquals(0.15f, pos[1], 1e-6f)
+        assertEquals(-0.35f, pos[2], 1e-6f)
+        val n = r.vec3()
+        assertEquals(0f, n[0], 1e-6f)
+        assertEquals(-1f, n[1], 1e-6f)
+        assertEquals(0f, n[2], 1e-6f)
+        val b = r.vec3()
+        assertEquals(0f, b[0], 1e-6f)
+        assertEquals(0f, b[1], 1e-6f)
+        assertEquals(1f, b[2], 1e-6f)
     }
 
     @Test fun objectDetachEncodesLocalIds() {
@@ -479,13 +845,15 @@ class HudTest {
                 s.connect(login)
                 val pillar = s.scene.awaitObject(2L)
                 val basePos = Vec3(0f, 0.2f, 0.3f)
-                assertTrue(s.beginTouchObject(pillar.localId, 0, basePos, Vec3(0.2f, 0.3f, 0f), Vec3(0.2f, 0.3f, 0f), nowMs = 1000L))
+                val n = Vec3(-1f, 0f, 0f)
+                val b = Vec3(0f, 0f, 1f)
+                assertTrue(s.beginTouchObject(pillar.localId, 0, basePos, Vec3(0.2f, 0.3f, 0f), Vec3(0.2f, 0.3f, 0f), n, b, nowMs = 1000L))
                 // Within 50ms throttle window -> suppressed.
-                assertFalse(s.updateTouchObject(pillar.localId, 0, Vec3(0f, 0.25f, 0.35f), Vec3(0.25f, 0.35f, 0f), Vec3(0.25f, 0.35f, 0f), nowMs = 1020L))
+                assertFalse(s.updateTouchObject(pillar.localId, 0, Vec3(0f, 0.25f, 0.35f), Vec3(0.25f, 0.35f, 0f), Vec3(0.25f, 0.35f, 0f), n, b, nowMs = 1020L))
                 // At 55ms -> sent.
-                assertTrue(s.updateTouchObject(pillar.localId, 0, Vec3(0f, 0.3f, 0.4f), Vec3(0.3f, 0.4f, 0f), Vec3(0.3f, 0.4f, 0f), nowMs = 1055L))
+                assertTrue(s.updateTouchObject(pillar.localId, 0, Vec3(0f, 0.3f, 0.4f), Vec3(0.3f, 0.4f, 0f), Vec3(0.3f, 0.4f, 0f), n, b, nowMs = 1055L))
                 // Gesture release / cancel -> ObjectDeGrab sent.
-                assertTrue(s.endTouchObject(pillar.localId, 0, Vec3(0f, 0.3f, 0.4f), Vec3(0.3f, 0.4f, 0f), Vec3(0.3f, 0.4f, 0f)))
+                assertTrue(s.endTouchObject(pillar.localId, 0, Vec3(0f, 0.3f, 0.4f), Vec3(0.3f, 0.4f, 0f), Vec3(0.3f, 0.4f, 0f), n, b))
 
                 val touches = grid.awaitState(what = "ObjectGrab, ObjectGrabUpdate, ObjectDeGrab") {
                     it.touchesReceived.takeIf { t -> t.size >= 3 }
@@ -493,12 +861,18 @@ class HudTest {
                 assertFalse(touches[0].isUpdate)
                 assertFalse(touches[0].isDeGrab)
                 assertEquals(2L, touches[0].localId)
+                assertEquals(n, touches[0].normal)
+                assertEquals(b, touches[0].binormal)
                 assertTrue(touches[1].isUpdate)
                 assertEquals(pillar.fullId, touches[1].objectId)
                 assertEquals(55L, touches[1].timeSinceLastMs)
                 assertEquals(0.3f, touches[1].uv.x, 1e-5f)
+                assertEquals(n, touches[1].normal)
+                assertEquals(b, touches[1].binormal)
                 assertTrue(touches[2].isDeGrab)
                 assertEquals(2L, touches[2].localId)
+                assertEquals(n, touches[2].normal)
+                assertEquals(b, touches[2].binormal)
             } finally {
                 s.logout()
                 scope.cancel()
@@ -525,9 +899,9 @@ class HudTest {
                 }
                 assertTrue(777L in detached)
 
-                // Blocked when RLVa sets @detach=n.
+                // Blocked when RLVa sets global @remattach=n.
                 s.rlva.enabled = true
-                s.rlva.processCommand(UUID.randomUUID(), "HUD Lock", "@detach=n")
+                val _ = s.rlva.processCommand(UUID.randomUUID(), "HUD Lock", "@remattach=n")
                 assertFalse(s.detachWornObject(778L, "Top Left"))
                 assertFalse(778L in grid.detachedObjectsReceived)
             } finally {

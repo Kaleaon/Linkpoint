@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.SpotProjector
 import app.linkpoint.core.scene.Vec3
 import org.junit.Assert.assertEquals
@@ -220,7 +221,7 @@ class ProjectorShadowPassTest {
             src.contains("ProjectorShadowPass.shouldRenderShadowMap("),
         )
         assertTrue(
-            "doFrame unbinds shadow map before rendering ProjectorShadowPass to prevent feedback loop",
+            "doFrame renders ProjectorShadowPass and unbinds in inactive branch",
             src.contains("materials.bindProjectorShadowMap(null, null)") &&
                 src.contains("projectorShadowPass.render(renderer, boundProjector)"),
         )
@@ -465,71 +466,6 @@ class ProjectorShadowPassTest {
     }
 
     @Test
-    fun projectorShadowDirtyTrackerSkipsStationaryAndCameraOrbitFrames() {
-        val tracker = ProjectorShadowDirtyTracker()
-        val projector = testProjector()
-        val movedProjector = testProjector(origin = Vec3(2f, 0f, 2f))
-
-        // Frame 1: initial render with depthTexture == null must run.
-        tracker.onProjectorStateUpdated(boundProjector = projector, shadowEnabled = true)
-        assertTrue(
-            "Initial frame must render shadow pass",
-            tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = projector, hasDepthTexture = false),
-        )
-        tracker.markRendered()
-        assertFalse("Dirty flag cleared after shadow render", tracker.isDirty)
-
-        // Frame 2..10: stationary scene or camera orbit alone must skip shadow render.
-        repeat(9) {
-            tracker.onProjectorStateUpdated(boundProjector = projector, shadowEnabled = true)
-            assertFalse(
-                "Stationary / camera-orbit frame must skip shadow pass",
-                tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = projector, hasDepthTexture = true),
-            )
-        }
-
-        // Geometry mutation (structuralVersion, motionBatch, moving prim, avatar, terrain) refreshes same frame.
-        tracker.markGeometryDirty()
-        tracker.onProjectorStateUpdated(boundProjector = projector, shadowEnabled = true)
-        assertTrue(
-            "Geometry mutation must refresh shadow map on the same frame",
-            tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = projector, hasDepthTexture = true),
-        )
-        tracker.markRendered()
-
-        // Projector pose change refreshes on the same frame.
-        tracker.onProjectorStateUpdated(boundProjector = movedProjector, shadowEnabled = true)
-        assertTrue(
-            "Projector pose change must refresh shadow map on the same frame",
-            tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = movedProjector, hasDepthTexture = true),
-        )
-        tracker.markRendered()
-
-        // Disabling shadows (Battery Saver / toggle off) marks dirty so re-enabling refreshes depth.
-        tracker.onProjectorStateUpdated(boundProjector = movedProjector, shadowEnabled = false)
-        assertFalse(
-            "Disabled shadow pass must not render",
-            tracker.shouldRenderThisFrame(shadowEnabled = false, boundProjector = movedProjector, hasDepthTexture = true),
-        )
-        tracker.markShadowDisabled()
-        assertTrue("Disabling shadows must mark dirty for subsequent re-enable", tracker.isDirty)
-
-        // Re-enabling shadows refreshes on the same frame.
-        tracker.onProjectorStateUpdated(boundProjector = movedProjector, shadowEnabled = true)
-        assertTrue(
-            "Re-enabling shadows must refresh shadow map",
-            tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = movedProjector, hasDepthTexture = true),
-        )
-        tracker.markRendered()
-
-        // Missing depth texture forces render even if dirty flag was false.
-        assertTrue(
-            "Null depthTexture must force shadow render",
-            tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = movedProjector, hasDepthTexture = false),
-        )
-    }
-
-    @Test
     fun stationaryAndDynamicFrameJniCallRegressionAcross1024Instances() {
         val instanceCount = 1024
         val fullParams = setOf(
@@ -548,9 +484,12 @@ class ProjectorShadowPassTest {
             }
         }
         val projector = testProjector()
+        val movedProjector = testProjector(origin = Vec3(2f, 0f, 2f))
         val projTex = "projTex"
-        val depthTex = "depthTex"
+        val depthTex0 = "depthTex0"
+        val depthTex1 = "depthTex1"
         val lightSpace = ProjectorShadowPass.buildLightSpaceMatrix(projector)
+        val movedLightSpace = ProjectorShadowPass.buildLightSpaceMatrix(movedProjector)
 
         // Baseline (before fix): every frame reproject cleared shadow state (17 projector uniforms +
         // 4 hasParameter + 3 shadow unbind = 24 JNI/instance) + unbind/rebind shadow map
@@ -558,8 +497,11 @@ class ProjectorShadowPassTest {
         val baselineStationaryJniPerFrame = instanceCount * (17 + 4 + 3 + 4 + 4 + 3) // 35,840
 
         val state = ProjectorUniformState<String>()
-        val tracker = ProjectorShadowDirtyTracker()
+        var wasActive = false
+        var framesSinceRedraw = 0
+        var lastProjector: SpotProjector? = null
         val capsCache = java.util.IdentityHashMap<String, ProjectorShadowBindingLogic.ShadowParamCaps>()
+        var nextPingPongIndex = 0
 
         var reprojectBroadcasts = 0
         var shadowBindBroadcasts = 0
@@ -567,7 +509,12 @@ class ProjectorShadowPassTest {
         var hasParamJniCalls = 0
         var setParamJniCalls = 0
 
-        fun applyShadow(tex: String?, mat: FloatArray?) {
+        fun applyShadow(
+            tex: String?,
+            mat: FloatArray?,
+            delta: ProjectorShadowBindingLogic.ShadowUpdateDelta,
+        ) {
+            if (!delta.hasChanges) return
             shadowBindBroadcasts++
             for (schema in instances) {
                 val caps = capsCache.getOrPut(schema) {
@@ -581,6 +528,7 @@ class ProjectorShadowPassTest {
                     fallbackTexture = "white",
                     lightSpaceMatrix = mat,
                     caps = caps,
+                    delta = delta,
                     setFloat = { _, _ -> setParamJniCalls++ },
                     setMat4 = { _, _ -> setParamJniCalls++ },
                     setTexture = { _, _ -> setParamJniCalls++ },
@@ -588,12 +536,13 @@ class ProjectorShadowPassTest {
             }
         }
 
-        fun runFrame(geometryMutated: Boolean, hasDepthTexture: Boolean) {
-            if (geometryMutated) {
-                tracker.markGeometryDirty()
-            }
-            tracker.onProjectorStateUpdated(boundProjector = projector, shadowEnabled = true)
-            when (state.updateProjector(projector, projTex)) {
+        fun runFrame(
+            activeProjector: SpotProjector,
+            activeMatrix: FloatArray,
+            geometryMutated: Boolean,
+            hasDepthTexture: Boolean,
+        ) {
+            when (state.updateProjector(activeProjector, projTex)) {
                 ProjectorUniformState.ReprojectAction.NONE -> Unit
 
                 ProjectorUniformState.ReprojectAction.APPLY_PROJECTOR_ONLY -> {
@@ -604,27 +553,40 @@ class ProjectorShadowPassTest {
                 ProjectorUniformState.ReprojectAction.APPLY_PROJECTOR_AND_SHADOW -> {
                     reprojectBroadcasts++
                     setParamJniCalls += instanceCount * 17
-                    applyShadow(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull())
+                    applyShadow(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), state.lastShadowDelta)
                 }
 
                 ProjectorUniformState.ReprojectAction.APPLY_SHADOW_ONLY -> {
-                    applyShadow(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull())
+                    applyShadow(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), state.lastShadowDelta)
                 }
             }
-            if (tracker.shouldRenderThisFrame(shadowEnabled = true, boundProjector = projector, hasDepthTexture = hasDepthTexture)) {
-                if (state.updateShadowMap(null, null)) {
-                    applyShadow(null, null)
-                }
+            val shouldRedraw = FilamentRenderPolicy.shouldRedrawProjectorShadowPass(
+                hasValidTarget = hasDepthTexture && state.hasBoundShadow,
+                wasActivePreviousFrame = wasActive,
+                framesSinceLastRedraw = framesSinceRedraw,
+                previousProjector = lastProjector,
+                currentProjector = activeProjector,
+                structuralVersionChanged = geometryMutated,
+                hasSceneMotion = false,
+                avatarMoved = false,
+            )
+            if (shouldRedraw) {
+                // Ping-pong renders directly into the inactive back depth target — no pre-render unbind.
                 shadowPassRenders++
-                if (state.updateShadowMap(depthTex, lightSpace)) {
-                    applyShadow(depthTex, lightSpace)
-                }
-                tracker.markRendered()
+                val renderedTex = if (nextPingPongIndex == 0) depthTex0 else depthTex1
+                nextPingPongIndex = 1 - nextPingPongIndex
+                val delta = state.updateShadowMapDelta(renderedTex, activeMatrix)
+                applyShadow(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), delta)
+                lastProjector = activeProjector
+                framesSinceRedraw = 0
+            } else {
+                framesSinceRedraw++
             }
+            wasActive = true
         }
 
         // Warmup frame 1: binds projector, populates ShadowParamCaps cache (16 hasParameter calls), renders initial shadow pass.
-        runFrame(geometryMutated = false, hasDepthTexture = false)
+        runFrame(projector, lightSpace, geometryMutated = false, hasDepthTexture = false)
         assertEquals(1, reprojectBroadcasts)
         assertEquals(1, shadowPassRenders)
         assertEquals(16, hasParamJniCalls)
@@ -635,7 +597,7 @@ class ProjectorShadowPassTest {
         shadowPassRenders = 0
         hasParamJniCalls = 0
         setParamJniCalls = 0
-        runFrame(geometryMutated = false, hasDepthTexture = true)
+        runFrame(projector, lightSpace, geometryMutated = false, hasDepthTexture = true)
 
         assertEquals("Stationary frame must execute zero reproject broadcasts", 0, reprojectBroadcasts)
         assertEquals("Stationary frame must execute zero bindProjectorShadowMap broadcasts", 0, shadowBindBroadcasts)
@@ -643,147 +605,34 @@ class ProjectorShadowPassTest {
         assertEquals("Stationary frame must execute zero mat.hasParameter JNI calls", 0, hasParamJniCalls)
         assertEquals("Stationary frame must execute zero total JNI calls", 0, setParamJniCalls)
 
-        // Run a dynamic frame (moving avatar/prim, projector pose unchanged).
-        runFrame(geometryMutated = true, hasDepthTexture = true)
+        // Run a dynamic frame (moving avatar/prim, stationary spotlight): 1 JNI call per instance (uProjShadowMap only).
+        runFrame(projector, lightSpace, geometryMutated = true, hasDepthTexture = true)
         val dynamicTotalJni = hasParamJniCalls + setParamJniCalls
         assertEquals("Dynamic frame with stationary projector must execute zero reproject broadcasts", 0, reprojectBroadcasts)
         assertEquals("Dynamic frame must execute zero mat.hasParameter JNI calls in steady state", 0, hasParamJniCalls)
         assertEquals("Dynamic frame must execute one shadow pass render", 1, shadowPassRenders)
-        assertEquals("Dynamic frame must execute unbind + rebind shadow broadcasts", 2, shadowBindBroadcasts)
+        assertEquals("Dynamic frame must execute one ping-pong rebind broadcast (no pre-render unbind)", 1, shadowBindBroadcasts)
         assertEquals(
-            "Dynamic frame JNI calls should be 7 per instance (3 unbind + 4 rebind = 7,168 across 1,024 instances)",
-            instanceCount * 7,
+            "Stationary-spotlight dynamic redraw must issue 1 JNI call per instance (1,024 across 1,024 instances)",
+            instanceCount,
             dynamicTotalJni,
         )
         assertTrue(
-            "Dynamic frame JNI calls ($dynamicTotalJni) must be at least 75% lower than baseline ($baselineStationaryJniPerFrame)",
-            dynamicTotalJni * 4 <= baselineStationaryJniPerFrame,
+            "Dynamic frame JNI calls ($dynamicTotalJni) must be far below baseline ($baselineStationaryJniPerFrame)",
+            dynamicTotalJni * 30 <= baselineStationaryJniPerFrame,
         )
-    }
 
-    @Test
-    fun reprojectWithoutShadowArgsPreservesBoundShadowMapAndReturnsEarlyOnStationaryFrames() {
-        val cache = ProjectorReprojectStateCache<String>()
-        val projector = testProjector()
-        val projTex = "projTex"
-        val depthTex = "depthTex"
-        val lightSpace = ProjectorShadowPass.buildLightSpaceMatrix(projector)
-
-        // Frame 1: syncLights calls reproject(projector, projTex) without shadow args.
-        assertTrue(
-            "Initial reproject must apply projector uniforms",
-            cache.updateReproject(
-                projector = projector,
-                validTexture = projTex,
-                validShadowTexture = null,
-                lightSpaceMatrix = null,
-                preserveExistingShadow = true,
-            ),
-        )
-        assertFalse("Shadow not bound yet before shadow pass", cache.hasBoundShadow)
-
-        // Frame 1 doFrame: shadow pass binds depthTex + lightSpaceMatrix.
-        assertTrue(
-            "bindProjectorShadowMap must bind shadow map when projector is active",
-            cache.updateShadowMap(depthTex, lightSpace),
-        )
-        assertTrue("Shadow map should now be bound", cache.hasBoundShadow)
-        assertEquals(depthTex, cache.shadowTexture)
-
-        // Frame 2..N (stationary): syncLights calls reproject(projector, projTex) without shadow args.
-        // Must return false (zero setParameter calls) and preserve existing shadow binding.
-        var setParameterSweeps = 0
-        for (frame in 0 until 10) {
-            val changed = cache.updateReproject(
-                projector = projector,
-                validTexture = projTex,
-                validShadowTexture = null,
-                lightSpaceMatrix = null,
-                preserveExistingShadow = true,
-            )
-            if (changed) setParameterSweeps++
-        }
+        // Moving spotlight redraw: shadow rebind writes uProjLightSpaceMatrix + uProjShadowMap (2 JNI calls/instance).
+        shadowBindBroadcasts = 0
+        setParamJniCalls = 0
+        val movedDelta = state.updateShadowMapDelta(depthTex0, movedLightSpace)
+        applyShadow(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), movedDelta)
+        assertEquals(1, shadowBindBroadcasts)
         assertEquals(
-            "Consecutive reproject(projector, projTex) calls while shadow map is bound must trigger zero sweeps",
-            0,
-            setParameterSweeps,
+            "Moving-spotlight shadow rebind must issue 2 JNI calls per instance (2,048 across 1,024 instances)",
+            instanceCount * 2,
+            setParamJniCalls,
         )
-        assertTrue("Existing shadow binding must be preserved", cache.hasBoundShadow)
-        assertEquals(depthTex, cache.shadowTexture)
-
-        // When projector color changes but shadow args are omitted, projector updates while shadow stays bound.
-        val recolored = projector.copy(colorR = 0.25f)
-        assertTrue(
-            "Projector parameter change must trigger reproject sweep",
-            cache.updateReproject(
-                projector = recolored,
-                validTexture = projTex,
-                validShadowTexture = null,
-                lightSpaceMatrix = null,
-                preserveExistingShadow = true,
-            ),
-        )
-        assertTrue("Shadow binding must stay preserved across omitted-shadow reproject", cache.hasBoundShadow)
-        assertEquals(depthTex, cache.shadowTexture)
-
-        // Explicit 4-arg reproject with null shadow clears shadow binding while keeping projector active.
-        assertTrue(
-            "Explicit null shadow arguments must clear shadow binding",
-            cache.updateReproject(
-                projector = recolored,
-                validTexture = projTex,
-                validShadowTexture = null,
-                lightSpaceMatrix = null,
-                preserveExistingShadow = false,
-            ),
-        )
-        assertFalse("Explicit null shadow must unbind shadow map", cache.hasBoundShadow)
-        assertEquals(recolored, cache.projector)
-
-        // Re-bind shadow, then clear projector -> must clear shadow binding too.
-        assertTrue(cache.updateShadowMap(depthTex, lightSpace))
-        assertTrue(cache.hasBoundShadow)
-        assertTrue(
-            "Clearing projector to null must clear shadow binding",
-            cache.updateReproject(
-                projector = null,
-                validTexture = null,
-                validShadowTexture = null,
-                lightSpaceMatrix = null,
-                preserveExistingShadow = true,
-            ),
-        )
-        assertFalse("Shadow binding must be cleared when projector becomes null", cache.hasBoundShadow)
-    }
-
-    @Test
-    fun reprojectClearsShadowBindingWhenProjectorTextureBecomesNull() {
-        val cache = ProjectorReprojectStateCache<String>()
-        val projector = testProjector()
-        val lightSpace = ProjectorShadowPass.buildLightSpaceMatrix(projector)
-
-        assertTrue(
-            cache.updateReproject(
-                projector = projector,
-                validTexture = "projTex",
-                validShadowTexture = "depthTex",
-                lightSpaceMatrix = lightSpace,
-                preserveExistingShadow = false,
-            ),
-        )
-        assertTrue(cache.hasBoundShadow)
-
-        assertTrue(
-            "Null projector texture must unbind projector and clear shadow binding",
-            cache.updateReproject(
-                projector = projector,
-                validTexture = null,
-                validShadowTexture = null,
-                lightSpaceMatrix = null,
-                preserveExistingShadow = true,
-            ),
-        )
-        assertFalse("Shadow binding must be cleared when projector texture becomes null", cache.hasBoundShadow)
     }
 
     @Test
@@ -794,12 +643,12 @@ class ProjectorShadowPassTest {
             "doFrame must gate ProjectorShadowPass via FilamentRenderPolicy.shouldRedrawProjectorShadowPass",
             doFrameBody.contains("FilamentRenderPolicy.shouldRedrawProjectorShadowPass("),
         )
-        val unbindIdx = doFrameBody.indexOf("materials.bindProjectorShadowMap(null, null)")
         val renderIdx = doFrameBody.indexOf("projectorShadowPass.render(renderer, boundProjector)")
         val rebindIdx = doFrameBody.indexOf("materials.bindProjectorShadowMap(projectorShadowPass.depthTexture, lightSpaceMatrix)")
+        val unbindIdx = doFrameBody.indexOf("materials.bindProjectorShadowMap(null, null)")
         assertTrue(
-            "Redraw sequence must unbind -> render -> rebind",
-            unbindIdx in 0 until renderIdx && renderIdx < rebindIdx,
+            "Active redraw must render -> rebind without a preceding unbind; inactive branch retains unbind",
+            renderIdx in 0 until rebindIdx && unbindIdx > rebindIdx,
         )
         assertTrue(
             "Clean frames must increment projectorShadowFramesSinceRedraw",
@@ -808,6 +657,235 @@ class ProjectorShadowPassTest {
         assertTrue(
             "Disabling shadows or unbinding projector must invalidate projectorShadowTargetValid",
             doFrameBody.contains("projectorShadowTargetValid = false"),
+        )
+        assertTrue(
+            "doFrame must pass moderateLoad from currentBudget.tier to shouldRedrawProjectorShadowPass",
+            doFrameBody.contains("moderateLoad = currentBudget.tier != AdaptiveFrameGovernor.BudgetTier.FULL"),
+        )
+        assertTrue(
+            "syncLights must cache projector FrustumCuller via FrustumCuller.fromSpotProjector",
+            src.contains("FrustumCuller.fromSpotProjector("),
+        )
+    }
+
+    @Test
+    fun pingPongAlternationNeverReturnsActiveBoundTextureAsWriteTarget() {
+        val pingPong = ProjectorShadowPingPong<String, String, String>()
+        var depthCounter = 0
+        var targetCounter = 0
+        val destroyedTargets = mutableListOf<String>()
+        val destroyedDepths = mutableListOf<String>()
+        val destroyedColors = mutableListOf<String>()
+
+        assertFalse("Lazy allocation: not allocated before first render", pingPong.isAllocated)
+        assertEquals(null, pingPong.frontDepthTexture)
+
+        val allocated = pingPong.ensureAllocated(
+            createDepthTexture = { "depth_${depthCounter++}" },
+            createFallbackColorTexture = { throw AssertionError("Color fallback must not be allocated when depth-only succeeds") },
+            buildDepthOnlyTarget = { depth -> "rt_depthOnly_${targetCounter++}_$depth" },
+            buildColorDepthTarget = { _, _ -> throw AssertionError("Color+depth target must not be built when depth-only succeeds") },
+            destroyDepthTexture = { destroyedDepths += it },
+            destroyColorTexture = { destroyedColors += it },
+            destroyRenderTarget = { destroyedTargets += it },
+        )
+        assertTrue(allocated)
+        assertTrue(pingPong.isAllocated)
+        assertFalse(pingPong.usesColorFallback)
+        assertEquals(null, pingPong.fallbackColorTexture)
+        assertEquals(null, pingPong.frontDepthTexture)
+
+        // Second ensureAllocated is a no-op.
+        assertFalse(
+            pingPong.ensureAllocated(
+                createDepthTexture = { throw AssertionError("Must not re-allocate depth") },
+                createFallbackColorTexture = { throw AssertionError("Must not re-allocate color") },
+                buildDepthOnlyTarget = { throw AssertionError("Must not rebuild target") },
+                buildColorDepthTarget = { _, _ -> throw AssertionError("Must not rebuild target") },
+                destroyDepthTexture = {},
+                destroyColorTexture = {},
+                destroyRenderTarget = {},
+            ),
+        )
+
+        var activeBoundTexture: String? = null
+        val seenIndices = mutableListOf<Int>()
+        repeat(8) {
+            val writeSlot = pingPong.acquireWriteSlot()
+            assertTrue(
+                "Write target (${writeSlot.depthTexture}) must never equal active bound texture ($activeBoundTexture)",
+                writeSlot.depthTexture !== activeBoundTexture,
+            )
+            assertTrue(
+                "Write target (${writeSlot.depthTexture}) must never equal frontDepthTexture (${pingPong.frontDepthTexture})",
+                writeSlot.depthTexture !== pingPong.frontDepthTexture,
+            )
+            seenIndices += writeSlot.index
+            pingPong.commitWriteSlot(writeSlot)
+            activeBoundTexture = pingPong.frontDepthTexture
+            assertEquals(writeSlot.depthTexture, activeBoundTexture)
+        }
+        assertEquals(listOf(0, 1, 0, 1, 0, 1, 0, 1), seenIndices)
+
+        pingPong.destroy(
+            destroyRenderTarget = { destroyedTargets += it },
+            destroyDepthTexture = { destroyedDepths += it },
+            destroyColorTexture = { destroyedColors += it },
+        )
+        assertFalse(pingPong.isAllocated)
+        assertEquals(null, pingPong.frontDepthTexture)
+        assertEquals(2, destroyedTargets.size)
+        assertEquals(2, destroyedDepths.size)
+        assertTrue(destroyedColors.isEmpty())
+    }
+
+    @Test
+    fun pingPongFallsBackOnceToSharedR8ColorAttachmentWhenDepthOnlyFails() {
+        val pingPong = ProjectorShadowPingPong<String, String, String>()
+        var depthCounter = 0
+        var colorAllocations = 0
+        val destroyedTargets = mutableListOf<String>()
+        val destroyedDepths = mutableListOf<String>()
+        val destroyedColors = mutableListOf<String>()
+
+        val allocated = pingPong.ensureAllocated(
+            createDepthTexture = { "depth_${depthCounter++}" },
+            createFallbackColorTexture = {
+                colorAllocations++
+                "r8_shared_color"
+            },
+            buildDepthOnlyTarget = { throw IllegalStateException("Backend rejects color-less RenderTarget") },
+            buildColorDepthTarget = { color, depth -> "rt_${color}_$depth" },
+            destroyDepthTexture = { destroyedDepths += it },
+            destroyColorTexture = { destroyedColors += it },
+            destroyRenderTarget = { destroyedTargets += it },
+        )
+        assertTrue(allocated)
+        assertTrue(pingPong.isAllocated)
+        assertTrue(pingPong.usesColorFallback)
+        assertEquals("r8_shared_color", pingPong.fallbackColorTexture)
+        assertEquals("Must allocate exactly one shared R8 fallback texture", 1, colorAllocations)
+        assertTrue(destroyedTargets.isEmpty())
+        assertTrue(destroyedDepths.isEmpty())
+
+        val slot0 = pingPong.acquireWriteSlot()
+        assertEquals("rt_r8_shared_color_depth_0", slot0.renderTarget)
+        pingPong.commitWriteSlot(slot0)
+
+        val slot1 = pingPong.acquireWriteSlot()
+        assertEquals("rt_r8_shared_color_depth_1", slot1.renderTarget)
+        assertTrue(slot1.depthTexture !== pingPong.frontDepthTexture)
+        pingPong.commitWriteSlot(slot1)
+
+        pingPong.destroy(
+            destroyRenderTarget = { destroyedTargets += it },
+            destroyDepthTexture = { destroyedDepths += it },
+            destroyColorTexture = { destroyedColors += it },
+        )
+        assertEquals(2, destroyedTargets.size)
+        assertEquals(2, destroyedDepths.size)
+        assertEquals(listOf("r8_shared_color"), destroyedColors)
+    }
+
+    @Test
+    fun deltaShadowUniformWritesMatchExpectedJniCallCounts() {
+        val state = ProjectorUniformState<String>()
+        val projector = testProjector()
+        val movedProjector = testProjector(origin = Vec3(3f, 0f, 2f))
+        val matA = ProjectorShadowPass.buildLightSpaceMatrix(projector)
+        val matB = ProjectorShadowPass.buildLightSpaceMatrix(movedProjector)
+        val caps = ProjectorShadowBindingLogic.ShadowParamCaps(
+            hasUseShadowMap = true,
+            hasLightSpaceMatrix = true,
+            hasShadowMap = true,
+            hasShadowFallback = true,
+        )
+
+        fun applyAndRecord(
+            tex: String?,
+            mat: FloatArray?,
+            delta: ProjectorShadowBindingLogic.ShadowUpdateDelta,
+        ): List<String> {
+            val written = mutableListOf<String>()
+            ProjectorShadowBindingLogic.applyShadowParams(
+                shadowTexture = tex,
+                fallbackTexture = "white",
+                lightSpaceMatrix = mat,
+                caps = caps,
+                delta = delta,
+                setFloat = { name, _ -> written += name },
+                setMat4 = { name, _ -> written += name },
+                setTexture = { name, _ -> written += name },
+            )
+            return written
+        }
+
+        // Instance creation writes uProjShadow = 1f once alongside initial disabled shadow state.
+        val initWrites = applyAndRecord(null, null, ProjectorShadowBindingLogic.ShadowUpdateDelta.INITIALIZE)
+        assertEquals(
+            listOf(
+                ProjectorShadowBindingLogic.PARAM_USE_SHADOW_MAP,
+                ProjectorShadowBindingLogic.PARAM_SHADOW_MAP,
+                ProjectorShadowBindingLogic.PARAM_SHADOW_FALLBACK,
+            ),
+            initWrites,
+        )
+
+        // Activate projector.
+        assertEquals(ProjectorUniformState.ReprojectAction.APPLY_PROJECTOR_ONLY, state.updateProjector(projector, "projTex"))
+
+        // Initial shadow enable transition: 3 writes (uUseProjShadowMap, uProjLightSpaceMatrix, uProjShadowMap), no uProjShadow.
+        val enableDelta = state.updateShadowMapDelta("depth0", matA)
+        assertEquals(
+            listOf(
+                ProjectorShadowBindingLogic.PARAM_USE_SHADOW_MAP,
+                ProjectorShadowBindingLogic.PARAM_LIGHT_SPACE_MATRIX,
+                ProjectorShadowBindingLogic.PARAM_SHADOW_MAP,
+            ),
+            applyAndRecord(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), enableDelta),
+        )
+
+        // Unchanged shadow state: 0 writes.
+        val unchangedDelta = state.updateShadowMapDelta("depth0", matA)
+        assertFalse(unchangedDelta.hasChanges)
+        assertEquals(
+            emptyList<String>(),
+            applyAndRecord(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), unchangedDelta),
+        )
+
+        // Stationary-spotlight ping-pong redraw (depth0 -> depth1, same matrix): 1 JNI call (uProjShadowMap only).
+        val stationaryDelta = state.updateShadowMapDelta("depth1", matA)
+        assertEquals(
+            listOf(ProjectorShadowBindingLogic.PARAM_SHADOW_MAP),
+            applyAndRecord(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), stationaryDelta),
+        )
+
+        // Moving-spotlight ping-pong redraw (depth1 -> depth0, new matrix): 2 JNI calls (uProjLightSpaceMatrix + uProjShadowMap).
+        val movingDelta = state.updateShadowMapDelta("depth0", matB)
+        assertEquals(
+            listOf(
+                ProjectorShadowBindingLogic.PARAM_LIGHT_SPACE_MATRIX,
+                ProjectorShadowBindingLogic.PARAM_SHADOW_MAP,
+            ),
+            applyAndRecord(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), movingDelta),
+        )
+
+        // Disable transition: 2 JNI calls (uUseProjShadowMap=0f + uProjShadowMap=white), no mat4, no uProjShadow.
+        val disableDelta = state.updateShadowMapDelta(null, null)
+        assertEquals(
+            listOf(
+                ProjectorShadowBindingLogic.PARAM_USE_SHADOW_MAP,
+                ProjectorShadowBindingLogic.PARAM_SHADOW_MAP,
+            ),
+            applyAndRecord(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), disableDelta),
+        )
+
+        // Repeated disable: 0 JNI calls.
+        val repeatDisableDelta = state.updateShadowMapDelta(null, null)
+        assertFalse(repeatDisableDelta.hasChanges)
+        assertEquals(
+            emptyList<String>(),
+            applyAndRecord(state.currentProjectorShadowTexture, state.boundLightSpaceMatrixOrNull(), repeatDisableDelta),
         )
     }
 }

@@ -1,10 +1,13 @@
 package app.linkpoint.core.login
 
 import app.linkpoint.core.ViewerIdentity
+import app.linkpoint.core.audio.StreamUrlResolver
 import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.MaturityRating
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponseTooLargeException
+import app.linkpoint.core.net.ReconnectAttemptResult
 import app.linkpoint.core.util.XmlSupport
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -124,6 +127,7 @@ data class Grid(
             label = "On-device Local Region",
             loginUrl = "http://127.0.0.1:${app.linkpoint.core.sim.LocalGridServer.DEFAULT_HTTP_PORT}/login",
         )
+
         /** Offline manifold planet (Track B0): no account, no password, seed-generated. */
         val MY_WORLD = Grid(
             key = "world:my-world",
@@ -254,15 +258,52 @@ data class LoginResult(
     val buddies: List<Buddy>,
     val inventoryRootId: String?,
     val inventorySkeleton: List<InventoryFolder> = emptyList(),
+    val libraryRootId: String? = null,
+    val libraryOwnerId: String? = null,
+    val librarySkeleton: List<InventoryFolder> = emptyList(),
     /** Active gesture (itemId to assetId) pairs sent by the grid at login. */
     val activeGestures: List<Pair<java.util.UUID, java.util.UUID>> = emptyList(),
     /** Returned after an MFA login so this device is not challenged again. */
     val mfaHash: String?,
     /** HTTP base URL for world map tiles advertised by the grid at login (`map-server-url`), or null when none. */
     val mapServerUrl: String? = null,
+    /** Active account maturity rating reported by the grid at login (`agent_access`), or null when omitted. */
+    val agentAccess: MaturityRating? = null,
+    /** Maximum account maturity rating permitted for this account (`agent_access_max`), or null when omitted. */
+    val agentAccessMax: MaturityRating? = null,
     val raw: Map<String, Any?>,
 ) {
     val fullName: String get() = "$firstName $lastName"
+}
+
+/**
+ * Pure-JVM classifier mapping grid login failure codes to auto-reconnect retry decisions.
+ *
+ * Permanent refusal codes (invalid credentials, ToS, required viewer update, grid critical message,
+ * disabled account, or MFA challenges/failures) abort background retries immediately, whereas
+ * `already_logged_in` and transient transport errors remain retryable.
+ */
+object LoginRetryClassifier {
+    val PERMANENT_FAILURE_CODES: Set<String> = setOf(
+        "bad_credentials",
+        "terms",
+        "update_required",
+        "critical_message",
+        "account_disabled",
+        "mfa_required",
+        "mfa_failed",
+    )
+
+    fun classify(code: String?): ReconnectAttemptResult {
+        val normalized = code?.trim()?.lowercase()
+        return if (normalized != null && normalized in PERMANENT_FAILURE_CODES) {
+            ReconnectAttemptResult.ABORT
+        } else {
+            ReconnectAttemptResult.RETRY
+        }
+    }
+
+    fun isPermanentFailure(code: String?): Boolean = classify(code) == ReconnectAttemptResult.ABORT
 }
 
 object LoginClient {
@@ -587,13 +628,11 @@ object LoginClient {
             val id = bm["buddy_id"]?.toString() ?: return@mapNotNull null
             Buddy(id, (bm["buddy_rights_given"] as? Number)?.toInt() ?: 0, (bm["buddy_rights_has"] as? Number)?.toInt() ?: 0)
         }
-        val root = ((m["inventory-root"] as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("folder_id")?.toString()
-        val skeleton = (m["inventory-skeleton"] as? List<*>).orEmpty().mapNotNull { f ->
-            val fm = f as? Map<*, *> ?: return@mapNotNull null
-            val id = runCatching { java.util.UUID.fromString(fm["folder_id"]?.toString()) }.getOrNull() ?: return@mapNotNull null
-            val parent = runCatching { java.util.UUID.fromString(fm["parent_id"]?.toString()) }.getOrNull()?.takeIf { it.mostSignificantBits != 0L || it.leastSignificantBits != 0L }
-            InventoryFolder(id, parent, fm["name"]?.toString() ?: "", (fm["type_default"] as? Number)?.toInt() ?: -1, (fm["version"] as? Number)?.toInt() ?: 0)
-        }
+        val root = parseFolderIdField(m["inventory-root"])
+        val skeleton = parseInventorySkeleton(m["inventory-skeleton"])
+        val libraryRoot = parseFolderIdField(m["inventory-lib-root"])
+        val libraryOwner = parseAgentIdField(m["inventory-lib-owner"])
+        val librarySkeleton = parseInventorySkeleton(m["inventory-skel-lib"])
         val gestures = (m["gestures"] as? List<*>).orEmpty().mapNotNull { g ->
             val gm = g as? Map<*, *> ?: return@mapNotNull null
             val itemId = runCatching { java.util.UUID.fromString(gm["item_id"]?.toString()) }.getOrNull() ?: return@mapNotNull null
@@ -606,6 +645,8 @@ object LoginClient {
             else -> v?.toString().orEmpty()
         }
         val mapServerUrl = sanitizeOptionalHttpUrl(rawMapServerUrl).trimEnd('/').takeIf { it.isNotEmpty() }
+        val agentAccess = MaturityRating.fromWire(m["agent_access"]?.toString())
+        val agentAccessMax = MaturityRating.fromWire(m["agent_access_max"]?.toString())
         require(str("agent_id").isNotEmpty() && str("session_id").isNotEmpty()) { "The login response is missing the agent or session id" }
         return LoginResult(
             agentId = str("agent_id"), sessionId = str("session_id"), secureSessionId = str("secure_session_id"),
@@ -614,10 +655,55 @@ object LoginClient {
             firstName = str("first_name").trim('"'), lastName = str("last_name").trim('"'),
             regionX = int("region_x"), regionY = int("region_y"),
             message = str("message"), buddies = buddies, inventoryRootId = root, inventorySkeleton = skeleton,
+            libraryRootId = libraryRoot, libraryOwnerId = libraryOwner, librarySkeleton = librarySkeleton,
             activeGestures = gestures,
             mfaHash = m["mfa_hash"]?.toString()?.trim()?.takeIf { it.isNotEmpty() },
             mapServerUrl = mapServerUrl,
+            agentAccess = agentAccess,
+            agentAccessMax = agentAccessMax,
             raw = m,
+        )
+    }
+
+    private fun parseFolderIdField(raw: Any?): String? = when (raw) {
+        is List<*> -> when (val first = raw.firstOrNull()) {
+            is Map<*, *> -> first["folder_id"]?.toString()
+            is String -> first
+            else -> null
+        }
+
+        is Map<*, *> -> raw["folder_id"]?.toString()
+
+        is String -> raw
+
+        else -> null
+    }?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun parseAgentIdField(raw: Any?): String? = when (raw) {
+        is List<*> -> when (val first = raw.firstOrNull()) {
+            is Map<*, *> -> first["agent_id"]?.toString()
+            is String -> first
+            else -> null
+        }
+
+        is Map<*, *> -> raw["agent_id"]?.toString()
+
+        is String -> raw
+
+        else -> null
+    }?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun parseInventorySkeleton(raw: Any?): List<InventoryFolder> = (raw as? List<*>).orEmpty().mapNotNull { f ->
+        val fm = f as? Map<*, *> ?: return@mapNotNull null
+        val id = runCatching { java.util.UUID.fromString(fm["folder_id"]?.toString()) }.getOrNull() ?: return@mapNotNull null
+        val parent = runCatching { java.util.UUID.fromString(fm["parent_id"]?.toString()) }.getOrNull()
+            ?.takeIf { it.mostSignificantBits != 0L || it.leastSignificantBits != 0L }
+        InventoryFolder(
+            id = id,
+            parentId = parent,
+            name = fm["name"]?.toString() ?: "",
+            typeDefault = (fm["type_default"] as? Number)?.toInt() ?: -1,
+            version = (fm["version"] as? Number)?.toInt() ?: 0,
         )
     }
 
@@ -689,13 +775,14 @@ object LoginClient {
         return trimmed
     }
 
-    /** Validate an optional external commerce URL, accepting only `https://` with a non-blank host and no userInfo. */
+    /** Validate an optional external HTTPS URL, accepting only public `https://` hosts without userInfo. */
     fun sanitizeOptionalHttpsUrl(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return ""
         val scheme = uri.scheme?.lowercase() ?: return ""
-        if (scheme != "https" || uri.userInfo != null || uri.host.isNullOrBlank()) return ""
+        if (scheme != "https" || uri.rawUserInfo != null || uri.userInfo != null || uri.host.isNullOrBlank()) return ""
+        if (!StreamUrlResolver.isPlayableHttpUrl(trimmed)) return ""
         return trimmed
     }
 

@@ -70,7 +70,12 @@ class WaterFogTest {
         // entry (0,0,20), depth 10, l 10; kd 2, ks 1.
         // t1 -2, t2 3, t3 0.98^30-1 ≈ -0.454516, L ≈ 0.495478, D = 0.98^20 ≈ 0.667608.
         val fog = WaterFog.waterFogViewNoClip(
-            doubleArrayOf(0.0, 0.0, 10.0), doubleArrayOf(0.0, 0.0, 30.0), h, 2.0, 1.0, fogColor,
+            doubleArrayOf(0.0, 0.0, 10.0),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         assertEquals(0.667608, fog.alpha, delta)
         assertEquals(0.000598, fog.rgb[0], delta)
@@ -83,7 +88,12 @@ class WaterFogTest {
         // depth 5, l 5; kd 2, ks 1. t1 ≈ -1.807842, t3 ≈ -0.261431,
         // L ≈ 0.337306, D = 0.98^10 ≈ 0.817073.
         val fog = WaterFog.waterFogViewNoClip(
-            doubleArrayOf(0.0, 0.0, 10.0), doubleArrayOf(0.0, 0.0, 15.0), h, 2.0, 1.0, fogColor,
+            doubleArrayOf(0.0, 0.0, 10.0),
+            doubleArrayOf(0.0, 0.0, 15.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         assertEquals(0.817073, fog.alpha, delta)
         assertEquals(0.000407, fog.rgb[0], delta)
@@ -94,7 +104,12 @@ class WaterFogTest {
     @Test fun pathLengthClampsAtPointOne() {
         // Eye (0,0,30), fragment (0,0,19.95): depth 0.05 → l 0.1; D ≈ 0.995967, L ≈ 0.038985.
         val fog = WaterFog.waterFogViewNoClip(
-            doubleArrayOf(0.0, 0.0, 19.95), doubleArrayOf(0.0, 0.0, 30.0), h, 2.0, 1.0, fogColor,
+            doubleArrayOf(0.0, 0.0, 19.95),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         assertEquals(0.995967, fog.alpha, delta)
         assertEquals(0.001999, fog.rgb[2], delta)
@@ -102,10 +117,20 @@ class WaterFogTest {
 
     @Test fun denserFogAttenuatesMore() {
         val thin = WaterFog.waterFogViewNoClip(
-            doubleArrayOf(0.0, 0.0, 10.0), doubleArrayOf(0.0, 0.0, 30.0), h, 2.0, 1.0, fogColor,
+            doubleArrayOf(0.0, 0.0, 10.0),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         val thick = WaterFog.waterFogViewNoClip(
-            doubleArrayOf(0.0, 0.0, 10.0), doubleArrayOf(0.0, 0.0, 30.0), h, 4.0, 1.0, fogColor,
+            doubleArrayOf(0.0, 0.0, 10.0),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            4.0,
+            1.0,
+            fogColor,
         )
         assertTrue(thick.alpha < thin.alpha)
         assertEquals(0.98.pow(40.0), thick.alpha, 1e-9)
@@ -114,7 +139,13 @@ class WaterFogTest {
     @Test fun applyWaterFogLeavesAboveWaterFragmentsAlone() {
         val color = doubleArrayOf(0.5, 0.25, 0.75)
         val out = WaterFog.applyWaterFog(
-            color, doubleArrayOf(0.0, 0.0, 25.0), doubleArrayOf(0.0, 0.0, 30.0), h, 2.0, 1.0, fogColor,
+            color,
+            doubleArrayOf(0.0, 0.0, 25.0),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         assertArrayEquals(color, out, 0.0)
     }
@@ -123,8 +154,13 @@ class WaterFogTest {
         // White fragment, case eyeAboveFragmentBelowTenMetres: D ≈ 0.667608
         // plus the linear fog rgb — (0.668206, 0.677230, 0.693009).
         val out = WaterFog.applyWaterFog(
-            doubleArrayOf(1.0, 1.0, 1.0), doubleArrayOf(0.0, 0.0, 10.0),
-            doubleArrayOf(0.0, 0.0, 30.0), h, 2.0, 1.0, fogColor,
+            doubleArrayOf(1.0, 1.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 10.0),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         assertEquals(0.668206, out[0], delta)
         assertEquals(0.677230, out[1], delta)
@@ -135,8 +171,13 @@ class WaterFogTest {
         // Fragment at z == waterHeight is NOT above the plane, so the fog
         // applies (depth 0 → l 0.1, D ≈ 0.995967, fog rgb[0] ≈ 0.000047).
         val out = WaterFog.applyWaterFog(
-            doubleArrayOf(1.0, 1.0, 1.0), doubleArrayOf(0.0, 0.0, 20.0),
-            doubleArrayOf(0.0, 0.0, 30.0), h, 2.0, 1.0, fogColor,
+            doubleArrayOf(1.0, 1.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 20.0),
+            doubleArrayOf(0.0, 0.0, 30.0),
+            h,
+            2.0,
+            1.0,
+            fogColor,
         )
         assertEquals(0.996014, out[0], delta)
     }

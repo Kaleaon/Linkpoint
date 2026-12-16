@@ -291,4 +291,116 @@ class NotificationPresentationCoordinatorTest {
 
         scope.cancel()
     }
+
+    @Test
+    fun friendPresenceRoutesToToastRespectsDndCapCoalescingAndAutoDismiss() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var dnd = false
+        var now = 20_000L
+        val soundedRecords = mutableListOf<NotificationRecord>()
+        val markedRead = mutableListOf<String>()
+        val coordinator = NotificationPresentationCoordinator(
+            scope = scope,
+            isDoNotDisturb = { dnd },
+            onPlayAlertSound = { soundedRecords.add(it) },
+            onMarkNotificationRead = { markedRead.add(it) },
+            clockMs = { now },
+            toastAutoDismissMs = 80L,
+        )
+
+        fun presenceRecord(
+            id: String,
+            senderId: String,
+            name: String,
+            online: Boolean,
+        ) = NotificationRecord(
+            id = id,
+            category = NotificationCategory.ALERTS,
+            kind = NotificationKind.FRIEND_PRESENCE,
+            title = name,
+            body = if (online) "is now online" else "went offline",
+            timestampMs = now,
+            status = NotificationStatus.UNREAD,
+            senderId = senderId,
+            senderName = name,
+            referenceId = if (online) {
+                NotificationRecord.FRIEND_PRESENCE_ONLINE
+            } else {
+                NotificationRecord.FRIEND_PRESENCE_OFFLINE
+            },
+        )
+
+        val mayaOnline = presenceRecord(
+            id = "fp_maya_on",
+            senderId = "00000000-0000-0000-0000-000000000001",
+            name = "Maya Lin",
+            online = true,
+        )
+        coordinator.onLiveNotification(mayaOnline)
+        assertEquals(listOf(mayaOnline), coordinator.activeAlertToasts.value)
+        assertEquals(1, soundedRecords.size)
+
+        // Rapid offline flap for the same friend within 3s coalesces instead of duplicating toast.
+        now += 1_000L
+        val mayaOfflineFlap = presenceRecord(
+            id = "fp_maya_off_flap",
+            senderId = "00000000-0000-0000-0000-000000000001",
+            name = "Maya Lin",
+            online = false,
+        )
+        coordinator.onLiveNotification(mayaOfflineFlap)
+        assertEquals(listOf("fp_maya_on"), coordinator.activeAlertToasts.value.map { it.id })
+        assertEquals(1, soundedRecords.size)
+
+        // Distinct friends stack up to 2 visible toasts and evict the oldest on a 3rd.
+        val devonOffline = presenceRecord(
+            id = "fp_devon_off",
+            senderId = "00000000-0000-0000-0000-000000000002",
+            name = "Devon Thorne",
+            online = false,
+        )
+        val ariaOnline = presenceRecord(
+            id = "fp_aria_on",
+            senderId = "00000000-0000-0000-0000-000000000003",
+            name = "Aria Vance",
+            online = true,
+        )
+        coordinator.onLiveNotification(devonOffline)
+        assertEquals(listOf("fp_maya_on", "fp_devon_off"), coordinator.activeAlertToasts.value.map { it.id })
+
+        coordinator.onLiveNotification(ariaOnline)
+        assertEquals(listOf("fp_devon_off", "fp_aria_on"), coordinator.activeAlertToasts.value.map { it.id })
+
+        // Wait for auto-dismiss timer to clear remaining presence toasts.
+        delay(160L)
+        assertTrue(coordinator.activeAlertToasts.value.isEmpty())
+        assertTrue(markedRead.isEmpty())
+
+        // After 3s coalesce window elapses, Maya's offline update is shown when DND is off,
+        // and suppressed when DND is on.
+        now += 3_100L
+        dnd = true
+        coordinator.onLiveNotification(
+            presenceRecord(
+                id = "fp_maya_dnd",
+                senderId = "00000000-0000-0000-0000-000000000001",
+                name = "Maya Lin",
+                online = false,
+            ),
+        )
+        assertTrue(coordinator.activeAlertToasts.value.isEmpty())
+
+        dnd = false
+        val mayaOfflineAfterWindow = presenceRecord(
+            id = "fp_maya_off_after",
+            senderId = "00000000-0000-0000-0000-000000000001",
+            name = "Maya Lin",
+            online = false,
+        )
+        coordinator.onLiveNotification(mayaOfflineAfterWindow)
+        assertEquals(listOf(mayaOfflineAfterWindow), coordinator.activeAlertToasts.value)
+
+        coordinator.reset()
+        scope.cancel()
+    }
 }

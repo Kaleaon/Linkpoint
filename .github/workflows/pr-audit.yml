@@ -1,0 +1,64 @@
+name: PR Conflict & Merge Queue Audit
+
+# Audits open non-draft pull requests every 15 minutes against `main`:
+# - Detects merge conflicts and branch drift without mutating any PR branch
+# - Applies/removes `merge-conflict`, `stale-branch`, and `auto-merge-excluded`
+#   labels idempotently and maintains at most one bot triage comment per PR
+# - Enables GitHub auto-merge (Merge Queue) only when all five required checks
+#   pass, all review threads are resolved, the PR is not from an untrusted fork,
+#   and changed files exclude protected protocol/rendering/security/CI paths.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Log per-PR triage decisions without modifying labels, comments, or auto-merge'
+        type: boolean
+        default: false
+      pr_number:
+        description: 'Optional single PR number to audit (leave empty to audit all open non-draft PRs)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-audit-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  audit-open-prs:
+    name: Audit Open Pull Requests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Audit open pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --repo "${GITHUB_REPOSITORY}"
+            --base-branch main
+            --ruleset .github/rulesets/main-protection.json
+          )
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ -n "${INPUT_PR_NUMBER:-}" ]; then
+            ARGS+=(--pr-number "${INPUT_PR_NUMBER}")
+          fi
+          python3 tools/ci/audit_open_prs.py "${ARGS[@]}"

@@ -142,6 +142,32 @@ data class LayoutLook(
 )
 
 /**
+ * Corner geometry profile from linkpoint-design `layout-schema.v3.json`.
+ */
+enum class CornerProfile(val label: String) {
+    SHARP("Sharp"),
+    ROUNDED("Rounded"),
+    PILLED("Pilled"),
+}
+
+/**
+ * Spacing density tier from linkpoint-design `layout-schema.v3.json`.
+ */
+enum class DensityProfile(val label: String) {
+    COMPACT("Compact"),
+    STANDARD("Standard"),
+    COMFORTABLE("Comfortable"),
+}
+
+/**
+ * Motion curve profile from linkpoint-design `layout-schema.v3.json`.
+ */
+enum class MotionProfile(val label: String) {
+    STANDARD("Standard"),
+    EXPRESSIVE("Expressive"),
+}
+
+/**
  * Immutable structural geometry & typography contract for a layout pack.
  * Every layout pack pairs orthogonally with every Ktheme palette.
  */
@@ -154,6 +180,7 @@ data class LayoutPack(
     val cornerSmall: Dp,
     val cornerMedium: Dp,
     val cornerLarge: Dp,
+    val navr: Dp = cornerSmall,
     val borderWidth: Dp,
     val useVoidBackground: Boolean,
     val uppercaseHeaders: Boolean,
@@ -161,6 +188,9 @@ data class LayoutPack(
     val bodyFontFamily: FontFamily,
     val spacingUnit: Dp,
     val headerLetterSpacing: Float,
+    val cornerProfile: CornerProfile = CornerProfile.ROUNDED,
+    val densityProfile: DensityProfile = DensityProfile.STANDARD,
+    val motionProfile: MotionProfile = MotionProfile.STANDARD,
     val look: LayoutLook,
 ) {
     /** True when this layout pack defines a strictly sharp 0dp corner profile (e.g. Metro, Windows 95). */
@@ -285,7 +315,7 @@ object LayoutPacks {
         extraLarge = RoundedCornerShape(pack.cornerLarge),
     )
 
-    fun typographyFor(pack: LayoutPack): Typography {
+    fun typographyFor(pack: LayoutPack, largeTypeEnabled: Boolean = false): Typography {
         val base = Typography()
         val df = pack.displayFontFamily
         val bf = pack.bodyFontFamily
@@ -315,22 +345,77 @@ object LayoutPacks {
 
             else -> FontWeight.SemiBold
         }
+        if (!largeTypeEnabled) {
+            return Typography(
+                displayLarge = base.displayLarge.copy(fontFamily = df, fontWeight = headlineWeight),
+                displayMedium = base.displayMedium.copy(fontFamily = df, fontWeight = headlineWeight),
+                displaySmall = base.displaySmall.copy(fontFamily = df, fontWeight = headlineWeight),
+                headlineLarge = base.headlineLarge.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
+                headlineMedium = base.headlineMedium.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
+                headlineSmall = base.headlineSmall.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
+                titleLarge = base.titleLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
+                titleMedium = base.titleMedium.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
+                titleSmall = base.titleSmall.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
+                bodyLarge = base.bodyLarge.copy(fontFamily = bf),
+                bodyMedium = base.bodyMedium.copy(fontFamily = bf),
+                bodySmall = base.bodySmall.copy(fontFamily = bf),
+                labelLarge = base.labelLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold),
+                labelMedium = base.labelMedium.copy(fontFamily = bf, fontWeight = FontWeight.Medium),
+                labelSmall = base.labelSmall.copy(fontFamily = bf),
+            )
+        }
         return Typography(
-            displayLarge = base.displayLarge.copy(fontFamily = df, fontWeight = headlineWeight),
-            displayMedium = base.displayMedium.copy(fontFamily = df, fontWeight = headlineWeight),
-            displaySmall = base.displaySmall.copy(fontFamily = df, fontWeight = headlineWeight),
-            headlineLarge = base.headlineLarge.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
-            headlineMedium = base.headlineMedium.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
-            headlineSmall = base.headlineSmall.copy(fontFamily = df, fontWeight = headlineWeight, letterSpacing = tracking),
-            titleLarge = base.titleLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
-            titleMedium = base.titleMedium.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
-            titleSmall = base.titleSmall.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, letterSpacing = tracking),
-            bodyLarge = base.bodyLarge.copy(fontFamily = bf),
-            bodyMedium = base.bodyMedium.copy(fontFamily = bf),
-            bodySmall = base.bodySmall.copy(fontFamily = bf),
-            labelLarge = base.labelLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold),
-            labelMedium = base.labelMedium.copy(fontFamily = bf, fontWeight = FontWeight.Medium),
-            labelSmall = base.labelSmall.copy(fontFamily = bf),
+            displayLarge = base.displayLarge.copy(fontFamily = df, fontWeight = headlineWeight, fontSize = 36.sp, lineHeight = 48.sp),
+            displayMedium = base.displayMedium.copy(fontFamily = df, fontWeight = headlineWeight, fontSize = 34.sp, lineHeight = 46.sp),
+            displaySmall = base.displaySmall.copy(fontFamily = df, fontWeight = headlineWeight, fontSize = 32.sp, lineHeight = 44.sp),
+            headlineLarge = base.headlineLarge.copy(
+                fontFamily = df,
+                fontWeight = headlineWeight,
+                letterSpacing = tracking,
+                fontSize = 32.sp,
+                lineHeight = 44.sp,
+            ),
+            headlineMedium = base.headlineMedium.copy(
+                fontFamily = df,
+                fontWeight = headlineWeight,
+                letterSpacing = tracking,
+                fontSize = 28.sp,
+                lineHeight = 40.sp,
+            ),
+            headlineSmall = base.headlineSmall.copy(
+                fontFamily = df,
+                fontWeight = headlineWeight,
+                letterSpacing = tracking,
+                fontSize = 26.sp,
+                lineHeight = 36.sp,
+            ),
+            titleLarge = base.titleLarge.copy(
+                fontFamily = df,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = tracking,
+                fontSize = 22.sp,
+                lineHeight = 32.sp,
+            ),
+            titleMedium = base.titleMedium.copy(
+                fontFamily = df,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = tracking,
+                fontSize = 20.sp,
+                lineHeight = 28.sp,
+            ),
+            titleSmall = base.titleSmall.copy(
+                fontFamily = df,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = tracking,
+                fontSize = 18.sp,
+                lineHeight = 26.sp,
+            ),
+            bodyLarge = base.bodyLarge.copy(fontFamily = bf, fontSize = 18.sp, lineHeight = 29.sp),
+            bodyMedium = base.bodyMedium.copy(fontFamily = bf, fontSize = 18.sp, lineHeight = 29.sp),
+            bodySmall = base.bodySmall.copy(fontFamily = bf, fontSize = 16.sp, lineHeight = 26.sp),
+            labelLarge = base.labelLarge.copy(fontFamily = df, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 24.sp),
+            labelMedium = base.labelMedium.copy(fontFamily = bf, fontWeight = FontWeight.Medium, fontSize = 15.sp, lineHeight = 22.sp),
+            labelSmall = base.labelSmall.copy(fontFamily = bf, fontSize = 14.sp, lineHeight = 22.sp),
         )
     }
 }

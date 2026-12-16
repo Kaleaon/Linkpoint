@@ -3,7 +3,7 @@ package app.linkpoint.core.scene
 import kotlin.math.max
 import kotlin.math.min
 
-/**
+/*
  * Glow / bloom (design §6, E-5 glow/bloom; pinned official viewer cf58687 —
  * spec-capture browser-task:29bf4cd3, 18:28–19:30 CST, all pins blob-verified
  * at that commit; Filament 1.81 BloomOptions semantics from
@@ -205,8 +205,7 @@ const val GLOW_FILAMENT_LEVELS_MAX = 12
  * trunk uses; the 1024 clamp only feeds the blur `delta` (see
  * [glowBlurDelta]).
  */
-fun glowBufferResolution(resolutionPow: Int): Int =
-    max(1, min(512, 1 shl resolutionPow.coerceIn(0, 30)))
+fun glowBufferResolution(resolutionPow: Int): Int = max(1, min(512, 1 shl resolutionPow.coerceIn(0, 30)))
 
 /**
  * The viewer's blur kernel pass count (`generateGlow`, `pipeline.cpp:7424`):
@@ -233,8 +232,7 @@ fun glowBlurDelta(width: Float, resolutionPow: Int): Float {
  * At the default `minLuminance` 9999 this is 0 for any real colour — the
  * auto-glow path never triggers (see the file KDoc).
  */
-fun glowExtractLuminance(colour: Vec3, lumWeights: Vec3, minLuminance: Float): Float =
-    smoothstep(minLuminance, minLuminance + 1f, colour.dot(lumWeights))
+fun glowExtractLuminance(colour: Vec3, lumWeights: Vec3, minLuminance: Float): Float = smoothstep(minLuminance, minLuminance + 1f, colour.dot(lumWeights))
 
 /**
  * The extract's warmth term (`glowExtractF.glsl:49`): `warmth =
@@ -242,11 +240,11 @@ fun glowExtractLuminance(colour: Vec3, lumWeights: Vec3, minLuminance: Float): F
  * max(col.g * warmthWeights.g, col.b * warmthWeights.b)))`. Also 0 at
  * the default `minLuminance`.
  */
-fun glowExtractWarmth(colour: Vec3, warmthWeights: Vec3, minLuminance: Float): Float =
-    smoothstep(
-        minLuminance, minLuminance + 1f,
-        max(colour.x * warmthWeights.x, max(colour.y * warmthWeights.y, colour.z * warmthWeights.z)),
-    )
+fun glowExtractWarmth(colour: Vec3, warmthWeights: Vec3, minLuminance: Float): Float = smoothstep(
+    minLuminance,
+    minLuminance + 1f,
+    max(colour.x * warmthWeights.x, max(colour.y * warmthWeights.y, colour.z * warmthWeights.z)),
+)
 
 /**
  * The extract's output alpha (`glowExtractF.glsl:61`): `frag_color.a =
@@ -300,8 +298,7 @@ fun resolveGlowBloom(
  * trunk does not route a glowing mask through the lit path on this
  * rule alone (see [LitMaterial]).
  */
-fun isGlowFace(isAlpha: Boolean, glowOn: Boolean, glow: Float): Boolean =
-    !isAlpha && glowOn && glow > 0f
+fun isGlowFace(isAlpha: Boolean, glowOn: Boolean, glow: Float): Boolean = !isAlpha && glowOn && glow > 0f
 
 /**
  * The TE glow as the `TYPE_EMISSIVE` vertex-attribute alpha (design §6,
@@ -310,8 +307,7 @@ fun isGlowFace(isAlpha: Boolean, glowOn: Boolean, glow: Float): Boolean =
  * `(S32)` cast truncates toward zero, so 0.5 encodes as 127, not 128.
  * The attribute's RGB is `(0, 0, 0)`; only the alpha carries glow.
  */
-fun glowAlphaByte(glow: Float): Int =
-    (glow * 255f).toInt().coerceIn(0, 255)
+fun glowAlphaByte(glow: Float): Int = (glow * 255f).toInt().coerceIn(0, 255)
 
 /**
  * The glow leg of `LLFace::canRenderAsMask` (design §6, E-5; pinned

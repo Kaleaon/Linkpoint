@@ -1,7 +1,11 @@
 package app.linkpoint.viewer.ui
 
 import android.content.ClipData
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -38,6 +42,7 @@ import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Upload
@@ -71,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import app.linkpoint.core.cache.AssetCacheManager
+import app.linkpoint.core.cache.GridCacheSummary
 import app.linkpoint.core.login.SlurlParser
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.PaymentDirection
@@ -84,9 +90,13 @@ import app.linkpoint.viewer.LocalGridStatus
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.data.LindenSpendGuardrailEvaluator
+import app.linkpoint.viewer.data.SafDocumentWriter
+import app.linkpoint.viewer.diagnostics.BugReportExporter
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
 import app.linkpoint.viewer.ui.components.SafeListItem
 import app.linkpoint.viewer.ui.components.SkeletonDetail
@@ -97,15 +107,18 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedLinearTrack
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -136,19 +149,61 @@ internal data class SessionTotals(
     val outflow: Int,
 )
 
+internal enum class TransactionsTimeWindow {
+    SESSION,
+    TODAY,
+    DAYS_7,
+    DAYS_30,
+    ALL,
+}
+
+internal data class TopRecipientTotal(
+    val name: String,
+    val totalOutflow: Int,
+    val count: Int,
+)
+
 internal object TransactionsLogic {
     const val LINDEX_BUY_URL = "https://secondlife.com/my/lindex/buy.php"
 
     private val receiptTimeFmt: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
 
+    private val csvFileDateFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT)
+
     fun filterNotices(
         notices: List<PaymentNotice>,
         subView: String,
         query: String,
+        timeWindow: TransactionsTimeWindow = TransactionsTimeWindow.ALL,
+        sessionNoticeIds: Set<Long>? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
     ): List<PaymentNotice> {
         val q = query.trim()
+        val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+        val cutoff7d = today.minusDays(6)
+        val cutoff30d = today.minusDays(29)
         return notices.filter { notice ->
+            val matchesWindow = when (timeWindow) {
+                TransactionsTimeWindow.ALL -> true
+
+                TransactionsTimeWindow.SESSION -> sessionNoticeIds == null || notice.id in sessionNoticeIds
+
+                TransactionsTimeWindow.TODAY -> {
+                    Instant.ofEpochMilli(notice.timestampMs).atZone(zoneId).toLocalDate() == today
+                }
+
+                TransactionsTimeWindow.DAYS_7 -> {
+                    !Instant.ofEpochMilli(notice.timestampMs).atZone(zoneId).toLocalDate().isBefore(cutoff7d)
+                }
+
+                TransactionsTimeWindow.DAYS_30 -> {
+                    !Instant.ofEpochMilli(notice.timestampMs).atZone(zoneId).toLocalDate().isBefore(cutoff30d)
+                }
+            }
+            if (!matchesWindow) return@filter false
             val matchesTab = when (subView.lowercase(Locale.ROOT)) {
                 "payments" -> notice.direction == PaymentDirection.OUTGOING
                 "receipts" -> notice.direction == PaymentDirection.INCOMING
@@ -179,6 +234,70 @@ internal object TransactionsLogic {
             }
         }
         return SessionTotals(inflow = inflow, outflow = outflow)
+    }
+
+    fun computeTodayOutflow(
+        notices: List<PaymentNotice>,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Int = LindenSpendGuardrailEvaluator.computeTodayOutflow(notices, nowMs = nowMs, zoneId = zoneId)
+
+    fun computeRollingDaysOutflow(
+        notices: List<PaymentNotice>,
+        days: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Int {
+        if (days <= 0L) return 0
+        val cutoff = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate().minusDays(days - 1L)
+        var total = 0L
+        for (notice in notices) {
+            if (notice.direction != PaymentDirection.OUTGOING) continue
+            if (notice.status == PaymentStatus.FAILED) continue
+            val noticeDate = Instant.ofEpochMilli(notice.timestampMs).atZone(zoneId).toLocalDate()
+            if (!noticeDate.isBefore(cutoff)) {
+                total += notice.amount.coerceAtLeast(0).toLong()
+            }
+        }
+        return total.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    fun computeTopRecipients(
+        notices: List<PaymentNotice>,
+        limit: Int = 5,
+    ): List<TopRecipientTotal> {
+        if (limit <= 0) return emptyList()
+        val totals = LinkedHashMap<String, Pair<Int, Int>>()
+        val displayNames = HashMap<String, String>()
+        for (notice in notices) {
+            if (notice.direction != PaymentDirection.OUTGOING) continue
+            if (notice.status == PaymentStatus.FAILED) continue
+            val amt = notice.amount.coerceAtLeast(0)
+            if (amt <= 0) continue
+            val display = notice.targetName.trim().ifBlank { "—" }
+            val key = display.lowercase(Locale.ROOT)
+            displayNames.putIfAbsent(key, display)
+            val prev = totals[key]
+            totals[key] = if (prev == null) amt to 1 else (prev.first + amt) to (prev.second + 1)
+        }
+        return totals.entries
+            .map { (key, agg) ->
+                TopRecipientTotal(
+                    name = displayNames[key] ?: key,
+                    totalOutflow = agg.first,
+                    count = agg.second,
+                )
+            }
+            .sortedWith(compareByDescending<TopRecipientTotal> { it.totalOutflow }.thenBy { it.name.lowercase(Locale.ROOT) })
+            .take(limit)
+    }
+
+    fun defaultCsvFilename(
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val dateStr = Instant.ofEpochMilli(nowMs).atZone(zoneId).format(csvFileDateFmt)
+        return "linkpoint-linden-ledger-$dateStr.csv"
     }
 
     fun formatReceiptText(notice: PaymentNotice): String {
@@ -225,20 +344,61 @@ fun TransactionsScreen(
     val sessionState by session.state.collectAsState()
     val isConnected = sessionState == ConnectionState.CONNECTED
     val balance by session.balance.collectAsState()
-    val notices by session.paymentNotices.collectAsState()
+    val notices by host.lindenLedger.ledgerEntries.collectAsState()
+    val sessionNoticeIds by host.lindenLedger.currentSessionNoticeIds.collectAsState()
+    val spendGuardrails by host.lindenLedger.spendGuardrails.collectAsState()
     val subViewSelections by host.subViews.activeSubViews.collectAsState()
     val activeSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_TRANSACTIONS] ?: "all"
+    var activeWindow by remember { mutableStateOf(TransactionsTimeWindow.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var showRecipientPicker by remember { mutableStateOf(false) }
+    var showGuardrailsDialog by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
     var selectedReceipt by remember { mutableStateOf<PaymentNotice?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
-    val totals = remember(notices) { TransactionsLogic.computeTotals(notices) }
-    val filtered = remember(notices, activeSubView, searchQuery) {
-        TransactionsLogic.filterNotices(notices, activeSubView, searchQuery)
+    val filtered = remember(notices, activeSubView, activeWindow, sessionNoticeIds, searchQuery) {
+        TransactionsLogic.filterNotices(
+            notices = notices,
+            subView = activeSubView,
+            query = searchQuery,
+            timeWindow = activeWindow,
+            sessionNoticeIds = sessionNoticeIds,
+        )
     }
+    val totals = remember(filtered) { TransactionsLogic.computeTotals(filtered) }
+    val todayOutflow = remember(notices) { TransactionsLogic.computeTodayOutflow(notices) }
+    val sevenDayOutflow = remember(notices) { TransactionsLogic.computeRollingDaysOutflow(notices, days = 7L) }
+    val topRecipients = remember(filtered) { TransactionsLogic.computeTopRecipients(filtered, limit = 3) }
+
     val lindexErrorText = stringResource(R.string.transactions_buy_lindex_error)
     val receiptCopiedText = stringResource(R.string.transactions_receipt_copied)
+    val clearDoneText = stringResource(R.string.transactions_clear_history_done)
+    val guardrailsSavedText = stringResource(R.string.transactions_guardrails_saved)
+
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val snapshot = filtered
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                SafDocumentWriter.writeStream(
+                    context = ctx,
+                    uri = uri,
+                    openErrorMessage = "Unable to open CSV destination",
+                ) { output ->
+                    host.lindenLedger.exportCsv(snapshot, output)
+                }
+            }
+            statusBanner = result.fold(
+                onSuccess = { count -> ctx.getString(R.string.transactions_export_csv_success, count) },
+                onFailure = { err ->
+                    ctx.getString(R.string.transactions_export_csv_failed, err.message ?: "unknown error")
+                },
+            )
+        }
+    }
 
     LaunchedEffect(isConnected) {
         if (isConnected) {
@@ -284,6 +444,29 @@ fun TransactionsScreen(
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("transactions_tab_$id"),
+                    )
+                }
+            }
+            ThemedFlowActionRow(
+                modifier = Modifier.fillMaxWidth().testTag("transactions_time_window_chips"),
+                horizontalSpacing = 8.dp,
+                verticalSpacing = 6.dp,
+            ) {
+                val windows = listOf(
+                    Triple(TransactionsTimeWindow.SESSION, R.string.transactions_window_session, "session"),
+                    Triple(TransactionsTimeWindow.TODAY, R.string.transactions_window_today, "today"),
+                    Triple(TransactionsTimeWindow.DAYS_7, R.string.transactions_window_7d, "7d"),
+                    Triple(TransactionsTimeWindow.DAYS_30, R.string.transactions_window_30d, "30d"),
+                    Triple(TransactionsTimeWindow.ALL, R.string.transactions_window_all, "all"),
+                )
+                windows.forEach { (window, labelRes, tagSuffix) ->
+                    ThemedChip(
+                        selected = activeWindow == window,
+                        onClick = { activeWindow = window },
+                        label = { Text(stringResource(labelRes)) },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("transactions_window_$tagSuffix"),
                     )
                 }
             }
@@ -454,6 +637,186 @@ fun TransactionsScreen(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ThemedCard(
+                    contentPadding = compactCardPadding,
+                    modifier = Modifier.weight(1f).testTag("transactions_today_outflow_card"),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(R.string.transactions_today_outflow),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "-L$ $todayOutflow",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                ThemedCard(
+                    contentPadding = compactCardPadding,
+                    modifier = Modifier.weight(1f).testTag("transactions_7d_outflow_card"),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(R.string.transactions_7d_outflow),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "-L$ $sevenDayOutflow",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            if (spendGuardrails.dailyCapLinden > 0) {
+                val cap = spendGuardrails.dailyCapLinden
+                val ratio = (todayOutflow.toFloat() / cap.toFloat()).coerceIn(0f, 1f)
+                val overBy = (todayOutflow - cap).coerceAtLeast(0)
+                ThemedCard(
+                    accentBarColor = if (overBy > 0) cs.error else cs.primary,
+                    contentPadding = compactCardPadding,
+                    modifier = Modifier.fillMaxWidth().testTag("transactions_daily_budget_card"),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.transactions_daily_budget_title),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                            Text(
+                                text = stringResource(R.string.transactions_daily_budget_progress, todayOutflow, cap),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = if (overBy > 0) cs.error else cs.onSurface,
+                            )
+                        }
+                        ThemedLinearTrack(
+                            progress = ratio,
+                            fillColor = if (overBy > 0) cs.error else cs.primary,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (overBy > 0) {
+                            Text(
+                                text = stringResource(R.string.transactions_daily_budget_over, overBy),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.error,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (topRecipients.isNotEmpty()) {
+                ThemedCard(
+                    contentPadding = compactCardPadding,
+                    modifier = Modifier.fillMaxWidth().testTag("transactions_top_recipients_card"),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.transactions_top_recipients_title),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                        topRecipients.forEach { recipient ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${recipient.name} (${recipient.count})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "-L$ ${recipient.totalOutflow}",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = cs.onSurface,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            ThemedFlowActionRow(
+                modifier = Modifier.fillMaxWidth().testTag("transactions_ledger_actions"),
+                horizontalSpacing = 8.dp,
+                verticalSpacing = 6.dp,
+            ) {
+                ThemedButton(
+                    onClick = { showGuardrailsDialog = true },
+                    variant = ThemedButtonVariant.OUTLINED,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("transactions_guardrails_button"),
+                ) {
+                    Icon(Icons.Filled.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.transactions_guardrails_button))
+                }
+                ThemedButton(
+                    enabled = filtered.isNotEmpty(),
+                    onClick = { exportCsvLauncher.launch(TransactionsLogic.defaultCsvFilename()) },
+                    variant = ThemedButtonVariant.OUTLINED,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("transactions_export_csv_button"),
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.transactions_export_csv))
+                }
+                ThemedButton(
+                    enabled = notices.isNotEmpty(),
+                    onClick = { showClearConfirm = true },
+                    variant = ThemedButtonVariant.OUTLINED,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("transactions_clear_history_button"),
+                ) {
+                    Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.transactions_clear_history))
+                }
+            }
+
             ThemedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
@@ -530,6 +893,54 @@ fun TransactionsScreen(
             onConfirmShare = { recipientId, recipientName ->
                 showRecipientPicker = false
                 host.openPaymentModal(PaymentTarget.Resident(recipientId, recipientName))
+            },
+        )
+    }
+
+    if (showGuardrailsDialog) {
+        SpendGuardrailsConfigDialog(
+            host = host,
+            initialConfig = spendGuardrails,
+            onDismiss = { showGuardrailsDialog = false },
+            onSave = { updated ->
+                host.updateLindenSpendGuardrails(updated)
+                statusBanner = guardrailsSavedText
+                showGuardrailsDialog = false
+            },
+        )
+    }
+
+    if (showClearConfirm) {
+        ThemedAlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            shape = MaterialTheme.shapes.large,
+            icon = { Icon(Icons.Filled.DeleteSweep, contentDescription = null, tint = cs.error) },
+            title = { Text(stringResource(R.string.transactions_clear_history_title)) },
+            text = { Text(stringResource(R.string.transactions_clear_history_message)) },
+            confirmButton = {
+                ThemedButton(
+                    onClick = {
+                        showClearConfirm = false
+                        scope.launch {
+                            host.clearLindenLedger()
+                            statusBanner = clearDoneText
+                        }
+                    },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("transactions_clear_history_confirm_button"),
+                ) {
+                    Text(stringResource(R.string.transactions_clear_history_confirm))
+                }
+            },
+            dismissButton = {
+                ThemedButton(
+                    onClick = { showClearConfirm = false },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    variant = ThemedButtonVariant.TEXT,
+                ) {
+                    Text(stringResource(R.string.commerce_grid_search_cancel))
+                }
             },
         )
     }
@@ -911,6 +1322,7 @@ fun OfflineGridScreen(
     val localStatus by LocalGridRuntime.status.collectAsState()
     val activeGridCacheKey = host?.activeGridCacheKey?.collectAsState()?.value ?: "—"
     val cacheOverview = host?.cacheOverview?.collectAsState()?.value
+    val customGrids = host?.customGrids?.collectAsState()?.value.orEmpty()
     val statusLabel = when (val st = localStatus) {
         is LocalGridStatus.Hosting -> "Running (${st.loginUrl})"
         is LocalGridStatus.Starting -> "Starting"
@@ -932,6 +1344,7 @@ fun OfflineGridScreen(
     var scenePrims by remember { mutableStateOf<List<LocalScenePrim>>(emptyList()) }
     var assetQuery by remember { mutableStateOf("") }
     var cacheNotice by remember { mutableStateOf<String?>(null) }
+    var pendingClearGrid by remember { mutableStateOf<GridCacheSummary?>(null) }
 
     val importOarLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -968,10 +1381,12 @@ fun OfflineGridScreen(
         oarNotice = null
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    ctx.contentResolver.openOutputStream(uri)?.use { output ->
-                        LocalGridRuntime.exportOar(output)
-                    } ?: error("Unable to open destination OAR file")
+                SafDocumentWriter.writeStream(
+                    context = ctx,
+                    uri = uri,
+                    openErrorMessage = "Unable to open destination OAR file",
+                ) { output ->
+                    LocalGridRuntime.exportOar(output)
                 }
             }
             oarWorking = false
@@ -1439,6 +1854,58 @@ fun OfflineGridScreen(
                                     Text(stringResource(R.string.offline_grid_cache_clear_all))
                                 }
                             }
+                            val gridEntries = cacheOverview?.gridEntries.orEmpty()
+                            if (gridEntries.isNotEmpty()) {
+                                HorizontalDivider(color = cs.outlineVariant)
+                                Text(
+                                    text = stringResource(R.string.offline_grid_cached_grids_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                gridEntries.forEach { entry ->
+                                    val gridLabel = remember(entry.gridKey, customGrids, host) {
+                                        host?.resolveGridDisplayLabel(entry.gridKey) ?: entry.gridKey
+                                    }
+                                    val formattedSize = AssetCacheManager.formatBytes(entry.bytesUsed)
+                                    SafeListItem(
+                                        headlineContent = {
+                                            Text(
+                                                text = gridLabel,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
+                                        supportingContent = {
+                                            Text(
+                                                text = if (entry.isActive) {
+                                                    stringResource(
+                                                        R.string.offline_grid_cached_grids_active_summary,
+                                                        formattedSize,
+                                                    )
+                                                } else {
+                                                    formattedSize
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (entry.isActive) cs.primary else cs.onSurfaceVariant,
+                                            )
+                                        },
+                                        trailingContent = {
+                                            ThemedButton(
+                                                enabled = host != null,
+                                                onClick = { pendingClearGrid = entry },
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("offline_grid_clear_grid_${entry.gridKey}"),
+                                                variant = ThemedButtonVariant.OUTLINED,
+                                            ) {
+                                                Text(stringResource(R.string.offline_grid_cache_clear_bucket))
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
+                                }
+                            }
                             cacheNotice?.let { msg ->
                                 Text(
                                     text = msg,
@@ -1458,6 +1925,39 @@ fun OfflineGridScreen(
                 }
             }
         }
+    }
+
+    pendingClearGrid?.let { target ->
+        val targetLabel = remember(target.gridKey, customGrids, host) {
+            host?.resolveGridDisplayLabel(target.gridKey) ?: target.gridKey
+        }
+        val formattedSize = AssetCacheManager.formatBytes(target.bytesUsed)
+        val clearedNotice = stringResource(R.string.offline_grid_cached_grids_cleared_notice, targetLabel)
+        ConfirmDestructiveDialog(
+            title = stringResource(R.string.settings_cache_settings_clear_current_grid_title, targetLabel),
+            message = if (target.isActive) {
+                stringResource(
+                    R.string.settings_cache_settings_clear_current_grid_body,
+                    targetLabel,
+                    formattedSize,
+                )
+            } else {
+                stringResource(
+                    R.string.settings_cache_cached_grids_clear_inactive_body,
+                    targetLabel,
+                    formattedSize,
+                )
+            },
+            confirmLabel = stringResource(R.string.settings_cache_settings_clear_grid_confirm),
+            onConfirm = {
+                pendingClearGrid = null
+                host?.clearGridCache(target.gridKey)
+                cacheNotice = clearedNotice
+            },
+            onDismiss = { pendingClearGrid = null },
+            confirmTestTag = "offline_grid_clear_grid_confirm",
+            dismissTestTag = "offline_grid_clear_grid_dismiss",
+        )
     }
 }
 
@@ -1538,6 +2038,58 @@ internal object GridConsoleLogic {
     fun formatLogsForExport(logs: List<TelemetryEntry>): String = logs.joinToString("\n") { log ->
         val level = classifySeverity(log).name
         "[${log.timestamp}] [$level] [${log.code}] ${log.message}${log.details?.let { " $it" } ?: ""}"
+    }
+
+    fun exportLogsToDownloads(
+        context: Context,
+        content: String,
+        fileName: String = "grid-console-${System.currentTimeMillis()}.log",
+    ): String {
+        val resolver = context.contentResolver
+        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/${BugReportExporter.DOWNLOADS_SUBFOLDER}"
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("MediaStore declined creating $fileName in Downloads.")
+        try {
+            resolver.openOutputStream(insertedUri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: throw IOException("Could not open Downloads output stream for $fileName.")
+            val publishValues = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            resolver.update(insertedUri, publishValues, null, null)
+            return "$relativePath/$fileName"
+        } catch (t: Throwable) {
+            val _ = runCatching { resolver.delete(insertedUri, null, null) }
+            throw t
+        }
+    }
+
+    suspend fun runDownloadExport(
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        export: () -> String,
+        formatSuccess: (String) -> String,
+        formatFailure: (String) -> String,
+    ): String {
+        val result = withContext(ioDispatcher) {
+            runCatching { export() }
+        }
+        result.exceptionOrNull()?.let { error ->
+            if (error is CancellationException) throw error
+        }
+        return result.fold(
+            onSuccess = { exportedPath -> formatSuccess(exportedPath) },
+            onFailure = { error ->
+                val reason = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName ?: "Unknown error"
+                formatFailure(reason)
+            },
+        )
     }
 }
 
@@ -1688,13 +2240,15 @@ fun GridConsoleScreen(
                     onClick = {
                         val text = GridConsoleLogic.formatLogsForExport(filtered)
                         scope.launch {
-                            val exportFile = withContext(Dispatchers.IO) {
-                                val dir = context.getExternalFilesDir(null) ?: context.cacheDir
-                                val outFile = File(dir, "grid-console-${System.currentTimeMillis()}.log")
-                                outFile.writeText(text)
-                                outFile
-                            }
-                            actionNotice = context.getString(R.string.dest_grid_console_downloaded_notice, exportFile.name)
+                            actionNotice = GridConsoleLogic.runDownloadExport(
+                                export = { GridConsoleLogic.exportLogsToDownloads(context, text) },
+                                formatSuccess = { exportedPath ->
+                                    context.getString(R.string.dest_grid_console_downloaded_notice, exportedPath)
+                                },
+                                formatFailure = { reason ->
+                                    context.getString(R.string.dest_grid_console_download_failed_notice, reason)
+                                },
+                            )
                         }
                     },
                     modifier = Modifier

@@ -32,9 +32,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -75,6 +75,7 @@ import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.accessibleOverlayPane
@@ -86,12 +87,14 @@ import app.linkpoint.viewer.world.SnapshotCapture
 import app.linkpoint.viewer.world.SnapshotFormat
 import app.linkpoint.viewer.world.SnapshotFramingMode
 import app.linkpoint.viewer.world.SnapshotJ2kPayload
+import app.linkpoint.viewer.world.SnapshotMetadata
 import app.linkpoint.viewer.world.SnapshotResolution
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 internal const val SNAPSHOT_MAX_NAME_LENGTH = 63
 internal const val SNAPSHOT_MAX_DESCRIPTION_LENGTH = 127
@@ -175,6 +178,7 @@ fun SnapshotPreviewSheet(
     onRetake: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    is360Panorama: Boolean = false,
     onStatusMessage: (String) -> Unit = {},
 ) {
     val ctx = LocalContext.current
@@ -185,6 +189,16 @@ fun SnapshotPreviewSheet(
     val connState by host.session.state.collectAsState()
     val caps by host.session.capabilities.collectAsState()
     val inventory by host.session.inventory.collectAsState()
+    val currentRegion by host.session.region.collectAsState()
+    val currentParcel by host.session.parcel.collectAsState()
+    val agentPos by host.session.agentPosition.collectAsState()
+    val deviceTier by host.deviceTierState.collectAsState()
+    val allowedResolutions = remember(deviceTier) {
+        SnapshotCapture.allowedResolutions(deviceTier)
+    }
+    val effectiveResolution = remember(selectedResolution, deviceTier) {
+        SnapshotCapture.clampResolutionForTier(selectedResolution, deviceTier)
+    }
 
     val isConnected = connState == ConnectionState.CONNECTED
     val hasUploadCap = isConnected && !caps["NewFileAgentInventory"].isNullOrBlank()
@@ -198,22 +212,65 @@ fun SnapshotPreviewSheet(
     var framingMode by remember { mutableStateOf(SnapshotFramingMode.CROP) }
     var snapshotName by remember { mutableStateOf(SnapshotCapture.defaultSnapshotName()) }
     var snapshotDescription by remember { mutableStateOf("") }
+    var showPostcardBadge by remember { mutableStateOf(false) }
+    var includeLocationMetadata by remember { mutableStateOf(true) }
+    var includePhotographerAttribution by remember { mutableStateOf(false) }
     var uploadState by remember { mutableStateOf<SnapshotUploadState>(SnapshotUploadState.Idle) }
     var savingToDevice by remember { mutableStateOf(false) }
+    var sharingSnapshot by remember { mutableStateOf(false) }
     var inlineStatus by remember { mutableStateOf<String?>(null) }
     var inlineStatusIsError by remember { mutableStateOf(false) }
     var activeUploadJob by remember { mutableStateOf<Job?>(null) }
 
-    // Derived framed preview bitmap computed off the main thread whenever rawBitmap, preset, or framing changes.
+    val snapshotMetadata = remember(
+        currentRegion?.name,
+        currentParcel?.name,
+        agentPos,
+        host.session.selfName,
+        snapshotDescription,
+        includeLocationMetadata,
+        includePhotographerAttribution,
+    ) {
+        SnapshotMetadata(
+            regionName = currentRegion?.name,
+            parcelName = currentParcel?.name,
+            x = agentPos?.x?.roundToInt(),
+            y = agentPos?.y?.roundToInt(),
+            z = agentPos?.z?.roundToInt(),
+            photographerName = host.session.selfName,
+            description = snapshotDescription,
+            includeLocation = includeLocationMetadata,
+            includePhotographer = includePhotographerAttribution,
+        )
+    }
+
+    // Derived framed preview bitmap computed off the main thread whenever rawBitmap, preset, framing, or postcard changes.
     var framedPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(rawBitmap, selectedResolution, framingMode) {
+    LaunchedEffect(rawBitmap, effectiveResolution, framingMode, showPostcardBadge, snapshotMetadata, is360Panorama, deviceTier) {
         val src = rawBitmap
         if (src == null || src.isRecycled) {
             framedPreviewBitmap = null
             return@LaunchedEffect
         }
         val next = withContext(Dispatchers.Default) {
-            if (src.isRecycled) null else SnapshotCapture.frameBitmap(src, selectedResolution, framingMode)
+            if (src.isRecycled) {
+                null
+            } else {
+                val framed = if (is360Panorama) {
+                    src
+                } else {
+                    SnapshotCapture.frameBitmap(src, effectiveResolution, framingMode, deviceTier)
+                }
+                if (showPostcardBadge && !is360Panorama) {
+                    val badged = SnapshotCapture.applyPostcardBadge(framed, snapshotMetadata)
+                    if (badged !== framed && framed !== src && !framed.isRecycled) {
+                        framed.recycle()
+                    }
+                    badged
+                } else {
+                    framed
+                }
+            }
         }
         framedPreviewBitmap = next
     }
@@ -255,11 +312,11 @@ fun SnapshotPreviewSheet(
 
     val srcW = rawBitmap?.takeUnless { it.isRecycled }?.width ?: 1920
     val srcH = rawBitmap?.takeUnless { it.isRecycled }?.height ?: 1080
-    val (j2kW, j2kH) = remember(srcW, srcH, selectedResolution) {
-        SnapshotCapture.computeJ2kUploadDimensions(srcW, srcH, selectedResolution)
+    val (j2kW, j2kH) = remember(srcW, srcH, effectiveResolution, deviceTier) {
+        SnapshotCapture.computeJ2kUploadDimensions(srcW, srcH, effectiveResolution, deviceTier = deviceTier)
     }
-    val (localW, localH) = remember(srcW, srcH, selectedResolution) {
-        SnapshotCapture.computeTargetDimensions(srcW, srcH, selectedResolution)
+    val (localW, localH) = remember(srcW, srcH, effectiveResolution, deviceTier) {
+        SnapshotCapture.computeTargetDimensions(srcW, srcH, effectiveResolution, deviceTier = deviceTier)
     }
 
     val hasValidBitmap = rawBitmap != null && !rawBitmap.isRecycled
@@ -282,7 +339,7 @@ fun SnapshotPreviewSheet(
         scrimColor = LocalLinkpoint.current.overlayScrim.copy(alpha = 0.55f),
         contentAlignment = Alignment.BottomCenter,
         scrimTestTag = "snapshot_preview_backdrop",
-    ) { headerFocusRequester ->
+    ) { headerFocusRequester, dismissOverlay ->
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -357,18 +414,13 @@ fun SnapshotPreviewSheet(
                         Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.snapshot_preview_retake))
                     }
-                    IconButton(
-                        onClick = {
-                            if (canDismiss) {
-                                activeUploadJob?.cancel()
-                                activeUploadJob = null
-                                onDismiss()
-                            }
-                        },
+                    ThemedIconButton(
+                        onClick = dismissOverlay,
                         enabled = canDismiss,
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("snapshot_preview_close"),
+                        playInteractionSound = false,
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Close,
@@ -477,17 +529,17 @@ fun SnapshotPreviewSheet(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        SnapshotResolution.entries.forEach { res ->
+                        allowedResolutions.forEach { res ->
                             ThemedChip(
                                 onClick = {
-                                    if (selectedResolution != res) {
+                                    if (effectiveResolution != res) {
                                         onSelectResolution(res)
                                         invalidateQuote()
                                     }
                                 },
                                 label = { Text(res.label) },
                                 modifier = Modifier.testTag("snapshot_preview_res_${res.name.lowercase()}"),
-                                selected = selectedResolution == res,
+                                selected = effectiveResolution == res,
                                 enabled = !isUploadingOrQuoting,
                             )
                         }
@@ -555,6 +607,41 @@ fun SnapshotPreviewSheet(
                     modifier = Modifier.testTag("snapshot_preview_hide_hud_toggle"),
                     summary = stringResource(R.string.snapshot_preview_hide_hud_summary),
                     enabled = !retaking && !isUploadingOrQuoting,
+                )
+
+                // Postcard attribution footer toggle (2D snapshots)
+                if (!is360Panorama) {
+                    ThemedSwitchRow(
+                        title = stringResource(R.string.snapshot_preview_postcard_label),
+                        checked = showPostcardBadge,
+                        onCheckedChange = { enabled ->
+                            showPostcardBadge = enabled
+                            invalidateQuote()
+                        },
+                        modifier = Modifier.testTag("snapshot_preview_postcard_toggle"),
+                        summary = stringResource(R.string.snapshot_preview_postcard_summary),
+                        enabled = !retaking && !isUploadingOrQuoting && !savingToDevice && !sharingSnapshot,
+                    )
+                }
+
+                // Privacy toggle: include region, parcel, and SLURL in metadata & share caption
+                ThemedSwitchRow(
+                    title = stringResource(R.string.snapshot_preview_include_location_label),
+                    checked = includeLocationMetadata,
+                    onCheckedChange = { includeLocationMetadata = it },
+                    modifier = Modifier.testTag("snapshot_preview_include_location_toggle"),
+                    summary = stringResource(R.string.snapshot_preview_include_location_summary),
+                    enabled = !retaking && !savingToDevice && !sharingSnapshot,
+                )
+
+                // Opt-in photographer name attribution
+                ThemedSwitchRow(
+                    title = stringResource(R.string.snapshot_preview_include_photographer_label),
+                    checked = includePhotographerAttribution,
+                    onCheckedChange = { includePhotographerAttribution = it },
+                    modifier = Modifier.testTag("snapshot_preview_include_photographer_toggle"),
+                    summary = stringResource(R.string.snapshot_preview_include_photographer_summary),
+                    enabled = !retaking && !savingToDevice && !sharingSnapshot,
                 )
 
                 // 4. Destination & Fee Metadata Row
@@ -657,70 +744,148 @@ fun SnapshotPreviewSheet(
                     }
                 }
 
-                // 5. Dual Action Bar: Save to Device (free) + Upload to SL / Confirm Upload (L$10)
-                Row(
+                // 5. Action Bar: Save to Device + Share (free) & Upload to SL / Confirm Upload (L$10)
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    ThemedButton(
-                        onClick = {
-                            val bmp = rawBitmap
-                            if (bmp == null || bmp.isRecycled || savingToDevice) return@ThemedButton
-                            savingToDevice = true
-                            inlineStatus = null
-                            inlineStatusIsError = false
-                            scope.launch {
-                                try {
-                                    val saved = SnapshotCapture.saveBitmapToDevice(
-                                        context = ctx,
-                                        bitmap = bmp,
-                                        format = selectedFormat,
-                                        resolution = selectedResolution,
-                                        framingMode = framingMode,
-                                        fileNamePrefix = snapshotName,
-                                    )
-                                    if (saved != null) {
-                                        val msg = ctx.getString(R.string.phototools_status_saved_2d, saved)
-                                        performHaptic(HapticEffect.CONFIRM)
-                                        inlineStatus = msg
-                                        inlineStatusIsError = false
-                                        onStatusMessage(msg)
-                                    } else {
-                                        val msg = ctx.getString(R.string.phototools_status_snapshot_failed)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ThemedButton(
+                            onClick = {
+                                val bmp = rawBitmap
+                                if (bmp == null || bmp.isRecycled || savingToDevice || sharingSnapshot) return@ThemedButton
+                                savingToDevice = true
+                                inlineStatus = null
+                                inlineStatusIsError = false
+                                scope.launch {
+                                    try {
+                                        val saved = SnapshotCapture.saveBitmapToDevice(
+                                            context = ctx,
+                                            bitmap = bmp,
+                                            format = selectedFormat,
+                                            resolution = effectiveResolution,
+                                            framingMode = framingMode,
+                                            fileNamePrefix = snapshotName,
+                                            metadata = snapshotMetadata,
+                                            includePostcardBadge = showPostcardBadge,
+                                            is360Panorama = is360Panorama,
+                                            deviceTier = deviceTier,
+                                        )
+                                        if (saved != null) {
+                                            val msg = ctx.getString(R.string.phototools_status_saved_2d, saved)
+                                            performHaptic(HapticEffect.CONFIRM)
+                                            inlineStatus = msg
+                                            inlineStatusIsError = false
+                                            onStatusMessage(msg)
+                                        } else {
+                                            val msg = ctx.getString(R.string.phototools_status_snapshot_failed)
+                                            performHaptic(HapticEffect.REJECT)
+                                            inlineStatus = msg
+                                            inlineStatusIsError = true
+                                            onStatusMessage(msg)
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        val msg = e.message?.takeIf { it.isNotBlank() }
+                                            ?: ctx.getString(R.string.phototools_status_snapshot_failed)
                                         performHaptic(HapticEffect.REJECT)
                                         inlineStatus = msg
                                         inlineStatusIsError = true
                                         onStatusMessage(msg)
+                                    } finally {
+                                        savingToDevice = false
                                     }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    val msg = e.message?.takeIf { it.isNotBlank() }
-                                        ?: ctx.getString(R.string.phototools_status_snapshot_failed)
-                                    performHaptic(HapticEffect.REJECT)
-                                    inlineStatus = msg
-                                    inlineStatusIsError = true
-                                    onStatusMessage(msg)
-                                } finally {
-                                    savingToDevice = false
                                 }
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("snapshot_preview_save_device"),
-                        variant = ThemedButtonVariant.OUTLINED,
-                        enabled = hasValidBitmap && !retaking && !savingToDevice && uploadState !is SnapshotUploadState.Uploading,
-                        shape = CircleShape,
-                    ) {
-                        Text(
-                            text = stringResource(
-                                if (savingToDevice) R.string.phototools_action_saving else R.string.snapshot_preview_save_device,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("snapshot_preview_save_device"),
+                            variant = ThemedButtonVariant.OUTLINED,
+                            enabled = hasValidBitmap && !retaking && !savingToDevice && !sharingSnapshot && uploadState !is SnapshotUploadState.Uploading,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (savingToDevice) R.string.phototools_action_saving else R.string.snapshot_preview_save_device,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        ThemedButton(
+                            onClick = {
+                                val bmp = rawBitmap
+                                if (bmp == null || bmp.isRecycled || sharingSnapshot || savingToDevice) return@ThemedButton
+                                sharingSnapshot = true
+                                inlineStatus = null
+                                inlineStatusIsError = false
+                                val chooserTitle = ctx.getString(R.string.snapshot_preview_share_chooser_title)
+                                scope.launch {
+                                    try {
+                                        val prepared = SnapshotCapture.prepareShareSnapshotFile(
+                                            context = ctx,
+                                            bitmap = bmp,
+                                            format = selectedFormat,
+                                            resolution = effectiveResolution,
+                                            framingMode = framingMode,
+                                            fileNamePrefix = snapshotName,
+                                            metadata = snapshotMetadata,
+                                            includePostcardBadge = showPostcardBadge,
+                                            is360Panorama = is360Panorama,
+                                            deviceTier = deviceTier,
+                                        )
+                                        if (prepared != null) {
+                                            performHaptic(HapticEffect.CONFIRM)
+                                            SnapshotCapture.launchShareIntent(ctx, prepared, chooserTitle)
+                                        } else {
+                                            val msg = ctx.getString(R.string.snapshot_preview_share_failed)
+                                            performHaptic(HapticEffect.REJECT)
+                                            inlineStatus = msg
+                                            inlineStatusIsError = true
+                                            onStatusMessage(msg)
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        val msg = e.message?.takeIf { it.isNotBlank() }
+                                            ?: ctx.getString(R.string.snapshot_preview_share_failed)
+                                        performHaptic(HapticEffect.REJECT)
+                                        inlineStatus = msg
+                                        inlineStatusIsError = true
+                                        onStatusMessage(msg)
+                                    } finally {
+                                        sharingSnapshot = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("snapshot_preview_share"),
+                            variant = ThemedButtonVariant.TONAL,
+                            enabled = hasValidBitmap && !retaking && !sharingSnapshot && !savingToDevice && uploadState !is SnapshotUploadState.Uploading,
+                            shape = CircleShape,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(
+                                    if (sharingSnapshot) R.string.snapshot_preview_sharing else R.string.snapshot_preview_share,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
 
                     val currentState = uploadState
@@ -740,7 +905,8 @@ fun SnapshotPreviewSheet(
                     val uploadButtonEnabled = hasUploadCap &&
                         hasValidBitmap &&
                         !retaking &&
-                        !isUploadingOrQuoting
+                        !isUploadingOrQuoting &&
+                        !sharingSnapshot
 
                     ThemedButton(
                         onClick = {
@@ -800,11 +966,28 @@ fun SnapshotPreviewSheet(
                                             name = snapshotName,
                                             description = snapshotDescription,
                                             encodeJ2k = {
-                                                SnapshotCapture.encodeBitmapToJ2c(
-                                                    bitmap = bmp,
-                                                    resolution = selectedResolution,
-                                                    framingMode = framingMode,
-                                                )
+                                                val uploadSource = if (showPostcardBadge && !is360Panorama) {
+                                                    val framed = SnapshotCapture.frameBitmap(bmp, effectiveResolution, framingMode, deviceTier)
+                                                    val badged = SnapshotCapture.applyPostcardBadge(framed, snapshotMetadata)
+                                                    if (badged !== framed && framed !== bmp && !framed.isRecycled) {
+                                                        framed.recycle()
+                                                    }
+                                                    badged
+                                                } else {
+                                                    bmp
+                                                }
+                                                try {
+                                                    SnapshotCapture.encodeBitmapToJ2c(
+                                                        bitmap = uploadSource,
+                                                        resolution = if (uploadSource !== bmp) SnapshotResolution.NATIVE else effectiveResolution,
+                                                        framingMode = framingMode,
+                                                        deviceTier = deviceTier,
+                                                    )
+                                                } finally {
+                                                    if (uploadSource !== bmp && !uploadSource.isRecycled) {
+                                                        uploadSource.recycle()
+                                                    }
+                                                }
                                             },
                                             requestQuote = { cleanName, cleanDesc ->
                                                 host.session.requestSnapshotUploadQuote(
@@ -830,7 +1013,7 @@ fun SnapshotPreviewSheet(
                             }
                         },
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("snapshot_preview_upload_action"),
                         variant = ThemedButtonVariant.PRIMARY,

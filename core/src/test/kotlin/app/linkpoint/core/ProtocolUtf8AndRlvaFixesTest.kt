@@ -197,6 +197,157 @@ class ProtocolUtf8AndRlvaFixesTest {
     }
 
     @Test
+    fun `inventory UDP packet builders truncate CJK and emoji strings by UTF-8 bytes without splitting surrogates`() {
+        val cjk254 = "漢".repeat(254) // 762 UTF-8 bytes
+        val emoji254 = "🚀".repeat(254) // 1016 UTF-8 bytes, surrogate pairs
+        val id = UUID.randomUUID()
+        val folder = InventoryFolder(id = id, parentId = id, name = emoji254, typeDefault = -1, version = 1)
+        val itemCjkEmoji = InventoryItem(
+            id = id,
+            parentId = id,
+            name = emoji254,
+            assetType = 10,
+            invType = 10,
+            description = cjk254,
+            assetId = id,
+        )
+        val itemEmojiCjk = itemCjkEmoji.copy(name = cjk254, description = emoji254)
+
+        fun assertValidUtf8Within(decoded: String, maxBytes: Int) {
+            val bytes = decoded.toByteArray(Charsets.UTF_8)
+            assertTrue("Expected <= $maxBytes UTF-8 bytes, got ${bytes.size}", bytes.size <= maxBytes)
+            assertFalse("Decoded string must not contain U+FFFD replacement char", '\uFFFD' in decoded)
+            if (decoded.isNotEmpty()) {
+                assertFalse("Decoded string must not end with lone high surrogate", Character.isHighSurrogate(decoded.last()))
+                assertFalse("Decoded string must not start with lone low surrogate", Character.isLowSurrogate(decoded.first()))
+            }
+        }
+
+        // 1. updateInventoryItem: name <= 63 bytes, description <= 127 bytes
+        for (item in listOf(itemCjkEmoji, itemEmojiCjk)) {
+            val pkt = Messages.updateInventoryItem(id, id, item)
+            val r = WireReader(pkt.body)
+            val _ = r.bytes(16 * 3 + 1 + 16 * 5 + 4 + 4 * 5 + 1 + 16 + 1 + 1 + 4 + 1 + 4)
+            val decodedName = r.str1()
+            val decodedDesc = r.str1()
+            assertEquals(truncateUtf8Bytes(item.name, 63), decodedName)
+            assertEquals(truncateUtf8Bytes(item.description, 127), decodedDesc)
+            assertValidUtf8Within(decodedName, 63)
+            assertValidUtf8Within(decodedDesc, 127)
+        }
+
+        // 2. inventoryDescendents: folder name <= 63 bytes, item name <= 63 bytes, item description <= 127 bytes
+        val descPkt = Messages.inventoryDescendents(
+            folderId = id,
+            ownerId = id,
+            version = 1,
+            descendents = 2,
+            folders = listOf(folder, folder.copy(name = cjk254)),
+            items = listOf(itemCjkEmoji, itemEmojiCjk),
+        )
+        run {
+            val r = WireReader(descPkt.body)
+            val _ = r.bytes(16 + 16 + 4 + 4)
+            assertEquals(2, r.u8())
+            for (expectedName in listOf(emoji254, cjk254)) {
+                val _ = r.bytes(16 + 16 + 1)
+                val decodedFolderName = r.str1()
+                assertEquals(truncateUtf8Bytes(expectedName, 63), decodedFolderName)
+                assertValidUtf8Within(decodedFolderName, 63)
+            }
+            assertEquals(2, r.u8())
+            for (item in listOf(itemCjkEmoji, itemEmojiCjk)) {
+                val _ = r.bytes(16 * 5 + 4 * 5 + 1 + 16 + 1 + 1 + 4 + 1 + 4)
+                val decodedName = r.str1()
+                val decodedDesc = r.str1()
+                val _ = r.bytes(4 + 4)
+                assertEquals(truncateUtf8Bytes(item.name, 63), decodedName)
+                assertEquals(truncateUtf8Bytes(item.description, 127), decodedDesc)
+                assertValidUtf8Within(decodedName, 63)
+                assertValidUtf8Within(decodedDesc, 127)
+            }
+        }
+
+        // 3. rezScript: name <= 254 bytes, description <= 254 bytes
+        for ((name, desc) in listOf(cjk254 to emoji254, emoji254 to cjk254)) {
+            val pkt = Messages.rezScript(id, id, localId = 42L, name = name, description = desc)
+            val r = WireReader(pkt.body)
+            val _ = r.bytes(16 * 3 + 4 + 1 + 16 * 5 + 4 * 5 + 1 + 16 + 1 + 1 + 4 + 1 + 4)
+            val decodedName = r.str1()
+            val decodedDesc = r.str1()
+            assertEquals(truncateUtf8Bytes(name, 254), decodedName)
+            assertEquals(truncateUtf8Bytes(desc, 254), decodedDesc)
+            assertValidUtf8Within(decodedName, 254)
+            assertValidUtf8Within(decodedDesc, 254)
+        }
+
+        // 4. updateTaskInventory: name <= 254 bytes, description <= 254 bytes
+        for (item in listOf(itemCjkEmoji, itemEmojiCjk)) {
+            val pkt = Messages.updateTaskInventory(id, id, localId = 42L, item = item)
+            val r = WireReader(pkt.body)
+            val _ = r.bytes(16 * 2 + 4 + 1 + 16 * 5 + 4 * 5 + 1 + 16 + 1 + 1 + 4 + 1 + 4)
+            val decodedName = r.str1()
+            val decodedDesc = r.str1()
+            assertEquals(truncateUtf8Bytes(item.name, 254), decodedName)
+            assertEquals(truncateUtf8Bytes(item.description, 254), decodedDesc)
+            assertValidUtf8Within(decodedName, 254)
+            assertValidUtf8Within(decodedDesc, 254)
+        }
+
+        // 5. Four 63-byte sibling inventory builders: createInventoryFolder, updateInventoryFolder, moveInventoryItem, copyInventoryItem
+        for (input in listOf(cjk254, emoji254)) {
+            val expected = truncateUtf8Bytes(input, 63)
+
+            val createFolder = Messages.createInventoryFolder(id, id, id, id, name = input)
+            val rCreate = WireReader(createFolder.body)
+            val _ = rCreate.bytes(16 * 4 + 1)
+            val decodedCreate = rCreate.str1()
+            assertEquals(expected, decodedCreate)
+            assertValidUtf8Within(decodedCreate, 63)
+
+            val updateFolder = Messages.updateInventoryFolder(id, id, id, id, name = input)
+            val rUpdate = WireReader(updateFolder.body)
+            val _ = rUpdate.bytes(16 * 2 + 1 + 16 * 2 + 1)
+            val decodedUpdate = rUpdate.str1()
+            assertEquals(expected, decodedUpdate)
+            assertValidUtf8Within(decodedUpdate, 63)
+
+            val moveItem = Messages.moveInventoryItem(id, id, id, id, newName = input)
+            val rMove = WireReader(moveItem.body)
+            val _ = rMove.bytes(16 * 2 + 1 + 1 + 16 * 2)
+            val decodedMove = rMove.str1()
+            assertEquals(expected, decodedMove)
+            assertValidUtf8Within(decodedMove, 63)
+
+            val copyItem = Messages.copyInventoryItem(id, id, id, id, newName = input)
+            val rCopy = WireReader(copyItem.body)
+            val _ = rCopy.bytes(16 * 2 + 1 + 4 + 16 * 3)
+            val decodedCopy = rCopy.str1()
+            assertEquals(expected, decodedCopy)
+            assertValidUtf8Within(decodedCopy, 63)
+        }
+
+        // 6. Edge cases: empty strings produce 1-byte NUL-terminated str1; ASCII within limits is preserved identically.
+        val emptyItem = itemCjkEmoji.copy(name = "", description = "")
+        val emptyUpdate = Messages.updateInventoryItem(id, id, emptyItem)
+        val rEmpty = WireReader(emptyUpdate.body)
+        val _ = rEmpty.bytes(16 * 3 + 1 + 16 * 5 + 4 + 4 * 5 + 1 + 16 + 1 + 1 + 4 + 1 + 4)
+        assertEquals(1, rEmpty.u8())
+        assertEquals(0, rEmpty.u8())
+        assertEquals(1, rEmpty.u8())
+        assertEquals(0, rEmpty.u8())
+
+        val asciiName63 = "a".repeat(63)
+        val asciiDesc127 = "b".repeat(127)
+        val asciiItem = itemCjkEmoji.copy(name = asciiName63, description = asciiDesc127)
+        val asciiUpdate = Messages.updateInventoryItem(id, id, asciiItem)
+        val rAscii = WireReader(asciiUpdate.body)
+        val _ = rAscii.bytes(16 * 3 + 1 + 16 * 5 + 4 + 4 * 5 + 1 + 16 + 1 + 1 + 4 + 1 + 4)
+        assertEquals(asciiName63, rAscii.str1())
+        assertEquals(asciiDesc127, rAscii.str1())
+    }
+
+    @Test
     fun `wearItem blocks before initial wearable sync and transmits only AgentIsNowWearing after sync`() = runBlocking {
         val rootId = UUID.randomUUID()
         val cofId = UUID.randomUUID()

@@ -80,7 +80,7 @@ android {
 
     defaultConfig {
         applicationId = "app.linkpoint.viewer"
-        minSdk = 26
+        minSdk = 29
         targetSdk = 37
         // Keep defaultConfig version fields static so BuildConfig stays stable
         // and Gradle configuration/compilation caches are reused across CI runs.
@@ -177,12 +177,21 @@ android {
                         ?: readDotEnvValue(dotEnvText, "BUG_REPORT_KEY")?.takeIf { it.isNotBlank() },
                 )
             buildConfigField("String", "BUG_REPORT_KEY", escapeBuildConfigString(releaseBugReportKey))
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // Joe's directive (Dec 15, 2026): do NOT minify the shipped
+            // app. R8 kept stripping components the app needs at startup
+            // (#577 Room WorkDatabase_Impl; 2.0.484 ML Kit registrars),
+            // killing release builds before splash. Keep rules are not
+            // the fix; minification stays off.
+            isMinifyEnabled = false
+            isShrinkResources = false
             ndk {
+                // Release APKs intentionally ship ARM ABIs only (verified by
+                // tools/ci/verify_apk_native_alignment.py); ChromeOS runs ARM
+                // binaries via binary translation.
+                //noinspection ChromeOsAbiSupport
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
                 debugSymbolLevel = "FULL"
             }
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -216,10 +225,17 @@ android {
             enableSplit = false
         }
     }
+    sourceSets {
+        getByName("test") {
+            kotlin.directories.add("src/benchmarkTest/kotlin")
+        }
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
         unitTests.all { test ->
+            test.exclude("**/*BenchmarkTest.class")
             test.maxHeapSize = "2g"
             test.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
             test.timeout.set(Duration.ofMinutes(5))
@@ -243,6 +259,11 @@ android {
                     device = "Pixel 6"
                     apiLevel = 34
                     systemImageSource = "aosp-atd"
+                    // Explicit ABI: without it the AGP 9.5 managed-device setup
+                    // task queries an unset testedAbi provider and dies with
+                    // MissingValueException before the emulator even starts
+                    // (Publish #588-#590), blocking every release.
+                    testedAbi = "x86_64"
                 }
             }
         }
@@ -251,7 +272,10 @@ android {
     lint {
         abortOnError = true
         warningsAsErrors = true
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
+        // Release APKs intentionally ship ARM ABIs only (arm64-v8a, armeabi-v7a),
+        // enforced by tools/ci/verify_apk_native_alignment.py.
+        informational += "ChromeOsAbiSupport"
         informational += "LintBaseline"
         informational += "ObsoleteLintCustomCheck"
         error += "LintBaselineFixed"
@@ -285,9 +309,11 @@ abstract class StampReleaseManifestTask : DefaultTask() {
         manifest =
             manifest.replace(
                 Regex("""android:versionName="[^"]*""""),
-                """android:versionName="$name"""",
+                Regex.escapeReplacement("""android:versionName="$name""""),
             )
-        updatedManifest.get().asFile.writeText(manifest, Charsets.UTF_8)
+        val outFile = updatedManifest.get().asFile
+        outFile.parentFile?.mkdirs()
+        outFile.writeText(manifest, Charsets.UTF_8)
     }
 }
 
@@ -327,10 +353,12 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.icons.extended)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.core)
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.fragment)
     implementation(libs.androidx.glance.appwidget)
     implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.webkit)
     implementation(libs.androidx.window)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.filament.android)
@@ -340,9 +368,12 @@ dependencies {
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.ui)
+    implementation(libs.media3.session)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
     implementation(libs.okhttp)
+    implementation(libs.mlkit.language.id)
+    implementation(libs.mlkit.translate)
     implementation(libs.zxing.core)
     implementation(libs.play.services.code.scanner)
     testImplementation(libs.junit)
@@ -367,6 +398,11 @@ dependencies {
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.compose.ui.test.junit4)
+    // Expose WorkManager (already pulled in transitively by androidx.glance:glance-appwidget)
+    // to androidTest so StartupSmokeInstrumentationTest can verify WorkDatabase_Impl.
+    androidTestImplementation(libs.androidx.work.runtime) {
+        isTransitive = false
+    }
 }
 
 // Kotlin 2.4 removed the legacy android.kotlinOptions String jvmTarget
@@ -429,6 +465,22 @@ internal object DesignTokenCodegen {
         return "0xFF$clean"
     }
 
+    private fun hexAlphaToKotlinLong(hex: String): String {
+        val clean = hex.removePrefix("#").uppercase()
+        require(
+            (clean.length == 6 || clean.length == 8) &&
+                clean.all { it in '0'..'9' || it in 'A'..'F' },
+        ) {
+            "Invalid hex color: $hex"
+        }
+        return if (clean.length == 6) {
+            "0xFF$clean"
+        } else {
+            // CSS #RRGGBBAA -> Android ARGB 0xAARRGGBB
+            "0x${clean.substring(6, 8)}${clean.substring(0, 6)}"
+        }
+    }
+
     private fun formatDp(value: Number): String {
         val d = value.toDouble()
         return if (d == d.toLong().toDouble()) "${d.toLong()}.dp" else "$d.dp"
@@ -479,6 +531,7 @@ internal object DesignTokenCodegen {
             val cornerSmall = formatDp(layout["cornerSmallDp"] as Number)
             val cornerMedium = formatDp(layout["cornerMediumDp"] as Number)
             val cornerLarge = formatDp(layout["cornerLargeDp"] as Number)
+            val navr = formatDp(layout["navrDp"] as Number)
             val borderWidth = formatDp(layout["borderWidthDp"] as Number)
             val useVoidBackground = layout["useVoidBackground"] as Boolean
             val uppercaseHeaders = layout["uppercaseHeaders"] as Boolean
@@ -486,6 +539,9 @@ internal object DesignTokenCodegen {
             val bodyFont = layout["bodyFontFamily"] as String
             val spacingUnit = formatDp(layout["spacingUnitDp"] as Number)
             val headerLetterSpacing = formatFloat(layout["headerLetterSpacing"] as Number)
+            val cornerProfile = layout["cornerProfile"] as String
+            val densityProfile = layout["densityProfile"] as String
+            val motionProfile = layout["motionProfile"] as String
             val look = layout["look"] as Map<String, Any?>
             val lookHead = look["head"] as String
             val lookCard = look["card"] as String
@@ -502,6 +558,7 @@ internal object DesignTokenCodegen {
             appendLine("        cornerSmall = $cornerSmall,")
             appendLine("        cornerMedium = $cornerMedium,")
             appendLine("        cornerLarge = $cornerLarge,")
+            appendLine("        navr = $navr,")
             appendLine("        borderWidth = $borderWidth,")
             appendLine("        useVoidBackground = $useVoidBackground,")
             appendLine("        uppercaseHeaders = $uppercaseHeaders,")
@@ -509,6 +566,9 @@ internal object DesignTokenCodegen {
             appendLine("        bodyFontFamily = FontFamily.$bodyFont,")
             appendLine("        spacingUnit = $spacingUnit,")
             appendLine("        headerLetterSpacing = $headerLetterSpacing,")
+            appendLine("        cornerProfile = CornerProfile.$cornerProfile,")
+            appendLine("        densityProfile = DensityProfile.$densityProfile,")
+            appendLine("        motionProfile = MotionProfile.$motionProfile,")
             appendLine("        look = LayoutLook(")
             appendLine("            head = HeadStyle.$lookHead,")
             appendLine("            card = CardStyle.$lookCard,")
@@ -539,6 +599,76 @@ internal object DesignTokenCodegen {
     }
 
     @Suppress("UNCHECKED_CAST")
+    private fun StringBuilder.appendPaletteEffects(effects: Map<String, Any?>) {
+        val shadows = effects["shadows"] as Map<String, Any?>
+        appendLine("            effects = PaletteEffects(")
+        appendLine("                shadows = ShadowEffect(")
+        appendLine("                    enabled = ${shadows["enabled"] as Boolean},")
+        appendLine("                    elevation = ${formatFloat(shadows["elevation"] as Number)},")
+        appendLine("                    blur = ${formatFloat(shadows["blur"] as Number)},")
+        appendLine("                    color = ${hexAlphaToKotlinLong(shadows["color"] as String)},")
+        appendLine("                ),")
+        val blur = effects["blur"] as? Map<String, Any?>
+        if (blur != null) {
+            appendLine("                blur = BlurEffect(")
+            appendLine("                    enabled = ${blur["enabled"] as Boolean},")
+            appendLine("                    radius = ${formatFloat(blur["radius"] as Number)},")
+            appendLine("                ),")
+        }
+        val gradients = effects["gradients"] as? Map<String, Any?>
+        if (gradients != null) {
+            val stops = gradients["stops"] as List<Map<String, Any?>>
+            appendLine("                gradients = GradientEffect(")
+            appendLine("                    enabled = ${gradients["enabled"] as Boolean},")
+            appendLine("                    angle = ${formatFloat(gradients["angle"] as Number)},")
+            appendLine("                    stops = listOf(")
+            for (stop in stops) {
+                appendLine(
+                    "                        GradientStop(" +
+                        "offset = ${formatFloat(stop["offset"] as Number)}, " +
+                        "color = ${hexToKotlinLong(stop["color"] as String)}),",
+                )
+            }
+            appendLine("                    ),")
+            appendLine("                ),")
+        }
+        val metallic = effects["metallic"] as? Map<String, Any?>
+        if (metallic != null) {
+            val grad = metallic["gradient"] as Map<String, String>
+            appendLine("                metallic = MetallicEffect(")
+            appendLine("                    enabled = ${metallic["enabled"] as Boolean},")
+            appendLine("                    variant = MetallicVariant.${metallic["variant"] as String},")
+            appendLine("                    gradient = MetallicGradient(")
+            appendLine("                        base = ${hexToKotlinLong(grad.getValue("base"))},")
+            appendLine("                        highlight = ${hexToKotlinLong(grad.getValue("highlight"))},")
+            appendLine("                        shadow = ${hexToKotlinLong(grad.getValue("shadow"))},")
+            appendLine("                        shimmer = ${hexToKotlinLong(grad.getValue("shimmer"))},")
+            appendLine("                    ),")
+            appendLine("                    intensity = ${formatFloat(metallic["intensity"] as Number)},")
+            appendLine("                ),")
+        }
+        val overlays = effects["overlays"] as? Map<String, Any?>
+        if (overlays != null) {
+            appendLine("                overlays = OverlayEffect(")
+            appendLine("                    enabled = ${overlays["enabled"] as Boolean},")
+            appendLine("                    color = ${hexToKotlinLong(overlays["color"] as String)},")
+            appendLine("                    opacity = ${formatFloat(overlays["opacity"] as Number)},")
+            appendLine("                    blendMode = \"${escapeKotlinString(overlays["blendMode"] as String)}\",")
+            appendLine("                ),")
+        }
+        val shimmer = effects["shimmer"] as? Map<String, Any?>
+        if (shimmer != null) {
+            appendLine("                shimmer = ShimmerEffect(")
+            appendLine("                    enabled = ${shimmer["enabled"] as Boolean},")
+            appendLine("                    speed = ${formatFloat(shimmer["speed"] as Number)},")
+            appendLine("                    intensity = ${formatFloat(shimmer["intensity"] as Number)},")
+            appendLine("                    angle = ${formatFloat(shimmer["angle"] as Number)},")
+            appendLine("                ),")
+        }
+        appendLine("            ),")
+    }
+
+    @Suppress("UNCHECKED_CAST")
     private fun renderPalettes(
         palettes: List<Map<String, Any?>>,
         aliases: Map<String, String>,
@@ -560,6 +690,7 @@ internal object DesignTokenCodegen {
             val note = escapeKotlinString(palette["note"] as String)
             val colors = palette["colors"] as Map<String, String>
             val surfaceTokens = palette["surfaceTokens"] as Map<String, String>
+            val effects = palette["effects"] as? Map<String, Any?>
 
             appendLine("        PaletteDef(")
             appendLine("            key = \"$androidKey\",")
@@ -579,6 +710,9 @@ internal object DesignTokenCodegen {
                 val hex = surfaceTokens[surfaceToken]
                 val expr = if (hex != null) hexToKotlinLong(hex) else "null"
                 appendLine("            $surfaceToken = $expr,")
+            }
+            if (effects != null) {
+                appendPaletteEffects(effects)
             }
             appendLine("        ),")
         }
@@ -626,6 +760,7 @@ abstract class GenerateDesignTokensTask : org.gradle.api.DefaultTask() {
     }
 }
 
+@org.gradle.api.tasks.CacheableTask
 abstract class VerifyDesignTokensParityTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.InputFile
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
@@ -638,6 +773,9 @@ abstract class VerifyDesignTokensParityTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.InputFile
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
     abstract val palettesFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.OutputFile
+    abstract val reportFile: org.gradle.api.file.RegularFileProperty
 
     @org.gradle.api.tasks.TaskAction
     fun verify() {
@@ -661,6 +799,257 @@ abstract class VerifyDesignTokensParityTask : org.gradle.api.DefaultTask() {
                 "Generated design token Kotlin catalogs are out of sync with canonical-tokens.json:\n" +
                     drifted.joinToString("\n") { " - $it" } +
                     "\nRun `./gradlew :app:generateDesignTokens` and commit the updated files.",
+            )
+        }
+        val outFile = reportFile.get().asFile
+        outFile.parentFile?.mkdirs()
+        outFile.writeText("OK\n", Charsets.UTF_8)
+    }
+}
+
+abstract class TestNativeTexcompTask
+@javax.inject.Inject
+constructor(
+    private val execOperations: org.gradle.process.ExecOperations,
+) : org.gradle.api.DefaultTask() {
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val headerFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val sourceFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val testSourceFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.Input
+    abstract val compilerExecutable: org.gradle.api.provider.Property<String>
+
+    @get:org.gradle.api.tasks.OutputDirectory
+    abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+    @org.gradle.api.tasks.TaskAction
+    fun runNativeTests() {
+        val header = headerFile.get().asFile
+        val source = sourceFile.get().asFile
+        val testSource = testSourceFile.get().asFile
+        val compiler = compilerExecutable.get()
+        val outDir = outputDir.get().asFile
+        outDir.mkdirs()
+
+        val binaryName =
+            if (System.getProperty("os.name").lowercase().contains("win")) {
+                "linkpoint_texcomp_test.exe"
+            } else {
+                "linkpoint_texcomp_test"
+            }
+        val binary = outDir.resolve(binaryName)
+        binary.delete()
+
+        val compileResult =
+            try {
+                execOperations.exec {
+                    commandLine(
+                        compiler,
+                        "-std=c++17",
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-I${header.parentFile.absolutePath}",
+                        source.absolutePath,
+                        testSource.absolutePath,
+                        "-o",
+                        binary.absolutePath,
+                    )
+                    isIgnoreExitValue = true
+                }
+            } catch (e: Exception) {
+                throw org.gradle.api.GradleException(
+                    "C++ compiler '$compiler' was not found on PATH or could not be executed. " +
+                        "Install a host C++17 compiler (c++) or set the CXX environment variable.",
+                    e,
+                )
+            }
+        if (compileResult.exitValue != 0) {
+            throw org.gradle.api.GradleException(
+                "Failed to compile linkpoint_texcomp_test with '$compiler' (exit code ${compileResult.exitValue}).",
+            )
+        }
+
+        val testResult =
+            execOperations.exec {
+                commandLine(binary.absolutePath)
+                isIgnoreExitValue = true
+            }
+        if (testResult.exitValue != 0) {
+            throw org.gradle.api.GradleException(
+                "linkpoint_texcomp_test failed (exit code ${testResult.exitValue}).",
+            )
+        }
+    }
+}
+
+abstract class TestNativeJ2kTask
+@javax.inject.Inject
+constructor(
+    private val execOperations: org.gradle.process.ExecOperations,
+) : org.gradle.api.DefaultTask() {
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val headerFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val sourceFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val testSourceFile: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.InputDirectory
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val openjpegDir: org.gradle.api.file.DirectoryProperty
+
+    @get:org.gradle.api.tasks.InputDirectory
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val corpusDir: org.gradle.api.file.DirectoryProperty
+
+    @get:org.gradle.api.tasks.Input
+    abstract val cCompilerExecutable: org.gradle.api.provider.Property<String>
+
+    @get:org.gradle.api.tasks.Input
+    abstract val cxxCompilerExecutable: org.gradle.api.provider.Property<String>
+
+    @get:org.gradle.api.tasks.OutputDirectory
+    abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+    @org.gradle.api.tasks.TaskAction
+    fun runNativeTests() {
+        val header = headerFile.get().asFile
+        val source = sourceFile.get().asFile
+        val testSource = testSourceFile.get().asFile
+        val opjDir = openjpegDir.get().asFile
+        val corpus = corpusDir.get().asFile
+        val cc = cCompilerExecutable.get()
+        val cxx = cxxCompilerExecutable.get()
+        val outDir = outputDir.get().asFile
+        val objDir = outDir.resolve("obj")
+        objDir.mkdirs()
+
+        val isWindows = System.getProperty("os.name").lowercase().contains("win")
+        val binary = outDir.resolve(if (isWindows) "linkpoint_j2k_test.exe" else "linkpoint_j2k_test")
+        binary.delete()
+
+        val openjpegSources =
+            listOf(
+                "bio.c",
+                "cio.c",
+                "dwt.c",
+                "event.c",
+                "function_list.c",
+                "ht_dec.c",
+                "image.c",
+                "invert.c",
+                "j2k.c",
+                "jp2.c",
+                "mct.c",
+                "mqc.c",
+                "openjpeg.c",
+                "opj_clock.c",
+                "opj_malloc.c",
+                "pi.c",
+                "sparse_array.c",
+                "t1.c",
+                "t2.c",
+                "tcd.c",
+                "tgt.c",
+                "thread.c",
+            )
+
+        val objectFiles = mutableListOf<String>()
+        for (cName in openjpegSources) {
+            val cFile = opjDir.resolve(cName)
+            val objFile = objDir.resolve("${cName.removeSuffix(".c")}.o")
+            objFile.delete()
+            val cResult =
+                try {
+                    execOperations.exec {
+                        commandLine(
+                            cc,
+                            "-O2",
+                            "-DOPJ_STATIC",
+                            "-I${opjDir.absolutePath}",
+                            "-c",
+                            cFile.absolutePath,
+                            "-o",
+                            objFile.absolutePath,
+                        )
+                        isIgnoreExitValue = true
+                    }
+                } catch (e: Exception) {
+                    throw org.gradle.api.GradleException(
+                        "C compiler '$cc' was not found on PATH or could not be executed. " +
+                            "Install a host C compiler (cc) or set the CC environment variable.",
+                        e,
+                    )
+                }
+            if (cResult.exitValue != 0) {
+                throw org.gradle.api.GradleException(
+                    "Failed to compile OpenJPEG source '$cName' with '$cc' (exit code ${cResult.exitValue}).",
+                )
+            }
+            objectFiles += objFile.absolutePath
+        }
+
+        val linkCmd =
+            mutableListOf(
+                cxx,
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-DOPJ_STATIC",
+                "-I${header.parentFile.absolutePath}",
+                "-I${opjDir.absolutePath}",
+                source.absolutePath,
+                testSource.absolutePath,
+            )
+        linkCmd.addAll(objectFiles)
+        linkCmd.add("-o")
+        linkCmd.add(binary.absolutePath)
+        if (!isWindows) {
+            linkCmd.add("-lm")
+        }
+
+        val compileResult =
+            try {
+                execOperations.exec {
+                    commandLine(linkCmd)
+                    isIgnoreExitValue = true
+                }
+            } catch (e: Exception) {
+                throw org.gradle.api.GradleException(
+                    "C++ compiler '$cxx' was not found on PATH or could not be executed. " +
+                        "Install a host C++17 compiler (c++) or set the CXX environment variable.",
+                    e,
+                )
+            }
+        if (compileResult.exitValue != 0) {
+            throw org.gradle.api.GradleException(
+                "Failed to compile linkpoint_j2k_test with '$cxx' (exit code ${compileResult.exitValue}).",
+            )
+        }
+
+        val testResult =
+            execOperations.exec {
+                commandLine(binary.absolutePath, corpus.absolutePath)
+                isIgnoreExitValue = true
+            }
+        if (testResult.exitValue != 0) {
+            throw org.gradle.api.GradleException(
+                "linkpoint_j2k_test failed (exit code ${testResult.exitValue}).",
             )
         }
     }
@@ -694,9 +1083,81 @@ val verifyDesignTokensParity =
         snapshotFile.set(canonicalTokensSnapshot)
         layoutPacksFile.set(generatedLayoutPacksKt)
         palettesFile.set(generatedPalettesKt)
+        reportFile.set(layout.buildDirectory.file("reports/design-tokens-parity.txt"))
         mustRunAfter(generateDesignTokens)
     }
 
+val testNativeTexcomp =
+    tasks.register<TestNativeTexcompTask>("testNativeTexcomp") {
+        group = "verification"
+        description = "Compiles and runs host C++17 tests for linkpoint_texcomp using CXX or c++."
+        headerFile.set(layout.projectDirectory.file("src/main/cpp/linkpoint_texcomp.h"))
+        sourceFile.set(layout.projectDirectory.file("src/main/cpp/linkpoint_texcomp.cpp"))
+        testSourceFile.set(layout.projectDirectory.file("src/test/cpp/linkpoint_texcomp_test.cpp"))
+        compilerExecutable.set(
+            providers
+                .environmentVariable("CXX")
+                .map { it.trim().ifEmpty { "c++" } }
+                .orElse("c++"),
+        )
+        outputDir.set(layout.buildDirectory.dir("native-tests/texcomp"))
+    }
+
+val testNativeJ2k =
+    tasks.register<TestNativeJ2kTask>("testNativeJ2k") {
+        group = "verification"
+        description = "Compiles and runs host C++17 OpenJPEG decoder tests for linkpoint_j2k using CC/cc and CXX/c++."
+        headerFile.set(layout.projectDirectory.file("src/main/cpp/linkpoint_j2k.h"))
+        sourceFile.set(layout.projectDirectory.file("src/main/cpp/linkpoint_j2k.cpp"))
+        testSourceFile.set(layout.projectDirectory.file("src/test/cpp/linkpoint_j2k_test.cpp"))
+        openjpegDir.set(layout.projectDirectory.dir("src/main/cpp/third_party/openjpeg"))
+        corpusDir.set(rootProject.layout.projectDirectory.dir("core/src/test/resources/j2k"))
+        cCompilerExecutable.set(
+            providers
+                .environmentVariable("CC")
+                .map { it.trim().ifEmpty { "cc" } }
+                .orElse("cc"),
+        )
+        cxxCompilerExecutable.set(
+            providers
+                .environmentVariable("CXX")
+                .map { it.trim().ifEmpty { "c++" } }
+                .orElse("c++"),
+        )
+        outputDir.set(layout.buildDirectory.dir("native-tests/j2k"))
+    }
+
 tasks.named("check") {
-    dependsOn(verifyDesignTokensParity)
+    dependsOn(verifyDesignTokensParity, testNativeTexcomp, testNativeJ2k)
+}
+
+tasks.register<Test>("benchmarkTest") {
+    group = "verification"
+    description = "Runs opt-in wall-clock microbenchmark tests for :app in isolation."
+    useJUnit()
+    include("**/*BenchmarkTest.class")
+    maxHeapSize = "2g"
+    maxParallelForks = 1
+    timeout.set(Duration.ofMinutes(10))
+    dependsOn(prepareRobolectricDependencies)
+    jvmArgumentProviders.add(
+        RobolectricOfflineArgProvider(
+            prepareRobolectricDependencies.map { it.destinationDir },
+        ),
+    )
+    testLogging {
+        events(TestLogEvent.FAILED, TestLogEvent.SKIPPED)
+        exceptionFormat = TestExceptionFormat.FULL
+        showExceptions = true
+        showCauses = true
+        showStackTraces = true
+    }
+}
+
+afterEvaluate {
+    val debugUnitTestTask = tasks.findByName("testDebugUnitTest") as? Test ?: return@afterEvaluate
+    tasks.named<Test>("benchmarkTest").configure {
+        testClassesDirs = debugUnitTestTask.testClassesDirs
+        classpath = debugUnitTestTask.classpath
+    }
 }

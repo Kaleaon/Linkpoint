@@ -28,11 +28,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.net.toUri
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import app.linkpoint.core.DeviceTier
-import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.locale.AppLocaleController
 import app.linkpoint.viewer.voice.VoiceCallNotifications
 import app.linkpoint.viewer.widgets.PresenceWidgetDeepLink
@@ -57,13 +57,7 @@ class MainActivity :
     private var inputManager: InputManager? = null
 
     override fun attachBaseContext(newBase: Context) {
-        val languageTag = Prefs.readAppLanguageTag(newBase)
-        val wrapped = if (languageTag.isNotEmpty()) {
-            AppLocaleController.wrapContext(newBase, languageTag)
-        } else {
-            LocalizedContextProvider.wrap(newBase)
-        }
-        super.attachBaseContext(wrapped)
+        super.attachBaseContext(AppLocaleController.wrapContext(newBase))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,7 +82,7 @@ class MainActivity :
         installKeyInterceptingWindowCallback()
         inputManager = getSystemService(InputManager::class.java)
         inputManager?.registerInputDeviceListener(this, null)
-        host.worldInput.refreshConnectedGamepads()
+        val _ = runCatching { host.worldInput.refreshConnectedGamepads() }
         if (savedInstanceState == null) {
             handleIncomingIntent(host, intent)
         }
@@ -117,11 +111,23 @@ class MainActivity :
         }
     }
 
+    override fun onPause() {
+        if (::host.isInitialized) handleActivityPaused(host.worldInput, host.worldHaptics)
+        super.onPause()
+    }
+
     override fun onStop() {
         // Session stays alive in ViewerService; IMs/groups/local chat/alerts notify from there and
         // AgentPause throttles background simulator traffic after ~10s with no visible activities.
         if (::host.isInitialized) host.onActivityStopped()
         super.onStop()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (::host.isInitialized) {
+            host.recordUserActivity()
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -181,14 +187,10 @@ class MainActivity :
     private fun updateWindowColorMode(batterySaverEnabled: Boolean) {
         val powerManager = getSystemService(PowerManager::class.java)
         val osPowerSaveMode = runCatching { powerManager?.isPowerSaveMode == true }.getOrDefault(false)
-        val thermalThrottling = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                (powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >=
-                    PowerManager.THERMAL_STATUS_MODERATE
-            }.getOrDefault(false)
-        } else {
-            false
-        }
+        val thermalThrottling = runCatching {
+            (powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >=
+                PowerManager.THERMAL_STATUS_MODERATE
+        }.getOrDefault(false)
         val profile = WorldRenderOptimization.resolveColorGradingOutputProfile(
             phototoolsGradingActive = false,
             displayWideColorGamut = isDisplayWideColorGamut(),
@@ -202,8 +204,10 @@ class MainActivity :
         } else {
             ActivityInfo.COLOR_MODE_DEFAULT
         }
-        if (window.colorMode != desiredColorMode) {
-            window.colorMode = desiredColorMode
+        val _ = runCatching {
+            if (window.colorMode != desiredColorMode) {
+                window.colorMode = desiredColorMode
+            }
         }
     }
 
@@ -321,7 +325,7 @@ class MainActivity :
     }
 
     override fun onInputDeviceRemoved(deviceId: Int) {
-        if (::host.isInitialized) handleInputDeviceRemoved(host.worldInput)
+        if (::host.isInitialized) handleInputDeviceRemoved(host.worldInput, deviceId, host.worldHaptics)
     }
 
     override fun onInputDeviceChanged(deviceId: Int) {
@@ -330,7 +334,7 @@ class MainActivity :
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (::host.isInitialized) handleWindowFocusChanged(hasFocus, host.worldInput)
+        if (::host.isInitialized) handleWindowFocusChanged(hasFocus, host.worldInput, host.worldHaptics)
     }
 
     private fun installKeyInterceptingWindowCallback() {
@@ -361,28 +365,9 @@ class MainActivity :
     private fun handleIncomingIntent(host: ViewerHost, intent: android.content.Intent?) {
         if (intent == null) return
         if (BuildConfig.DEBUG) handleDebugIntent(host, intent)
-        if (intent.action == VoiceCallNotifications.ACTION_CALL_BACK_MISSED_CALL) {
-            val request = VoiceCallNotifications.parseCallBackRequest(
-                sessionIdRaw = intent.getStringExtra(VoiceCallNotifications.EXTRA_VOICE_SESSION_ID),
-                callerIdRaw = intent.getStringExtra(VoiceCallNotifications.EXTRA_VOICE_CALLER_ID),
-                labelRaw = intent.getStringExtra(VoiceCallNotifications.EXTRA_VOICE_CALL_LABEL),
-                isGroupCall = intent.getBooleanExtra(VoiceCallNotifications.EXTRA_VOICE_IS_GROUP_CALL, false),
-            )
-            intent.action = null
-            intent.removeExtra(VoiceCallNotifications.EXTRA_VOICE_SESSION_ID)
-            intent.removeExtra(VoiceCallNotifications.EXTRA_VOICE_CALLER_ID)
-            intent.removeExtra(VoiceCallNotifications.EXTRA_VOICE_CALL_LABEL)
-            intent.removeExtra(VoiceCallNotifications.EXTRA_VOICE_IS_GROUP_CALL)
-            if (request != null) {
-                host.callBackMissedVoiceCall(
-                    sessionId = request.sessionId,
-                    label = request.label,
-                    isGroupCall = request.isGroupCall,
-                    targetAgentId = request.callerId,
-                )
-            } else {
-                host.openVoiceCallUi()
-            }
+        if (app.linkpoint.viewer.update.UpdateNotifications.isInstallReadyIntent(intent)) {
+            app.linkpoint.viewer.update.UpdateNotifications.clearFromIntent(intent)
+            host.updates.onInstallNotificationTapped()
             return
         }
         if (intent.action == app.linkpoint.viewer.voice.VoiceCallNotifications.ACTION_OPEN_VOICE_UI ||
@@ -399,19 +384,16 @@ class MainActivity :
             host.requestAppNavigation(tab = destination.tabName)
             return
         }
-        LauncherShortcutPlanner.parseFromIntent(intent)?.let { shortcutAction ->
-            LauncherShortcutPlanner.clearFromIntent(intent)
-            LauncherShortcutPublisher.reportUsed(applicationContext, shortcutAction)
-            host.handleLauncherShortcut(shortcutAction)
-            return
-        }
         NotificationDeepLink.parseFromIntent(intent)?.let { deepLink ->
             NotificationDeepLink.clearFromIntent(intent)
             host.handleNotificationDeepLink(deepLink)
         }
-        if (intent.action == Intent.ACTION_SEND) {
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             val mimeType = intent.type
-            val parsed = InboundShareParser.parseIntent(intent)
+            val parsed = InboundShareParser.parseIntent(
+                intent = intent,
+                ownPackageName = applicationContext.packageName,
+            )
             val sourceAppLabel = resolveReferrerAppLabel()
             InboundShareParser.clearFromIntent(intent)
             when (parsed) {
@@ -453,12 +435,79 @@ class MainActivity :
                     }
                 }
 
+                is InboundShareResult.SharedImageBatch -> {
+                    val uris = parsed.uriStrings.mapNotNull { raw -> runCatching { raw.toUri() }.getOrNull() }
+                    if (uris.isEmpty()) {
+                        Toast.makeText(this, getString(R.string.inbound_share_error_invalid_uri), Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    if (parsed.truncatedCount > 0) {
+                        Toast.makeText(
+                            this,
+                            getString(R.string.inbound_share_batch_truncated, InboundShareParser.MAX_SHARED_IMAGE_BATCH_COUNT),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    lifecycleScope.launch {
+                        val stagedBatch = withContext(Dispatchers.IO) {
+                            InboundShareStager.stageSharedUris(applicationContext, uris)
+                        }
+                        if (stagedBatch.oversizedCount > 0) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                resources.getQuantityString(
+                                    R.plurals.inbound_share_batch_skipped_oversized,
+                                    stagedBatch.oversizedCount,
+                                    stagedBatch.oversizedCount,
+                                    InboundShareParser.MAX_SHARED_IMAGE_MB,
+                                ),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        if (stagedBatch.readyItems.isNotEmpty()) {
+                            host.handleInboundSharedImageBatch(
+                                batchDirPath = stagedBatch.batchDir.absolutePath,
+                                items = stagedBatch.readyItems.map { item ->
+                                    PendingInboundUpload.StagedImageItem(
+                                        filePath = item.file.absolutePath,
+                                        displayName = item.displayName,
+                                    )
+                                },
+                                sourceAppLabel = sourceAppLabel,
+                            )
+                        } else if (stagedBatch.oversizedCount == 0) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                getString(R.string.inbound_share_error_unreadable),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                }
+
                 is InboundShareResult.SharedSlurl -> {
                     val _ = host.handleExternalSlurl(parsed.slurl)
                 }
 
                 is InboundShareResult.SharedText -> {
-                    host.handleInboundSharedText(parsed.text, parsed.subject)
+                    val directTarget = parsed.directShareTarget
+                    if (directTarget != null) {
+                        parsed.shortcutId?.let { id ->
+                            val _ = runCatching { ShortcutManagerCompat.reportShortcutUsed(applicationContext, id) }
+                        }
+                        host.handleDirectShareText(
+                            target = directTarget,
+                            text = parsed.text,
+                            subject = parsed.subject,
+                            sourceAppLabel = sourceAppLabel,
+                        )
+                    } else {
+                        host.handleInboundSharedText(
+                            text = parsed.text,
+                            subject = parsed.subject,
+                            sourceAppLabel = sourceAppLabel,
+                        )
+                    }
                 }
 
                 is InboundShareResult.InvalidUri -> {
@@ -484,10 +533,7 @@ class MainActivity :
         val refPackage = referrer?.takeIf { it.scheme == "android-app" }?.host?.takeIf { it.isNotBlank() }
             ?: return null
         if (refPackage == packageName) return null
-        return runCatching {
-            val appInfo = packageManager.getApplicationInfo(refPackage, 0)
-            packageManager.getApplicationLabel(appInfo).toString().trim().takeIf { it.isNotEmpty() }
-        }.getOrNull()
+        return resolveApplicationLabel(packageManager, refPackage)
     }
 
     /**
@@ -517,22 +563,54 @@ class MainActivity :
     }
 }
 
+internal fun resolveApplicationLabel(
+    packageManager: PackageManager,
+    packageName: String,
+): String? = runCatching {
+    val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        packageManager.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0))
+    } else {
+        @Suppress("DEPRECATION")
+        packageManager.getApplicationInfo(packageName, 0)
+    }
+    packageManager.getApplicationLabel(appInfo).toString().trim().takeIf { it.isNotEmpty() }
+}.getOrNull()
+
 internal fun shouldAutoRequestNotificationPermission(
     sdkInt: Int,
     isGranted: Boolean,
     alreadyRequested: Boolean,
 ): Boolean = sdkInt >= Build.VERSION_CODES.TIRAMISU && !isGranted && !alreadyRequested
 
-internal fun handleInputDeviceRemoved(worldInput: app.linkpoint.viewer.input.WorldInputController) {
-    worldInput.onHardwareDeviceRemoved()
+internal fun handleActivityPaused(
+    worldInput: app.linkpoint.viewer.input.WorldInputController,
+    worldHaptics: app.linkpoint.viewer.ui.components.WorldHapticEngine? = null,
+) {
+    worldInput.clearHeld()
+    worldHaptics?.cancelAll()
+}
+
+internal fun handleInputDeviceRemoved(
+    worldInput: app.linkpoint.viewer.input.WorldInputController,
+    deviceId: Int? = null,
+    worldHaptics: app.linkpoint.viewer.ui.components.WorldHapticEngine? = null,
+) {
+    if (deviceId != null) {
+        worldHaptics?.cancelGamepad(deviceId)
+    } else {
+        worldHaptics?.cancelAll()
+    }
+    worldInput.onHardwareDeviceRemoved(deviceId)
 }
 
 internal fun handleWindowFocusChanged(
     hasFocus: Boolean,
     worldInput: app.linkpoint.viewer.input.WorldInputController,
+    worldHaptics: app.linkpoint.viewer.ui.components.WorldHapticEngine? = null,
 ) {
     if (!hasFocus) {
         worldInput.clearHeld()
+        worldHaptics?.cancelAll()
     }
 }
 

@@ -2,37 +2,65 @@ package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.image.TextureFetcher
+import app.linkpoint.core.image.TextureUsage
 import app.linkpoint.core.scene.MeshFace
+import app.linkpoint.core.scene.PredictiveTextureUsageHint
 import app.linkpoint.core.scene.PrimParams
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.world.NativeBufferPool
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Effective VRAM budget: the user's setting, clamped to 64..1024 MB and to at
- * most 40% of the Java heap (the shared pools are heap-resident; issues
- * #44/#50/#37 OOM/LMK reports came from budgets sized without the heap).
+ * Effective VRAM budget delegated to [RenderMemoryBudget.effectiveVramBudgetMb] so all callers
+ * resolve identical physical-RAM and heap-aware ceilings from a single canonical table.
  */
-internal fun effectiveVramBudgetMb(requestedMb: Int, maxHeapBytes: Long): Int {
-    val heapCapMb = (maxHeapBytes / (1024L * 1024L) * 2L / 5L).toInt()
-    return requestedMb.coerceIn(64, 1024).coerceAtMost(heapCapMb.coerceAtLeast(64))
-}
+internal fun effectiveVramBudgetMb(
+    requestedMb: Int,
+    maxHeapBytes: Long,
+    totalMemBytes: Long = 0L,
+    isLowRamDevice: Boolean = false,
+): Int = RenderMemoryBudget.effectiveVramBudgetMb(
+    requestedMb = requestedMb,
+    memoryProfile = DeviceMemoryProfile(
+        totalPhysicalRamBytes = totalMemBytes,
+        isLowRamDevice = isLowRamDevice,
+        maxJavaHeapBytes = maxHeapBytes,
+    ),
+)
+
+/**
+ * Physical-RAM-aware effective VRAM budget: uses [DeviceMemoryProfile.totalPhysicalRamBytes]
+ * and [DeviceMemoryProfile.isLowRamDevice] when available so `android:largeHeap="true"` cannot
+ * inflate low-RAM devices past safe LMK ceilings.
+ */
+internal fun effectiveVramBudgetMb(requestedMb: Int, memoryProfile: DeviceMemoryProfile?): Int = RenderMemoryBudget.effectiveVramBudgetMb(
+    requestedMb = requestedMb,
+    memoryProfile = memoryProfile,
+)
 
 /**
  * Backend-agnostic lookup key for tessellated/decoded geometry shared across Filament and OpenGL ES.
  */
 sealed interface SharedGeometryKey {
-    data class Prim(val params: PrimParams, val mirrorMask: Int) : SharedGeometryKey
+    data class Prim(val params: PrimParams, val mirrorMask: Int, val detail: Int = 24) : SharedGeometryKey
     data class Mesh(val assetId: UUID, val lod: String, val mirrorMask: Int) : SharedGeometryKey
-    data class Sculpt(val assetId: UUID, val type: Int, val mirrorMask: Int) : SharedGeometryKey
+    data class Sculpt(val assetId: UUID, val type: Int, val mirrorMask: Int, val gridSize: Int = 32) : SharedGeometryKey
     data class RiggedMesh(
         val assetId: UUID,
         val lod: String,
         val maxBoneIndex: Int,
         val maxBonesLimit: Int = 255,
-    ) : SharedGeometryKey
+    ) : SharedGeometryKey {
+        companion object {
+            val AVATAR_BODY_MESH_ASSET_ID: UUID = UUID.fromString("00000000-0000-4000-8000-0000a0a7a700")
+            const val AVATAR_BODY_LOD: String = "body"
+        }
+    }
 }
 
 /**
@@ -159,10 +187,32 @@ class SharedRenderResourcePool(
     maxTexturePoolBytes: Long = DEFAULT_MAX_TEXTURE_POOL_BYTES,
     maxGeometryPoolBytes: Long = DEFAULT_MAX_GEOMETRY_POOL_BYTES,
     maxRiggedGeometryPoolBytes: Long = DEFAULT_MAX_RIGGED_GEOMETRY_POOL_BYTES,
+    maxTextureStagingPoolBytes: Long = DEFAULT_TEXTURE_STAGING_POOL_BYTES,
+    maxGeometryScratchPoolBytes: Long = DEFAULT_GEOMETRY_SCRATCH_POOL_BYTES,
+    totalMemBytes: Long = 0L,
+    isLowRamDevice: Boolean = false,
+    streamerWorkerExecutor: ExecutorService? = null,
 ) {
     private val textureLock = Any()
     private val geometryLock = Any()
     private val backendSwapPinDepth = AtomicInteger(0)
+    private val textureEpoch = AtomicLong(0L)
+
+    internal fun currentTextureEpoch(): Long = textureEpoch.get()
+
+    internal fun advanceTextureEpoch(): Long = synchronized(textureLock) {
+        textureEpoch.incrementAndGet()
+    }
+
+    @Volatile private var deviceTotalMemBytes: Long = totalMemBytes.coerceAtLeast(0L)
+
+    @Volatile private var deviceIsLowRam: Boolean = isLowRamDevice
+
+    /** Record physical device RAM metadata so [updateVramBudgetMb] enforces physical RAM caps. */
+    fun configureDeviceMemory(totalMemBytes: Long, isLowRamDevice: Boolean) {
+        deviceTotalMemBytes = totalMemBytes.coerceAtLeast(0L)
+        deviceIsLowRam = isLowRamDevice
+    }
 
     @Volatile var maxTexturePoolBytes: Long = maxTexturePoolBytes.coerceAtLeast(MIN_POOL_BYTES)
         private set
@@ -202,19 +252,23 @@ class SharedRenderResourcePool(
     /** Shared direct-buffer staging pool for texture uploads (OpenGL ES & Filament). */
     val textureStagingPool = NativeBufferPool(
         minSlabBytes = 4 * 1024,
-        maxRetainedSlabBytes = 4 * 1024 * 1024,
-        maxTotalRetainedBytes = 12L * 1024L * 1024L,
+        maxRetainedSlabBytes = DEFAULT_TEXTURE_STAGING_SLAB_BYTES,
+        maxTotalRetainedBytes = maxTextureStagingPoolBytes,
     )
 
     /** Shared direct-buffer scratch pool for `SurfaceOrientation` tangent packing & vertex staging. */
     val geometryScratchPool = NativeBufferPool(
         minSlabBytes = 4 * 1024,
-        maxRetainedSlabBytes = 2 * 1024 * 1024,
-        maxTotalRetainedBytes = 8L * 1024L * 1024L,
+        maxRetainedSlabBytes = DEFAULT_GEOMETRY_SCRATCH_SLAB_BYTES,
+        maxTotalRetainedBytes = maxGeometryScratchPoolBytes,
     )
 
     /** Asynchronous texture streaming & priority pre-fetching coordinator shared across backends. */
-    val textureStreamer = SharedTextureStreamer(this)
+    val textureStreamer = if (streamerWorkerExecutor != null) {
+        SharedTextureStreamer(this, workerExecutor = streamerWorkerExecutor, ownsExecutor = false)
+    } else {
+        SharedTextureStreamer(this)
+    }
 
     val textureCount: Int get() = synchronized(textureLock) { textureLru.size }
     val texturePoolBytes: Long get() = synchronized(textureLock) { _texturePoolBytes }
@@ -227,18 +281,67 @@ class SharedRenderResourcePool(
     val geometryMisses: Long get() = synchronized(geometryLock) { _geometryMisses }
     val packedHits: Long get() = synchronized(geometryLock) { _packedHits }
 
-    /** Update shared texture & geometry RAM budgets proportionally to Settings -> VRAM Budget. */
-    fun updateVramBudgetMb(vramBudgetMb: Int) {
-        // Issues #44/#50/#37: the pools live in the Java heap, so a fixed
-        // 256 MB budget on a 256 MB-heap device is an OOM by construction.
-        // Cap the effective budget at 40% of the actual heap.
-        val clampedMb = effectiveVramBudgetMb(vramBudgetMb, Runtime.getRuntime().maxMemory()).toLong()
-        val nextTexCap = (clampedMb / 2L).coerceIn(32L, 256L) * 1024L * 1024L
-        val nextGeomCap = (clampedMb / 3L).coerceIn(32L, 192L) * 1024L * 1024L
+    /** Apply a precomputed [MemoryBudgetProfile] across texture, geometry, rigged, and native staging pools. */
+    fun applyBudgetProfile(profile: MemoryBudgetProfile) {
+        if (profile.totalDeviceRamBytes > 0L) {
+            deviceTotalMemBytes = profile.totalDeviceRamBytes
+        }
+        if (profile.isLowRamDevice) {
+            deviceIsLowRam = true
+        }
+        val nextTexCap = profile.sharedTexturePoolBytes.coerceAtLeast(MIN_POOL_BYTES)
+        val nextGeomCap = profile.sharedGeometryPoolBytes.coerceAtLeast(MIN_POOL_BYTES)
+        val nextRiggedCap = profile.sharedRiggedGeometryPoolBytes.coerceAtLeast(MIN_POOL_BYTES)
         maxTexturePoolBytes = nextTexCap
         maxGeometryPoolBytes = nextGeomCap
-        synchronized(textureLock) { evictTexturesToBudgetLocked(nextTexCap) }
-        synchronized(geometryLock) { evictGeometryToBudgetLocked(nextGeomCap) }
+        maxRiggedGeometryPoolBytes = nextRiggedCap
+        textureStagingPool.resize(
+            newMaxTotalRetainedBytes = profile.textureStagingPoolBytes,
+            newMaxRetainedSlabBytes = profile.textureStagingSlabBytes,
+        )
+        geometryScratchPool.resize(
+            newMaxTotalRetainedBytes = profile.geometryScratchPoolBytes,
+            newMaxRetainedSlabBytes = profile.geometryScratchSlabBytes,
+        )
+        val evictedTextures = synchronized(textureLock) { evictTexturesToBudgetLocked(nextTexCap) }
+        notifyTexturesEvicted(evictedTextures)
+        textureStreamer.updateMaxReadyForGpuBytes(SharedTextureStreamer.capForTexturePoolBytes(nextTexCap))
+        synchronized(geometryLock) {
+            evictGeometryToBudgetLocked(nextGeomCap)
+            evictRiggedGeometryToBudgetLocked(minOf(nextGeomCap, nextRiggedCap))
+        }
+    }
+
+    /** Update shared texture, geometry, rigged, and native staging budgets using [DeviceMemoryProfile]. */
+    fun updateVramBudgetMb(
+        vramBudgetMb: Int,
+        memoryProfile: DeviceMemoryProfile,
+    ) {
+        applyBudgetProfile(
+            MemoryBudgetProfile.forDevice(
+                maxHeapBytes = memoryProfile.maxJavaHeapBytes,
+                totalDeviceRamBytes = memoryProfile.totalPhysicalRamBytes,
+                vramBudgetMb = vramBudgetMb,
+                isLowRamDevice = memoryProfile.isLowRamDevice,
+            ),
+        )
+    }
+
+    /** Update shared texture, geometry, rigged geometry, and native staging budgets proportionally to Settings -> VRAM Budget. */
+    fun updateVramBudgetMb(
+        vramBudgetMb: Int,
+        maxHeapBytes: Long = Runtime.getRuntime().maxMemory(),
+        totalDeviceRamBytes: Long = deviceTotalMemBytes,
+        isLowRamDevice: Boolean = deviceIsLowRam,
+    ) {
+        applyBudgetProfile(
+            MemoryBudgetProfile.forDevice(
+                maxHeapBytes = maxHeapBytes,
+                totalDeviceRamBytes = totalDeviceRamBytes,
+                vramBudgetMb = vramBudgetMb,
+                isLowRamDevice = isLowRamDevice,
+            ),
+        )
     }
 
     /** Retrieve a pooled decoded texture without re-decoding or hitting disk. */
@@ -263,34 +366,69 @@ class SharedRenderResourcePool(
      */
     fun putTexture(id: UUID, data: TextureData): SharedTextureEntry {
         val dataBytes = estimateTextureBytes(data)
-        synchronized(textureLock) {
-            val existing = textureLru[id]
-            if (existing != null && existing.data.pixelFormat == data.pixelFormat) {
-                if (!existing.data.isPreviewMip && data.isPreviewMip) {
-                    return existing
-                }
-                if (existing.data.isPreviewMip && data.isPreviewMip && existing.data.targetMaxDimension > data.targetMaxDimension) {
-                    return existing
-                }
+        var evictedTextures: List<UUID> = emptyList()
+        val stored = synchronized(textureLock) {
+            putTextureLocked(id, data, dataBytes) { evictedTextures = it }
+        }
+        notifyTexturesEvicted(evictedTextures)
+        return stored
+    }
+
+    /**
+     * Store decoded [TextureData] in the cross-backend LRU pool only if [textureEpoch] still
+     * matches [expectedEpoch] while holding [textureLock]. Returns `null` if the pool was cleared
+     * or aggressively trimmed since the async decode was dispatched.
+     */
+    internal fun putTextureIfEpochMatches(
+        id: UUID,
+        data: TextureData,
+        expectedEpoch: Long,
+    ): SharedTextureEntry? {
+        if (textureEpoch.get() != expectedEpoch) return null
+        val dataBytes = estimateTextureBytes(data)
+        var evictedTextures: List<UUID> = emptyList()
+        val stored = synchronized(textureLock) {
+            if (textureEpoch.get() != expectedEpoch) return@synchronized null
+            putTextureLocked(id, data, dataBytes) { evictedTextures = it }
+        } ?: return null
+        if (evictedTextures.isNotEmpty() && textureEpoch.get() == expectedEpoch) {
+            notifyTexturesEvicted(evictedTextures)
+        }
+        return stored
+    }
+
+    private inline fun putTextureLocked(
+        id: UUID,
+        data: TextureData,
+        dataBytes: Long,
+        onEvicted: (List<UUID>) -> Unit,
+    ): SharedTextureEntry {
+        val existing = textureLru[id]
+        if (existing != null && existing.data.usage == data.usage && existing.data.pixelFormat == data.pixelFormat) {
+            if (!existing.data.isPreviewMip && data.isPreviewMip) {
+                return existing
             }
-            val candidate = SharedTextureEntry(
-                id = id,
-                data = data,
-                dataBytes = dataBytes,
-            )
-            val entryBytes = candidate.totalBytes
-            if (entryBytes > maxTexturePoolBytes) {
-                // Too large for the configured pool budget; do not wipe the rest of the cache.
-                return candidate
+            if (existing.data.isPreviewMip && data.isPreviewMip && existing.data.targetMaxDimension > data.targetMaxDimension) {
+                return existing
             }
-            if (existing != null) {
-                _texturePoolBytes = (_texturePoolBytes - existing.totalBytes).coerceAtLeast(0L)
-            }
-            textureLru[id] = candidate
-            _texturePoolBytes += entryBytes
-            evictTexturesToBudgetLocked(maxTexturePoolBytes, protectKey = id)
+        }
+        val candidate = SharedTextureEntry(
+            id = id,
+            data = data,
+            dataBytes = dataBytes,
+        )
+        val entryBytes = candidate.totalBytes
+        if (entryBytes > maxTexturePoolBytes) {
+            // Too large for the configured pool budget; do not wipe the rest of the cache.
             return candidate
         }
+        if (existing != null) {
+            _texturePoolBytes = (_texturePoolBytes - existing.totalBytes).coerceAtLeast(0L)
+        }
+        textureLru[id] = candidate
+        _texturePoolBytes += entryBytes
+        onEvicted(evictTexturesToBudgetLocked(maxTexturePoolBytes, protectKey = id))
+        return candidate
     }
 
     /**
@@ -360,6 +498,25 @@ class SharedRenderResourcePool(
         return removedIds.size
     }
 
+    /**
+     * Purge pooled decoded texture entries that no longer match the active resolution cap:
+     * - When lowered (`newMaxDimension < previousMaxDimension`), evicts entries larger than [newMaxDimension].
+     * - When raised (`newMaxDimension > previousMaxDimension`), evicts entries decoded below [newMaxDimension]
+     *   so close surfaces can upgrade cleanly from cached J2K bytes.
+     */
+    fun onMaxTextureDimensionChanged(previousMaxDimension: Int, newMaxDimension: Int): Int {
+        if (previousMaxDimension == newMaxDimension) return 0
+        return if (newMaxDimension < previousMaxDimension) {
+            purgeTexturesWhere { data ->
+                maxOf(data.width, data.height) > newMaxDimension || data.targetMaxDimension > newMaxDimension
+            }
+        } else {
+            purgeTexturesWhere { data ->
+                data.targetMaxDimension < newMaxDimension
+            }
+        }
+    }
+
     /** Request an asynchronous texture stream into the shared pool at [priorityTier]. */
     fun requestTextureAsync(
         fetcher: TextureFetcher,
@@ -368,8 +525,8 @@ class SharedRenderResourcePool(
         distanceSq: Float,
         targetMaxDimension: Int = fetcher.maxDimension,
         highPriority: Boolean = priorityTier <= PriorityTextureLoadQueue.TIER_OTHER_AVATAR_OR_HUD,
-        prepareTopDownSlab: Boolean = false,
         enqueueGpuUploadIfPooled: Boolean = false,
+        usage: TextureUsage = TextureUsage.LINEAR_DATA,
     ): SharedTextureEntry? = textureStreamer.requestStreamAsync(
         fetcher = fetcher,
         id = id,
@@ -377,8 +534,8 @@ class SharedRenderResourcePool(
         distanceSq = distanceSq,
         targetMaxDimension = targetMaxDimension,
         highPriority = highPriority,
-        prepareTopDownSlab = prepareTopDownSlab,
         enqueueGpuUploadIfPooled = enqueueGpuUploadIfPooled,
+        usage = usage,
     )
 
     /** Enqueue a lower-priority predictive mip pre-fetch into the shared pool. */
@@ -387,13 +544,13 @@ class SharedRenderResourcePool(
         id: UUID,
         targetMaxDimension: Int = TextureFetcher.DEFAULT_PRELOAD_MIP_DIM,
         priorityScore: Float = 0f,
-        prepareTopDownSlab: Boolean = false,
+        usageHint: PredictiveTextureUsageHint? = null,
     ): Boolean = textureStreamer.prefetchMipAsync(
         fetcher = fetcher,
         id = id,
         targetMaxDimension = targetMaxDimension,
         priorityScore = priorityScore,
-        prepareTopDownSlab = prepareTopDownSlab,
+        usageHint = usageHint,
     )
 
     /** Dispatch queued async decodes in priority order (visible objects strictly preempt pre-fetches). */
@@ -401,12 +558,10 @@ class SharedRenderResourcePool(
         fetcher: TextureFetcher,
         maxDispatches: Int = SharedTextureStreamer.DEFAULT_MAX_DISPATCHES,
         maxConcurrentPrefetchActive: Int = SharedTextureStreamer.DEFAULT_MAX_CONCURRENT_PREFETCH_ACTIVE,
-        prepareTopDownSlab: Boolean = false,
     ): Int = textureStreamer.pumpAsyncStreams(
         fetcher = fetcher,
         maxDispatches = maxDispatches,
         maxConcurrentPrefetchActive = maxConcurrentPrefetchActive,
-        prepareTopDownSlab = prepareTopDownSlab,
     )
 
     fun enqueueReadyForGpuIfPooled(
@@ -414,7 +569,8 @@ class SharedRenderResourcePool(
         priorityTier: Int,
         distanceSq: Float,
         highPriority: Boolean = priorityTier <= PriorityTextureLoadQueue.TIER_OTHER_AVATAR_OR_HUD,
-    ): Boolean = textureStreamer.enqueueReadyForGpuIfPooled(id, priorityTier, distanceSq, highPriority)
+        usageHint: PredictiveTextureUsageHint? = null,
+    ): Boolean = textureStreamer.enqueueReadyForGpuIfPooled(id, priorityTier, distanceSq, highPriority, usageHint)
 
     fun streamState(id: UUID): TextureStreamState? = textureStreamer.streamState(id)
 
@@ -544,19 +700,21 @@ class SharedRenderResourcePool(
         textureStagingPool.clear()
         geometryScratchPool.clear()
         if (aggressive) {
-            textureStreamer.clear()
             synchronized(textureLock) {
+                val _ = textureEpoch.incrementAndGet()
                 textureLru.clear()
                 _texturePoolBytes = 0L
             }
+            textureStreamer.clear()
             synchronized(geometryLock) {
                 geometryLru.clear()
                 _geometryPoolBytes = 0L
             }
         } else {
-            synchronized(textureLock) {
+            val evictedTextures = synchronized(textureLock) {
                 evictTexturesToBudgetLocked(maxTexturePoolBytes / 2L)
             }
+            notifyTexturesEvicted(evictedTextures)
             synchronized(geometryLock) {
                 evictGeometryToBudgetLocked(maxGeometryPoolBytes / 2L)
             }
@@ -565,13 +723,14 @@ class SharedRenderResourcePool(
 
     /** Clear all cached textures, geometry, packed buffers, streaming queues, and scratch pools (e.g., on disconnect). */
     fun clear() {
-        textureStreamer.clear()
-        textureStagingPool.clear()
-        geometryScratchPool.clear()
         synchronized(textureLock) {
+            val _ = textureEpoch.incrementAndGet()
             textureLru.clear()
             _texturePoolBytes = 0L
         }
+        textureStreamer.clear()
+        textureStagingPool.clear()
+        geometryScratchPool.clear()
         synchronized(geometryLock) {
             geometryLru.clear()
             _geometryPoolBytes = 0L
@@ -630,14 +789,23 @@ class SharedRenderResourcePool(
         )
     }
 
-    private fun evictTexturesToBudgetLocked(targetBytes: Long, protectKey: UUID? = null) {
-        if (_texturePoolBytes <= targetBytes) return
+    private fun evictTexturesToBudgetLocked(targetBytes: Long, protectKey: UUID? = null): List<UUID> {
+        if (_texturePoolBytes <= targetBytes) return emptyList()
+        val evicted = ArrayList<UUID>()
         val it = textureLru.entries.iterator()
         while (it.hasNext() && _texturePoolBytes > targetBytes) {
             val next = it.next()
             if (next.key == protectKey) continue
             _texturePoolBytes = (_texturePoolBytes - next.value.totalBytes).coerceAtLeast(0L)
+            evicted += next.key
             it.remove()
+        }
+        return evicted
+    }
+
+    private fun notifyTexturesEvicted(evictedIds: List<UUID>) {
+        for (id in evictedIds) {
+            textureStreamer.onTextureEvictedFromPool(id)
         }
     }
 
@@ -652,11 +820,33 @@ class SharedRenderResourcePool(
         }
     }
 
+    private fun evictRiggedGeometryToBudgetLocked(targetRiggedBytes: Long, protectKey: SharedGeometryKey? = null) {
+        var riggedBytes = 0L
+        for ((key, entry) in geometryLru) {
+            if (key is SharedGeometryKey.RiggedMesh) {
+                riggedBytes += entry.totalBytes
+            }
+        }
+        if (riggedBytes <= targetRiggedBytes) return
+        val it = geometryLru.entries.iterator()
+        while (it.hasNext() && riggedBytes > targetRiggedBytes) {
+            val next = it.next()
+            if (next.key !is SharedGeometryKey.RiggedMesh || next.key == protectKey) continue
+            riggedBytes = (riggedBytes - next.value.totalBytes).coerceAtLeast(0L)
+            _geometryPoolBytes = (_geometryPoolBytes - next.value.totalBytes).coerceAtLeast(0L)
+            it.remove()
+        }
+    }
+
     companion object {
         const val MIN_POOL_BYTES = 1024L
         const val DEFAULT_MAX_TEXTURE_POOL_BYTES = 128L * 1024L * 1024L
         const val DEFAULT_MAX_GEOMETRY_POOL_BYTES = 96L * 1024L * 1024L
         const val DEFAULT_MAX_RIGGED_GEOMETRY_POOL_BYTES = 24L * 1024L * 1024L
+        const val DEFAULT_TEXTURE_STAGING_POOL_BYTES = 12L * 1024L * 1024L
+        const val DEFAULT_TEXTURE_STAGING_SLAB_BYTES = 4 * 1024 * 1024
+        const val DEFAULT_GEOMETRY_SCRATCH_POOL_BYTES = 8L * 1024L * 1024L
+        const val DEFAULT_GEOMETRY_SCRATCH_SLAB_BYTES = 2 * 1024 * 1024
         private const val TEXTURE_OBJECT_OVERHEAD_BYTES = 128L
 
         fun estimateTextureBytes(data: TextureData): Long {

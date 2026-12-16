@@ -11,11 +11,11 @@ import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.Vec4
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
-import java.util.UUID
-import kotlin.math.sqrt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
+import kotlin.math.sqrt
 
 class AvatarKinematicsAndGroundingTest {
 

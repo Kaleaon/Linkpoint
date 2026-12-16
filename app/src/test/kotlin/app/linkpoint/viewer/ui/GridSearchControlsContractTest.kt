@@ -29,9 +29,48 @@ class GridSearchControlsContractTest {
         assertTrue("General maturity chip must be wired", src.contains("grid_search_maturity_g"))
         assertTrue("Moderate maturity chip must be wired", src.contains("grid_search_maturity_m"))
         assertTrue("Adult maturity chip must be wired", src.contains("grid_search_maturity_a"))
-        assertTrue("Category selector chip must be wired for Places and Classifieds", src.contains("grid_search_category_chip"))
+        assertTrue("Category selector chip must be wired for Places, Events, and Classifieds", src.contains("grid_search_category_chip"))
+        assertTrue("Category selector dropdown must support Events", src.contains("GridSearchCategories.EVENTS"))
         assertTrue("Region filter chip must be wired for Places", src.contains("grid_search_region_chip"))
         assertTrue("Region filter dialog must guard world text input focus", src.contains("grid_search_region_input"))
+
+        // Advanced filter drawer restricted to Land Sales with explicit Apply/Reset actions and no duplicate quick filters
+        assertTrue(
+            "Advanced filter toggle/drawer must be restricted to Land Sales",
+            src.contains("val supportsAdvancedFilters = tab == GridSearchTab.LAND_SALES"),
+        )
+        assertTrue("Land Sales drawer must expose Apply Filters button", src.contains("grid_search_filter_apply"))
+        assertTrue("Land Sales drawer must expose Reset button", src.contains("grid_search_filter_reset"))
+        assertFalse(
+            "Filter drawer must not duplicate Maturity chips",
+            src.contains("grid_search_filter_maturity_"),
+        )
+        assertFalse(
+            "Filter drawer must not duplicate CategoryChipStrip",
+            src.contains("CategoryChipStrip"),
+        )
+
+        // Single async loading surface and stationary per-item inspection / group-join spinners
+        assertFalse(
+            "GridSearchScreen must not stack top-level SkeletonCardList above LinkpointAsyncStateContainer",
+            src.contains("SkeletonCardList"),
+        )
+        assertTrue(
+            "Item inspections must track active item ID for inline loading feedback",
+            src.contains("inspectingItemId"),
+        )
+        assertTrue(
+            "SearchResultCard must render inline loading state",
+            src.contains("grid_search_result_loading"),
+        )
+        assertTrue(
+            "Inline spinners must use CrystalLoader",
+            src.contains("CrystalLoader("),
+        )
+        assertFalse(
+            "GridSearchScreen must not use raw CircularProgressIndicator",
+            src.contains("CircularProgressIndicator"),
+        )
 
         // Pagination footer bar
         assertTrue("Pagination bar must be rendered", src.contains("grid_search_pagination_bar"))

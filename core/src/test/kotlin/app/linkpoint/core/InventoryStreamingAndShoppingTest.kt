@@ -25,6 +25,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
@@ -211,11 +212,14 @@ class InventoryStreamingAndShoppingTest {
         val parsedUci = Messages.parse(Msg.UpdateCreateInventoryItem, uciBytes) as Incoming.UpdateCreateInventoryItem
         assertEquals(agentId, parsedUci.agentId)
         assertTrue(parsedUci.simApproved)
+        assertEquals(txId, parsedUci.transactionId)
+        assertEquals(listOf(42L), parsedUci.callbackIds)
         assertEquals(1, parsedUci.items.size)
         val uciItem = parsedUci.items.single()
         assertEquals(itemId, uciItem.id)
         assertEquals(folderId, uciItem.parentId)
         assertEquals(creatorId, uciItem.creatorId)
+        assertEquals(assetId, uciItem.assetId)
         assertEquals(0x00008000L, uciItem.nextOwnerMask)
         assertEquals(2, uciItem.saleType)
         assertEquals(150, uciItem.salePrice)
@@ -259,20 +263,243 @@ class InventoryStreamingAndShoppingTest {
             .toByteArray()
 
         val parsedBulk = Messages.parse(Msg.BulkUpdateInventory, bulkBytes) as Incoming.BulkUpdateInventory
+        assertEquals(agentId, parsedBulk.agentId)
+        assertEquals(txId, parsedBulk.transactionId)
         assertEquals(1, parsedBulk.folders.size)
         assertEquals(bulkFolderId, parsedBulk.folders[0].id)
         assertEquals(receivedId, parsedBulk.folders[0].parentId)
         assertEquals(-1, parsedBulk.folders[0].typeDefault)
         assertEquals("Cyberpunk Jacket Vendor", parsedBulk.folders[0].name)
 
+        assertEquals(listOf(99L), parsedBulk.callbackIds)
         assertEquals(1, parsedBulk.items.size)
         val bulkItem = parsedBulk.items[0]
         assertEquals(bulkItemId, bulkItem.id)
         assertEquals(bulkFolderId, bulkItem.parentId)
+        assertEquals(assetId, bulkItem.assetId)
         assertEquals(7, bulkItem.assetType)
         assertEquals("Styling Guide", bulkItem.name)
         assertEquals(0x0000C000L, bulkItem.nextOwnerMask)
         assertEquals(0x87654321L, bulkItem.crc32)
+    }
+
+    private fun WireWriter.writeInventoryItemBlock(
+        itemId: UUID,
+        folderId: UUID,
+        callbackId: Long,
+        callbackBeforeFolder: Boolean,
+        creatorId: UUID,
+        ownerId: UUID,
+        assetId: UUID,
+        assetType: Int,
+        invType: Int,
+        name: String,
+        description: String,
+        crc: Long,
+    ): WireWriter {
+        val base = uuid(itemId)
+        val withOrder = if (callbackBeforeFolder) {
+            base.u32(callbackId).uuid(folderId)
+        } else {
+            base.uuid(folderId).u32(callbackId)
+        }
+        return withOrder
+            .uuid(creatorId)
+            .uuid(ownerId)
+            .uuid(Messages.NULL_UUID)
+            .u32(0x7FFFFFFFL)
+            .u32(0x0008C000L)
+            .u32(0L)
+            .u32(0L)
+            .u32(0x00008000L)
+            .bool(false)
+            .uuid(assetId)
+            .u8(assetType and 0xFF)
+            .u8(invType and 0xFF)
+            .u32(0L)
+            .u8(0)
+            .s32(0)
+            .str1(name)
+            .str1(description)
+            .s32(1700000000)
+            .u32(crc)
+    }
+
+    @Test
+    fun messagesParseDecodesMultiItemNullAssetAndTruncatedInventoryBlocks() {
+        val agentId = UUID.randomUUID()
+        val txId = UUID.randomUUID()
+        val creatorId = UUID.randomUUID()
+        val folderA = UUID.randomUUID()
+        val folderB = UUID.randomUUID()
+        val item1 = UUID.randomUUID()
+        val item2 = UUID.randomUUID()
+        val asset1 = UUID.randomUUID()
+
+        // Multi-item UpdateCreateInventoryItem with NULL_UUID asset on second item
+        val multiUciBytes = WireWriter()
+            .uuid(agentId)
+            .bool(true)
+            .uuid(txId)
+            .u8(2)
+            .writeInventoryItemBlock(
+                itemId = item1,
+                folderId = folderA,
+                callbackId = 101L,
+                callbackBeforeFolder = false,
+                creatorId = creatorId,
+                ownerId = agentId,
+                assetId = asset1,
+                assetType = 6,
+                invType = 6,
+                name = "Item One",
+                description = "First",
+                crc = 0x11111111L,
+            )
+            .writeInventoryItemBlock(
+                itemId = item2,
+                folderId = folderB,
+                callbackId = 202L,
+                callbackBeforeFolder = false,
+                creatorId = creatorId,
+                ownerId = agentId,
+                assetId = Messages.NULL_UUID,
+                assetType = 7,
+                invType = 7,
+                name = "Item Two",
+                description = "No asset",
+                crc = 0x22222222L,
+            )
+            .toByteArray()
+
+        val parsedMultiUci = Messages.parse(Msg.UpdateCreateInventoryItem, multiUciBytes) as Incoming.UpdateCreateInventoryItem
+        assertEquals(listOf(101L, 202L), parsedMultiUci.callbackIds)
+        assertEquals(2, parsedMultiUci.items.size)
+        assertEquals(item1, parsedMultiUci.items[0].id)
+        assertEquals(folderA, parsedMultiUci.items[0].parentId)
+        assertEquals(asset1, parsedMultiUci.items[0].assetId)
+        assertEquals(item2, parsedMultiUci.items[1].id)
+        assertEquals(folderB, parsedMultiUci.items[1].parentId)
+        assertNull(parsedMultiUci.items[1].assetId)
+
+        // Multi-item BulkUpdateInventory with NULL_UUID asset on first item
+        val multiBulkBytes = WireWriter()
+            .uuid(agentId)
+            .uuid(txId)
+            .u8(0) // FolderData count
+            .u8(2) // ItemData count
+            .writeInventoryItemBlock(
+                itemId = item1,
+                folderId = folderA,
+                callbackId = 303L,
+                callbackBeforeFolder = true,
+                creatorId = creatorId,
+                ownerId = agentId,
+                assetId = Messages.NULL_UUID,
+                assetType = 7,
+                invType = 7,
+                name = "Bulk Null Asset",
+                description = "First bulk",
+                crc = 0x33333333L,
+            )
+            .writeInventoryItemBlock(
+                itemId = item2,
+                folderId = folderB,
+                callbackId = 404L,
+                callbackBeforeFolder = true,
+                creatorId = creatorId,
+                ownerId = agentId,
+                assetId = asset1,
+                assetType = 6,
+                invType = 6,
+                name = "Bulk Real Asset",
+                description = "Second bulk",
+                crc = 0x44444444L,
+            )
+            .toByteArray()
+
+        val parsedMultiBulk = Messages.parse(Msg.BulkUpdateInventory, multiBulkBytes) as Incoming.BulkUpdateInventory
+        assertEquals(listOf(303L, 404L), parsedMultiBulk.callbackIds)
+        assertEquals(2, parsedMultiBulk.items.size)
+        assertEquals(item1, parsedMultiBulk.items[0].id)
+        assertEquals(folderA, parsedMultiBulk.items[0].parentId)
+        assertNull(parsedMultiBulk.items[0].assetId)
+        assertEquals(item2, parsedMultiBulk.items[1].id)
+        assertEquals(folderB, parsedMultiBulk.items[1].parentId)
+        assertEquals(asset1, parsedMultiBulk.items[1].assetId)
+
+        // Truncated second item block (mid-block IllegalArgumentException) preserves first item & callbackId
+        val truncatedUciBytes = WireWriter()
+            .uuid(agentId)
+            .bool(true)
+            .uuid(txId)
+            .u8(2)
+            .writeInventoryItemBlock(
+                itemId = item1,
+                folderId = folderA,
+                callbackId = 505L,
+                callbackBeforeFolder = false,
+                creatorId = creatorId,
+                ownerId = agentId,
+                assetId = asset1,
+                assetType = 6,
+                invType = 6,
+                name = "Complete Item",
+                description = "Survives truncation",
+                crc = 0x55555555L,
+            )
+            .uuid(item2) // Incomplete second item block
+            .toByteArray()
+
+        val parsedTruncatedUci = Messages.parse(Msg.UpdateCreateInventoryItem, truncatedUciBytes) as Incoming.UpdateCreateInventoryItem
+        assertEquals(1, parsedTruncatedUci.items.size)
+        assertEquals(listOf(505L), parsedTruncatedUci.callbackIds)
+        assertEquals(item1, parsedTruncatedUci.items[0].id)
+
+        // Truncated second item block in BulkUpdateInventory (0 remaining bytes after first item)
+        val eofBulkBytes = WireWriter()
+            .uuid(agentId)
+            .uuid(txId)
+            .u8(0) // FolderData count
+            .u8(2) // Claims 2 items, only 1 encoded
+            .writeInventoryItemBlock(
+                itemId = item1,
+                folderId = folderA,
+                callbackId = 606L,
+                callbackBeforeFolder = true,
+                creatorId = creatorId,
+                ownerId = agentId,
+                assetId = asset1,
+                assetType = 6,
+                invType = 6,
+                name = "Only Complete Bulk Item",
+                description = "Survives EOF",
+                crc = 0x66666666L,
+            )
+            .toByteArray()
+
+        val parsedEofBulk = Messages.parse(Msg.BulkUpdateInventory, eofBulkBytes) as Incoming.BulkUpdateInventory
+        assertEquals(1, parsedEofBulk.items.size)
+        assertEquals(listOf(606L), parsedEofBulk.callbackIds)
+        assertEquals(item1, parsedEofBulk.items[0].id)
+
+        // Truncated FolderData in BulkUpdateInventory gates ItemData decoding
+        val truncatedFolderBulkBytes = WireWriter()
+            .uuid(agentId)
+            .uuid(txId)
+            .u8(2) // Claims 2 folders, second is truncated
+            .uuid(folderA)
+            .uuid(receivedId)
+            .u8((-1) and 0xFF)
+            .str1("Complete Folder")
+            .uuid(folderB) // Incomplete second folder
+            .toByteArray()
+
+        val parsedTruncatedFolderBulk = Messages.parse(Msg.BulkUpdateInventory, truncatedFolderBulkBytes) as Incoming.BulkUpdateInventory
+        assertEquals(1, parsedTruncatedFolderBulk.folders.size)
+        assertEquals(folderA, parsedTruncatedFolderBulk.folders[0].id)
+        assertTrue(parsedTruncatedFolderBulk.items.isEmpty())
+        assertTrue(parsedTruncatedFolderBulk.callbackIds.isEmpty())
     }
 
     @Test

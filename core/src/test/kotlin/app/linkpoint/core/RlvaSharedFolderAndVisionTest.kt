@@ -11,8 +11,13 @@ import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.PendingOffer
+import app.linkpoint.core.model.WearableLayerOrderPlanner
+import app.linkpoint.core.model.WearableType
+import app.linkpoint.core.model.WornWearable
+import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.UrlConnectionHttp
+import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.CameraSnapPreset
 import app.linkpoint.core.scene.Vec3
@@ -249,6 +254,58 @@ class RlvaSharedFolderAndVisionTest {
     }
 
     @Test
+    fun `run and sit gates support alwaysrun temprun sitground bare sittp numeric sittp min distance and detach release`() {
+        val rlva = RlvaEngine(enabled = false)
+        val collarId = UUID.randomUUID()
+        val cuffId = UUID.randomUUID()
+
+        // Opt-in when disabled: commands are ignored and all run/sit gates allow access.
+        rlva.processCommand(collarId, "Collar", "@alwaysrun=n,temprun=n,sitground=n,sittp=n")
+        assertTrue(rlva.canAlwaysRun())
+        assertTrue(rlva.canTempRun())
+        assertTrue(rlva.canSitGround())
+        assertNull(rlva.maxSitDistanceMeters())
+
+        // Enable RLVa and apply bare @sittp (1.5 m default) + run/sitground locks.
+        rlva.enabled = true
+        rlva.processCommand(collarId, "Collar", "@alwaysrun=n,temprun=n,sitground=n,sittp=n")
+        assertFalse(rlva.canAlwaysRun())
+        assertFalse(rlva.canTempRun())
+        assertFalse(rlva.canSitGround())
+        assertEquals(1.5f, rlva.maxSitDistanceMeters() ?: -1f, 1e-3f)
+
+        // Second object imposes a stricter numeric @sittp:0.8 -> minimum distance wins.
+        rlva.processCommand(cuffId, "Cuff", "@sittp:0.8=n")
+        assertEquals(0.8f, rlva.maxSitDistanceMeters() ?: -1f, 1e-3f)
+
+        // A looser rule from the same object does not weaken the stricter limit.
+        rlva.processCommand(cuffId, "Cuff", "@sittp:3.5=n")
+        assertEquals(0.8f, rlva.maxSitDistanceMeters() ?: -1f, 1e-3f)
+
+        // Detaching the cuff releases @sittp:0.8 and restores collar's 1.5 m bare @sittp limit.
+        rlva.releaseObject(cuffId)
+        assertEquals(1.5f, rlva.maxSitDistanceMeters() ?: -1f, 1e-3f)
+        assertFalse(rlva.canAlwaysRun())
+        assertFalse(rlva.canTempRun())
+        assertFalse(rlva.canSitGround())
+
+        // Detaching the collar clears all remaining restrictions.
+        rlva.releaseObject(collarId)
+        assertTrue(rlva.canAlwaysRun())
+        assertTrue(rlva.canTempRun())
+        assertTrue(rlva.canSitGround())
+        assertNull(rlva.maxSitDistanceMeters())
+
+        // Numeric @sittp alone (including 0 m) and negative values ignored.
+        rlva.processCommand(collarId, "Collar", "@sittp:-2=n,sittp:2.5=n")
+        assertEquals(2.5f, rlva.maxSitDistanceMeters() ?: -1f, 1e-3f)
+        rlva.processCommand(cuffId, "Cuff", "@sittp:0=n")
+        assertEquals(0f, rlva.maxSitDistanceMeters() ?: -1f, 1e-3f)
+        rlva.clearAll()
+        assertNull(rlva.maxSitDistanceMeters())
+    }
+
+    @Test
     fun `viewer session enforces fartouch tplure teleportHome and setenv gates end to end`(): Unit = runBlocking {
         MockGrid().start().use { grid ->
             val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
@@ -452,10 +509,10 @@ class RlvaSharedFolderAndVisionTest {
                 assertTrue(cuffId in cofLinksAfterAttach)
                 assertTrue(Msg.RezSingleAttachmentFromInv in grid.packetsReceived)
 
-                // 4. Global @detach=n must NOT block scripted @detach:Outfits/Casual=force when folder is unlocked.
-                grid.sendOwnerSay(relayId, "Relay", "@detach=n")
+                // 4. Global @remattach=n must NOT block scripted @detach:Outfits/Casual=force when folder is unlocked.
+                grid.sendOwnerSay(relayId, "Relay", "@remattach=n")
                 delay(50)
-                assertFalse("Manual detach must still be blocked by global @detach=n", session.detachInventoryItem(cuffId))
+                assertFalse("Manual detach must still be blocked by global @remattach=n", session.detachInventoryItem(cuffId))
 
                 val detachesBefore = grid.packetsReceived.count { it == Msg.DetachAttachmentIntoInv }
                 grid.sendOwnerSay(relayId, "Relay", "@detach:Outfits/Casual=force,getinvworn:Outfits=104")
@@ -592,6 +649,514 @@ class RlvaSharedFolderAndVisionTest {
                 val worn = session.wornItemIdsSnapshot()
                 assertTrue(shirtId in worn)
                 assertTrue(cuffId in worn)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    private fun decodeAgentIsNowWearing(body: ByteArray): List<Pair<UUID, Int>> {
+        val r = WireReader(body)
+        r.uuid() // AgentID
+        r.uuid() // SessionID
+        val count = r.u8()
+        return List(count) { r.uuid() to r.u8() }
+    }
+
+    @Test
+    fun `shared attach prefetches AT_LINK targets for linked shape and zero-flag clothing without opening source folders`(): Unit = runBlocking {
+        val cofId = UUID(0, 90)
+        val bodyPartsId = UUID(0, 91)
+        val clothingId = UUID(0, 92)
+        val rlvRootId = UUID(0, 93)
+        val outfitsId = UUID(0, 94)
+        val linkedOutfitId = UUID(0, 95)
+
+        val shapeId = UUID(30, 1)
+        val shapeAssetId = UUID(31, 1)
+        val shapeLinkId = UUID(32, 1)
+        val shirtId = UUID(30, 2)
+        val shirtAssetId = UUID(31, 2)
+        val shirtLinkId = UUID(32, 2)
+
+        val wornPackets = java.util.concurrent.CopyOnWriteArrayList<List<Pair<UUID, Int>>>()
+        val grid = MockGrid().apply {
+            onUdpPacket = { pkt ->
+                if (pkt.messageId == Msg.AgentIsNowWearing) {
+                    wornPackets += decodeAgentIsNowWearing(pkt.body)
+                }
+            }
+            extraSkeletonFolders += listOf(
+                MockGrid.MockInventoryFolderSpec(cofId, MockGrid.INV_ROOT, "Current Outfit", typeDefault = 46),
+                MockGrid.MockInventoryFolderSpec(bodyPartsId, MockGrid.INV_ROOT, "Body Parts", typeDefault = 13),
+                MockGrid.MockInventoryFolderSpec(clothingId, MockGrid.INV_ROOT, "Clothing", typeDefault = 5),
+                MockGrid.MockInventoryFolderSpec(rlvRootId, MockGrid.INV_ROOT, "#RLV", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(outfitsId, rlvRootId, "Outfits", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(linkedOutfitId, outfitsId, "LinkedOutfit", typeDefault = -1),
+            )
+            // Real targets live in unloaded Body Parts & Clothing folders.
+            extraFolderItems[bodyPartsId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = shapeId,
+                    parentId = bodyPartsId,
+                    name = "Custom Shape",
+                    assetType = 13,
+                    invType = 18,
+                    assetId = shapeAssetId,
+                    flags = 0, // SHAPE
+                ),
+            )
+            extraFolderItems[clothingId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = shirtId,
+                    parentId = clothingId,
+                    name = "Zero-Flag Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = shirtAssetId,
+                    flags = 4, // SHIRT
+                ),
+            )
+            // #RLV/Outfits/LinkedOutfit contains AT_LINK items with flags == 0 (standard AISv3 link shape).
+            extraFolderItems[linkedOutfitId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = shapeLinkId,
+                    parentId = linkedOutfitId,
+                    name = "Custom Shape",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = shapeId,
+                    flags = 0,
+                ),
+                MockGrid.MockInventoryItemSpec(
+                    id = shirtLinkId,
+                    parentId = linkedOutfitId,
+                    name = "Zero-Flag Shirt",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = shirtId,
+                    flags = 0,
+                ),
+            )
+        }
+
+        grid.start().use {
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "rlv-linked-wearable-test"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                session.setRlvaEnabled(true)
+
+                val relayId = UUID.randomUUID()
+                grid.sendOwnerSay(relayId, "Relay", "@attach:Outfits/LinkedOutfit=force,getinvworn:Outfits=110")
+                val reply = grid.awaitState(timeoutMs = 5_000L, what = "reply on channel 110") { g ->
+                    g.chatMessagesWithChannel.firstOrNull { it.first == 110 }?.second
+                }
+                assertTrue("Expected LinkedOutfit worn in getinvworn reply: $reply", reply.contains("LinkedOutfit|30"))
+
+                // FetchInventory2 must fetch both target items without opening Body Parts or Clothing folders.
+                assertTrue("Shape target must be fetched via FetchInventory2", shapeId in grid.inventoryItemRequests)
+                assertTrue("Shirt target must be fetched via FetchInventory2", shirtId in grid.inventoryItemRequests)
+                assertFalse("Body Parts folder must remain unopened", bodyPartsId in grid.inventoryFolderRequests)
+                assertFalse("Clothing folder must remain unopened", clothingId in grid.inventoryFolderRequests)
+
+                // Worn wearables must hold target item and asset UUIDs, never link UUIDs or NULL_UUID.
+                val wornShape = session.wornWearables.value[WearableType.SHAPE]?.singleOrNull()
+                val wornShirt = session.wornWearables.value[WearableType.SHIRT]?.singleOrNull()
+                assertNotNull("Linked shape must be equipped", wornShape)
+                assertNotNull("Zero-flag clothing link must be equipped", wornShirt)
+                assertEquals(shapeId, wornShape!!.itemId)
+                assertEquals(shapeAssetId, wornShape.assetId)
+                assertEquals(shirtId, wornShirt!!.itemId)
+                assertEquals(shirtAssetId, wornShirt.assetId)
+
+                // Outbound packet must be AgentIsNowWearing (never AgentWearablesUpdate) with target IDs.
+                assertFalse("Client must never send outbound AgentWearablesUpdate", Msg.AgentWearablesUpdate in grid.packetsReceived)
+                assertTrue("AgentIsNowWearing must be sent", wornPackets.isNotEmpty())
+                val lastWorn = wornPackets.last()
+                assertTrue(shapeId to WearableType.SHAPE.code in lastWorn)
+                assertTrue(shirtId to WearableType.SHIRT.code in lastWorn)
+                assertFalse(lastWorn.any { (id, _) -> id == shapeLinkId || id == shirtLinkId })
+                assertFalse(lastWorn.any { (id, code) -> id == Messages.NULL_UUID && (code == WearableType.SHAPE.code || code == WearableType.SHIRT.code) })
+
+                // COF must contain links targeting the resolved items.
+                val cofTargets = session.inventory.value.items[cofId].orEmpty().mapNotNull { it.assetId }.toSet()
+                assertTrue(shapeId in cofTargets)
+                assertTrue(shirtId in cofTargets)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `shared attach skips broken wearable links without corrupting worn wearables or sending NULL_UUID`(): Unit = runBlocking {
+        val cofId = UUID(0, 100)
+        val clothingId = UUID(0, 101)
+        val rlvRootId = UUID(0, 102)
+        val outfitsId = UUID(0, 103)
+        val brokenOutfitId = UUID(0, 104)
+
+        val missingShirtId = UUID(35, 1)
+        val brokenShirtLinkId = UUID(36, 1)
+        val missingShapeId = UUID(35, 2)
+        val brokenShapeLinkId = UUID(36, 2)
+        val validJacketId = UUID(35, 3)
+        val validJacketAssetId = UUID(37, 3)
+        val validJacketLinkId = UUID(36, 3)
+
+        val wornPackets = java.util.concurrent.CopyOnWriteArrayList<List<Pair<UUID, Int>>>()
+        val grid = MockGrid().apply {
+            onUdpPacket = { pkt ->
+                if (pkt.messageId == Msg.AgentIsNowWearing) {
+                    wornPackets += decodeAgentIsNowWearing(pkt.body)
+                }
+            }
+            extraSkeletonFolders += listOf(
+                MockGrid.MockInventoryFolderSpec(cofId, MockGrid.INV_ROOT, "Current Outfit", typeDefault = 46),
+                MockGrid.MockInventoryFolderSpec(clothingId, MockGrid.INV_ROOT, "Clothing", typeDefault = 5),
+                MockGrid.MockInventoryFolderSpec(rlvRootId, MockGrid.INV_ROOT, "#RLV", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(outfitsId, rlvRootId, "Outfits", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(brokenOutfitId, outfitsId, "BrokenOutfit", typeDefault = -1),
+            )
+            extraFolderItems[clothingId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = validJacketId,
+                    parentId = clothingId,
+                    name = "Valid Jacket",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = validJacketAssetId,
+                    flags = WearableType.JACKET.code,
+                ),
+            )
+            extraFolderItems[brokenOutfitId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = brokenShirtLinkId,
+                    parentId = brokenOutfitId,
+                    name = "Deleted Shirt",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = missingShirtId,
+                    flags = WearableType.SHIRT.code,
+                ),
+                MockGrid.MockInventoryItemSpec(
+                    id = brokenShapeLinkId,
+                    parentId = brokenOutfitId,
+                    name = "Deleted Shape",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = missingShapeId,
+                    flags = 0,
+                ),
+                MockGrid.MockInventoryItemSpec(
+                    id = validJacketLinkId,
+                    parentId = brokenOutfitId,
+                    name = "Valid Jacket",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = validJacketId,
+                    flags = WearableType.JACKET.code,
+                ),
+            )
+        }
+
+        grid.start().use {
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "rlv-broken-link-test"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                session.setRlvaEnabled(true)
+
+                val relayId = UUID.randomUUID()
+                grid.sendOwnerSay(relayId, "Relay", "@attach:Outfits/BrokenOutfit=force,getinvworn:Outfits=111")
+                val _ = grid.awaitState(timeoutMs = 5_000L, what = "reply on channel 111") { g ->
+                    g.chatMessagesWithChannel.firstOrNull { it.first == 111 }?.second
+                }
+
+                // Valid jacket equips cleanly; broken links are skipped.
+                val wornJacket = session.wornWearables.value[WearableType.JACKET]?.singleOrNull()
+                assertNotNull("Valid linked jacket must equip", wornJacket)
+                assertEquals(validJacketId, wornJacket!!.itemId)
+                assertEquals(validJacketAssetId, wornJacket.assetId)
+                assertNull("Broken shirt link must not equip", session.wornWearables.value[WearableType.SHIRT])
+                assertNull("Broken shape link must not equip", session.wornWearables.value[WearableType.SHAPE])
+
+                val allWorn = session.wornWearables.value.values.flatten()
+                assertFalse("No worn wearable may have NULL_UUID assetId", allWorn.any { it.assetId == Messages.NULL_UUID })
+                assertFalse("No link UUID may enter wornWearables", allWorn.any { it.itemId == brokenShirtLinkId || it.itemId == brokenShapeLinkId })
+
+                assertTrue("AgentIsNowWearing must be sent for valid jacket", wornPackets.isNotEmpty())
+                val lastWorn = wornPackets.last()
+                assertEquals(
+                    listOf(validJacketId to WearableType.JACKET.code),
+                    lastWorn.filter { (id, _) -> id != Messages.NULL_UUID },
+                )
+                assertFalse(lastWorn.any { (id, _) -> id == missingShirtId || id == brokenShirtLinkId || id == missingShapeId || id == brokenShapeLinkId })
+
+                val cofTargets = session.inventory.value.items[cofId].orEmpty().mapNotNull { it.assetId }.toSet()
+                assertTrue(validJacketId in cofTargets)
+                assertFalse(missingShirtId in cofTargets)
+                assertFalse(missingShapeId in cofTargets)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `shared attachover persists COF wearable layer order descriptions and preserves stack order`(): Unit = runBlocking {
+        val cofId = UUID(0, 110)
+        val clothingId = UUID(0, 111)
+        val rlvRootId = UUID(0, 112)
+        val outfitsId = UUID(0, 113)
+        val layerTwoId = UUID(0, 114)
+        val layerThreeId = UUID(0, 115)
+
+        val tattoo1Id = UUID(40, 1)
+        val tattoo1AssetId = UUID(41, 1)
+        val tattoo1CofLinkId = UUID(42, 1)
+        val tattoo2Id = UUID(40, 2)
+        val tattoo2AssetId = UUID(41, 2)
+        val tattoo2LinkId = UUID(42, 2)
+        val tattoo3Id = UUID(40, 3)
+        val tattoo3AssetId = UUID(41, 3)
+        val tattoo3LinkId = UUID(42, 3)
+
+        val grid = MockGrid().apply {
+            suppressAgentWearablesUpdate = true
+            extraSkeletonFolders += listOf(
+                MockGrid.MockInventoryFolderSpec(cofId, MockGrid.INV_ROOT, "Current Outfit", typeDefault = 46),
+                MockGrid.MockInventoryFolderSpec(clothingId, MockGrid.INV_ROOT, "Clothing", typeDefault = 5),
+                MockGrid.MockInventoryFolderSpec(rlvRootId, MockGrid.INV_ROOT, "#RLV", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(outfitsId, rlvRootId, "Outfits", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(layerTwoId, outfitsId, "LayerTwo", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(layerThreeId, outfitsId, "LayerThree", typeDefault = -1),
+            )
+            extraFolderItems[clothingId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = tattoo1Id,
+                    parentId = clothingId,
+                    name = "Base Tattoo",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = tattoo1AssetId,
+                    flags = WearableType.TATTOO.code,
+                ),
+                MockGrid.MockInventoryItemSpec(
+                    id = tattoo2Id,
+                    parentId = clothingId,
+                    name = "Mid Tattoo",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = tattoo2AssetId,
+                    flags = WearableType.TATTOO.code,
+                ),
+                MockGrid.MockInventoryItemSpec(
+                    id = tattoo3Id,
+                    parentId = clothingId,
+                    name = "Top Tattoo",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = tattoo3AssetId,
+                    flags = WearableType.TATTOO.code,
+                ),
+            )
+            // COF starts with base tattoo link lacking an @1400 order description.
+            extraFolderItems[cofId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = tattoo1CofLinkId,
+                    parentId = cofId,
+                    name = "Base Tattoo",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = tattoo1Id,
+                    flags = WearableType.TATTOO.code,
+                    desc = "",
+                ),
+            )
+            extraFolderItems[layerTwoId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = tattoo2LinkId,
+                    parentId = layerTwoId,
+                    name = "Mid Tattoo",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = tattoo2Id,
+                    flags = 0,
+                ),
+            )
+            extraFolderItems[layerThreeId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = tattoo3LinkId,
+                    parentId = layerThreeId,
+                    name = "Top Tattoo",
+                    assetType = 24,
+                    invType = 18,
+                    assetId = tattoo3Id,
+                    flags = 0,
+                ),
+            )
+        }
+
+        grid.start().use {
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "rlv-stack-order-test"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.connect(login)
+                // Deliver initial server wearables containing the base tattoo layer.
+                grid.sendAgentWearablesUpdate(
+                    listOf(WornWearable(WearableType.TATTOO, tattoo1Id, tattoo1AssetId, "Base Tattoo")),
+                )
+                val _ = grid.awaitState(timeoutMs = 5_000L, what = "initial tattoo wearable synced") {
+                    session.wornWearables.value[WearableType.TATTOO]?.takeIf { it.size == 1 }
+                }
+                session.setRlvaEnabled(true)
+
+                val relayId = UUID.randomUUID()
+                grid.sendOwnerSay(
+                    relayId,
+                    "Relay",
+                    "@attachover:Outfits/LayerTwo=force,attachallover:Outfits/LayerThree=force,getinvworn:Outfits=112",
+                )
+                val _ = grid.awaitState(timeoutMs = 5_000L, what = "reply on channel 112") { g ->
+                    g.chatMessagesWithChannel.firstOrNull { it.first == 112 }?.second
+                }
+
+                val stacked = session.wornWearables.value[WearableType.TATTOO].orEmpty()
+                assertEquals(listOf(tattoo1Id, tattoo2Id, tattoo3Id), stacked.map { it.itemId })
+
+                // COF links in local inventory must carry @1400, @1401, @1402 descriptions.
+                val cofItems = session.inventory.value.items[cofId].orEmpty()
+                val descByTarget = cofItems.associate { it.assetId to it.description }
+                assertEquals("@1400", descByTarget[tattoo1Id])
+                assertEquals("@1401", descByTarget[tattoo2Id])
+                assertEquals("@1402", descByTarget[tattoo3Id])
+
+                // Server-side COF items must also have received the updated layer order descriptions.
+                val serverCofDescByTarget = grid.extraFolderItems[cofId].orEmpty().associate { it.assetId to it.desc }
+                assertEquals("@1400", serverCofDescByTarget[tattoo1Id])
+                assertEquals("@1401", serverCofDescByTarget[tattoo2Id])
+                assertEquals("@1402", serverCofDescByTarget[tattoo3Id])
+
+                // Reconciling reversed wearables with COF restores exact stack order (simulating relogin).
+                val reversed = mapOf(WearableType.TATTOO to stacked.reversed())
+                val reconciled = WearableLayerOrderPlanner.reconcileWithCof(
+                    wornWearables = reversed,
+                    cofItems = cofItems,
+                    resolveTargetId = { entry -> session.inventory.value.linkTargetId(entry) },
+                )
+                assertEquals(
+                    listOf(tattoo1Id, tattoo2Id, tattoo3Id),
+                    reconciled[WearableType.TATTOO].orEmpty().map { it.itemId },
+                )
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `shared attach before AgentWearablesUpdate waits for sync and fails closed on timeout`(): Unit = runBlocking {
+        val cofId = UUID(0, 120)
+        val rlvRootId = UUID(0, 121)
+        val outfitsId = UUID(0, 122)
+        val formalId = UUID(0, 123)
+
+        val existingShapeId = UUID(50, 1)
+        val existingShapeAssetId = UUID(51, 1)
+        val shirtId = UUID(50, 2)
+        val shirtAssetId = UUID(51, 2)
+
+        val wornPackets = java.util.concurrent.CopyOnWriteArrayList<List<Pair<UUID, Int>>>()
+        val grid = MockGrid().apply {
+            suppressAgentWearablesUpdate = true
+            onUdpPacket = { pkt ->
+                if (pkt.messageId == Msg.AgentIsNowWearing) {
+                    wornPackets += decodeAgentIsNowWearing(pkt.body)
+                }
+            }
+            extraSkeletonFolders += listOf(
+                MockGrid.MockInventoryFolderSpec(cofId, MockGrid.INV_ROOT, "Current Outfit", typeDefault = 46),
+                MockGrid.MockInventoryFolderSpec(rlvRootId, MockGrid.INV_ROOT, "#RLV", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(outfitsId, rlvRootId, "Outfits", typeDefault = -1),
+                MockGrid.MockInventoryFolderSpec(formalId, outfitsId, "Formal", typeDefault = -1),
+            )
+            extraFolderItems[formalId] = listOf(
+                MockGrid.MockInventoryItemSpec(
+                    id = shirtId,
+                    parentId = formalId,
+                    name = "Formal Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    assetId = shirtAssetId,
+                    flags = WearableType.SHIRT.code,
+                ),
+            )
+        }
+
+        grid.start().use {
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Mock Resident", "pw", deviceId = "rlv-presync-test"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                session.rlvaWearablesSyncTimeoutMs = 150L
+                session.connect(login)
+                session.setRlvaEnabled(true)
+
+                val relayId = UUID.randomUUID()
+
+                // 1. Before AgentWearablesUpdate arrives, @attach must time out and fail closed without sending AgentIsNowWearing.
+                grid.sendOwnerSay(relayId, "Relay", "@attach:Outfits/Formal=force,getinvworn:Outfits=113")
+                val _ = grid.awaitState(timeoutMs = 5_000L, what = "reply on channel 113") { g ->
+                    g.chatMessagesWithChannel.firstOrNull { it.first == 113 }?.second
+                }
+                assertTrue("AgentIsNowWearing must not be sent before initial wearable sync", wornPackets.isEmpty())
+                assertTrue("Worn wearables must remain empty when sync timed out", session.wornWearables.value.isEmpty())
+
+                // 2. When AgentWearablesUpdate arrives during the wait window, @attach proceeds and preserves server wearables.
+                session.rlvaWearablesSyncTimeoutMs = 3_000L
+                grid.sendOwnerSay(relayId, "Relay", "@attach:Outfits/Formal=force,getinvworn:Outfits=114")
+                grid.sendAgentWearablesUpdate(
+                    listOf(WornWearable(WearableType.SHAPE, existingShapeId, existingShapeAssetId, "Existing Shape")),
+                )
+                val _ = grid.awaitState(timeoutMs = 5_000L, what = "reply on channel 114") { g ->
+                    g.chatMessagesWithChannel.firstOrNull { it.first == 114 }?.second
+                }
+
+                assertEquals(existingShapeId, session.wornWearables.value[WearableType.SHAPE]?.singleOrNull()?.itemId)
+                assertEquals(shirtId, session.wornWearables.value[WearableType.SHIRT]?.singleOrNull()?.itemId)
+                assertTrue("AgentIsNowWearing must be sent after sync completes", wornPackets.isNotEmpty())
+                val lastWorn = wornPackets.last()
+                assertTrue("Existing shape must be preserved in AgentIsNowWearing", existingShapeId to WearableType.SHAPE.code in lastWorn)
+                assertTrue("Attached shirt must be included in AgentIsNowWearing", shirtId to WearableType.SHIRT.code in lastWorn)
 
                 session.logout()
             } finally {

@@ -4,8 +4,11 @@ import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.scene.AlphaMode
 import app.linkpoint.core.scene.AlphaResolver
+import app.linkpoint.core.scene.FilamentDithering
+import app.linkpoint.core.scene.FilamentQualityLevel
 import app.linkpoint.core.scene.LegacyAlphaMode
 import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.ResolvedAlphaKind
 import app.linkpoint.core.scene.ResolvedFaceAlpha
 import app.linkpoint.core.scene.SimObject
@@ -83,19 +86,30 @@ enum class GraphicsPreset(
     val dynamicSkyIbl: Boolean,
     val gpuSkinningEnabled: Boolean,
     val vramBudgetMb: Int,
+    val maxTextureDimension: Int,
     val maxAvatarComplexity: Int,
     val antiAliasingMode: AntiAliasingMode,
     val ssaoQuality: SsaoQuality,
     val ssrEnabled: Boolean,
+    val maxFilamentLocalLights: Int,
+    val maxGlesLocalLights: Int,
+    val maxParticles: Int,
+    val maxWeatherDrops: Int,
+    /** Hardware anisotropic filtering level for Filament repeating samplers (`0f` off, `2f`, `4f`, `8f`). */
+    val anisotropyLevel: Float,
+    val keepWorldSceneInBackground: Boolean = true,
+    val predictiveTexturePreloading: Boolean = true,
+    val auroraGodRaysEnabled: Boolean = true,
+    val auroraSkyEnabled: Boolean = true,
 ) {
     LOW(
         level = 0,
         key = "low",
         label = "Low",
         shortLabel = "Low",
-        summary = "64m draw · 500 objects · 0.75x LOD · no shadows · max battery",
+        summary = "64m draw · 350 objects · 0.75x LOD · no shadows · max battery",
         drawDistanceMeters = 64f,
-        maxDrawnObjects = 500,
+        maxDrawnObjects = 350,
         lodFactor = 0.75f,
         dynamicResolutionEnabled = true,
         dynamicResolutionMinScale = 0.60f,
@@ -106,11 +120,21 @@ enum class GraphicsPreset(
         adaptiveExposure = false,
         dynamicSkyIbl = false,
         gpuSkinningEnabled = true,
-        vramBudgetMb = 128,
-        maxAvatarComplexity = 50_000,
-        antiAliasingMode = AntiAliasingMode.FXAA,
+        vramBudgetMb = 64,
+        maxTextureDimension = 256,
+        maxAvatarComplexity = 35_000,
+        antiAliasingMode = AntiAliasingMode.NONE,
         ssaoQuality = SsaoQuality.OFF,
         ssrEnabled = false,
+        maxFilamentLocalLights = 6,
+        maxGlesLocalLights = 2,
+        maxParticles = 256,
+        maxWeatherDrops = 256,
+        anisotropyLevel = 0f,
+        keepWorldSceneInBackground = false,
+        predictiveTexturePreloading = false,
+        auroraGodRaysEnabled = false,
+        auroraSkyEnabled = false,
     ),
     LOW_MID(
         level = 1,
@@ -131,10 +155,20 @@ enum class GraphicsPreset(
         dynamicSkyIbl = true,
         gpuSkinningEnabled = true,
         vramBudgetMb = 192,
+        maxTextureDimension = 512,
         maxAvatarComplexity = 80_000,
         antiAliasingMode = AntiAliasingMode.FXAA,
         ssaoQuality = SsaoQuality.LOW,
         ssrEnabled = false,
+        maxFilamentLocalLights = 10,
+        maxGlesLocalLights = 4,
+        maxParticles = 512,
+        maxWeatherDrops = 384,
+        anisotropyLevel = 2f,
+        keepWorldSceneInBackground = false,
+        predictiveTexturePreloading = true,
+        auroraGodRaysEnabled = false,
+        auroraSkyEnabled = false,
     ),
     MID(
         level = 2,
@@ -155,10 +189,16 @@ enum class GraphicsPreset(
         dynamicSkyIbl = true,
         gpuSkinningEnabled = true,
         vramBudgetMb = 256,
+        maxTextureDimension = 512,
         maxAvatarComplexity = 120_000,
         antiAliasingMode = AntiAliasingMode.FXAA,
         ssaoQuality = SsaoQuality.MEDIUM,
         ssrEnabled = false,
+        maxFilamentLocalLights = 16,
+        maxGlesLocalLights = 6,
+        maxParticles = 1024,
+        maxWeatherDrops = 640,
+        anisotropyLevel = 4f,
     ),
     MID_HIGH(
         level = 3,
@@ -179,10 +219,16 @@ enum class GraphicsPreset(
         dynamicSkyIbl = true,
         gpuSkinningEnabled = true,
         vramBudgetMb = 320,
+        maxTextureDimension = 512,
         maxAvatarComplexity = 160_000,
         antiAliasingMode = AntiAliasingMode.FXAA,
         ssaoQuality = SsaoQuality.MEDIUM,
         ssrEnabled = false,
+        maxFilamentLocalLights = 20,
+        maxGlesLocalLights = 7,
+        maxParticles = 1280,
+        maxWeatherDrops = 768,
+        anisotropyLevel = 4f,
     ),
     HIGH(
         level = 4,
@@ -203,10 +249,16 @@ enum class GraphicsPreset(
         dynamicSkyIbl = true,
         gpuSkinningEnabled = true,
         vramBudgetMb = 512,
+        maxTextureDimension = 1024,
         maxAvatarComplexity = 200_000,
         antiAliasingMode = AntiAliasingMode.TAA,
         ssaoQuality = SsaoQuality.HIGH,
         ssrEnabled = true,
+        maxFilamentLocalLights = 24,
+        maxGlesLocalLights = 8,
+        maxParticles = 1536,
+        maxWeatherDrops = 1024,
+        anisotropyLevel = 8f,
     ),
     HIGH_ULTRA(
         level = 5,
@@ -227,10 +279,16 @@ enum class GraphicsPreset(
         dynamicSkyIbl = true,
         gpuSkinningEnabled = true,
         vramBudgetMb = 768,
+        maxTextureDimension = 1024,
         maxAvatarComplexity = 260_000,
         antiAliasingMode = AntiAliasingMode.TAA,
         ssaoQuality = SsaoQuality.HIGH,
         ssrEnabled = true,
+        maxFilamentLocalLights = 24,
+        maxGlesLocalLights = 8,
+        maxParticles = 1536,
+        maxWeatherDrops = 1024,
+        anisotropyLevel = 8f,
     ),
     ULTRA(
         level = 6,
@@ -251,10 +309,16 @@ enum class GraphicsPreset(
         dynamicSkyIbl = true,
         gpuSkinningEnabled = true,
         vramBudgetMb = 1024,
+        maxTextureDimension = 1024,
         maxAvatarComplexity = 350_000,
         antiAliasingMode = AntiAliasingMode.TAA,
         ssaoQuality = SsaoQuality.HIGH,
         ssrEnabled = true,
+        maxFilamentLocalLights = 24,
+        maxGlesLocalLights = 8,
+        maxParticles = 1536,
+        maxWeatherDrops = 1024,
+        anisotropyLevel = 8f,
     ),
     ;
 
@@ -271,10 +335,15 @@ enum class GraphicsPreset(
         dynamicSkyIbl = dynamicSkyIbl,
         gpuSkinningEnabled = gpuSkinningEnabled,
         vramBudgetMb = vramBudgetMb,
+        maxTextureDimension = maxTextureDimension,
         maxAvatarComplexity = maxAvatarComplexity,
         antiAliasingMode = antiAliasingMode,
         ssaoQuality = ssaoQuality,
         ssrEnabled = ssrEnabled,
+        keepWorldSceneInBackground = keepWorldSceneInBackground,
+        predictiveTexturePreloading = predictiveTexturePreloading,
+        auroraGodRaysEnabled = auroraGodRaysEnabled,
+        auroraSkyEnabled = auroraSkyEnabled,
     )
 
     companion object {
@@ -310,6 +379,11 @@ data class GraphicsQualitySnapshot(
     val antiAliasingMode: AntiAliasingMode = AntiAliasingMode.DEFAULT,
     val ssaoQuality: SsaoQuality = SsaoQuality.DEFAULT,
     val ssrEnabled: Boolean = false,
+    val maxTextureDimension: Int = WorldRenderOptimization.DEFAULT_MAX_TEXTURE_DIMENSION,
+    val keepWorldSceneInBackground: Boolean = true,
+    val predictiveTexturePreloading: Boolean = true,
+    val auroraGodRaysEnabled: Boolean = true,
+    val auroraSkyEnabled: Boolean = true,
 ) {
     fun clamped(): GraphicsQualitySnapshot = copy(
         drawDistanceMeters = WorldRenderOptimization.clampDrawDistance(drawDistanceMeters),
@@ -320,6 +394,7 @@ data class GraphicsQualitySnapshot(
         bounceLightLevel = bounceLightLevel.coerceIn(0, 2),
         vramBudgetMb = vramBudgetMb.coerceIn(64, 1024),
         maxAvatarComplexity = maxAvatarComplexity.coerceIn(20_000, 350_000),
+        maxTextureDimension = WorldRenderOptimization.clampMaxTextureDimension(maxTextureDimension),
     )
 
     fun approxEquals(other: GraphicsQualitySnapshot): Boolean = abs(drawDistanceMeters - other.drawDistanceMeters) < 1f &&
@@ -337,7 +412,12 @@ data class GraphicsQualitySnapshot(
         maxAvatarComplexity == other.maxAvatarComplexity &&
         antiAliasingMode == other.antiAliasingMode &&
         ssaoQuality == other.ssaoQuality &&
-        ssrEnabled == other.ssrEnabled
+        ssrEnabled == other.ssrEnabled &&
+        maxTextureDimension == other.maxTextureDimension &&
+        keepWorldSceneInBackground == other.keepWorldSceneInBackground &&
+        predictiveTexturePreloading == other.predictiveTexturePreloading &&
+        auroraGodRaysEnabled == other.auroraGodRaysEnabled &&
+        auroraSkyEnabled == other.auroraSkyEnabled
 }
 
 /**
@@ -378,6 +458,11 @@ object SavedGraphicsPresetCodec {
                 .put("aa", s.antiAliasingMode.key)
                 .put("ssao", s.ssaoQuality.key)
                 .put("ssr", s.ssrEnabled)
+                .put("maxTexDim", s.maxTextureDimension)
+                .put("bgScene", s.keepWorldSceneInBackground)
+                .put("preloadTex", s.predictiveTexturePreloading)
+                .put("auroraGodRays", s.auroraGodRaysEnabled)
+                .put("auroraSky", s.auroraSkyEnabled)
             arr.put(obj)
         }
         return arr.toString()
@@ -409,6 +494,11 @@ object SavedGraphicsPresetCodec {
                     antiAliasingMode = AntiAliasingMode.byKey(obj.optString("aa", AntiAliasingMode.DEFAULT.key)),
                     ssaoQuality = SsaoQuality.byKey(obj.optString("ssao", SsaoQuality.DEFAULT.key)),
                     ssrEnabled = obj.optBoolean("ssr", false),
+                    maxTextureDimension = obj.optInt("maxTexDim", WorldRenderOptimization.DEFAULT_MAX_TEXTURE_DIMENSION),
+                    keepWorldSceneInBackground = obj.optBoolean("bgScene", true),
+                    predictiveTexturePreloading = obj.optBoolean("preloadTex", true),
+                    auroraGodRaysEnabled = obj.optBoolean("auroraGodRays", true),
+                    auroraSkyEnabled = obj.optBoolean("auroraSky", true),
                 ).clamped()
                 out += SavedGraphicsPreset(name = name, snapshot = snap)
             }
@@ -505,6 +595,27 @@ object WorldRenderOptimization {
         )
     }
 
+    /**
+     * Decide whether `WorldRenderer.syncGlow` must set `qualityPostDirty = true` so
+     * `syncQualityPostOptions` re-applies anti-aliasing, dithering, shadow, SSAO, and SSR options.
+     *
+     * Returns `true` only when [nextColorGradingProfile], [nextBloomEnabled], [nextViewDithering],
+     * or [nextQualityRequiresPost] changed from the previously applied values.
+     */
+    fun shouldMarkQualityPostDirtyAfterGlowSync(
+        previousColorGradingProfile: ColorGradingOutputProfile?,
+        nextColorGradingProfile: ColorGradingOutputProfile,
+        previousBloomEnabled: Boolean,
+        nextBloomEnabled: Boolean,
+        previousViewDithering: FilamentDithering?,
+        nextViewDithering: FilamentDithering,
+        previousQualityRequiresPost: Boolean,
+        nextQualityRequiresPost: Boolean,
+    ): Boolean = previousColorGradingProfile != nextColorGradingProfile ||
+        previousBloomEnabled != nextBloomEnabled ||
+        previousViewDithering != nextViewDithering ||
+        previousQualityRequiresPost != nextQualityRequiresPost
+
     const val MIN_DRAW_DISTANCE_METERS = 32f
     const val MAX_DRAW_DISTANCE_METERS = 512f
     const val DEFAULT_DRAW_DISTANCE_METERS = 128f
@@ -517,6 +628,45 @@ object WorldRenderOptimization {
     const val MIN_LOD_FACTOR = 0.5f
     const val MAX_LOD_FACTOR = 4.0f
     const val DEFAULT_LOD_FACTOR = 1.25f
+
+    const val MIN_ANISOTROPY_LEVEL = 0f
+    const val MAX_ANISOTROPY_LEVEL = 8f
+    const val THERMAL_PRE_THROTTLE_MAX_ANISOTROPY_LEVEL = 4f
+
+    fun clampAnisotropyLevel(level: Float): Float = if (level.isNaN()) MIN_ANISOTROPY_LEVEL else level.coerceIn(MIN_ANISOTROPY_LEVEL, MAX_ANISOTROPY_LEVEL)
+
+    /**
+     * Resolve the effective hardware anisotropic filtering level (`0f..8f`) from the active
+     * [preset], Battery Saver toggle, and thermal headroom/throttling state:
+     * - Battery Saver or thermal throttling drops anisotropy to `0f`.
+     * - [ThermalHeadroomTier.PRE_THROTTLE] caps anisotropy at `4f`.
+     * - Otherwise returns [GraphicsPreset.anisotropyLevel] clamped to `0f..8f`.
+     */
+    fun resolveAnisotropyLevel(
+        preset: GraphicsPreset,
+        batterySaverEnabled: Boolean = false,
+        thermalTier: ThermalHeadroomTier = ThermalHeadroomTier.NORMAL,
+        thermalThrottling: Boolean = false,
+    ): Float {
+        if (batterySaverEnabled || thermalThrottling || thermalTier == ThermalHeadroomTier.THROTTLED) {
+            return MIN_ANISOTROPY_LEVEL
+        }
+        val base = clampAnisotropyLevel(preset.anisotropyLevel)
+        return when (thermalTier) {
+            ThermalHeadroomTier.PRE_THROTTLE -> minOf(base, THERMAL_PRE_THROTTLE_MAX_ANISOTROPY_LEVEL)
+            else -> base
+        }
+    }
+
+    val TEXTURE_RESOLUTION_TIERS: List<Int> = listOf(128, 256, 512, 1024)
+    const val DEFAULT_MAX_TEXTURE_DIMENSION = 512
+
+    fun clampMaxTextureDimension(dimension: Int): Int = when {
+        dimension <= 128 -> 128
+        dimension <= 256 -> 256
+        dimension <= 512 -> 512
+        else -> 1024
+    }
 
     const val DEFAULT_DYNAMIC_RES_MIN_SCALE = 0.70f
     const val BATTERY_SAVER_TARGET_FPS = 30
@@ -534,9 +684,26 @@ object WorldRenderOptimization {
     const val SHADOW_TINY_OBJECT_RADIUS = 0.28f
     const val SHADOW_TINY_OBJECT_MAX_DISTANCE = 28f
     const val SHADOW_MIN_OPAQUE_ALPHA = 0.35f
+    const val SCREEN_SIZE_CULL_MIN_PX_HIGH_END = 1.5f
+    const val SCREEN_SIZE_CULL_MIN_PX_STANDARD = 2.0f
+    const val SCREEN_SIZE_CULL_MIN_PX_CONSTRAINED = 3.0f
+    const val SCREEN_SIZE_CULL_MIN_PX_PRE_THROTTLE = 3.0f
+    const val SCREEN_SIZE_CULL_MIN_PX_THROTTLED = 4.0f
     const val STREAMING_SYNC_INTERVAL_NS = 120_000_000L
     const val IDLE_SYNC_INTERVAL_NS = 500_000_000L
     const val PRIORITY_AVATAR_RANGE_METERS = 32f
+
+    /** Default Filament FSR 1.0 RCAS sharpening strength (`[0, 1]`, 0 = off, 1 = sharpest). */
+    const val DEFAULT_FSR_SHARPNESS = 0.2f
+
+    /**
+     * Default Filament 1.81.1 `TemporalAntiAliasingOptions.upscaling` factor when TAA and
+     * dynamic resolution run together (`1.0f` = off, `> 1.0f` = active TAA upscaling; 1.25x = 80% scale).
+     */
+    const val DEFAULT_TAA_UPSCALING_FACTOR = 1.25f
+
+    /** Neutral `TemporalAntiAliasingOptions.upscaling` factor (TAA upscaling disabled). */
+    const val DISABLED_TAA_UPSCALING_FACTOR = 1.0f
 
     /** Resolved Filament dynamic-resolution scaling profile for the active graphics + power mode. */
     data class RenderResolutionProfile(
@@ -545,12 +712,14 @@ object WorldRenderOptimization {
         val maxScale: Float,
         val highQualityUpscaling: Boolean,
         val capOptionalPostFx: Boolean = false,
+        val upscalingQuality: FilamentQualityLevel = if (highQualityUpscaling) FilamentQualityLevel.ULTRA else FilamentQualityLevel.LOW,
+        val upscalingSharpness: Float = if (highQualityUpscaling) DEFAULT_FSR_SHARPNESS else 0f,
     )
 
     /**
-     * Resolved Filament 1.81.1 anti-aliasing, SSAO, and Screen-Space Reflections profile for
-     * [WorldRenderer.syncQualityPostOptions], gated by Battery Saver, thermal throttling,
-     * dynamic sky IBL, and post-processing state.
+     * Resolved Filament 1.81.1 anti-aliasing, TAA upscaling, SSAO, Screen-Space Reflections, and
+     * screen-space guard-band profile for [WorldRenderer.syncQualityPostOptions], gated by
+     * Battery Saver, thermal throttling, dynamic sky IBL, and post-processing state.
      */
     data class QualityPostOptionsProfile(
         val fxaaEnabled: Boolean,
@@ -568,15 +737,34 @@ object WorldRenderOptimization {
         val ssrMaxDistance: Float,
         val ssrStride: Float,
         val requiresPostProcessing: Boolean,
+        val taaUpscalingEnabled: Boolean = false,
+        val taaUpscalingFactor: Float = DISABLED_TAA_UPSCALING_FACTOR,
+        val guardBandEnabled: Boolean = false,
+        val hdrColorBufferQuality: FilamentQualityLevel = FilamentQualityLevel.MEDIUM,
+        val ssaoUpsampling: FilamentQualityLevel = FilamentQualityLevel.LOW,
+        val ssaoBentNormals: Boolean = false,
+        val ssaoSsctEnabled: Boolean = false,
     )
 
     /**
-     * Resolve safe Filament 1.81.1 AA, SSAO, and SSR options for the active graphics settings and
-     * power/thermal envelope.
+     * Resolve safe Filament 1.81.1 AA, TAA upscaling, HDR color buffer precision, SSAO, SSR, and
+     * guard-band options for the active graphics settings and power/thermal envelope.
      *
-     * - Automatically disables SSAO, TAA, MSAA, and SSR when [batterySaverEnabled] or
-     *   [thermalThrottling] is active to protect mobile frame pacing.
+     * - Automatically disables SSAO, TAA, TAA upscaling, MSAA, SSR, and the screen-space guard
+     *   band, and steps HDR color buffer precision down to `MEDIUM` (`R11F_G11F_B10F`), when
+     *   [batterySaverEnabled], [gpuOverloaded], or [thermalThrottling] is active or on
+     *   `DeviceTier.CONSTRAINED` to protect mobile frame pacing and memory bandwidth.
      * - Enables SSR only when [dynamicSkyIbl] is also active so reflection rays have an IBL fallback.
+     * - Enables TAA upscaling ([DEFAULT_TAA_UPSCALING_FACTOR]) when both TAA and
+     *   [dynamicResolutionActive] are active and [fsrUpscalingActive] is `false`. When FSR 1.0
+     *   `ULTRA` dynamic-resolution upscaling is already active, TAA stays at
+     *   [DISABLED_TAA_UPSCALING_FACTOR] (`1.0f`) anti-aliasing only so spatial and temporal
+     *   upscaling passes never stack on the same Filament `View`.
+     * - Enables bilateral SSAO upsampling (`HIGH`) whenever SSAO runs at `0.5f` resolution, enables
+     *   bent normals on unthrottled `SsaoQuality.HIGH` presets (`4..6`), and enables SSCT contact
+     *   shadows on unthrottled `HIGH_ULTRA` and `ULTRA` presets (`5..6`) on non-constrained tiers.
+     * - Enables the screen-space guard band whenever Bloom, SSAO, or SSR is active (and not
+     *   throttled) to prevent dark SSAO edge halos, clipped SSR reflections, and bloom edge falloff.
      * - Sets [QualityPostOptionsProfile.requiresPostProcessing] whenever TAA or SSR is enabled so
      *   `WorldRenderer.syncGlow()` keeps `view.isPostProcessingEnabled = true` with a neutral
      *   `ToneMapper.Linear()`.
@@ -591,15 +779,47 @@ object WorldRenderOptimization {
         postProcessingActive: Boolean = true,
         batterySaverEnabled: Boolean = false,
         thermalThrottling: Boolean = false,
+        dynamicResolutionActive: Boolean = false,
+        fsrUpscalingActive: Boolean = false,
+        bloomEnabled: Boolean = false,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        gpuOverloaded: Boolean = false,
+        presetLevel: Int = when (ssaoQuality) {
+            SsaoQuality.OFF -> GraphicsPreset.LOW.level
+            SsaoQuality.LOW -> GraphicsPreset.LOW_MID.level
+            SsaoQuality.MEDIUM -> GraphicsPreset.MID.level
+            SsaoQuality.HIGH -> GraphicsPreset.HIGH.level
+        },
     ): QualityPostOptionsProfile {
-        val throttled = batterySaverEnabled || thermalThrottling
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        val throttled = batterySaverEnabled ||
+            gpuOverloaded ||
+            thermalThrottling ||
+            !tierPolicy.allowHeavyPostAndAa
+        val clampedPresetLevel = presetLevel.coerceIn(0, GraphicsPreset.ULTRA.level)
         val effectiveSsao = if (throttled) SsaoQuality.OFF else ssaoQuality
         val effectiveSsr = !throttled && ssrEnabled && dynamicSkyIbl
+
+        val hdrColorBufferQuality = if (
+            !throttled &&
+            clampedPresetLevel >= GraphicsPreset.HIGH.level &&
+            tierPolicy.hdrColorBufferQuality >= FilamentQualityLevel.HIGH
+        ) {
+            FilamentQualityLevel.HIGH
+        } else {
+            FilamentQualityLevel.MEDIUM
+        }
 
         val wantTaa = !throttled && antiAliasingMode == AntiAliasingMode.TAA
         val requiresPost = wantTaa || effectiveSsr
 
         val taaEnabled = wantTaa && postProcessingActive
+        val taaUpscalingEnabled = taaEnabled && dynamicResolutionActive && !fsrUpscalingActive
+        val taaUpscalingFactor = if (taaUpscalingEnabled) {
+            DEFAULT_TAA_UPSCALING_FACTOR
+        } else {
+            DISABLED_TAA_UPSCALING_FACTOR
+        }
         val fxaaEnabled = when {
             antiAliasingMode == AntiAliasingMode.FXAA -> true
             else -> false
@@ -612,10 +832,23 @@ object WorldRenderOptimization {
         }
 
         val ssaoEnabled = effectiveSsao != SsaoQuality.OFF
+        val guardBandEnabled = !throttled && postProcessingActive && (bloomEnabled || ssaoEnabled || effectiveSsr)
         val ssaoResolution = when (effectiveSsao) {
             SsaoQuality.HIGH -> 1.0f
             SsaoQuality.OFF, SsaoQuality.LOW, SsaoQuality.MEDIUM -> 0.5f
         }
+        val ssaoUpsampling = if (ssaoEnabled && ssaoResolution < 1.0f) {
+            FilamentQualityLevel.HIGH
+        } else {
+            FilamentQualityLevel.LOW
+        }
+        val ssaoBentNormals = !throttled &&
+            effectiveSsao == SsaoQuality.HIGH &&
+            clampedPresetLevel >= GraphicsPreset.HIGH.level
+        val ssaoSsctEnabled = !throttled &&
+            effectiveSsao == SsaoQuality.HIGH &&
+            clampedPresetLevel >= GraphicsPreset.HIGH_ULTRA.level &&
+            deviceTier != DeviceTier.CONSTRAINED
         val ssaoRadius = when (effectiveSsao) {
             SsaoQuality.OFF, SsaoQuality.LOW -> 0.30f
             SsaoQuality.MEDIUM -> 0.35f
@@ -649,8 +882,48 @@ object WorldRenderOptimization {
             ssrMaxDistance = 3.0f,
             ssrStride = 2.0f,
             requiresPostProcessing = requiresPost,
+            taaUpscalingEnabled = taaUpscalingEnabled,
+            taaUpscalingFactor = taaUpscalingFactor,
+            guardBandEnabled = guardBandEnabled,
+            hdrColorBufferQuality = hdrColorBufferQuality,
+            ssaoUpsampling = ssaoUpsampling,
+            ssaoBentNormals = ssaoBentNormals,
+            ssaoSsctEnabled = ssaoSsctEnabled,
         )
     }
+
+    /**
+     * Resolve a single consistent Filament view dithering mode shared between `syncGlow()` and
+     * `syncQualityPostOptions()` so a constrained or throttled `NONE` setting is never overwritten
+     * back to `TEMPORAL`.
+     */
+    fun resolveViewDithering(
+        viewQualityDithering: FilamentDithering,
+        colorGradingTemporalDitheringEnabled: Boolean,
+    ): FilamentDithering = if (
+        viewQualityDithering == FilamentDithering.TEMPORAL && colorGradingTemporalDitheringEnabled
+    ) {
+        FilamentDithering.TEMPORAL
+    } else {
+        FilamentDithering.NONE
+    }
+
+    /**
+     * Resolve whether Filament's main View post-processing stage should be enabled for the active
+     * pass and view configuration (bloom, color grading, depth of field, TAA/SSR, or view-level
+     * features such as dynamic resolution, FXAA, or temporal dithering that require post-processing).
+     */
+    fun resolveMainViewPostProcessingEnabled(
+        bloomEnabled: Boolean,
+        colorGradingActive: Boolean,
+        dofEnabled: Boolean,
+        taaOrSsrRequired: Boolean,
+        filamentViewRequiresPostProcessing: Boolean,
+    ): Boolean = bloomEnabled ||
+        colorGradingActive ||
+        dofEnabled ||
+        taaOrSsrRequired ||
+        filamentViewRequiresPostProcessing
 
     fun clampDrawDistance(meters: Float): Float = meters.coerceIn(MIN_DRAW_DISTANCE_METERS, MAX_DRAW_DISTANCE_METERS)
 
@@ -715,6 +988,35 @@ object WorldRenderOptimization {
     }
 
     /**
+     * Resolve the minimum projected screen-space diameter (in pixels) below which distant world
+     * objects and non-self avatar attachments are culled by [app.linkpoint.viewer.world.shared.SharedSceneCuller].
+     *
+     * Scales monotonically with hardware capability and power/thermal pressure:
+     * - `HIGH_END` normal: `1.5 px`
+     * - `STANDARD` normal: `2.0 px`
+     * - `CONSTRAINED` or `ThermalHeadroomTier.PRE_THROTTLE`: `3.0 px`
+     * - `ThermalHeadroomTier.THROTTLED` or Battery Saver: `4.0 px`
+     */
+    fun resolveScreenSizeCullMinPx(
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        thermalTier: ThermalHeadroomTier = ThermalHeadroomTier.NORMAL,
+        batterySaverEnabled: Boolean = false,
+    ): Float {
+        if (batterySaverEnabled || thermalTier == ThermalHeadroomTier.THROTTLED) {
+            return SCREEN_SIZE_CULL_MIN_PX_THROTTLED
+        }
+        val tierBase = when (deviceTier) {
+            DeviceTier.HIGH_END -> SCREEN_SIZE_CULL_MIN_PX_HIGH_END
+            DeviceTier.STANDARD -> SCREEN_SIZE_CULL_MIN_PX_STANDARD
+            DeviceTier.CONSTRAINED -> SCREEN_SIZE_CULL_MIN_PX_CONSTRAINED
+        }
+        return when (thermalTier) {
+            ThermalHeadroomTier.PRE_THROTTLE -> maxOf(tierBase, SCREEN_SIZE_CULL_MIN_PX_PRE_THROTTLE)
+            else -> tierBase
+        }
+    }
+
+    /**
      * Resolve the minimum dynamic-resolution scale factor for Filament's `DynamicResolutionOptions`.
      * Lower draw/object budgets scale slightly more aggressively under GPU load.
      */
@@ -747,20 +1049,26 @@ object WorldRenderOptimization {
         thermalTier: ThermalHeadroomTier = ThermalHeadroomTier.NORMAL,
         governorMaxScale: Float = 1.0f,
         governorMinScale: Float? = null,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        gameMode: AndroidGameMode = AndroidGameMode.UNSUPPORTED,
     ): RenderResolutionProfile {
+        val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+        val tierConstrained = tierPolicy.forceDynamicResolution
         val clampedGovMax = governorMaxScale.coerceIn(0.50f, 1.0f)
         val baseMin = dynamicResolutionMinScale(drawDistanceMeters, maxDrawnObjects)
+        val tierBaseMin = if (tierConstrained) minOf(baseMin, tierPolicy.dynamicResMinScale) else baseMin
+        val effectiveBatteryEco = batterySaverEnabled || gameMode == AndroidGameMode.BATTERY
         return when {
             pictureInPictureMode -> RenderResolutionProfile(
                 enabled = true,
                 minScale = PIP_MIN_RES_SCALE,
-                maxScale = PIP_MAX_RES_SCALE,
+                maxScale = minOf(PIP_MAX_RES_SCALE, tierPolicy.dynamicResMaxScale),
                 highQualityUpscaling = false,
                 capOptionalPostFx = true,
             )
 
-            batterySaverEnabled || thermalTier == ThermalHeadroomTier.THROTTLED -> {
-                val effectiveMax = minOf(THERMAL_PROTECT_MAX_RES_SCALE, clampedGovMax)
+            effectiveBatteryEco || thermalTier == ThermalHeadroomTier.THROTTLED -> {
+                val effectiveMax = minOf(THERMAL_PROTECT_MAX_RES_SCALE, clampedGovMax, tierPolicy.dynamicResMaxScale)
                 val effectiveMin = minOf(
                     THERMAL_PROTECT_MIN_RES_SCALE,
                     governorMinScale?.coerceIn(0.50f, effectiveMax) ?: THERMAL_PROTECT_MIN_RES_SCALE,
@@ -775,17 +1083,33 @@ object WorldRenderOptimization {
             }
 
             thermalTier == ThermalHeadroomTier.PRE_THROTTLE -> {
-                val effectiveMax = minOf(THERMAL_PRE_THROTTLE_MAX_RES_SCALE, clampedGovMax)
+                val effectiveMax = minOf(THERMAL_PRE_THROTTLE_MAX_RES_SCALE, clampedGovMax, tierPolicy.dynamicResMaxScale)
                 val effectiveMin = minOf(
-                    baseMin,
-                    governorMinScale?.coerceIn(0.50f, effectiveMax) ?: baseMin,
+                    tierBaseMin,
+                    governorMinScale?.coerceIn(0.50f, effectiveMax) ?: tierBaseMin,
                 ).coerceAtMost(effectiveMax)
                 RenderResolutionProfile(
                     enabled = true,
                     minScale = effectiveMin,
                     maxScale = effectiveMax,
-                    highQualityUpscaling = effectiveMax > THERMAL_PROTECT_MAX_RES_SCALE,
+                    highQualityUpscaling = tierPolicy.allowHighQualityUpscaling &&
+                        effectiveMax > THERMAL_PROTECT_MAX_RES_SCALE,
                     capOptionalPostFx = true,
+                )
+            }
+
+            tierConstrained -> {
+                val effectiveMax = minOf(clampedGovMax, tierPolicy.dynamicResMaxScale)
+                val effectiveMin = minOf(
+                    tierBaseMin,
+                    governorMinScale?.coerceIn(0.50f, effectiveMax) ?: tierBaseMin,
+                ).coerceAtMost(effectiveMax)
+                RenderResolutionProfile(
+                    enabled = true,
+                    minScale = effectiveMin,
+                    maxScale = effectiveMax,
+                    highQualityUpscaling = tierPolicy.allowHighQualityUpscaling,
+                    capOptionalPostFx = tierPolicy.capOptionalPostFx,
                 )
             }
 
@@ -840,7 +1164,8 @@ object WorldRenderOptimization {
             preset.dynamicSkyIbl == snapshot.dynamicSkyIbl &&
             preset.antiAliasingMode == snapshot.antiAliasingMode &&
             preset.ssaoQuality == snapshot.ssaoQuality &&
-            preset.ssrEnabled == snapshot.ssrEnabled
+            preset.ssrEnabled == snapshot.ssrEnabled &&
+            preset.maxTextureDimension == snapshot.maxTextureDimension
     }
 
     /**
@@ -861,7 +1186,8 @@ object WorldRenderOptimization {
                     (if (p.dynamicResolutionEnabled == snapshot.dynamicResolutionEnabled) 0f else 0.6f) +
                     (if (p.antiAliasingMode == snapshot.antiAliasingMode) 0f else 0.5f) +
                     abs(p.ssaoQuality.ordinal - snapshot.ssaoQuality.ordinal) * 0.4f +
-                    (if (p.ssrEnabled == snapshot.ssrEnabled) 0f else 0.6f)
+                    (if (p.ssrEnabled == snapshot.ssrEnabled) 0f else 0.6f) +
+                    (if (p.maxTextureDimension == snapshot.maxTextureDimension) 0f else 0.5f)
             if (score < bestScore) {
                 bestScore = score
                 best = p
@@ -932,7 +1258,11 @@ object WorldRenderOptimization {
         allowLitBlend: Boolean = true,
     ): FilamentFaceShader {
         if (hud) {
-            return if (resolvedAlpha.isBlended) FilamentFaceShader.UNLIT_BLEND else FilamentFaceShader.UNLIT_OPAQUE
+            return if (resolvedAlpha.isBlended || resolvedAlpha.isMasked) {
+                FilamentFaceShader.UNLIT_BLEND
+            } else {
+                FilamentFaceShader.UNLIT_OPAQUE
+            }
         }
         return when (resolvedAlpha.kind) {
             ResolvedAlphaKind.HIDDEN -> FilamentFaceShader.HIDDEN

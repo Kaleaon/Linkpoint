@@ -1,9 +1,9 @@
 package app.linkpoint.viewer.ui
 
-import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * Guardrail tests ensuring every navigation shell, Zen Mode, chat composer, and custom modal
@@ -54,8 +54,8 @@ class KeyboardAvoidanceSourceTest {
             rootFrameUsages >= 7,
         )
         assertTrue(
-            "LCARS shell must union navigationBars and ime insets",
-            root.contains("WindowInsets.navigationBars.union(WindowInsets.ime)"),
+            "LCARS shell must union safe-area chrome and ime insets",
+            root.contains("safeAreaChromeInsets().union(WindowInsets.ime)"),
         )
 
         // All 4 linkpoint-design shells in DesignPackShells must delegate to ShellScaffoldFrame.
@@ -99,7 +99,7 @@ class KeyboardAvoidanceSourceTest {
         )) {
             val src = readAppSource(relPath)
             assertTrue("$relPath must set decorFitsSystemWindows = false for edge-to-edge IME handling", src.contains("decorFitsSystemWindows = false"))
-            assertTrue("$relPath must apply .imePadding()", src.contains(".imePadding()"))
+            assertTrue("$relPath must use ThemedDialog (which applies .imePadding() and systemBarsPadding())", src.contains("ThemedDialog("))
         }
 
         // Manifest keeps adjustResize enabled for pre-API-35 / compatibility fallback.

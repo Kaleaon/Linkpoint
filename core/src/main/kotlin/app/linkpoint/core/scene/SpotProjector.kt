@@ -76,12 +76,10 @@ data class ProjectedTc(val u: Float, val v: Float, val clipped: Boolean)
 private const val HALF_FOV_MAX_RAD = SPOT_CONE_MAX_RAD - 1e-3f
 
 /** Scale components coerced to ≥ 1e-6 (aspect guard; a zero scale is degenerate in the viewer). */
-private fun coercedScale(scale: Vec3) =
-    Vec3(max(scale.x, 1e-6f), max(scale.y, 1e-6f), max(scale.z, 1e-6f))
+private fun coercedScale(scale: Vec3) = Vec3(max(scale.x, 1e-6f), max(scale.y, 1e-6f), max(scale.z, 1e-6f))
 
 /** fov/2 coerced into the Filament cone range (same clamp as [spotConeAngles]). */
-private fun clampedHalfFov(fov: Float): Float =
-    (fov / 2f).coerceIn(SPOT_CONE_MIN_RAD, HALF_FOV_MAX_RAD)
+private fun clampedHalfFov(fov: Float): Float = (fov / 2f).coerceIn(SPOT_CONE_MIN_RAD, HALF_FOV_MAX_RAD)
 
 /**
  * Projector apex for a spot: the viewer's `setupSpotLight` origin.
@@ -102,8 +100,7 @@ fun projectorOrigin(position: Vec3, rotation: Quat, scale: Vec3, fov: Float): Ve
  * `far = radius×1.5 + dist − scaleZ`, so `dist` cancels and the range is
  * `radius×1.5 − scaleZ`, clamped to ≥ 1e-3 (far ≤ near is degenerate in the viewer).
  */
-fun projectorRange(radius: Float, scaleZ: Float): Float =
-    max(radius * 1.5f - max(scaleZ, 1e-6f), 1e-3f)
+fun projectorRange(radius: Float, scaleZ: Float): Float = max(radius * 1.5f - max(scaleZ, 1e-6f), 1e-3f)
 
 /**
  * Project a world position into the projector's texture space, mirroring
@@ -127,8 +124,7 @@ fun projectToTc(projector: SpotProjector, worldPos: Vec3): ProjectedTc {
 }
 
 /** The shader cone test (`spotLightF.glsl:295-297`): `proj_tc.x/y ∈ (0,1)`, strict, plus not clipped. */
-fun insideCone(tc: ProjectedTc): Boolean =
-    !tc.clipped && tc.u > 0f && tc.u < 1f && tc.v > 0f && tc.v < 1f
+fun insideCone(tc: ProjectedTc): Boolean = !tc.clipped && tc.u > 0f && tc.u < 1f && tc.v > 0f && tc.v < 1f
 
 /**
  * Focus ramp (`getProjectedLightDiffuseColor`, `deferredUtil.glsl:454-467`):
@@ -176,8 +172,7 @@ fun ambientRadialFalloff(u: Float, v: Float): Float {
 }
 
 /** `PROJECTOR_LOD` = log2(texture width); 0 for widths ≤ 1 (no texture yet). */
-fun projectorLod(textureWidth: Int): Float =
-    if (textureWidth <= 1) 0f else log2(textureWidth.toFloat())
+fun projectorLod(textureWidth: Int): Float = if (textureWidth <= 1) 0f else log2(textureWidth.toFloat())
 
 /**
  * Resolve a [FilamentLightSpec] + its [LightImageParams] into a projector.

@@ -1,0 +1,46 @@
+# Machine-checked CODEOWNERS for sensitive repository paths.
+# Single source of truth: .github/sensitive-paths.json
+# Parity is enforced by tools/ci/check_repo_guardrails.sh.
+
+# core_protocol
+/core/src/main/kotlin/app/linkpoint/core/net/ @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/login/ @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/sim/ @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/voice/ @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/inventory/ @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/appearance/ @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/ViewerSession.kt @Kaleaon
+
+# filament_rendering
+/app/src/main/kotlin/app/linkpoint/viewer/world/ @Kaleaon
+/materials/ @Kaleaon
+/app/src/main/assets/materials/ @Kaleaon
+/app/src/main/cpp/ @Kaleaon
+
+# security
+/app/src/main/kotlin/app/linkpoint/viewer/security/ @Kaleaon
+/.github/workflows/ @Kaleaon
+/.github/rulesets/ @Kaleaon
+/tools/ci/ @Kaleaon
+/gradle/verification-metadata.xml @Kaleaon
+/gradle/verification-keyring.keys @Kaleaon
+/gradle/libs.versions.toml @Kaleaon
+/gradle.properties @Kaleaon
+/app/build.gradle.kts @Kaleaon
+/.github/CODEOWNERS @Kaleaon
+/.github/sensitive-paths.json @Kaleaon
+**/AndroidManifest.xml @Kaleaon
+/app/src/main/res/xml/network_security_config.xml @Kaleaon
+/app/src/debug/res/xml/network_security_config.xml @Kaleaon
+/app/src/main/res/xml/data_extraction_rules.xml @Kaleaon
+/app/src/main/res/xml/file_paths.xml @Kaleaon
+/app/src/main/kotlin/app/linkpoint/viewer/data/SecretStore.kt @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/net/EndpointPolicy.kt @Kaleaon
+/app/src/main/kotlin/app/linkpoint/viewer/diagnostics/AutoBugReporter.kt @Kaleaon
+/app/src/main/kotlin/app/linkpoint/viewer/update/UpdateSigner.kt @Kaleaon
+/app/src/main/kotlin/app/linkpoint/viewer/update/UpdateChecker.kt @Kaleaon
+/app/src/main/kotlin/app/linkpoint/viewer/update/UpdateInstaller.kt @Kaleaon
+/app/src/main/kotlin/app/linkpoint/viewer/net/ParcelMediaHttpGuard.kt @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/login/AccountKey.kt @Kaleaon
+/core/src/main/kotlin/app/linkpoint/core/mcp/ @Kaleaon
+**/Mcp*.kt @Kaleaon

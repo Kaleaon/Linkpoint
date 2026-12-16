@@ -26,12 +26,13 @@ import kotlin.math.min
 
 enum class CrystalLoaderVariant {
     Inline,
-    Block
+    Block,
 }
 
 object CrystalLoaderDefaults {
     const val DEFAULT_CONTENT_DESCRIPTION = "Loading"
     const val STATIC_CONVERGENCE_PROGRESS = 1f
+
     /** Single bounded convergence cycle duration (< 4.5s) satisfying WCAG 2.2 SC 2.2.2 (< 5.0s). */
     const val BOUNDED_DURATION_MS = 2_600
 
@@ -43,12 +44,11 @@ object CrystalLoaderDefaults {
     }
 }
 
-internal fun Modifier.crystalImageSemantics(contentDescription: String?): Modifier =
-    if (contentDescription != null) {
-        this.semantics(properties = CrystalLoaderDefaults.buildSemantics(contentDescription))
-    } else {
-        this.clearAndSetSemantics {}
-    }
+internal fun Modifier.crystalImageSemantics(contentDescription: String?): Modifier = if (contentDescription != null) {
+    this.semantics(properties = CrystalLoaderDefaults.buildSemantics(contentDescription))
+} else {
+    this.clearAndSetSemantics {}
+}
 
 /**
  * Animated crystal loading indicator matching `src/components/CrystalLoader.jsx`.
@@ -81,14 +81,14 @@ fun CrystalLoader(
         Brush.linearGradient(
             colors = listOf(pri, priC),
             start = Offset(0f, 0f),
-            end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE)
+            end = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, CrystalGeometry.MASTER_CANVAS_SIZE),
         )
     }
     val gradB = remember(sec2, sec) {
         Brush.linearGradient(
             colors = listOf(sec2, sec),
             start = Offset(CrystalGeometry.MASTER_CANVAS_SIZE, 0f),
-            end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE)
+            end = Offset(0f, CrystalGeometry.MASTER_CANVAS_SIZE),
         )
     }
     val gradCore = remember(pri) {
@@ -96,10 +96,10 @@ fun CrystalLoader(
             colorStops = arrayOf(
                 0.0f to Color.White.copy(alpha = 0.95f),
                 0.55f to pri.copy(alpha = 0.8f),
-                1.0f to pri.copy(alpha = 0f)
+                1.0f to pri.copy(alpha = 0f),
             ),
             center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
-            radius = CrystalGeometry.LOADER_R
+            radius = CrystalGeometry.LOADER_R,
         )
     }
 
@@ -186,7 +186,7 @@ fun CrystalLoader(
                 radius = ringRadius,
                 center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
                 style = ringStroke,
-                alpha = ringOpacity
+                alpha = ringOpacity,
             )
 
             // ---- Bottom Pyramid (Converging) ----
@@ -247,7 +247,7 @@ fun CrystalLoader(
                     brush = gradCore,
                     radius = CrystalGeometry.LOADER_R,
                     center = Offset(CrystalGeometry.CORE_CX, CrystalGeometry.CORE_CY),
-                    alpha = coreOpacity
+                    alpha = coreOpacity,
                 )
             }
         }

@@ -9,13 +9,13 @@ data class VoiceApmConfig(
     val echoCancellerMobileMode: Boolean = false,
     val gainController1Enabled: Boolean = false,
     val gainController2Enabled: Boolean,
-    val gainController2AdaptiveDigital: Boolean,
+    val gainController2AdaptiveDigital: Boolean = true,
     val highPassFilterEnabled: Boolean = true,
     val transientSuppressionEnabled: Boolean = true,
     val noiseSuppressionEnabled: Boolean,
     val noiseSuppressionLevel: NoiseSuppressionLevel?,
-    val pipelineMultiChannelRender: Boolean = false,
-    val pipelineMultiChannelCapture: Boolean = false,
+    val pipelineMultiChannelRender: Boolean = true,
+    val pipelineMultiChannelCapture: Boolean = true,
     val sampleRateHz: Int = SAMPLE_RATE_HZ,
     val channels: Int = CHANNELS,
 ) {
@@ -28,7 +28,7 @@ data class VoiceApmConfig(
 
     companion object {
         const val SAMPLE_RATE_HZ: Int = 48_000
-        const val CHANNELS: Int = 1
+        const val CHANNELS: Int = 2
 
         fun fromSettings(settings: VoiceProcessingSettings): VoiceApmConfig {
             val clampedNs = settings.noiseSuppressionLevel.coerceIn(
@@ -47,13 +47,13 @@ data class VoiceApmConfig(
                 echoCancellerMobileMode = false,
                 gainController1Enabled = false,
                 gainController2Enabled = settings.automaticGainControl,
-                gainController2AdaptiveDigital = settings.automaticGainControl,
+                gainController2AdaptiveDigital = true,
                 highPassFilterEnabled = true,
                 transientSuppressionEnabled = true,
                 noiseSuppressionEnabled = mappedLevel != null,
                 noiseSuppressionLevel = mappedLevel,
-                pipelineMultiChannelRender = false,
-                pipelineMultiChannelCapture = false,
+                pipelineMultiChannelRender = true,
+                pipelineMultiChannelCapture = true,
                 sampleRateHz = SAMPLE_RATE_HZ,
                 channels = CHANNELS,
             )

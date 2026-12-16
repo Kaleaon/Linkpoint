@@ -73,13 +73,18 @@ class McpLocalServer(
     private val requireTls: Boolean = false,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) : Closeable {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val tokenBytes: ByteArray = bearerToken.toByteArray(Charsets.UTF_8)
     private val authFailures = ConcurrentHashMap<String, AuthFailureBucket>()
 
     @Volatile private var running = false
+
     @Volatile var lastActivityAtMs: Long = clock()
         private set
+
     @Volatile private var activeTlsIdentity: McpTlsServerIdentity? = null
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
@@ -323,15 +328,27 @@ class McpLocalServer(
 
     private fun handleInitialize(): JsonObject = buildJsonObject {
         put("protocolVersion", McpCatalog.PROTOCOL_VERSION)
-        put("capabilities", buildJsonObject {
-            put("tools", buildJsonObject { put("listChanged", false) })
-            put("resources", buildJsonObject { put("subscribe", false); put("listChanged", false) })
-            put("prompts", buildJsonObject { put("listChanged", false) })
-        })
-        put("serverInfo", buildJsonObject {
-            put("name", McpCatalog.SERVER_NAME)
-            put("version", McpCatalog.SERVER_VERSION)
-        })
+        put(
+            "capabilities",
+            buildJsonObject {
+                put("tools", buildJsonObject { put("listChanged", false) })
+                put(
+                    "resources",
+                    buildJsonObject {
+                        put("subscribe", false)
+                        put("listChanged", false)
+                    },
+                )
+                put("prompts", buildJsonObject { put("listChanged", false) })
+            },
+        )
+        put(
+            "serverInfo",
+            buildJsonObject {
+                put("name", McpCatalog.SERVER_NAME)
+                put("version", McpCatalog.SERVER_VERSION)
+            },
+        )
         put(
             "instructions",
             "Linkpoint Android MCP server (${accessScope.label}). Supports full app control, diagnostics, and automated QA testing. Guarded tools obey user policy, RLVa locks, and the Emergency Kill Switch.",
@@ -339,16 +356,21 @@ class McpLocalServer(
     }
 
     private fun handleToolsList(): JsonObject = buildJsonObject {
-        put("tools", buildJsonArray {
-            for (tool in McpCatalog.TOOLS) {
-                val perm = policy.permissionFor(tool.name)
-                add(buildJsonObject {
-                    put("name", tool.name)
-                    put("description", "[${perm.label}] ${tool.description}")
-                    put("inputSchema", tool.inputSchema)
-                })
-            }
-        })
+        put(
+            "tools",
+            buildJsonArray {
+                for (tool in McpCatalog.TOOLS) {
+                    val perm = policy.permissionFor(tool.name)
+                    add(
+                        buildJsonObject {
+                            put("name", tool.name)
+                            put("description", "[${perm.label}] ${tool.description}")
+                            put("inputSchema", tool.inputSchema)
+                        },
+                    )
+                }
+            },
+        )
     }
 
     private fun handleToolsCall(params: JsonObject, clientName: String): JsonObject {
@@ -364,58 +386,80 @@ class McpLocalServer(
         }
         return buildJsonObject {
             put("isError", exec.isError)
-            put("content", buildJsonArray {
-                add(buildJsonObject {
-                    put("type", "text")
-                    put("text", exec.text)
-                })
-                if (!exec.imageBase64.isNullOrBlank()) {
-                    add(buildJsonObject {
-                        put("type", "image")
-                        put("data", exec.imageBase64)
-                        put("mimeType", exec.imageMimeType ?: "image/jpeg")
-                    })
-                }
-            })
+            put(
+                "content",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", "text")
+                            put("text", exec.text)
+                        },
+                    )
+                    if (!exec.imageBase64.isNullOrBlank()) {
+                        add(
+                            buildJsonObject {
+                                put("type", "image")
+                                put("data", exec.imageBase64)
+                                put("mimeType", exec.imageMimeType ?: "image/jpeg")
+                            },
+                        )
+                    }
+                },
+            )
         }
     }
 
     private fun handleResourcesList(): JsonObject = buildJsonObject {
-        put("resources", buildJsonArray {
-            for (r in McpCatalog.RESOURCES) {
-                add(buildJsonObject {
-                    put("uri", r.uri)
-                    put("name", r.name)
-                    put("description", r.description)
-                    put("mimeType", r.mimeType)
-                })
-            }
-        })
+        put(
+            "resources",
+            buildJsonArray {
+                for (r in McpCatalog.RESOURCES) {
+                    add(
+                        buildJsonObject {
+                            put("uri", r.uri)
+                            put("name", r.name)
+                            put("description", r.description)
+                            put("mimeType", r.mimeType)
+                        },
+                    )
+                }
+            },
+        )
     }
 
     private fun handleResourcesRead(params: JsonObject, clientName: String): JsonObject {
         val uri = params["uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val exec = runBlocking { policy.authorizeAndReadResource(clientName, uri, bridge) }
         return buildJsonObject {
-            put("contents", buildJsonArray {
-                add(buildJsonObject {
-                    put("uri", uri)
-                    put("mimeType", if (exec.isError) "text/plain" else "application/json")
-                    put("text", exec.text)
-                })
-            })
+            put(
+                "contents",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("uri", uri)
+                            put("mimeType", if (exec.isError) "text/plain" else "application/json")
+                            put("text", exec.text)
+                        },
+                    )
+                },
+            )
         }
     }
 
     private fun handlePromptsList(): JsonObject = buildJsonObject {
-        put("prompts", buildJsonArray {
-            for (p in McpCatalog.PROMPTS) {
-                add(buildJsonObject {
-                    put("name", p.name)
-                    put("description", p.description)
-                })
-            }
-        })
+        put(
+            "prompts",
+            buildJsonArray {
+                for (p in McpCatalog.PROMPTS) {
+                    add(
+                        buildJsonObject {
+                            put("name", p.name)
+                            put("description", p.description)
+                        },
+                    )
+                }
+            },
+        )
     }
 
     private fun handlePromptsGet(params: JsonObject): JsonObject {
@@ -423,27 +467,37 @@ class McpLocalServer(
         val prompt = McpCatalog.PROMPTS.firstOrNull { it.name == name }
         return buildJsonObject {
             put("description", prompt?.description ?: "Unknown prompt")
-            put("messages", buildJsonArray {
-                add(buildJsonObject {
-                    put("role", "user")
-                    put("content", buildJsonObject {
-                        put("type", "text")
-                        put("text", prompt?.templateText ?: "Prompt '$name' was not found.")
-                    })
-                })
-            })
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put(
+                                "content",
+                                buildJsonObject {
+                                    put("type", "text")
+                                    put("text", prompt?.templateText ?: "Prompt '$name' was not found.")
+                                },
+                            )
+                        },
+                    )
+                },
+            )
         }
     }
 
-    private fun errorResponse(id: JsonElement, code: Int, message: String): String =
-        buildJsonObject {
-            put("jsonrpc", "2.0")
-            put("id", id)
-            put("error", buildJsonObject {
+    private fun errorResponse(id: JsonElement, code: Int, message: String): String = buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put(
+            "error",
+            buildJsonObject {
                 put("code", code)
                 put("message", message)
-            })
-        }.toString()
+            },
+        )
+    }.toString()
 
     private data class RawHttpRequest(
         val method: String,
@@ -561,6 +615,7 @@ class McpLocalServer(
                 -> require(addr.isLoopbackAddress) {
                     "MCP scope ${scope.name} must bind strictly to a loopback address (127.0.0.1), not $trimmedBind."
                 }
+
                 McpAccessScope.LAN -> {
                     require(addr is Inet4Address && McpRelayProtocol.isPrivateLanIpv4(addr.hostAddress ?: "")) {
                         "MCP LAN scope must bind strictly to a private RFC-1918 Wi-Fi IPv4 address, not $trimmedBind."

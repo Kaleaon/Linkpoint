@@ -11,15 +11,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,10 +39,12 @@ import app.linkpoint.viewer.locale.AppLocaleController
 import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.theme.UiEffectsPolicy
 import app.linkpoint.viewer.ui.BubbleChatPanel
 import app.linkpoint.viewer.ui.components.LocalHapticsEnabled
 import app.linkpoint.viewer.ui.components.LocalReduceMotionPreference
 import app.linkpoint.viewer.ui.components.ThemedButton
+import app.linkpoint.viewer.ui.safeAreaChromePadding
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -56,14 +59,21 @@ import kotlinx.coroutines.launch
  * launching [MainActivity] or waking the 3D Filament surface.
  */
 class BubbleChatActivity : ComponentActivity() {
+    private val bubbleToken = Any()
     private val deepLinkState = mutableStateOf<NotificationDeepLink?>(null)
     private val hostState = mutableStateOf<ViewerHost?>(null)
     private var serviceBound = false
+    private var isActivityStarted = false
+    private var activeConversationKey: String? = null
+    private var registeredHost: ViewerHost? = null
 
     private val viewerServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? ViewerService.LocalBinder ?: return
-            binder.resolveViewerHost()?.let { hostState.value = it }
+            binder.resolveViewerHost()?.let {
+                hostState.value = it
+                syncOpenBubbleConversation()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -72,19 +82,15 @@ class BubbleChatActivity : ComponentActivity() {
     }
 
     override fun attachBaseContext(newBase: Context) {
-        val languageTag = Prefs.readAppLanguageTag(newBase)
-        val wrapped = if (languageTag.isNotEmpty()) {
-            AppLocaleController.wrapContext(newBase, languageTag)
-        } else {
-            LocalizedContextProvider.wrap(newBase)
-        }
-        super.attachBaseContext(wrapped)
+        super.attachBaseContext(AppLocaleController.wrapContext(newBase))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        deepLinkState.value = NotificationDeepLink.parseFromIntent(intent)
+        val parsedDeepLink = NotificationDeepLink.parseFromIntent(intent)
+        deepLinkState.value = parsedDeepLink
+        activeConversationKey = BackgroundNotificationManager.conversationKeyFor(parsedDeepLink)
         hostState.value = resolveApplicationHost()
         observeAppLanguageChanges()
 
@@ -94,7 +100,7 @@ class BubbleChatActivity : ComponentActivity() {
             val appLanguageTag = if (host != null) {
                 host.appLanguageTag.collectAsState().value
             } else {
-                remember { Prefs.readAppLanguageTag(this@BubbleChatActivity) }
+                remember { AppLocaleController.readActiveTag(this@BubbleChatActivity) }
             }
             val systemLayoutDirection = LocalLayoutDirection.current
             val resolvedLayoutDirection = remember(appLanguageTag, systemLayoutDirection) {
@@ -107,20 +113,31 @@ class BubbleChatActivity : ComponentActivity() {
                 }
             }
             if (host == null) {
+                val fallbackUiEffects = remember {
+                    UiEffectsPolicy.resolve(
+                        crtPreference = null,
+                        glassPreference = null,
+                        hardwareTier = UiEffectsPolicy.detectHardwareTier(this@BubbleChatActivity),
+                    )
+                }
                 CompositionLocalProvider(
                     LocalLayoutDirection provides resolvedLayoutDirection,
                 ) {
-                    LinkpointTheme(palette = Palettes.byKey("")) {
+                    LinkpointTheme(
+                        palette = Palettes.byKey(""),
+                        crtEffectsEnabled = fallbackUiEffects.crtEffectsEnabled,
+                        glassEffectsEnabled = fallbackUiEffects.glassEffectsEnabled,
+                        decorativeMotionAllowed = fallbackUiEffects.decorativeAnimationsEnabled,
+                    ) {
                         Surface(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .systemBarsPadding()
-                                .imePadding(),
+                            modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background,
                         ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .safeAreaChromePadding()
+                                    .imePadding()
                                     .padding(24.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -138,12 +155,32 @@ class BubbleChatActivity : ComponentActivity() {
                     }
                 }
             } else {
+                LaunchedEffect(host) {
+                    host.displayPowerMonitor.refresh()
+                }
                 val paletteKey by host.palette.collectAsState()
                 val layoutKey by host.layout.collectAsState()
                 val hapticsEnabled by host.hapticFeedbackEnabled.collectAsState()
                 val reduceMotionEnabled by host.reduceMotionEnabled.collectAsState()
                 val crtEffectsEnabled by host.crtEffectsEnabled.collectAsState()
                 val glassEffectsEnabled by host.glassEffectsEnabled.collectAsState()
+                val displayTelemetry by host.displayPowerMonitor.telemetry.collectAsState()
+                val uiEffects = remember(
+                    crtEffectsEnabled,
+                    glassEffectsEnabled,
+                    host.prefs.hardwareTier,
+                    displayTelemetry.powerState,
+                    reduceMotionEnabled,
+                ) {
+                    UiEffectsPolicy.resolve(
+                        crtPreference = crtEffectsEnabled,
+                        glassPreference = glassEffectsEnabled,
+                        hardwareTier = host.prefs.hardwareTier,
+                        powerState = displayTelemetry.powerState,
+                        reducedMotion = reduceMotionEnabled,
+                    )
+                }
+                val largeTypeEnabled by host.largeTypeEnabled.collectAsState()
 
                 CompositionLocalProvider(
                     LocalHapticsEnabled provides hapticsEnabled,
@@ -153,21 +190,31 @@ class BubbleChatActivity : ComponentActivity() {
                     LinkpointTheme(
                         palette = Palettes.byKey(paletteKey),
                         layout = LayoutPacks.byKey(layoutKey),
-                        crtEffectsEnabled = crtEffectsEnabled,
-                        glassEffectsEnabled = glassEffectsEnabled,
+                        crtEffectsEnabled = uiEffects.crtEffectsEnabled,
+                        glassEffectsEnabled = uiEffects.glassEffectsEnabled,
+                        decorativeMotionAllowed = uiEffects.decorativeAnimationsEnabled,
+                        largeTypeEnabled = largeTypeEnabled,
                     ) {
                         Surface(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .systemBarsPadding()
-                                .imePadding(),
+                            modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background,
                         ) {
-                            BubbleChatPanel(
-                                host = host,
-                                deepLink = deepLink,
-                                onOpenInFullApp = { openInMainApp(deepLink) },
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .safeAreaChromePadding()
+                                    .imePadding(),
+                            ) {
+                                BubbleChatPanel(
+                                    host = host,
+                                    deepLink = deepLink,
+                                    onOpenInFullApp = { openInMainApp(deepLink) },
+                                    onActiveConversationChanged = { conversationKey ->
+                                        activeConversationKey = conversationKey
+                                        syncOpenBubbleConversation()
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -191,6 +238,7 @@ class BubbleChatActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityStarted = true
         val bound = runCatching {
             bindService(Intent(this, ViewerService::class.java), viewerServiceConnection, 0)
         }.getOrDefault(false)
@@ -198,9 +246,12 @@ class BubbleChatActivity : ComponentActivity() {
         if (hostState.value == null) {
             hostState.value = resolveApplicationHost()
         }
+        syncOpenBubbleConversation()
     }
 
     override fun onStop() {
+        isActivityStarted = false
+        unregisterOpenBubbleConversation()
         if (serviceBound) {
             val _ = runCatching { unbindService(viewerServiceConnection) }
             serviceBound = false
@@ -211,7 +262,31 @@ class BubbleChatActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        NotificationDeepLink.parseFromIntent(intent)?.let { deepLinkState.value = it }
+        NotificationDeepLink.parseFromIntent(intent)?.let { parsed ->
+            deepLinkState.value = parsed
+            activeConversationKey = BackgroundNotificationManager.conversationKeyFor(parsed)
+            syncOpenBubbleConversation()
+        }
+    }
+
+    private fun syncOpenBubbleConversation() {
+        val host = hostState.value
+        val key = activeConversationKey
+        if (registeredHost != null && registeredHost !== host) {
+            registeredHost?.backgroundNotifications?.unregisterOpenBubbleConversation(bubbleToken)
+            registeredHost = null
+        }
+        if (!isActivityStarted || host == null || key == null) {
+            unregisterOpenBubbleConversation()
+            return
+        }
+        host.backgroundNotifications.registerOpenBubbleConversation(bubbleToken, key)
+        registeredHost = host
+    }
+
+    private fun unregisterOpenBubbleConversation() {
+        registeredHost?.backgroundNotifications?.unregisterOpenBubbleConversation(bubbleToken)
+        registeredHost = null
     }
 
     private fun resolveApplicationHost(): ViewerHost? = (application as? LinkpointApp)?.let { app ->

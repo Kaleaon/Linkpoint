@@ -18,21 +18,38 @@ import kotlin.math.abs
 class UiSoundPolicyTest {
 
     @Test
-    fun allTenUiSoundEffectsSynthesizeNonEmptyAudibleMonoPcm() {
-        assertEquals(10, UiSoundEffect.entries.size)
+    fun allElevenUiSoundEffectsSynthesizeNonEmptyAudibleMonoPcm() {
+        assertEquals(11, UiSoundEffect.entries.size)
         assertEquals(5, UiSoundCategory.entries.size)
         val engine = LocalUiSounds(
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             settings = MutableStateFlow(AudioSettings()),
             policyCoordinator = UiAudioPolicyCoordinator(
-                bridge = object : UiAudioPolicyCoordinator.SystemAudioBridge {
-                    override fun getAudioMode(): Int = AudioManager.MODE_NORMAL
-                    override fun getRingerMode(): Int = AudioManager.RINGER_MODE_NORMAL
-                    override fun getCurrentInterruptionFilter(): Int = NotificationManager.INTERRUPTION_FILTER_ALL
-                    override fun isSoundEffectsEnabled(): Boolean = true
-                    override fun requestTransientFocus(): Int = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-                    override fun abandonTransientFocus() = Unit
-                },
+                policyGate = SystemAudioPolicyGate(
+                    object : SystemAudioPolicyGate.PolicyBridge {
+                        override fun getAudioMode(): Int = AudioManager.MODE_NORMAL
+                        override fun getRingerMode(): Int = AudioManager.RINGER_MODE_NORMAL
+                        override fun getCurrentInterruptionFilter(): Int = NotificationManager.INTERRUPTION_FILTER_ALL
+                        override fun isSoundEffectsEnabled(): Boolean = true
+                    },
+                ),
+                audioFocusCoordinator = AppAudioFocusCoordinator(
+                    object : AppAudioFocusCoordinator.FocusBridge {
+                        override fun requestVoiceFocus(
+                            token: Long,
+                            onFocusChange: (Int) -> Unit,
+                        ): Int = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+
+                        override fun abandonVoiceFocus(token: Long) = Unit
+
+                        override fun requestMediaFocus(
+                            token: Long,
+                            onFocusChange: (Int) -> Unit,
+                        ): Int = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+
+                        override fun abandonMediaFocus(token: Long) = Unit
+                    },
+                ),
                 isAppInForeground = { true },
                 isVoiceActive = { false },
             ),
@@ -230,6 +247,76 @@ class UiSoundPolicyTest {
         assertFalse(reloaded.inventoryAndCommerceSoundsOn)
         assertTrue(reloaded.worldEventSoundsOn)
         assertFalse(reloaded.cameraAndUiSoundsOn)
+    }
+
+    @Test
+    fun keywordAlertBypassesWorldEventsMuteWhileHonoringGlobalUiDndAndMutedSenders() {
+        var now = 10_000L
+        val policy = UiSoundPolicy(clockMs = { now })
+        val mutedSender = UUID.randomUUID()
+
+        val worldMuted = AudioSettings(uiSoundsOn = true, worldEventSoundsOn = false)
+        assertFalse(policy.canPlay(UiSoundEffect.FRIEND_ONLINE, worldMuted))
+        assertFalse(policy.canPlay(UiSoundEffect.ALERT, worldMuted))
+        assertTrue(policy.canPlay(UiSoundEffect.KEYWORD_ALERT, worldMuted))
+        assertTrue(policy.shouldPlay(UiSoundEffect.KEYWORD_ALERT, worldMuted))
+
+        now += 1_000L
+        assertFalse(policy.canPlay(UiSoundEffect.KEYWORD_ALERT, AudioSettings(uiSoundsOn = false, worldEventSoundsOn = true)))
+        assertFalse(policy.canPlay(UiSoundEffect.KEYWORD_ALERT, worldMuted, doNotDisturb = true, respectDoNotDisturb = true))
+        assertFalse(
+            policy.canPlay(
+                UiSoundEffect.KEYWORD_ALERT,
+                worldMuted,
+                senderId = mutedSender,
+                mutedIds = setOf(mutedSender),
+            ),
+        )
+    }
+
+    @Test
+    fun isolatedCooldownBucketsPreventRoutineEventsFromSuppressingHighPriorityAlerts() {
+        var now = 10_000L
+        val policy = UiSoundPolicy(clockMs = { now })
+        val settings = AudioSettings()
+
+        // FRIEND_ONLINE or TELEPORT within 500ms does not block KEYWORD_ALERT, ALERT, or DEBIT_ALERT.
+        assertTrue(policy.shouldPlay(UiSoundEffect.FRIEND_ONLINE, settings))
+        now += 100L
+        assertFalse(policy.canPlay(UiSoundEffect.TELEPORT, settings))
+        assertTrue(policy.shouldPlay(UiSoundEffect.KEYWORD_ALERT, settings))
+        assertTrue(policy.shouldPlay(UiSoundEffect.ALERT, settings))
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.ALERT,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.DEBIT_ALERT,
+            ),
+        )
+
+        // Group chat (IM_AND_GROUPS) within 1200ms does not block Private IM (PRIVATE_IM).
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.IM_RECEIVED,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.IM_AND_GROUPS,
+            ),
+        )
+        now += 200L
+        assertFalse(
+            policy.canPlay(
+                UiSoundEffect.IM_RECEIVED,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.IM_AND_GROUPS,
+            ),
+        )
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.IM_RECEIVED,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.PRIVATE_IM,
+            ),
+        )
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

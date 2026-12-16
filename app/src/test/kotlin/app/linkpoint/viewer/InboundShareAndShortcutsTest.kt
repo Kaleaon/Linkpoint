@@ -101,11 +101,12 @@ class InboundShareAndShortcutsTest {
     // ---- InboundShareParser: Image URI validation ----------------------------------------------
 
     @Test
-    fun acceptsContentAndFileImageUris() {
+    fun acceptsExternalContentImageUrisAndRejectsFileUris() {
         val contentResult = InboundShareParser.parseSend(
             mimeType = "image/jpeg",
             streamUriString = "content://media/external/images/media/42",
             sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
         )
         assertTrue(contentResult is InboundShareResult.SharedImage)
         assertEquals(
@@ -113,12 +114,37 @@ class InboundShareAndShortcutsTest {
             (contentResult as InboundShareResult.SharedImage).uriString,
         )
 
+        val upperSchemeResult = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "CONTENT://com.google.android.apps.photos.contentprovider/0/1/content",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(upperSchemeResult is InboundShareResult.SharedImage)
+
+        val similarPrefixExternalResult = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://app.linkpoint.viewer2.files/shared/photo.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(similarPrefixExternalResult is InboundShareResult.SharedImage)
+
         val fileResult = InboundShareParser.parseSend(
             mimeType = "image/png",
             streamUriString = "file:///storage/emulated/0/Pictures/sunset.png",
             sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
         )
-        assertTrue(fileResult is InboundShareResult.SharedImage)
+        assertTrue(fileResult is InboundShareResult.InvalidUri)
+
+        val upperFileResult = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "FILE:///data/data/app.linkpoint.viewer/files/secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(upperFileResult is InboundShareResult.InvalidUri)
     }
 
     @Test
@@ -150,6 +176,62 @@ class InboundShareAndShortcutsTest {
             sharedText = null,
         )
         assertTrue(jsUri is InboundShareResult.InvalidUri)
+
+        val missingAuthority = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content:///data/data/app.linkpoint.viewer/files/secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(missingAuthority is InboundShareResult.InvalidUri)
+
+        val blankAuthority = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://   /secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(blankAuthority is InboundShareResult.InvalidUri)
+
+        val userInfoOnlyAuthority = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://0@/secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(userInfoOnlyAuthority is InboundShareResult.InvalidUri)
+
+        val ownFileProvider = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://app.linkpoint.viewer.files/shared/secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(ownFileProvider is InboundShareResult.InvalidUri)
+
+        val ownFileProviderUpper = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://APP.LINKPOINT.VIEWER.FILES/shared/secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(ownFileProviderUpper is InboundShareResult.InvalidUri)
+
+        val ownFileProviderWithUserId = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://0@app.linkpoint.viewer.files/shared/secret.png",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(ownFileProviderWithUserId is InboundShareResult.InvalidUri)
+
+        val ownPackageExactAuthority = InboundShareParser.parseSend(
+            mimeType = "image/png",
+            streamUriString = "content://app.linkpoint.viewer/private/file",
+            sharedText = null,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(ownPackageExactAuthority is InboundShareResult.InvalidUri)
     }
 
     // ---- InboundShareStager: copy & size limit -------------------------------------------------
@@ -188,6 +270,37 @@ class InboundShareAndShortcutsTest {
         )
         assertTrue(emptyResult is StagedShareImageResult.Error)
         assertFalse("Empty staged file must be deleted", emptyFile.exists())
+    }
+
+    @Test
+    fun cleanupStaleFilesRemovesOrphansAndPreservesActivePendingShare() {
+        val cacheDir = tempFolder.newFolder("inbound_cache")
+        val stagingDir = File(cacheDir, "inbound_shares").apply { val _ = mkdirs() }
+        val stale1 = File(stagingDir, "shared_100.jpg").apply { writeBytes(ByteArray(64) { 1 }) }
+        val stale2 = File(stagingDir, "shared_200.png").apply { writeBytes(ByteArray(128) { 2 }) }
+        val active = File(stagingDir, "shared_300.webp").apply { writeBytes(ByteArray(96) { 3 }) }
+
+        val deletedKeepingActive = InboundShareStager.cleanupStaleFiles(cacheDir, keepFilePath = active.absolutePath)
+        assertEquals(2, deletedKeepingActive)
+        assertFalse("Stale inbound share 1 must be deleted", stale1.exists())
+        assertFalse("Stale inbound share 2 must be deleted", stale2.exists())
+        assertTrue("Active pending inbound share must be preserved", active.exists())
+
+        val deletedRemaining = InboundShareStager.cleanupStaleFiles(cacheDir, keepFilePath = null)
+        assertEquals(1, deletedRemaining)
+        assertFalse("Previously active share must be deleted when no longer pending", active.exists())
+    }
+
+    @Test
+    fun readAndDeleteStagedFileReadsBytesAndDeletesConsumedFile() {
+        val stagedFile = File(tempFolder.root, "consumed_share.jpg")
+        val expected = byteArrayOf(10, 20, 30, 40, 50)
+        stagedFile.writeBytes(expected)
+        assertTrue(stagedFile.exists())
+
+        val read = InboundShareStager.readAndDeleteStagedFile(stagedFile)
+        assertEquals(expected.toList(), read.toList())
+        assertFalse("Consumed staged inbound share file must be deleted after reading", stagedFile.exists())
     }
 
     // ---- LauncherShortcutPlanner: 4-shortcut cap, ordering & credential safety -----------------
@@ -371,6 +484,7 @@ class InboundShareAndShortcutsTest {
         val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(manifestFile)
         val activities = doc.getElementsByTagName("activity")
         var foundImageSend = false
+        var foundImageSendMultiple = false
         var foundTextSend = false
         var foundShortcutsMeta = false
 
@@ -383,14 +497,16 @@ class InboundShareAndShortcutsTest {
                 when (child.nodeName) {
                     "intent-filter" -> {
                         var hasSend = false
+                        var hasSendMultiple = false
                         var hasDefault = false
                         val mimeTypes = mutableSetOf<String>()
                         for (k in 0 until child.childNodes.length) {
                             val node = child.childNodes.item(k)
                             val attrs = node.attributes ?: continue
                             when (node.nodeName) {
-                                "action" -> if (attrs.getNamedItem("android:name")?.nodeValue == "android.intent.action.SEND") {
-                                    hasSend = true
+                                "action" -> when (attrs.getNamedItem("android:name")?.nodeValue) {
+                                    "android.intent.action.SEND" -> hasSend = true
+                                    "android.intent.action.SEND_MULTIPLE" -> hasSendMultiple = true
                                 }
 
                                 "category" -> if (attrs.getNamedItem("android:name")?.nodeValue == "android.intent.category.DEFAULT") {
@@ -403,6 +519,9 @@ class InboundShareAndShortcutsTest {
                         if (hasSend && hasDefault) {
                             if ("image/*" in mimeTypes) foundImageSend = true
                             if ("text/plain" in mimeTypes) foundTextSend = true
+                        }
+                        if (hasSendMultiple && hasDefault) {
+                            if ("image/*" in mimeTypes) foundImageSendMultiple = true
                         }
                     }
 
@@ -419,6 +538,7 @@ class InboundShareAndShortcutsTest {
         }
 
         assertTrue("ACTION_SEND image/* filter must be declared", foundImageSend)
+        assertTrue("ACTION_SEND_MULTIPLE image/* filter must be declared", foundImageSendMultiple)
         assertTrue("ACTION_SEND text/plain filter must be declared", foundTextSend)
         assertTrue("android.app.shortcuts meta-data must reference @xml/shortcuts", foundShortcutsMeta)
 
@@ -433,5 +553,211 @@ class InboundShareAndShortcutsTest {
         assertNotNull(ids)
         assertTrue(LauncherShortcutActions.ID_STATIC_TELEPORT_HOME in ids)
         assertTrue(LauncherShortcutActions.ID_STATIC_UPLOAD_TEXTURE in ids)
+        for (idx in 0 until shortcutNodes.length) {
+            val shortcutNode = shortcutNodes.item(idx)
+            var foundTrampolineTarget = false
+            for (childIdx in 0 until shortcutNode.childNodes.length) {
+                val child = shortcutNode.childNodes.item(childIdx)
+                if (child.nodeName == "intent") {
+                    assertEquals(
+                        "Static shortcuts must target non-exported LauncherShortcutActivity",
+                        "app.linkpoint.viewer.LauncherShortcutActivity",
+                        child.attributes?.getNamedItem("android:targetClass")?.nodeValue,
+                    )
+                    foundTrampolineTarget = true
+                }
+            }
+            assertTrue("Each static shortcut must declare a target intent", foundTrampolineTarget)
+        }
+
+        var shortcutTrampolineFound = false
+        var shortcutTrampolineExported: String? = null
+        for (idx in 0 until activities.length) {
+            val attrs = activities.item(idx).attributes
+            if (attrs?.getNamedItem("android:name")?.nodeValue == ".LauncherShortcutActivity") {
+                shortcutTrampolineFound = true
+                shortcutTrampolineExported = attrs.getNamedItem("android:exported")?.nodeValue
+            }
+        }
+        assertTrue("LauncherShortcutActivity must be declared in AndroidManifest.xml", shortcutTrampolineFound)
+        assertEquals("false", shortcutTrampolineExported)
+
+        val shareTargetNodes = shortcutsDoc.getElementsByTagName("share-target")
+        assertEquals("shortcuts.xml must declare a share-target for Direct Share", 1, shareTargetNodes.length)
+        val targetNode = shareTargetNodes.item(0)
+        assertEquals(
+            "app.linkpoint.viewer.MainActivity",
+            targetNode.attributes?.getNamedItem("android:targetClass")?.nodeValue,
+        )
+        var foundPlainTextMime = false
+        var foundConversationCategory = false
+        for (idx in 0 until targetNode.childNodes.length) {
+            val child = targetNode.childNodes.item(idx)
+            val attrs = child.attributes ?: continue
+            when (child.nodeName) {
+                "data" -> if (attrs.getNamedItem("android:mimeType")?.nodeValue == "text/plain") {
+                    foundPlainTextMime = true
+                }
+
+                "category" -> if (attrs.getNamedItem("android:name")?.nodeValue == ConversationBubblePolicy.CATEGORY_CONVERSATION) {
+                    foundConversationCategory = true
+                }
+            }
+        }
+        assertTrue("share-target must declare text/plain MIME type", foundPlainTextMime)
+        assertTrue("share-target must match android.shortcut.conversation category", foundConversationCategory)
+    }
+
+    // ---- Direct Share shortcut ID parsing ------------------------------------------------------
+
+    @Test
+    fun parsesDirectShareConversationShortcutIdsAndRoutesSlurlToTargetChat() {
+        val peerId = UUID.randomUUID()
+        val groupId = UUID.randomUUID()
+
+        assertEquals(
+            DirectShareTarget.PrivateIm(peerId),
+            InboundShareParser.parseDirectShareShortcutId("conv_im_$peerId"),
+        )
+        assertEquals(
+            DirectShareTarget.GroupChat(groupId),
+            InboundShareParser.parseDirectShareShortcutId("conv_group_$groupId"),
+        )
+        assertNull(InboundShareParser.parseDirectShareShortcutId("conv_im_not-a-uuid"))
+        assertNull(InboundShareParser.parseDirectShareShortcutId("conv_group_"))
+        assertNull(InboundShareParser.parseDirectShareShortcutId("dynamic_saved_account"))
+        assertNull(InboundShareParser.parseDirectShareShortcutId(null))
+
+        val directImResult = InboundShareParser.parseSend(
+            mimeType = "text/plain",
+            streamUriString = null,
+            sharedText = "Meet at secondlife://Ahern/128/128/30!",
+            shortcutId = "conv_im_$peerId",
+        )
+        assertTrue(directImResult is InboundShareResult.SharedText)
+        val directShared = directImResult as InboundShareResult.SharedText
+        assertEquals(DirectShareTarget.PrivateIm(peerId), directShared.directShareTarget)
+        assertEquals("conv_im_$peerId", directShared.shortcutId)
+        assertEquals("Meet at secondlife://Ahern/128/128/30!", directShared.text)
+    }
+
+    // ---- Multi-image ACTION_SEND_MULTIPLE parsing & batch staging cleanup ----------------------
+
+    @Test
+    fun parsesMultiImageBatchesFiltersInvalidSchemesAndCapsAtTen() {
+        val mixedUris = listOf(
+            "content://media/external/images/media/1",
+            "https://evil.example/image.png",
+            "file:///storage/emulated/0/DCIM/2.jpg",
+            "content://app.linkpoint.viewer.files/shared/secret.png",
+            "content:///missing/authority.png",
+            "javascript:alert(1)",
+            "   ",
+            "content://media/external/images/media/3",
+        )
+        val mixedResult = InboundShareParser.parseSendMultiple(
+            mimeType = "image/*",
+            streamUriStrings = mixedUris,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(mixedResult is InboundShareResult.SharedImageBatch)
+        val batch = mixedResult as InboundShareResult.SharedImageBatch
+        assertEquals(
+            listOf(
+                "content://media/external/images/media/1",
+                "content://media/external/images/media/3",
+            ),
+            batch.uriStrings,
+        )
+        assertEquals(6, batch.skippedInvalidCount)
+        assertEquals(0, batch.truncatedCount)
+
+        val twelveValidUris = (1..12).map { idx -> "content://media/external/images/media/$idx" }
+        val cappedResult = InboundShareParser.parseSendMultiple(
+            mimeType = "image/jpeg",
+            streamUriStrings = twelveValidUris,
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(cappedResult is InboundShareResult.SharedImageBatch)
+        val capped = cappedResult as InboundShareResult.SharedImageBatch
+        assertEquals(InboundShareParser.MAX_SHARED_IMAGE_BATCH_COUNT, capped.uriStrings.size)
+        assertEquals(2, capped.truncatedCount)
+        assertEquals(0, capped.skippedInvalidCount)
+
+        val allInvalid = InboundShareParser.parseSendMultiple(
+            mimeType = "image/*",
+            streamUriStrings = listOf(
+                "https://example.com/a.jpg",
+                "file:///storage/emulated/0/DCIM/2.jpg",
+                "content://app.linkpoint.viewer.files/shared/secret.png",
+                "",
+            ),
+            ownPackageName = "app.linkpoint.viewer",
+        )
+        assertTrue(allInvalid is InboundShareResult.InvalidUri)
+
+        val wrongMime = InboundShareParser.parseSendMultiple("text/plain", listOf("content://media/1"))
+        assertTrue(wrongMime is InboundShareResult.Unsupported)
+    }
+
+    @Test
+    fun cleanupStaleFilesPreservesActiveBatchDirectoryAndDeletesStaleBatches() {
+        val cacheDir = tempFolder.newFolder("inbound_batch_cache")
+        val stagingRoot = File(cacheDir, "inbound_shares").apply { val _ = mkdirs() }
+        val staleBatch = File(stagingRoot, "batch_old").apply { val _ = mkdirs() }
+        val staleFile = File(staleBatch, "item_0.jpg").apply { writeBytes(ByteArray(32) { 1 }) }
+        val activeBatch = File(stagingRoot, "batch_active").apply { val _ = mkdirs() }
+        val activeFile = File(activeBatch, "item_0.png").apply { writeBytes(ByteArray(64) { 2 }) }
+
+        val deleted = InboundShareStager.cleanupStaleFiles(
+            cacheDir = cacheDir,
+            keepDirPath = activeBatch.absolutePath,
+        )
+        assertEquals(1, deleted)
+        assertFalse("Stale batch file must be deleted", staleFile.exists())
+        assertFalse("Stale batch directory must be deleted", staleBatch.exists())
+        assertTrue("Active batch directory must be preserved", activeBatch.exists())
+        assertTrue("Active batch file must be preserved", activeFile.exists())
+
+        assertTrue(InboundShareStager.deleteBatchDirectory(activeBatch.absolutePath))
+        assertFalse("Deleted batch directory must no longer exist", activeBatch.exists())
+    }
+
+    // ---- LauncherShortcutPublisher: non-destructive updates preserve conversation shortcuts ----
+
+    @Test
+    fun nonDestructiveLauncherShortcutUpdatePreservesConversationShortcuts() {
+        val dynamicStore = linkedMapOf(
+            "conv_im_${UUID.randomUUID()}" to "Aria Vance",
+            "conv_group_${UUID.randomUUID()}" to "Builders Brewery",
+            LauncherShortcutActions.ID_DYNAMIC_SAVED_ACCOUNT to "Old Account",
+            LauncherShortcutActions.ID_DYNAMIC_FAVORITE_LANDMARK to "Old Landmark",
+        )
+        val initialConvIds = dynamicStore.keys.filter { it.startsWith("conv_") }.toSet()
+
+        // Update with only saved account (landmark removed)
+        LauncherShortcutPublisher.applyManagedDynamicShortcutUpdate(
+            desiredIds = setOf(LauncherShortcutActions.ID_DYNAMIC_SAVED_ACCOUNT),
+            shortcuts = listOf(LauncherShortcutActions.ID_DYNAMIC_SAVED_ACCOUNT to "New Account"),
+            removeDynamicShortcuts = { ids -> ids.forEach { dynamicStore.remove(it) } },
+            addDynamicShortcuts = { items -> items.forEach { (id, label) -> dynamicStore[id] = label } },
+        )
+
+        assertTrue("Conversation shortcuts must remain intact", dynamicStore.keys.containsAll(initialConvIds))
+        assertEquals("New Account", dynamicStore[LauncherShortcutActions.ID_DYNAMIC_SAVED_ACCOUNT])
+        assertFalse(
+            "Stale favorite landmark shortcut should be removed",
+            LauncherShortcutActions.ID_DYNAMIC_FAVORITE_LANDMARK in dynamicStore,
+        )
+
+        // Update with zero launcher shortcuts (both launcher IDs removed, conversation shortcuts still intact)
+        LauncherShortcutPublisher.applyManagedDynamicShortcutUpdate(
+            desiredIds = emptySet(),
+            shortcuts = emptyList<Pair<String, String>>(),
+            removeDynamicShortcuts = { ids -> ids.forEach { dynamicStore.remove(it) } },
+            addDynamicShortcuts = { items -> items.forEach { (id, label) -> dynamicStore[id] = label } },
+        )
+
+        assertEquals(initialConvIds, dynamicStore.keys)
     }
 }

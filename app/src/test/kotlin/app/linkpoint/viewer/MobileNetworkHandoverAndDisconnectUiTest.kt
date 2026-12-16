@@ -140,9 +140,9 @@ class MobileNetworkHandoverAndDisconnectUiTest {
         assertTrue(hostSrc.contains("fun dismissDisconnectNotice()"))
         assertTrue(hostSrc.contains("fun retryActiveRecovery()"))
 
-        // Root keeps Main mounted during RECONNECTING, passes statusBarsPadding to ErrorRecoveryBanner in Zen mode, and shows Cancel on ConnectingScreen.
+        // Root keeps Main mounted during RECONNECTING, passes safeTopBarPadding to ErrorRecoveryBanner in Zen mode, and shows Cancel on ConnectingScreen.
         assertTrue(rootSrc.contains("ConnectionState.RECONNECTING"))
-        assertTrue(rootSrc.contains("ErrorRecoveryBanner(host, modifier = Modifier.statusBarsPadding())"))
+        assertTrue(rootSrc.contains("ErrorRecoveryBanner(host, modifier = Modifier.safeTopBarPadding())"))
         assertTrue(rootSrc.contains("connecting_cancel_button"))
         assertTrue(rootSrc.contains("host.cancelLogin()"))
 

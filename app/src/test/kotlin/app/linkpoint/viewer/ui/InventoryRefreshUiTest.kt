@@ -197,4 +197,55 @@ class InventoryRefreshUiTest {
             infoSrc.contains("if (isWorn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant"),
         )
     }
+
+    @Test
+    fun inventoryScreenBindsToolbarUploadOutfitAndRetryToTabFolderContext() {
+        val infoSrc = readAppSource("app/linkpoint/viewer/ui/InfoScreens.kt")
+
+        assertTrue(
+            "InventoryScreen must compute tabContext via InventoryActionLogic.resolveTabFolderContext",
+            infoSrc.contains("InventoryActionLogic.resolveTabFolderContext("),
+        )
+        assertTrue(
+            "Toolbar refresh must bind to tabContext.manualRefreshFolderId",
+            infoSrc.contains("val manualRefreshFolderId = tabContext.manualRefreshFolderId"),
+        )
+        assertTrue(
+            "Toolbar Empty Trash must bind to tabContext.canEmptyTrash",
+            infoSrc.contains("if (tabContext.canEmptyTrash)"),
+        )
+        assertTrue(
+            "Toolbar creation buttons must bind to tabContext.canCreateInFolder",
+            infoSrc.contains("else if (tabContext.canCreateInFolder)"),
+        )
+        assertTrue(
+            "New Notecard must target tabContext.actionFolderId",
+            infoSrc.contains("notecardEditorMode = NotecardEditMode.Create(actionFolderId)"),
+        )
+        assertTrue(
+            "New Folder must target tabContext.actionFolderId",
+            infoSrc.contains("createFolderParentId = actionFolderId"),
+        )
+        assertTrue(
+            "AssetUploadScreen must receive tab-scoped uploadFolderId",
+            infoSrc.contains("initialFolderId = uploadFolderId"),
+        )
+        assertTrue(
+            "Unloaded folder refresh must bind to tabContext.unloadedRefreshFolderId",
+            infoSrc.contains("val unloadedRefreshFolderId = tabContext.unloadedRefreshFolderId"),
+        )
+        assertTrue(
+            "Outfit chips must target tabContext.actionFolderId and actionFolder name",
+            infoSrc.contains("val folderName = tabContext.actionFolder?.name ?: folderFallbackName") &&
+                infoSrc.contains("wearOutfitFolderResult(outfitFolderId, replace = true)") &&
+                infoSrc.contains("wearOutfitFolderResult(outfitFolderId, replace = false)"),
+        )
+        assertTrue(
+            "InventoryScreen must track lastFailedRefreshFolderId for tab-scoped retries",
+            infoSrc.contains("var lastFailedRefreshFolderId by remember { mutableStateOf<UUID?>(null) }") &&
+                infoSrc.contains("lastFailedRefreshFolderId = folderId") &&
+                infoSrc.contains("lastFailedRefreshFolderId = targetFolderId") &&
+                infoSrc.contains("if (failedFolderId != null && failedFolderId != current)"),
+        )
+    }
 }

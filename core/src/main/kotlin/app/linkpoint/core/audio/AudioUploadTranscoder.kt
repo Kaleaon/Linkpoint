@@ -42,12 +42,11 @@ object WavPcmParser {
     const val SL_SAMPLE_RATE_HZ = 44_100
     const val SL_MAX_SOUND_DURATION_SEC = 30.0f
 
-    fun isOggContainer(bytes: ByteArray): Boolean =
-        bytes.size >= 4 &&
-            bytes[0] == 'O'.code.toByte() &&
-            bytes[1] == 'g'.code.toByte() &&
-            bytes[2] == 'g'.code.toByte() &&
-            bytes[3] == 'S'.code.toByte()
+    fun isOggContainer(bytes: ByteArray): Boolean = bytes.size >= 4 &&
+        bytes[0] == 'O'.code.toByte() &&
+        bytes[1] == 'g'.code.toByte() &&
+        bytes[2] == 'g'.code.toByte() &&
+        bytes[3] == 'S'.code.toByte()
 
     fun parseAndNormalizeForSecondLife(wavBytes: ByteArray): WavPcmData {
         require(wavBytes.size >= 44) { "WAV file is too small (${wavBytes.size} bytes)" }
@@ -80,6 +79,7 @@ object WavPcmParser {
                     sampleRate = bb.getInt(bodyStart + 4)
                     bitsPerSample = bb.getShort(bodyStart + 14).toInt() and 0xFFFF
                 }
+
                 "data" -> {
                     dataStart = bodyStart
                     dataSize = minOf(chunkSize, wavBytes.size - bodyStart)
@@ -119,7 +119,9 @@ object WavPcmParser {
             for (ch in 0 until channels) {
                 val sample = when (bitsPerSample) {
                     8 -> ((wavBytes[offset].toInt() and 0xFF) - 128) / 128f
+
                     16 -> bb.getShort(offset).toFloat() / 32768f
+
                     else -> {
                         val b0 = wavBytes[offset].toInt() and 0xFF
                         val b1 = wavBytes[offset + 1].toInt() and 0xFF

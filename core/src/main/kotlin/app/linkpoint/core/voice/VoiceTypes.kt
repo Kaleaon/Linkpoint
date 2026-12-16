@@ -240,4 +240,18 @@ data class ActiveVoiceCall(
     val isGroupCall: Boolean = false,
 )
 
-class VoiceException(message: String) : Exception(message)
+/** Whether a voice join or signaling failure may succeed on retry or is a permanent refusal. */
+enum class VoiceFailureKind {
+    TRANSIENT,
+    PERMANENT,
+}
+
+class VoiceException(
+    message: String,
+    val kind: VoiceFailureKind = VoiceFailureKind.PERMANENT,
+    val httpStatus: Int? = null,
+    cause: Throwable? = null,
+) : Exception(message, cause) {
+    /** True when the failure is transient and eligible for bounded recovery retries. */
+    val isRetryable: Boolean get() = kind == VoiceFailureKind.TRANSIENT
+}

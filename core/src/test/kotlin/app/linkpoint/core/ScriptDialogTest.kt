@@ -2,7 +2,11 @@ package app.linkpoint.core
 
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.ScriptDialog
+import app.linkpoint.core.model.ScriptTeleportRequestEvent
 import app.linkpoint.core.net.*
+import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.SimObject
 import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -240,6 +244,166 @@ class ScriptDialogTest {
             assertEquals(1, s.dialogs.value.size)
             assertTrue(sim.dialogReplies.isEmpty())
             s.logout()
+            sc.cancel()
+        }
+    }
+
+    // ---- ScriptTeleportRequest (Low 195) --------------------------------------------------------
+
+    private fun scriptTeleportRequestBody(
+        objectName: String = "Venue Kiosk",
+        simName: String = "Da Boom",
+        simPosition: FloatArray = floatArrayOf(128.4f, 64.6f, 25.2f),
+        lookAt: FloatArray = floatArrayOf(1f, 0f, 0f),
+    ): ByteArray = WireWriter()
+        .str1(objectName)
+        .str1(simName)
+        .vec3(simPosition[0], simPosition[1], simPosition[2])
+        .vec3(lookAt[0], lookAt[1], lookAt[2])
+        .toByteArray()
+
+    @Test fun scriptTeleportRequestWireIdAndParsingMatchTemplate() {
+        val low195 = (0xFFFF0000L or 195L).toInt()
+        assertEquals(low195, Msg.ScriptTeleportRequest)
+        val body = scriptTeleportRequestBody(
+            objectName = "Shop Map Kiosk",
+            simName = "Morris",
+            simPosition = floatArrayOf(120.25f, 80.75f, 32.5f),
+            lookAt = floatArrayOf(0f, 1f, 0f),
+        )
+        val parsed = Messages.parse(low195, body) as Incoming.ScriptTeleportRequest
+        assertEquals("Shop Map Kiosk", parsed.objectName)
+        assertEquals("Morris", parsed.simName)
+        assertArrayEquals(floatArrayOf(120.25f, 80.75f, 32.5f), parsed.simPosition, 1e-5f)
+        assertArrayEquals(floatArrayOf(0f, 1f, 0f), parsed.lookAt, 1e-5f)
+
+        // Truncated body must return Unhandled, never throw.
+        assertTrue(Messages.parse(low195, body.copyOf(body.size - 4)) is Incoming.Unhandled)
+    }
+
+    @Test fun scriptTeleportRequestEmitsForUnmutedSenderAndIgnoresMutedObject() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim))
+
+            val received = mutableListOf<ScriptTeleportRequestEvent>()
+            val collector = launch(Dispatchers.Unconfined) {
+                s.scriptTeleportRequests.collect { received += it }
+            }
+
+            // Mute an object by name and inject a request from it: must be ignored.
+            s.muteEntity(UUID(0, 0), "Spam Kiosk", isObject = true)
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptTeleportRequest,
+                    scriptTeleportRequestBody(objectName = "Spam Kiosk", simName = "BlockedSim"),
+                    true,
+                ),
+            )
+            // Inject an unmuted kiosk request: must be emitted with rounded coordinates.
+            sim.inject(
+                Outgoing(
+                    Msg.ScriptTeleportRequest,
+                    scriptTeleportRequestBody(
+                        objectName = "Venue Kiosk",
+                        simName = "Da Boom",
+                        simPosition = floatArrayOf(128.4f, 64.6f, 25.2f),
+                    ),
+                    true,
+                ),
+            )
+
+            val event = withTimeout(5_000L) {
+                while (received.isEmpty()) delay(20)
+                received.first()
+            }
+            assertEquals(1, received.size)
+            assertEquals("Venue Kiosk", event.objectName)
+            assertEquals("Da Boom", event.simName)
+            assertEquals(128, event.x)
+            assertEquals(65, event.y)
+            assertEquals(25, event.z)
+            assertEquals("Da Boom", event.toSlurlDestination().region)
+
+            collector.cancel()
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    // ---- Worn HUD provenance & disconnect/reconnect dialog cleanup ------------------------------
+
+    @Test fun scriptDialogMarksWornHudObjectsAndChildPrimsButNotWorldObjects() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim))
+
+            val hudRootId = UUID.fromString("10000000-0000-4000-8000-000000000001")
+            val hudChildId = UUID.fromString("10000000-0000-4000-8000-000000000002")
+            val worldObjId = UUID.fromString("10000000-0000-4000-8000-000000000003")
+
+            s.scene.putForTest(
+                SimObject(
+                    localId = 500L,
+                    fullId = hudRootId,
+                    parentId = 1L,
+                    pcode = PCode.PRIM,
+                    attachmentPoint = AttachmentPoint.HUD_TOP_LEFT,
+                ),
+            )
+            s.scene.putForTest(
+                SimObject(
+                    localId = 501L,
+                    fullId = hudChildId,
+                    parentId = 500L,
+                    pcode = PCode.PRIM,
+                    attachmentPoint = 0,
+                ),
+            )
+            s.scene.putForTest(
+                SimObject(
+                    localId = 502L,
+                    fullId = worldObjId,
+                    parentId = 0L,
+                    pcode = PCode.PRIM,
+                    attachmentPoint = 0,
+                ),
+            )
+
+            fun bodyFor(id: UUID, name: String): ByteArray = WireWriter()
+                .uuid(id).str1("Object").str1("Owner").str1(name).str2("Menu").s32(-10).uuid(image)
+                .u8(1).str1("OK")
+                .toByteArray()
+
+            sim.inject(Outgoing(Msg.ScriptDialog, bodyFor(hudRootId, "AO HUD"), true))
+            sim.inject(Outgoing(Msg.ScriptDialog, bodyFor(hudChildId, "AO HUD Button"), true))
+            sim.inject(Outgoing(Msg.ScriptDialog, bodyFor(worldObjId, "World Vendor"), true))
+
+            val queue = s.dialogs.awaitState(what = "3 dialogs queued") { it.size == 3 }
+            assertTrue("HUD root dialog must be marked isFromWornHud", queue[0].isFromWornHud)
+            assertTrue("HUD child prim dialog must be marked isFromWornHud", queue[1].isFromWornHud)
+            assertFalse("World object dialog must not be marked isFromWornHud", queue[2].isFromWornHud)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test fun disconnectAndReconnectResetClearsQueuedDialogs() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim))
+            sim.inject(Outgoing(Msg.ScriptDialog, dialogBody(listOf("Open")), true))
+            val _ = s.dialogs.awaitStateValue(what = "dialog queued before disconnect") { it.firstOrNull() }
+            assertEquals(1, s.dialogs.value.size)
+
+            // Trigger disconnect/reconnect teardown with preserved reconnect state.
+            s.cancelConnection(preserveReconnectState = true)
+            assertTrue("Queued dialogs must be cleared on disconnect/reconnect reset", s.dialogs.value.isEmpty())
+
             sc.cancel()
         }
     }

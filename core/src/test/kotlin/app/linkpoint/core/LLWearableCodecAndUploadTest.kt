@@ -7,6 +7,7 @@ import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.OutfitActionResult
+import app.linkpoint.core.model.WearableLayerOrderCodec
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
 import app.linkpoint.core.net.Caps
@@ -1368,11 +1369,254 @@ class LLWearableCodecAndUploadTest {
             assertEquals(copiedDerivedAssetId, layersAfterCopy[1].assetId)
             assertEquals(tattoo3AssetId, layersAfterCopy[2].assetId)
 
-            val _ = session.inventory.awaitState(what = "COF links updated") { inv ->
-                val cofTargets = inv.items[cofId].orEmpty().map { it.assetId }.toSet()
-                tattoo1ItemId in cofTargets && copiedTattoo2ItemId in cofTargets && tattoo3ItemId in cofTargets &&
-                    tattoo2ItemId !in cofTargets
+            val updatedInv = session.inventory.awaitState(what = "COF links updated with layer order") { inv ->
+                val cofByTarget = inv.items[cofId].orEmpty().associateBy { it.assetId }
+                cofByTarget[tattoo1ItemId]?.description == "@1400" &&
+                    cofByTarget[copiedTattoo2ItemId]?.description == "@1401" &&
+                    cofByTarget[tattoo3ItemId]?.description == "@1402" &&
+                    tattoo2ItemId !in cofByTarget
             }
+            val tattooCofLinks = updatedInv.items[cofId].orEmpty().filter { it.assetId in setOf(tattoo1ItemId, copiedTattoo2ItemId, tattoo3ItemId) }
+            val cofDescByTarget = tattooCofLinks.associate { it.assetId to it.description }
+            assertEquals("@1400", cofDescByTarget[tattoo1ItemId])
+            assertEquals("@1401", cofDescByTarget[copiedTattoo2ItemId])
+            assertEquals("@1402", cofDescByTarget[tattoo3ItemId])
+            val relogOrderedTargets = WearableLayerOrderCodec.sortBySlotOrder(
+                entries = tattooCofLinks.reversed(),
+                slotOf = { WearableType.TATTOO },
+                descriptionOf = { it.description },
+            ).map { it.assetId }
+            assertEquals(listOf(tattoo1ItemId, copiedTattoo2ItemId, tattoo3ItemId), relogOrderedTargets)
+        } finally {
+            session.logout()
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun saveWearableAsCopyPreservesPreTaggedStackedTattooOrderAndRelogSort() = runBlocking {
+        val sim = FakeSim()
+        val calls = CopyOnWriteArrayList<RecordedHttpCall>()
+        val tattoo1ItemId = UUID.fromString("aaaa2222-0000-4000-8000-000000000001")
+        val tattoo2ItemId = UUID.fromString("aaaa2222-0000-4000-8000-000000000002")
+        val tattoo3ItemId = UUID.fromString("aaaa2222-0000-4000-8000-000000000003")
+        val copiedTattoo2ItemId = UUID.fromString("aaaa2222-0000-4000-8000-000000000004")
+        val tattoo1AssetId = UUID.fromString("bbbb2222-0000-4000-8000-000000000001")
+        val tattoo2AssetId = UUID.fromString("bbbb2222-0000-4000-8000-000000000002")
+        val tattoo3AssetId = UUID.fromString("bbbb2222-0000-4000-8000-000000000003")
+        val copiedTattoo2AssetId = UUID.fromString("bbbb2222-0000-4000-8000-000000000004")
+
+        val tattoo1 = LLWearable.createDefault(WearableType.TATTOO, "Base Rose Ink")
+        val tattoo2 = LLWearable.createDefault(WearableType.TATTOO, "Sleeve Tribal")
+        val tattoo3 = LLWearable.createDefault(WearableType.TATTOO, "Neck Script")
+
+        val clothingItems = listOf(
+            mapOf(
+                "item_id" to tattoo1ItemId,
+                "parent_id" to clothingFolderId,
+                "name" to "Base Rose Ink",
+                "type" to 5,
+                "inv_type" to 18,
+                "flags" to WearableType.TATTOO.code,
+                "desc" to "Layer 1",
+                "asset_id" to tattoo1AssetId,
+                "permissions" to mapOf(
+                    "base_mask" to InventoryItem.PERM_ALL.toInt(),
+                    "owner_mask" to InventoryItem.PERM_ALL.toInt(),
+                ),
+            ),
+            mapOf(
+                "item_id" to tattoo2ItemId,
+                "parent_id" to clothingFolderId,
+                "name" to "Sleeve Tribal",
+                "type" to 5,
+                "inv_type" to 18,
+                "flags" to WearableType.TATTOO.code,
+                "desc" to "Layer 2",
+                "asset_id" to tattoo2AssetId,
+                "permissions" to mapOf(
+                    "base_mask" to InventoryItem.PERM_COPY.toInt(),
+                    "owner_mask" to InventoryItem.PERM_COPY.toInt(),
+                ),
+            ),
+            mapOf(
+                "item_id" to tattoo3ItemId,
+                "parent_id" to clothingFolderId,
+                "name" to "Neck Script",
+                "type" to 5,
+                "inv_type" to 18,
+                "flags" to WearableType.TATTOO.code,
+                "desc" to "Layer 3",
+                "asset_id" to tattoo3AssetId,
+                "permissions" to mapOf(
+                    "base_mask" to InventoryItem.PERM_ALL.toInt(),
+                    "owner_mask" to InventoryItem.PERM_ALL.toInt(),
+                ),
+            ),
+        )
+        val cofLink1Id = UUID.fromString("cccc2222-0000-4000-8000-000000000001")
+        val cofLink2Id = UUID.fromString("cccc2222-0000-4000-8000-000000000002")
+        val cofLink3Id = UUID.fromString("cccc2222-0000-4000-8000-000000000003")
+        val cofItems = listOf(
+            mapOf(
+                "item_id" to cofLink1Id,
+                "parent_id" to cofId,
+                "name" to "Base Rose Ink",
+                "type" to 24,
+                "inv_type" to 18,
+                "flags" to WearableType.TATTOO.code,
+                "desc" to "@1400",
+                "asset_id" to tattoo1ItemId,
+            ),
+            mapOf(
+                "item_id" to cofLink2Id,
+                "parent_id" to cofId,
+                "name" to "Sleeve Tribal",
+                "type" to 24,
+                "inv_type" to 18,
+                "flags" to WearableType.TATTOO.code,
+                "desc" to "@1401",
+                "asset_id" to tattoo2ItemId,
+            ),
+            mapOf(
+                "item_id" to cofLink3Id,
+                "parent_id" to cofId,
+                "name" to "Neck Script",
+                "type" to 24,
+                "inv_type" to 18,
+                "flags" to WearableType.TATTOO.code,
+                "desc" to "@1402",
+                "asset_id" to tattoo3ItemId,
+            ),
+        )
+
+        val http = buildMockHttp(
+            calls = calls,
+            includeUpdateCap = false,
+            assets = mapOf(
+                "clothing_id=$tattoo1AssetId" to tattoo1.serializeBytes(),
+                "clothing_id=$tattoo2AssetId" to tattoo2.serializeBytes(),
+                "clothing_id=$tattoo3AssetId" to tattoo3.serializeBytes(),
+            ),
+            onNewFileUpload = { _, _ -> copiedTattoo2ItemId to copiedTattoo2AssetId },
+            extraFolderItems = mapOf(
+                clothingFolderId to clothingItems,
+                cofId to cofItems,
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+        try {
+            val login = buildLogin(sim)
+            val secureId = UUID.fromString(login.secureSessionId)
+            session.connect(login)
+            val _ = session.capabilities.awaitStateValue(what = "ViewerAsset cap") { it["ViewerAsset"] }
+            session.fetchInventoryFolder(clothingFolderId)
+            session.fetchInventoryFolder(cofId)
+            sendAgentWearablesUpdate(
+                sim,
+                listOf(
+                    WornWearable(WearableType.TATTOO, tattoo1ItemId, tattoo1AssetId, "Base Rose Ink"),
+                    WornWearable(WearableType.TATTOO, tattoo2ItemId, tattoo2AssetId, "Sleeve Tribal"),
+                    WornWearable(WearableType.TATTOO, tattoo3ItemId, tattoo3AssetId, "Neck Script"),
+                ),
+            )
+            val _ = session.wornWearables.awaitState(what = "3 pre-tagged tattoo layers") { it[WearableType.TATTOO]?.size == 3 }
+
+            var copiedDerivedAssetId: UUID? = null
+            val copyResponder = scope.launch {
+                val createBody = sim.awaitPacket(Msg.CreateInventoryItem)
+                val created = parseCreateInventoryItem(createBody)
+                sim.inject(
+                    encodeUpdateCreateInventoryItem(
+                        agentId = sim.agent,
+                        transactionId = created.transactionId,
+                        callbackId = created.callbackId,
+                        item = InventoryItem(
+                            id = copiedTattoo2ItemId,
+                            parentId = created.folderId,
+                            name = created.name,
+                            assetType = created.assetType,
+                            invType = created.invType,
+                            description = created.description,
+                            assetId = null,
+                            flags = created.wearableType,
+                            creatorId = sim.agent,
+                            ownerId = sim.agent,
+                            baseMask = InventoryItem.PERM_ALL,
+                            ownerMask = InventoryItem.PERM_ALL,
+                            nextOwnerMask = created.nextOwnerMask,
+                        ),
+                    ),
+                )
+                val reqBody = sim.awaitPacket(Msg.AssetUploadRequest)
+                val rr = WireReader(reqBody)
+                val txId = rr.uuid()
+                val assetType = rr.u8()
+                val expectedAsset = UdpAssetUploader.deriveAssetId(txId, secureId)
+                copiedDerivedAssetId = expectedAsset
+                sim.inject(Outgoing(Msg.AssetUploadComplete, WireWriter().uuid(expectedAsset).u8(assetType).bool(true).toByteArray(), true))
+                val updBody = sim.awaitPacket(Msg.UpdateInventoryItem)
+                val upd = parseUpdateInventoryItem(updBody)
+                sim.inject(
+                    encodeUpdateCreateInventoryItem(
+                        agentId = sim.agent,
+                        transactionId = upd.headerTransactionId,
+                        callbackId = upd.callbackId,
+                        item = InventoryItem(
+                            id = upd.itemId,
+                            parentId = upd.parentId,
+                            name = upd.name,
+                            assetType = upd.assetType,
+                            invType = upd.invType,
+                            description = upd.description,
+                            assetId = expectedAsset,
+                            flags = upd.flags,
+                            creatorId = sim.agent,
+                            ownerId = sim.agent,
+                            baseMask = InventoryItem.PERM_ALL,
+                            ownerMask = InventoryItem.PERM_ALL,
+                        ),
+                    ),
+                )
+            }
+            val copiedLayer2 = session.saveWearableAsCopy(
+                wearableType = WearableType.TATTOO,
+                wearable = tattoo2,
+                newName = "Sleeve Tribal (Copy)",
+                itemId = tattoo2ItemId,
+            )
+            copyResponder.join()
+            assertEquals(copiedTattoo2ItemId, copiedLayer2.itemId)
+            val layersAfterCopy = session.wornWearables.value[WearableType.TATTOO].orEmpty()
+            assertEquals(listOf(tattoo1ItemId, copiedTattoo2ItemId, tattoo3ItemId), layersAfterCopy.map { it.itemId })
+            assertEquals(copiedDerivedAssetId, layersAfterCopy[1].assetId)
+
+            val updatedInv = session.inventory.awaitState(what = "pre-tagged COF links updated") { inv ->
+                val cofByTarget = inv.items[cofId].orEmpty().associateBy { it.assetId }
+                cofByTarget[tattoo1ItemId]?.description == "@1400" &&
+                    cofByTarget[copiedTattoo2ItemId]?.description == "@1401" &&
+                    cofByTarget[tattoo3ItemId]?.description == "@1402" &&
+                    tattoo2ItemId !in cofByTarget
+            }
+            val tattooCofLinks = updatedInv.items[cofId].orEmpty().filter { it.assetId in setOf(tattoo1ItemId, copiedTattoo2ItemId, tattoo3ItemId) }
+            val cofDescByTarget = tattooCofLinks.associate { it.assetId to it.description }
+            assertEquals("@1400", cofDescByTarget[tattoo1ItemId])
+            assertEquals("@1401", cofDescByTarget[copiedTattoo2ItemId])
+            assertEquals("@1402", cofDescByTarget[tattoo3ItemId])
+            val relogOrderedTargets = WearableLayerOrderCodec.sortBySlotOrder(
+                entries = tattooCofLinks.reversed(),
+                slotOf = { WearableType.TATTOO },
+                descriptionOf = { it.description },
+            ).map { it.assetId }
+            assertEquals(listOf(tattoo1ItemId, copiedTattoo2ItemId, tattoo3ItemId), relogOrderedTargets)
+
+            val updatedCofLinkIds = sim.packets
+                .filter { it.first == Msg.UpdateInventoryItem }
+                .map { parseUpdateInventoryItem(it.second).itemId }
+            assertFalse(cofLink1Id in updatedCofLinkIds)
+            assertFalse(cofLink3Id in updatedCofLinkIds)
         } finally {
             session.logout()
             scope.cancel()

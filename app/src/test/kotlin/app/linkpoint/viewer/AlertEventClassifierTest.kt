@@ -1,8 +1,11 @@
 package app.linkpoint.viewer
 
+import app.linkpoint.core.mcp.McpPendingApproval
+import app.linkpoint.core.mcp.McpToolCategory
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ChatKind
 import app.linkpoint.core.model.ConferenceChatEntry
+import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.GroupChatEntry
 import app.linkpoint.core.model.GroupNotice
 import app.linkpoint.core.model.NotificationCategory
@@ -15,7 +18,9 @@ import app.linkpoint.core.model.PaymentStatus
 import app.linkpoint.core.model.PendingOffer
 import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
+import app.linkpoint.core.model.ScriptTeleportRequestEvent
 import app.linkpoint.viewer.audio.UiSoundCategory
+import app.linkpoint.viewer.audio.UiSoundCooldownBucket
 import app.linkpoint.viewer.audio.UiSoundEffect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -284,5 +289,245 @@ class AlertEventClassifierTest {
             status = NotificationStatus.UNREAD,
         )
         assertNull(AlertEventClassifier.classifyPresentedNotification(groupNotice))
+
+        val friendPresence = NotificationRecord(
+            id = "fp1",
+            category = NotificationCategory.ALERTS,
+            kind = NotificationKind.FRIEND_PRESENCE,
+            title = "Maya Lin",
+            body = "is now online",
+            timestampMs = 1_000L,
+            status = NotificationStatus.UNREAD,
+            senderId = senderId.toString(),
+            senderName = "Maya Lin",
+            referenceId = NotificationRecord.FRIEND_PRESENCE_ONLINE,
+        )
+        assertNull(AlertEventClassifier.classifyPresentedNotification(friendPresence))
+    }
+
+    @Test
+    fun `keyword matcher overrides chat, group chat, and conference classification when matched in enabled scope`() {
+        val senderId = UUID.randomUUID()
+        val groupId = UUID.randomUUID()
+        val confId = UUID.randomUUID()
+        val matcher = KeywordAlertMatcher.compile(
+            KeywordAlertConfig(
+                enabled = true,
+                rawKeywords = "event, Kalea",
+                includeAvatarName = false,
+                wholeWordsOnly = true,
+                watchLocalChat = true,
+                watchPrivateIm = true,
+                watchGroupChat = true,
+            ),
+        )
+
+        val localMatch = AlertEventClassifier.classifyChat(
+            ChatEntry(1L, ChatKind.LOCAL, senderId, "Aria", "Live event starts now!", timestampMs = 1_000L),
+            keywordMatcher = matcher,
+        )
+        assertEquals(UiSoundEffect.KEYWORD_ALERT, localMatch?.soundEffect)
+        assertEquals(AlertBackgroundChannel.KEYWORD_ALERTS, localMatch?.backgroundChannel)
+        assertEquals(senderId, localMatch?.senderId)
+
+        val localNoMatch = AlertEventClassifier.classifyChat(
+            ChatEntry(2L, ChatKind.LOCAL, senderId, "Aria", "Just saying hello", timestampMs = 1_100L),
+            keywordMatcher = matcher,
+        )
+        assertEquals(UiSoundEffect.CHAT_MESSAGE, localNoMatch?.soundEffect)
+        assertEquals(AlertBackgroundChannel.LOCAL_CHAT, localNoMatch?.backgroundChannel)
+
+        val groupMatch = AlertEventClassifier.classifyGroupChat(
+            GroupChatEntry(3L, groupId, senderId, "Bob", "Hey Kalea check this out", timestampMs = 1_200L),
+            keywordMatcher = matcher,
+        )
+        assertEquals(UiSoundEffect.KEYWORD_ALERT, groupMatch?.soundEffect)
+        assertEquals(AlertBackgroundChannel.KEYWORD_ALERTS, groupMatch?.backgroundChannel)
+
+        val confMatch = AlertEventClassifier.classifyConferenceChat(
+            ConferenceChatEntry(4L, confId, senderId, "Carol", "Big event tonight", timestampMs = 1_300L),
+            keywordMatcher = matcher,
+        )
+        assertEquals(UiSoundEffect.KEYWORD_ALERT, confMatch?.soundEffect)
+        assertEquals(AlertBackgroundChannel.KEYWORD_ALERTS, confMatch?.backgroundChannel)
+
+        // Outgoing, historical, and system messages never trigger keyword alerts.
+        assertNull(
+            AlertEventClassifier.classifyChat(
+                ChatEntry(5L, ChatKind.LOCAL, senderId, "Me", "event", outgoing = true, timestampMs = 1_400L),
+                keywordMatcher = matcher,
+            ),
+        )
+        assertNull(
+            AlertEventClassifier.classifyChat(
+                ChatEntry(6L, ChatKind.LOCAL, senderId, "Aria", "event", isHistorical = true, timestampMs = 1_500L),
+                keywordMatcher = matcher,
+            ),
+        )
+        assertNull(
+            AlertEventClassifier.classifyChat(
+                ChatEntry(7L, ChatKind.SYSTEM, null, "System", "event", timestampMs = 1_600L),
+                keywordMatcher = matcher,
+            ),
+        )
+    }
+
+    @Test
+    fun `alert classifications assign isolated cooldown buckets and priority tiers`() {
+        val senderId = UUID.randomUUID()
+        val groupId = UUID.randomUUID()
+        val taskId = UUID.randomUUID()
+        val matcher = KeywordAlertMatcher.compile(
+            KeywordAlertConfig(
+                enabled = true,
+                rawKeywords = "urgent",
+                includeAvatarName = false,
+                wholeWordsOnly = true,
+                watchLocalChat = true,
+                watchPrivateIm = true,
+                watchGroupChat = true,
+            ),
+        )
+
+        val keyword = AlertEventClassifier.classifyChat(
+            ChatEntry(1L, ChatKind.LOCAL, senderId, "Aria", "urgent notice", timestampMs = 1_000L),
+            keywordMatcher = matcher,
+        )!!
+        assertEquals(AlertPriority.CRITICAL, keyword.priority)
+        assertEquals(UiSoundCooldownBucket.KEYWORD_ALERT, keyword.cooldownBucket)
+
+        val debitPerm = AlertEventClassifier.classifyScriptPermission(
+            ScriptPermissionPrompt(
+                taskId = taskId,
+                itemId = UUID.randomUUID(),
+                objectName = "Tip Jar",
+                objectOwner = "Owner",
+                questions = ScriptPermissionPrompt.PERM_DEBIT,
+                receivedAt = 1_000L,
+            ),
+        )
+        assertEquals(AlertPriority.CRITICAL, debitPerm.priority)
+        assertEquals(UiSoundCooldownBucket.DEBIT_ALERT, debitPerm.cooldownBucket)
+
+        val animPerm = AlertEventClassifier.classifyScriptPermission(
+            ScriptPermissionPrompt(
+                taskId = taskId,
+                itemId = UUID.randomUUID(),
+                objectName = "Dance Ball",
+                objectOwner = "Owner",
+                questions = ScriptPermissionPrompt.PERM_TRIGGER_ANIMATION,
+                receivedAt = 1_000L,
+            ),
+        )
+        assertEquals(AlertPriority.HIGH, animPerm.priority)
+        assertEquals(UiSoundCooldownBucket.ALERT, animPerm.cooldownBucket)
+
+        val privateIm = AlertEventClassifier.classifyChat(
+            ChatEntry(2L, ChatKind.IM, senderId, "Alice", "Hello", timestampMs = 1_000L),
+        )!!
+        assertEquals(AlertPriority.HIGH, privateIm.priority)
+        assertEquals(UiSoundCooldownBucket.PRIVATE_IM, privateIm.cooldownBucket)
+
+        val groupChat = AlertEventClassifier.classifyGroupChat(
+            GroupChatEntry(3L, groupId, senderId, "Bob", "Group hello", timestampMs = 1_000L),
+        )!!
+        assertEquals(AlertPriority.NORMAL, groupChat.priority)
+        assertEquals(UiSoundCooldownBucket.IM_AND_GROUPS, groupChat.cooldownBucket)
+
+        val localChat = AlertEventClassifier.classifyChat(
+            ChatEntry(4L, ChatKind.LOCAL, senderId, "Carol", "Nearby", timestampMs = 1_000L),
+        )!!
+        assertEquals(AlertPriority.LOW, localChat.priority)
+        assertEquals(UiSoundCooldownBucket.LOCAL_CHAT, localChat.cooldownBucket)
+    }
+
+    @Test
+    fun `classifyMcpApproval routes to ALERT on MCP_APPROVALS with high priority and isolated cooldown`() {
+        val approval = McpPendingApproval(
+            id = "req-1",
+            clientName = "Claude Desktop",
+            toolName = "send_local_chat",
+            toolTitle = "Send Local Chat",
+            category = McpToolCategory.SOCIAL,
+            argumentsSummary = "message=\"Hello\"",
+            createdAtMs = 1_000L,
+            expiresAtMs = 46_000L,
+            canApproveForSession = true,
+        )
+        val classification = AlertEventClassifier.classifyMcpApproval(approval)
+        assertEquals(UiSoundEffect.ALERT, classification.soundEffect)
+        assertEquals(AlertBackgroundChannel.MCP_APPROVALS, classification.backgroundChannel)
+        assertEquals(BackgroundNotificationChannel.MCP_APPROVALS, classification.backgroundChannel.toNotificationChannel())
+        assertNull(classification.senderId)
+        assertTrue(classification.respectDoNotDisturb)
+        assertEquals(AlertPriority.HIGH, classification.priority)
+        assertEquals(UiSoundCooldownBucket.MCP_APPROVAL, classification.cooldownBucket)
+    }
+
+    @Test
+    fun `script teleport requests classify as high-priority ALERT on WORLD_ALERTS`() {
+        val request = ScriptTeleportRequestEvent(
+            objectName = "Region Teleporter",
+            simName = "Sandbox Cordova",
+            x = 128,
+            y = 64,
+            z = 26,
+        )
+        val classified = AlertEventClassifier.classifyScriptTeleportRequest(request)
+        assertEquals(UiSoundEffect.ALERT, classified.soundEffect)
+        assertEquals(UiSoundCategory.WORLD_EVENTS, classified.soundCategory)
+        assertEquals(AlertBackgroundChannel.WORLD_ALERTS, classified.backgroundChannel)
+        assertEquals(AlertPriority.HIGH, classified.priority)
+        assertEquals(UiSoundCooldownBucket.ALERT, classified.cooldownBucket)
+        assertNull(classified.senderId)
+        assertTrue(classified.respectDoNotDisturb)
+    }
+
+    @Test
+    fun `experience permissions classify as high-priority ALERT on WORLD_ALERTS and skip presented notification audio`() {
+        val experienceId = UUID.randomUUID()
+        val objectId = UUID.randomUUID()
+        val ownerId = UUID.randomUUID()
+
+        val withObject = AlertEventClassifier.classifyExperiencePermission(
+            ExperiencePermissionPrompt(
+                experienceId = experienceId,
+                objectId = objectId,
+                objectName = "Portal Arch",
+                ownerId = ownerId,
+                receivedAt = 1_000L,
+            ),
+        )
+        assertEquals(UiSoundEffect.ALERT, withObject.soundEffect)
+        assertEquals(UiSoundCategory.WORLD_EVENTS, withObject.soundCategory)
+        assertEquals(AlertBackgroundChannel.WORLD_ALERTS, withObject.backgroundChannel)
+        assertEquals(AlertPriority.HIGH, withObject.priority)
+        assertEquals(UiSoundCooldownBucket.ALERT, withObject.cooldownBucket)
+        assertEquals(objectId, withObject.senderId)
+        assertTrue(withObject.respectDoNotDisturb)
+
+        val ownerFallback = AlertEventClassifier.classifyExperiencePermission(
+            ExperiencePermissionPrompt(
+                experienceId = experienceId,
+                objectId = null,
+                ownerId = ownerId,
+                receivedAt = 2_000L,
+            ),
+        )
+        assertEquals(ownerId, ownerFallback.senderId)
+
+        val presentedRecord = NotificationRecord(
+            id = "exp1",
+            category = NotificationCategory.ACTIONABLE,
+            kind = NotificationKind.EXPERIENCE_PERMISSION,
+            title = "Portal Hub",
+            body = "Requesting experience permissions",
+            timestampMs = 3_000L,
+            status = NotificationStatus.UNREAD,
+        )
+        assertNull(
+            "EXPERIENCE_PERMISSION must return null in classifyPresentedNotification to prevent duplicate chimes",
+            AlertEventClassifier.classifyPresentedNotification(presentedRecord),
+        )
     }
 }

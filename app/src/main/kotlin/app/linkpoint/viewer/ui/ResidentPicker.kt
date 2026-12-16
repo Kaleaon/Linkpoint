@@ -14,10 +14,9 @@ data class ResidentSuggestion(
 )
 
 /** Display name for a resident, never blank and never a raw UUID. */
-fun resolveResidentDisplayName(primary: String?, fallback: String?): String =
-    primary?.trim()?.takeIf { it.isNotEmpty() }
-        ?: fallback?.trim()?.takeIf { it.isNotEmpty() }
-        ?: "Loading resident..."
+fun resolveResidentDisplayName(primary: String?, fallback: String?): String = primary?.trim()?.takeIf { it.isNotEmpty() }
+    ?: fallback?.trim()?.takeIf { it.isNotEmpty() }
+    ?: "Loading resident..."
 
 /** Parse an advanced-entry UUID, rejecting blank/garbage/null UUID. */
 fun parseFallbackUuid(raw: String?): UUID? {
@@ -52,8 +51,7 @@ fun buildResidentSuggestions(
         }
         out += ResidentSuggestion(id, resolved, source)
     }
-    fun matches(name: String?): Boolean =
-        q.isEmpty() || name?.contains(q, ignoreCase = true) == true
+    fun matches(name: String?): Boolean = q.isEmpty() || name?.contains(q, ignoreCase = true) == true
 
     if (q.isNotEmpty()) {
         for (person in directoryPeople) {

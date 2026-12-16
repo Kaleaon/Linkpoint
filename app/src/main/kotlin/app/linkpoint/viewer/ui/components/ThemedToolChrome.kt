@@ -1,10 +1,19 @@
 package app.linkpoint.viewer.ui.components
 
+import android.annotation.SuppressLint
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -29,14 +39,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -46,6 +58,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +72,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -72,6 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.CardStyle
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.HeadStyle
@@ -85,6 +100,7 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.theme.LookResolver
 import app.linkpoint.viewer.theme.NavChrome
 import app.linkpoint.viewer.theme.ResolvedLook
+import app.linkpoint.viewer.theme.linkpointFocusRingIndicator
 
 /**
  * Computes a WCAG 2.2 AA (>= 4.5:1) foreground color on top of an active [accent] fill
@@ -183,6 +199,27 @@ internal data class PanelChromeStyle(
     val bodySpacing: Dp,
 )
 
+internal fun resolveLookOrDefault(
+    pack: LayoutPack,
+    colorScheme: ColorScheme,
+    extra: LinkpointColors?,
+    resolvedLook: ResolvedLook?,
+): ResolvedLook = resolvedLook ?: LookResolver.resolve(
+    layout = pack,
+    colorScheme = colorScheme,
+    extra = extra ?: LinkpointColors(
+        ok = colorScheme.primary,
+        warn = colorScheme.tertiary,
+        info = colorScheme.secondary,
+        sky1 = colorScheme.primary,
+        sky2 = colorScheme.secondary,
+        ground = colorScheme.surface,
+        ground2 = colorScheme.background,
+        badge = colorScheme.primary,
+        onBadge = colorScheme.onPrimary,
+    ),
+)
+
 internal fun panelChromeStyle(
     pack: LayoutPack,
     accentColor: Color,
@@ -192,21 +229,7 @@ internal fun panelChromeStyle(
     resolvedLook: ResolvedLook? = null,
 ): PanelChromeStyle {
     val look = pack.look
-    val resolved = resolvedLook ?: LookResolver.resolve(
-        layout = pack,
-        colorScheme = colorScheme,
-        extra = extra ?: LinkpointColors(
-            ok = colorScheme.primary,
-            warn = colorScheme.tertiary,
-            info = colorScheme.secondary,
-            sky1 = colorScheme.primary,
-            sky2 = colorScheme.secondary,
-            ground = colorScheme.surface,
-            ground2 = colorScheme.background,
-            badge = colorScheme.primary,
-            onBadge = colorScheme.onPrimary,
-        ),
-    )
+    val resolved = resolveLookOrDefault(pack, colorScheme, extra, resolvedLook)
     val (headerFg, _) = LookResolver.headerColorsFor(pack, accentColor, colorScheme, extra)
 
     val shape: Shape = resolved.panelShape
@@ -337,12 +360,8 @@ internal fun panelChromeStyle(
 
         else -> colorScheme.onSurfaceVariant
     }
-    val bodyPad = when (look.card) {
-        CardStyle.BOX -> 10.dp
-        CardStyle.CAP, CardStyle.RULE, CardStyle.CHAMFER -> 12.dp
-        CardStyle.FLAT, CardStyle.QUIET, CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL -> 14.dp
-    }
-    val bodyGap = resolved.look.gap.coerceIn(8.dp, 10.dp)
+    val bodyPad = pack.spacingUnit.coerceIn(8.dp, 16.dp)
+    val bodyGap = resolved.look.gap.coerceIn(6.dp, 14.dp)
 
     return PanelChromeStyle(
         shape = shape,
@@ -418,12 +437,13 @@ internal fun ToolPanelCloseButton(
         .testTag("tool_panel_close")
         .then(if (closeTestTag != null) Modifier.testTag(closeTestTag) else Modifier)
     when (closeStyle) {
-        PanelCloseStyle.ICON_BUTTON -> IconButton(
+        PanelCloseStyle.ICON_BUTTON -> ThemedIconButton(
             onClick = handleClose,
             modifier = Modifier
                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 .minimumInteractiveComponentSize()
                 .then(tagModifier),
+            playInteractionSound = false,
         ) {
             Icon(
                 imageVector = Icons.Default.Close,
@@ -506,10 +526,61 @@ internal fun PanelSpineDecoration(
 }
 
 @Composable
+internal fun PanelSpineContainer(
+    spine: PanelSpineStyle,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    fillHeight: Boolean = false,
+    content: @Composable (Modifier) -> Unit,
+) {
+    if (spine != PanelSpineStyle.NONE) {
+        val spineRowModifier = if (fillHeight) {
+            modifier.fillMaxSize()
+        } else {
+            modifier.fillMaxWidth().height(IntrinsicSize.Min)
+        }
+        Row(modifier = spineRowModifier) {
+            PanelSpineDecoration(spine = spine, accentColor = accentColor)
+            content(if (fillHeight) Modifier.weight(1f).fillMaxHeight() else Modifier.weight(1f))
+        }
+    } else {
+        content(if (fillHeight) modifier.fillMaxSize() else modifier.fillMaxWidth())
+    }
+}
+
+internal fun Modifier.themedChromeSurfaceDecoration(
+    pack: LayoutPack,
+    accentColor: Color,
+    colorScheme: ColorScheme,
+    glassAlpha: Float = 0.82f,
+    containerColorOverride: Color? = null,
+): Modifier = when (pack.navChrome) {
+    NavChrome.LIQUID_GLASS -> if (containerColorOverride == null) {
+        themedLiquidGlass(
+            cornerRadius = pack.cornerLarge,
+            alpha = glassAlpha,
+            refractionStrength = 0.95f,
+        )
+    } else {
+        this
+    }
+
+    NavChrome.PIP_BOY -> pipBoyCornerBrackets(color = accentColor)
+
+    NavChrome.WINAMP_CLASSIC, NavChrome.WIN95_CLASSIC -> bevel3DFrame(raised = true, thickness = 2.dp)
+
+    NavChrome.FRUTIGER_AERO -> frutigerAeroGloss(
+        cornerRadius = 14.dp,
+        tint = containerColorOverride ?: colorScheme.surfaceContainerHigh,
+    )
+
+    else -> this
+}
+
+@Composable
 internal fun PanelLeadingDecoration(
     badge: PanelLeadingBadge,
     accentColor: Color,
-    onClose: (() -> Unit)?,
 ) {
     when (badge) {
         PanelLeadingBadge.NONE -> Unit
@@ -535,7 +606,7 @@ internal fun PanelLeadingDecoration(
                 .background(accentColor.copy(alpha = 0.7f)),
         )
 
-        PanelLeadingBadge.MAC_AQUA_TRAFFIC_LIGHTS -> MacAquaTrafficLights(onClose = onClose)
+        PanelLeadingBadge.MAC_AQUA_TRAFFIC_LIGHTS -> MacAquaTrafficLights()
 
         PanelLeadingBadge.M3_PILL -> {
             Box(
@@ -665,28 +736,13 @@ fun ThemedHudSurface(
     )
     val effectiveContainerColor = containerColorOverride ?: style.containerColor
     val effectiveBorder = borderOverride ?: style.border
-    val surfaceModifier = when (pack.navChrome) {
-        NavChrome.LIQUID_GLASS -> if (containerColorOverride == null) {
-            modifier.themedLiquidGlass(
-                cornerRadius = pack.cornerLarge,
-                alpha = 0.82f,
-                refractionStrength = 0.95f,
-            )
-        } else {
-            modifier
-        }
-
-        NavChrome.PIP_BOY -> modifier.pipBoyCornerBrackets(color = accentColor)
-
-        NavChrome.WINAMP_CLASSIC, NavChrome.WIN95_CLASSIC -> modifier.bevel3DFrame(raised = true, thickness = 2.dp)
-
-        NavChrome.FRUTIGER_AERO -> modifier.frutigerAeroGloss(
-            cornerRadius = 14.dp,
-            tint = containerColorOverride ?: cs.surfaceContainerHigh,
-        )
-
-        else -> modifier
-    }
+    val surfaceModifier = modifier.themedChromeSurfaceDecoration(
+        pack = pack,
+        accentColor = accentColor,
+        colorScheme = cs,
+        glassAlpha = 0.82f,
+        containerColorOverride = containerColorOverride,
+    )
 
     Surface(
         modifier = surfaceModifier,
@@ -722,11 +778,16 @@ fun ThemedToolPanel(
     closeTestTag: String? = null,
     closeContentDescription: String? = null,
     showBody: Boolean = true,
+    collapsible: Boolean = false,
+    expanded: Boolean = true,
+    onToggleExpanded: (() -> Unit)? = null,
+    collapseToggleTestTag: String? = null,
     headerActions: (@Composable () -> Unit)? = null,
     headerFocusRequester: FocusRequester? = LocalPanelHeaderFocusRequester.current,
     scrollableBody: Boolean = false,
     embeddedInSheet: Boolean = false,
-    playCloseSound: Boolean = !embeddedInSheet,
+    playCloseSound: Boolean = !embeddedInSheet && !LocalModalTransitionAudioActive.current,
+    playToggleSound: Boolean = true,
     fillHeight: Boolean = false,
     bodyPaddingOverride: PaddingValues? = null,
     bodySpacingOverride: Dp? = null,
@@ -745,23 +806,16 @@ fun ThemedToolPanel(
         resolvedLook = resolvedLook,
     )
     val resolvedCloseContentDescription = closeContentDescription ?: "Close $title"
+    val effectiveShowBody = showBody && (!collapsible || expanded)
+    val reducedMotion = rememberReducedMotionEnabled()
 
     val baseSurfaceModifier = modifier.semantics { paneTitle = title }
-    val surfaceModifier = when (pack.navChrome) {
-        NavChrome.LIQUID_GLASS -> baseSurfaceModifier.themedLiquidGlass(
-            cornerRadius = pack.cornerLarge,
-            alpha = 0.82f,
-            refractionStrength = 0.95f,
-        )
-
-        NavChrome.PIP_BOY -> baseSurfaceModifier.pipBoyCornerBrackets(color = accentColor)
-
-        NavChrome.WINAMP_CLASSIC, NavChrome.WIN95_CLASSIC -> baseSurfaceModifier.bevel3DFrame(raised = true, thickness = 2.dp)
-
-        NavChrome.FRUTIGER_AERO -> baseSurfaceModifier.frutigerAeroGloss(cornerRadius = 14.dp, tint = cs.surfaceContainerHigh)
-
-        else -> baseSurfaceModifier
-    }
+    val surfaceModifier = baseSurfaceModifier.themedChromeSurfaceDecoration(
+        pack = pack,
+        accentColor = accentColor,
+        colorScheme = cs,
+        glassAlpha = 0.82f,
+    )
 
     val panelColumn: @Composable (Modifier) -> Unit = { colModifier ->
         Column(
@@ -769,108 +823,85 @@ fun ThemedToolPanel(
                 if (!embeddedInSheet && style.outerPadding > 0.dp) Modifier.padding(style.outerPadding) else Modifier,
             ),
         ) {
-            if (style.topStripHeight > 0.dp) {
-                Box(Modifier.fillMaxWidth().height(style.topStripHeight).background(accentColor))
-            }
-            val headerBgModifier = when {
-                style.useMacAquaPinstripeHeader -> Modifier.macAquaPinstripe()
-                style.headerBackground != Color.Transparent -> Modifier.background(style.headerBackground)
-                else -> Modifier
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(headerBgModifier)
-                    .padding(style.headerPadding),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = if (style.headerSpacing > 0.dp) {
-                    Arrangement.spacedBy(style.headerSpacing)
-                } else {
-                    Arrangement.Start
-                },
-            ) {
-                PanelLeadingDecoration(
-                    badge = style.leadingBadge,
-                    accentColor = accentColor,
-                    onClose = onClose,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = style.formatTitle(title),
-                        style = style.titleStyle,
-                        color = style.titleColor,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.then(
-                            if (headerFocusRequester != null) {
-                                Modifier.linkpointFocusableHeader(headerFocusRequester)
-                            } else {
-                                Modifier.semantics { heading() }
-                            },
-                        ),
-                    )
-                    if (!subtitle.isNullOrBlank() && style.subtitlePlacement == PanelSubtitlePlacement.IN_HEADER) {
-                        Text(
-                            text = style.formatSubtitle(subtitle),
-                            style = style.subtitleStyle,
-                            color = style.subtitleColor,
-                            maxLines = if (style.subtitleSingleLine) 1 else Int.MAX_VALUE,
-                            overflow = if (style.subtitleSingleLine) TextOverflow.Ellipsis else TextOverflow.Clip,
-                        )
+            PanelChromeHeader(
+                title = title,
+                style = style,
+                accentColor = accentColor,
+                titleModifier = Modifier.then(
+                    if (headerFocusRequester != null) {
+                        Modifier.linkpointFocusableHeader(headerFocusRequester)
+                    } else {
+                        Modifier.semantics { heading() }
+                    },
+                ),
+                subtitle = subtitle,
+                onClose = onClose,
+                closeTestTag = closeTestTag,
+                closeContentDescription = resolvedCloseContentDescription,
+                playCloseSound = playCloseSound,
+                playToggleSound = playToggleSound,
+                showDividerAndBelowSubtitle = effectiveShowBody,
+                collapsible = collapsible,
+                expanded = expanded,
+                onToggleExpanded = onToggleExpanded,
+                collapseToggleTestTag = collapseToggleTestTag,
+                headerActions = headerActions,
+            )
+            val maxMeasure = resolvedLook.measure
+            if (collapsible && !fillHeight) {
+                AnimatedVisibility(
+                    visible = effectiveShowBody,
+                    enter = if (reducedMotion) EnterTransition.None else expandVertically() + fadeIn(),
+                    exit = if (reducedMotion) ExitTransition.None else shrinkVertically() + fadeOut(),
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .then(if (maxMeasure != null) Modifier.widthIn(max = maxMeasure) else Modifier)
+                                .fillMaxWidth()
+                                .then(
+                                    if (scrollableBody) {
+                                        Modifier.verticalScroll(rememberScrollState())
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(bodyPaddingOverride ?: style.bodyPadding),
+                            verticalArrangement = Arrangement.spacedBy(bodySpacingOverride ?: style.bodySpacing),
+                        ) {
+                            CompositionLocalProvider(LocalPanelHeaderFocusRequester provides null) {
+                                content()
+                            }
+                        }
                     }
                 }
-                if (headerActions != null) {
-                    CompositionLocalProvider(LocalContentColor provides style.closeIconTint) {
-                        headerActions()
-                    }
-                }
-                if (onClose != null) {
-                    ToolPanelCloseButton(
-                        onClose = onClose,
-                        contentDescription = resolvedCloseContentDescription,
-                        closeStyle = style.closeStyle,
-                        tint = style.closeIconTint,
-                        iconSize = style.closeIconSize,
-                        closeTestTag = closeTestTag,
-                        playInteractionSound = playCloseSound,
-                    )
-                }
-            }
-            if (showBody) {
-                PanelDividerRule(style)
-                if (!subtitle.isNullOrBlank() && style.subtitlePlacement == PanelSubtitlePlacement.BELOW_HEADER) {
-                    Text(
-                        text = style.formatSubtitle(subtitle),
-                        style = style.subtitleStyle,
-                        color = style.subtitleColor,
-                        modifier = Modifier.padding(style.subtitleBelowPadding),
-                    )
-                }
-                Column(
+            } else if (effectiveShowBody) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(
                             when {
-                                fillHeight && scrollableBody ->
-                                    Modifier
-                                        .weight(1f)
-                                        .verticalScroll(rememberScrollState())
-
                                 fillHeight -> Modifier.weight(1f)
-
-                                scrollableBody ->
-                                    Modifier
-                                        .weight(1f, fill = false)
-                                        .verticalScroll(rememberScrollState())
-
+                                scrollableBody -> Modifier.weight(1f, fill = false)
                                 else -> Modifier
                             },
-                        )
-                        .padding(bodyPaddingOverride ?: style.bodyPadding),
-                    verticalArrangement = Arrangement.spacedBy(bodySpacingOverride ?: style.bodySpacing),
+                        ),
+                    contentAlignment = Alignment.TopCenter,
                 ) {
-                    CompositionLocalProvider(LocalPanelHeaderFocusRequester provides null) {
-                        content()
+                    Column(
+                        modifier = Modifier
+                            .then(if (maxMeasure != null) Modifier.widthIn(max = maxMeasure) else Modifier)
+                            .fillMaxWidth()
+                            .then(if (scrollableBody) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                            .padding(bodyPaddingOverride ?: style.bodyPadding),
+                        verticalArrangement = Arrangement.spacedBy(bodySpacingOverride ?: style.bodySpacing),
+                    ) {
+                        CompositionLocalProvider(LocalPanelHeaderFocusRequester provides null) {
+                            content()
+                        }
                     }
                 }
             }
@@ -878,19 +909,13 @@ fun ThemedToolPanel(
     }
 
     if (embeddedInSheet) {
-        if (style.spine != PanelSpineStyle.NONE) {
-            val spineRowModifier = if (fillHeight) {
-                baseSurfaceModifier.fillMaxSize()
-            } else {
-                baseSurfaceModifier.fillMaxWidth().height(IntrinsicSize.Min)
-            }
-            Row(modifier = spineRowModifier) {
-                PanelSpineDecoration(spine = style.spine, accentColor = accentColor)
-                panelColumn(if (fillHeight) Modifier.weight(1f).fillMaxHeight() else Modifier.weight(1f))
-            }
-        } else {
-            panelColumn(if (fillHeight) baseSurfaceModifier.fillMaxSize() else baseSurfaceModifier.fillMaxWidth())
-        }
+        PanelSpineContainer(
+            spine = style.spine,
+            accentColor = accentColor,
+            modifier = baseSurfaceModifier,
+            fillHeight = fillHeight,
+            content = panelColumn,
+        )
     } else {
         Surface(
             modifier = surfaceModifier,
@@ -900,20 +925,196 @@ fun ThemedToolPanel(
             tonalElevation = if (style.elevatedChrome) 6.dp else 0.dp,
             shadowElevation = if (style.elevatedChrome) 8.dp else 0.dp,
         ) {
-            if (style.spine != PanelSpineStyle.NONE) {
-                val spineRowModifier = if (fillHeight) {
-                    Modifier.fillMaxSize()
-                } else {
-                    Modifier.fillMaxWidth().height(IntrinsicSize.Min)
-                }
-                Row(modifier = spineRowModifier) {
-                    PanelSpineDecoration(spine = style.spine, accentColor = accentColor)
-                    panelColumn(if (fillHeight) Modifier.weight(1f).fillMaxHeight() else Modifier.weight(1f))
-                }
-            } else {
-                panelColumn(if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
+            PanelSpineContainer(
+                spine = style.spine,
+                accentColor = accentColor,
+                fillHeight = fillHeight,
+                content = panelColumn,
+            )
+        }
+    }
+}
+
+@SuppressLint("ModifierParameter")
+@Composable
+internal fun PanelChromeHeader(
+    title: String,
+    style: PanelChromeStyle,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    titleModifier: Modifier = Modifier,
+    subtitle: String? = null,
+    onClose: (() -> Unit)? = null,
+    closeTestTag: String? = null,
+    closeContentDescription: String = "Close $title",
+    playCloseSound: Boolean = true,
+    playToggleSound: Boolean = true,
+    showDividerAndBelowSubtitle: Boolean = true,
+    collapsible: Boolean = false,
+    expanded: Boolean = true,
+    onToggleExpanded: (() -> Unit)? = null,
+    collapseToggleTestTag: String? = null,
+    headerActions: (@Composable () -> Unit)? = null,
+) {
+    val performUiAudio = rememberUiAudioPerformer()
+    val isCollapsible = collapsible && onToggleExpanded != null
+    val toggleLabel = if (isCollapsible) {
+        if (expanded) {
+            stringResource(R.string.settings_panel_collapse_cd, title)
+        } else {
+            stringResource(R.string.settings_panel_expand_cd, title)
+        }
+    } else {
+        null
+    }
+    val toggleStateDesc = if (isCollapsible) {
+        if (expanded) {
+            stringResource(R.string.settings_panel_state_expanded)
+        } else {
+            stringResource(R.string.settings_panel_state_collapsed)
+        }
+    } else {
+        null
+    }
+    val interactiveHeaderModifier = if (isCollapsible) {
+        Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = toggleLabel,
+                onClick = {
+                    if (playToggleSound) {
+                        LinkpointUiAudio.performToggle(performUiAudio, !expanded)
+                    }
+                    onToggleExpanded()
+                },
+            )
+            .semantics {
+                stateDescription = toggleStateDesc.orEmpty()
+            }
+            .let { base ->
+                if (collapseToggleTestTag != null) base.testTag(collapseToggleTestTag) else base
+            }
+    } else {
+        Modifier
+    }
+    if (style.topStripHeight > 0.dp) {
+        Box(Modifier.fillMaxWidth().height(style.topStripHeight).background(accentColor))
+    }
+    val headerBgModifier = when {
+        style.useMacAquaPinstripeHeader -> Modifier.macAquaPinstripe()
+        style.headerBackground != Color.Transparent -> Modifier.background(style.headerBackground)
+        else -> Modifier
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(headerBgModifier)
+            .then(interactiveHeaderModifier)
+            .padding(style.headerPadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (style.headerSpacing > 0.dp) {
+            Arrangement.spacedBy(style.headerSpacing)
+        } else {
+            Arrangement.Start
+        },
+    ) {
+        PanelLeadingDecoration(
+            badge = style.leadingBadge,
+            accentColor = accentColor,
+        )
+        val showSubtitleInHeader = !subtitle.isNullOrBlank() && (
+            style.subtitlePlacement == PanelSubtitlePlacement.IN_HEADER ||
+                (isCollapsible && !showDividerAndBelowSubtitle && style.subtitlePlacement == PanelSubtitlePlacement.BELOW_HEADER)
+            )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = style.formatTitle(title),
+                style = style.titleStyle,
+                color = style.titleColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = titleModifier,
+            )
+            if (showSubtitleInHeader) {
+                Text(
+                    text = style.formatSubtitle(subtitle.orEmpty()),
+                    style = style.subtitleStyle,
+                    color = style.subtitleColor,
+                    maxLines = if (style.subtitleSingleLine) 1 else Int.MAX_VALUE,
+                    overflow = if (style.subtitleSingleLine) TextOverflow.Ellipsis else TextOverflow.Clip,
+                )
             }
         }
+        if (headerActions != null) {
+            CompositionLocalProvider(LocalContentColor provides style.closeIconTint) {
+                headerActions()
+            }
+        }
+        if (isCollapsible) {
+            Icon(
+                imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = style.closeIconTint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        if (onClose != null) {
+            ToolPanelCloseButton(
+                onClose = onClose,
+                contentDescription = closeContentDescription,
+                closeStyle = style.closeStyle,
+                tint = style.closeIconTint,
+                iconSize = style.closeIconSize,
+                closeTestTag = closeTestTag,
+                playInteractionSound = playCloseSound,
+            )
+        }
+    }
+    if (showDividerAndBelowSubtitle) {
+        PanelDividerRule(style)
+        if (!subtitle.isNullOrBlank() && style.subtitlePlacement == PanelSubtitlePlacement.BELOW_HEADER) {
+            Text(
+                text = style.formatSubtitle(subtitle),
+                style = style.subtitleStyle,
+                color = style.subtitleColor,
+                modifier = Modifier.padding(style.subtitleBelowPadding),
+            )
+        }
+    }
+}
+
+@Composable
+fun ThemedToolPanelCollapseButton(
+    collapsed: Boolean,
+    onToggle: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    playInteractionSound: Boolean = true,
+) {
+    val performUiAudio = rememberUiAudioPerformer()
+    ThemedIconButton(
+        onClick = {
+            if (playInteractionSound) {
+                LinkpointUiAudio.performToggle(performUiAudio, collapsed)
+            }
+            onToggle()
+        },
+        modifier = modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .testTag(testTag),
+        playInteractionSound = false,
+    ) {
+        Icon(
+            imageVector = if (collapsed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            contentDescription = stringResource(
+                if (collapsed) {
+                    R.string.world_tool_dock_expand
+                } else {
+                    R.string.world_tool_dock_collapse
+                },
+            ),
+        )
     }
 }
 
@@ -1211,6 +1412,7 @@ fun AudioMuteHudChip(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val performUiAudio = rememberUiAudioPerformer()
     ThemedHudChip(
         label = if (muted) "Audio Off" else "Audio On",
         icon = if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
@@ -1220,7 +1422,11 @@ fun AudioMuteHudChip(
         checked = muted,
         contentDescription = AccessibleControlsDefaults.MASTER_AUDIO_MUTE_LABEL,
         stateDescription = AccessibleControlsDefaults.masterAudioMuteStateDescription(muted),
-        onClick = onToggle,
+        playInteractionSound = false,
+        onClick = {
+            LinkpointUiAudio.performToggle(performUiAudio, muted)
+            onToggle()
+        },
         modifier = modifier.defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT),
     )
 }

@@ -48,7 +48,10 @@ internal class MqDecoder {
             clow += if (bp < end) byteAt(bp) shl 8 else 0xFF00
             ct = 8
         }
-        if (clow > 0xFFFF) { chigh += clow shr 16; clow = clow and 0xFFFF }
+        if (clow > 0xFFFF) {
+            chigh += clow shr 16
+            clow = clow and 0xFFFF
+        }
     }
 
     fun decode(contexts: ByteArray, pos: Int): Int {
@@ -58,13 +61,30 @@ internal class MqDecoder {
         var d: Int
         var av = a - qe
         if (chigh < qe) {
-            if (av < qe) { av = qe; d = mps; idx = NMPS[idx] }
-            else { av = qe; d = 1 xor mps; if (SWITCH[idx] == 1) mps = d; idx = NLPS[idx] }
+            if (av < qe) {
+                av = qe
+                d = mps
+                idx = NMPS[idx]
+            } else {
+                av = qe
+                d = 1 xor mps
+                if (SWITCH[idx] == 1) mps = d
+                idx = NLPS[idx]
+            }
         } else {
             chigh -= qe
-            if (av and 0x8000 != 0) { a = av; return mps }
-            if (av < qe) { d = 1 xor mps; if (SWITCH[idx] == 1) mps = d; idx = NLPS[idx] }
-            else { d = mps; idx = NMPS[idx] }
+            if (av and 0x8000 != 0) {
+                a = av
+                return mps
+            }
+            if (av < qe) {
+                d = 1 xor mps
+                if (SWITCH[idx] == 1) mps = d
+                idx = NLPS[idx]
+            } else {
+                d = mps
+                idx = NMPS[idx]
+            }
         }
         do {
             if (ct == 0) byteIn()
@@ -230,21 +250,50 @@ internal class BlockDecoder {
         val hh = sig(i - 1) + sig(i + 1)
         val vv = sig(i - stride) + (if (noSouth) 0 else sig(i + stride))
         val dd = sig(i - stride - 1) + sig(i - stride + 1) + (if (noSouth) 0 else sig(i + stride - 1) + sig(i + stride + 1))
-        var hx = hh; var vx = vv
-        if (orient == 1) { hx = vv; vx = hh }
+        var hx = hh
+        var vx = vv
+        if (orient == 1) {
+            hx = vv
+            vx = hh
+        }
         if (orient == 3) {
             val hv = hh + vv
             return when {
                 dd >= 3 -> 8
+
                 dd == 2 -> if (hv >= 1) 7 else 6
-                dd == 1 -> if (hv >= 2) 5 else if (hv == 1) 4 else 3
+
+                dd == 1 -> if (hv >= 2) {
+                    5
+                } else if (hv == 1) {
+                    4
+                } else {
+                    3
+                }
+
                 else -> if (hv >= 2) 2 else hv
             }
         }
         return when {
             hx == 2 -> 8
-            hx == 1 -> if (vx >= 1) 7 else if (dd >= 1) 6 else 5
-            else -> if (vx == 2) 4 else if (vx == 1) 3 else if (dd >= 2) 2 else dd
+
+            hx == 1 -> if (vx >= 1) {
+                7
+            } else if (dd >= 1) {
+                6
+            } else {
+                5
+            }
+
+            else -> if (vx == 2) {
+                4
+            } else if (vx == 1) {
+                3
+            } else if (dd >= 2) {
+                2
+            } else {
+                dd
+            }
         }
     }
 
@@ -255,7 +304,9 @@ internal class BlockDecoder {
 
     private fun decodeSign(i: Int, y: Int): Int {
         val noSouth = vsc && (y and 3) == 3
-        val l = st[i - 1].toInt(); val r = st[i + 1].toInt(); val n = st[i - stride].toInt()
+        val l = st[i - 1].toInt()
+        val r = st[i + 1].toInt()
+        val n = st[i - stride].toInt()
         val s = if (noSouth) 0 else st[i + stride].toInt()
         val hc = signContribution(l and SIG, l and NEG != 0, r and SIG, r and NEG != 0)
         val vc = signContribution(n and SIG, n and NEG != 0, s and SIG, s and NEG != 0)
@@ -271,31 +322,47 @@ internal class BlockDecoder {
     }
 
     fun significancePropagation() {
-        for (y0 in 0 until h step 4) for (x in 0 until w) for (y in y0 until minOf(y0 + 4, h)) {
-            val i = at(x, y); val idx = y * w + x
-            if (sig(i) != 0) continue
-            val zc = zcContext(i, y)
-            if (zc == 0) continue
-            val bitv = bit(zc)
-            if (bitv != 0) {
-                val neg = if (useRaw) raw.bit() != 0 else decodeSign(i, y) != 0
-                becomeSignificant(i, y, idx, neg)
+        for (y0 in 0 until h step 4) {
+            for (x in 0 until w) {
+                for (y in y0 until minOf(y0 + 4, h)) {
+                    val i = at(x, y)
+                    val idx = y * w + x
+                    if (sig(i) != 0) continue
+                    val zc = zcContext(i, y)
+                    if (zc == 0) continue
+                    val bitv = bit(zc)
+                    if (bitv != 0) {
+                        val neg = if (useRaw) raw.bit() != 0 else decodeSign(i, y) != 0
+                        becomeSignificant(i, y, idx, neg)
+                    }
+                    bitsDecoded[idx]++
+                    st[i] = (st[i].toInt() or VISITED).toByte()
+                }
             }
-            bitsDecoded[idx]++
-            st[i] = (st[i].toInt() or VISITED).toByte()
         }
     }
 
     fun magnitudeRefinement() {
-        for (y0 in 0 until h step 4) for (x in 0 until w) for (y in y0 until minOf(y0 + 4, h)) {
-            val i = at(x, y); val idx = y * w + x
-            val s = st[i].toInt()
-            if (s and SIG == 0 || s and VISITED != 0) continue
-            val context = if (s and REFINED != 0) 16 else if (zcContextAny(i, y)) 15 else 14
-            val b = bit(context)
-            mag[idx] = (mag[idx] shl 1) or b
-            bitsDecoded[idx]++
-            st[i] = (s or REFINED).toByte()
+        for (y0 in 0 until h step 4) {
+            for (x in 0 until w) {
+                for (y in y0 until minOf(y0 + 4, h)) {
+                    val i = at(x, y)
+                    val idx = y * w + x
+                    val s = st[i].toInt()
+                    if (s and SIG == 0 || s and VISITED != 0) continue
+                    val context = if (s and REFINED != 0) {
+                        16
+                    } else if (zcContextAny(i, y)) {
+                        15
+                    } else {
+                        14
+                    }
+                    val b = bit(context)
+                    mag[idx] = (mag[idx] shl 1) or b
+                    bitsDecoded[idx]++
+                    st[i] = (s or REFINED).toByte()
+                }
+            }
         }
     }
 
@@ -307,41 +374,49 @@ internal class BlockDecoder {
     }
 
     fun cleanup() {
-        for (y0 in 0 until h step 4) for (x in 0 until w) {
-            var y = y0
-            val yEnd = minOf(y0 + 4, h)
-            if (y0 + 4 <= h) {
-                var allClear = true
-                for (k in 0 until 4) {
-                    val i = at(x, y0 + k)
-                    if (st[i].toInt() and (SIG or VISITED) != 0 || zcContext(i, y0 + k) != 0) { allClear = false; break }
-                }
-                if (allClear) {
-                    if (mq.decode(ctx, 18) == 0) {
-                        for (k in 0 until 4) bitsDecoded[(y0 + k) * w + x]++
-                        continue
+        for (y0 in 0 until h step 4) {
+            for (x in 0 until w) {
+                var y = y0
+                val yEnd = minOf(y0 + 4, h)
+                if (y0 + 4 <= h) {
+                    var allClear = true
+                    for (k in 0 until 4) {
+                        val i = at(x, y0 + k)
+                        if (st[i].toInt() and (SIG or VISITED) != 0 || zcContext(i, y0 + k) != 0) {
+                            allClear = false
+                            break
+                        }
                     }
-                    val r = (mq.decode(ctx, 17) shl 1) or mq.decode(ctx, 17)
-                    for (k in 0 until r) bitsDecoded[(y0 + k) * w + x]++
-                    val yy = y0 + r
-                    val i = at(x, yy)
-                    becomeSignificant(i, yy, yy * w + x, decodeSign(i, yy) != 0)
-                    bitsDecoded[yy * w + x]++
-                    y = yy + 1
+                    if (allClear) {
+                        if (mq.decode(ctx, 18) == 0) {
+                            for (k in 0 until 4) bitsDecoded[(y0 + k) * w + x]++
+                            continue
+                        }
+                        val r = (mq.decode(ctx, 17) shl 1) or mq.decode(ctx, 17)
+                        for (k in 0 until r) bitsDecoded[(y0 + k) * w + x]++
+                        val yy = y0 + r
+                        val i = at(x, yy)
+                        becomeSignificant(i, yy, yy * w + x, decodeSign(i, yy) != 0)
+                        bitsDecoded[yy * w + x]++
+                        y = yy + 1
+                    }
                 }
-            }
-            while (y < yEnd) {
-                val i = at(x, y); val idx = y * w + x
-                val s = st[i].toInt()
-                if (s and (SIG or VISITED) == 0) {
-                    val d = mq.decode(ctx, zcContext(i, y))
-                    if (d != 0) becomeSignificant(i, y, idx, decodeSign(i, y) != 0)
-                    bitsDecoded[idx]++
+                while (y < yEnd) {
+                    val i = at(x, y)
+                    val idx = y * w + x
+                    val s = st[i].toInt()
+                    if (s and (SIG or VISITED) == 0) {
+                        val d = mq.decode(ctx, zcContext(i, y))
+                        if (d != 0) becomeSignificant(i, y, idx, decodeSign(i, y) != 0)
+                        bitsDecoded[idx]++
+                    }
+                    y++
                 }
-                y++
             }
         }
-        if (segSym) { repeat(4) { mq.decode(ctx, 17) } }
+        if (segSym) {
+            repeat(4) { mq.decode(ctx, 17) }
+        }
         // Clear the visited marks for the next bit-plane within active bounds.
         for (k in 0 until stLen) st[k] = (st[k].toInt() and VISITED.inv()).toByte()
     }

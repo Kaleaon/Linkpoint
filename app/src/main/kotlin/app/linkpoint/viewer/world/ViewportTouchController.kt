@@ -52,91 +52,165 @@ class ViewportTouchController(
         v: View,
         e: MotionEvent,
     ): Boolean {
-        val worldSv = v as? WorldSurfaceView
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val idx = e.actionIndex
-                val pid = e.getPointerId(idx)
-                val x = e.getX(idx)
-                val y = e.getY(idx)
-                if (onHudGrabDown(v, x, y)) {
-                    hudGrabPointerId = pid
-                    worldSv?.onViewportTouchDown?.invoke()
-                    return true
-                }
-                hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
-                val ownedCount = handlePointerDown(pid, x, y, e.eventTime)
-                if (ownedCount == 1) {
-                    worldSv?.onViewportTouchDown?.invoke()
-                }
+                dispatchDown(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime)
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) return true
-                syncOwnedPointerCoords(e)
                 val idx = e.actionIndex
-                val pid = e.getPointerId(idx)
-                val ownedCount = handlePointerDown(pid, e.getX(idx), e.getY(idx), e.eventTime)
-                if (ownedCount == 1) {
-                    worldSv?.onViewportTouchDown?.invoke()
-                } else if (ownedCount == 2) {
-                    LinkpointHaptics.perform(v, HapticEffect.GESTURE_START, isHapticsEnabled())
+                dispatchPointerDown(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime) {
+                    syncOwnedPointerCoords(e)
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    val idx = e.findPointerIndex(hudGrabPointerId)
-                    if (idx >= 0) {
-                        onHudGrabMove(v, e.getX(idx), e.getY(idx))
-                    }
-                    return true
-                }
-                handlePointersMove(viewHeight = v.height.coerceAtLeast(1)) { pid ->
+                dispatchMove(v, viewHeight = v.height.coerceAtLeast(1)) { pid ->
                     val idx = e.findPointerIndex(pid)
                     if (idx >= 0) e.getX(idx) to e.getY(idx) else null
                 }
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    val idx = e.actionIndex
-                    if (e.getPointerId(idx) == hudGrabPointerId) {
-                        hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
-                        onHudGrabUp(v, e.getX(idx), e.getY(idx))
-                    }
-                    return true
-                }
-                syncOwnedPointerCoords(e)
                 val idx = e.actionIndex
-                finishPointerUp(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime) {
+                dispatchPointerUp(
+                    v = v,
+                    pointerId = e.getPointerId(idx),
+                    x = e.getX(idx),
+                    y = e.getY(idx),
+                    eventTimeMs = e.eventTime,
+                    syncOwned = { syncOwnedPointerCoords(e) },
+                ) {
                     v.performClick()
                 }
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
-                    onHudGrabCancel()
-                }
-                handleCancel()
+                dispatchCancel()
             }
 
             MotionEvent.ACTION_UP -> {
-                if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    val idx = e.actionIndex
-                    hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
-                    onHudGrabUp(v, e.getX(idx), e.getY(idx))
-                    handleCancel()
-                    return true
-                }
                 val idx = e.actionIndex
-                finishPointerUp(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime) {
+                dispatchUp(v, e.getPointerId(idx), e.getX(idx), e.getY(idx), e.eventTime) {
                     v.performClick()
                 }
             }
         }
         return true
+    }
+
+    internal fun dispatchDown(
+        v: View,
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+    ) {
+        val worldSv = v as? WorldSurfaceView
+        if (onHudGrabDown(v, x, y)) {
+            hudGrabPointerId = pointerId
+            worldSv?.onViewportTouchDown?.invoke()
+            return
+        }
+        hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
+        val ownedCount = handlePointerDown(pointerId, x, y, eventTimeMs)
+        if (ownedCount == 1) {
+            worldSv?.onViewportTouchDown?.invoke()
+        }
+    }
+
+    internal fun dispatchPointerDown(
+        v: View,
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+        syncOwned: () -> Unit = {},
+    ) {
+        if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) return
+        val worldSv = v as? WorldSurfaceView
+        if (onHudGrabDown(v, x, y)) {
+            handleCancel()
+            hudGrabPointerId = pointerId
+            worldSv?.onViewportTouchDown?.invoke()
+            return
+        }
+        syncOwned()
+        val ownedCount = handlePointerDown(pointerId, x, y, eventTimeMs)
+        if (ownedCount == 1) {
+            worldSv?.onViewportTouchDown?.invoke()
+        } else if (ownedCount == 2) {
+            LinkpointHaptics.perform(v, HapticEffect.GESTURE_START, isHapticsEnabled())
+        }
+    }
+
+    internal fun dispatchMove(
+        v: View,
+        viewHeight: Int = v.height.coerceAtLeast(1),
+        lookup: (pointerId: Int) -> Pair<Float, Float>?,
+    ) {
+        if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
+            val coords = lookup(hudGrabPointerId)
+            if (coords != null) {
+                onHudGrabMove(v, coords.first, coords.second)
+            } else {
+                hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
+                onHudGrabCancel()
+            }
+            return
+        }
+        val _ = handlePointersMove(viewHeight = viewHeight.coerceAtLeast(1), lookup = lookup)
+    }
+
+    internal fun dispatchPointerUp(
+        v: View,
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+        syncOwned: () -> Unit = {},
+        invokePerformClick: () -> Unit = { v.performClick() },
+    ) {
+        if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
+            if (pointerId == hudGrabPointerId) {
+                hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
+                onHudGrabUp(v, x, y)
+            }
+            return
+        }
+        syncOwned()
+        val _ = finishPointerUp(v, pointerId, x, y, eventTimeMs, invokePerformClick)
+    }
+
+    internal fun dispatchCancel() {
+        if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
+            hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
+            onHudGrabCancel()
+        }
+        handleCancel()
+    }
+
+    internal fun dispatchUp(
+        v: View,
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+        invokePerformClick: () -> Unit = { v.performClick() },
+    ) {
+        if (hudGrabPointerId != MotionEvent.INVALID_POINTER_ID) {
+            val isGrabPointer = pointerId == hudGrabPointerId
+            hudGrabPointerId = MotionEvent.INVALID_POINTER_ID
+            if (isGrabPointer) {
+                onHudGrabUp(v, x, y)
+            } else {
+                onHudGrabCancel()
+            }
+            handleCancel()
+            return
+        }
+        val _ = finishPointerUp(v, pointerId, x, y, eventTimeMs, invokePerformClick)
     }
 
     /** Pure JVM-testable entry point for pointer-down events. Returns viewport-owned pointer count. */

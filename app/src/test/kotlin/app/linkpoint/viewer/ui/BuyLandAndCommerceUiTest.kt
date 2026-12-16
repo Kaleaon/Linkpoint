@@ -1,9 +1,13 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.semantics.SemanticsProperties
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.model.GroupInfo
 import app.linkpoint.core.model.GroupPowers
 import app.linkpoint.core.model.ParcelPurchaseValidationResult
+import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -134,5 +138,39 @@ class BuyLandAndCommerceUiTest {
             "BuyLandModal must not use raw Material 3 interactive button controls",
             Regex("""(?<![A-Za-z0-9_])(Button|OutlinedButton|TextButton|FilledTonalButton)\s*\(""").containsMatchIn(buyLandSrc),
         )
+    }
+
+    @Test
+    fun dropdownSelectorSemanticsExposeButtonRoleGroupLabelAndExpandedState() {
+        val collapsedCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildDropdownSelectorSemantics(
+                label = "Group",
+                selectedValue = "Coastal Builders Guild",
+                expanded = false,
+            ),
+        )
+        assertEquals(Role.Button, collapsedCfg[SemanticsProperties.Role])
+        assertEquals(listOf("Group: Coastal Builders Guild"), collapsedCfg[SemanticsProperties.ContentDescription])
+        assertEquals("Collapsed", collapsedCfg[SemanticsProperties.StateDescription])
+
+        val expandedCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildDropdownSelectorSemantics(
+                label = "Group",
+                selectedValue = "Coastal Builders Guild",
+                expanded = true,
+            ),
+        )
+        assertEquals(Role.Button, expandedCfg[SemanticsProperties.Role])
+        assertEquals(listOf("Group: Coastal Builders Guild"), expandedCfg[SemanticsProperties.ContentDescription])
+        assertEquals("Expanded", expandedCfg[SemanticsProperties.StateDescription])
+
+        val emptyValueCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildDropdownSelectorSemantics(
+                label = "Group",
+                selectedValue = "   ",
+                expanded = false,
+            ),
+        )
+        assertEquals(listOf("Group"), emptyValueCfg[SemanticsProperties.ContentDescription])
     }
 }

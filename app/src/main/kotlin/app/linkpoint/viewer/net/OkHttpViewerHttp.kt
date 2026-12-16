@@ -41,7 +41,13 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         .followSslRedirects(false)
         .build(),
     private val endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
+    private val connectWriteTimeoutCapMs: Int = DEFAULT_CONNECT_WRITE_TIMEOUT_MS,
 ) : Http {
+    init {
+        require(connectWriteTimeoutCapMs > 0) {
+            "connectWriteTimeoutCapMs must be positive: $connectWriteTimeoutCapMs"
+        }
+    }
 
     private val policyDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> = endpointPolicy.resolveAndValidate(hostname)
@@ -60,6 +66,10 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         .dns(policyDns)
         .addNetworkInterceptor(peerIpInterceptor)
         .build()
+
+    override fun evictIdleConnections() {
+        policyClient.connectionPool.evictAll()
+    }
 
     override suspend fun get(
         url: String,
@@ -110,19 +120,20 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         var currentHeaders = headers
         var redirects = 0
 
+        val connectWriteTimeoutMs = minOf(timeoutMs, connectWriteTimeoutCapMs)
         val client = if (
             policyClient.callTimeoutMillis == timeoutMs &&
-            policyClient.connectTimeoutMillis == timeoutMs &&
+            policyClient.connectTimeoutMillis == connectWriteTimeoutMs &&
             policyClient.readTimeoutMillis == timeoutMs &&
-            policyClient.writeTimeoutMillis == timeoutMs
+            policyClient.writeTimeoutMillis == connectWriteTimeoutMs
         ) {
             policyClient
         } else {
             policyClient.newBuilder()
                 .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .connectTimeout(connectWriteTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
                 .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .writeTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .writeTimeout(connectWriteTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
                 .build()
         }
 
@@ -219,7 +230,8 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         class Redirect(val status: Int, val location: String) : HopResult()
     }
 
-    private companion object {
+    companion object {
+        const val DEFAULT_CONNECT_WRITE_TIMEOUT_MS: Int = 10_000
         private const val MAX_REDIRECTS: Int = 5
         private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
     }

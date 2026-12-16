@@ -6,6 +6,8 @@ verification metadata file:
   - <verify-metadata>true</verify-metadata>
   - <verify-signatures>true</verify-signatures>
   - <key-servers enabled="false"/>
+  - No newly added unscoped <trusted-key> entries (every added <trusted-key> or
+    <trusting> child must specify a non-empty Maven group)
 """
 
 from __future__ import annotations
@@ -34,6 +36,22 @@ class ArtifactEntry:
     reason: str
 
 
+def _format_scope(elem: ET.Element) -> str:
+    group = elem.attrib.get("group", "").strip()
+    if not group:
+        return "(unscoped)"
+    scope = group
+    name = elem.attrib.get("name", "").strip()
+    if name:
+        scope += f":{name}"
+    version = elem.attrib.get("version", "").strip()
+    if version:
+        scope += f":{version}"
+    if elem.attrib.get("regex", "").strip().lower() == "true":
+        scope += " (regex)"
+    return scope
+
+
 def _parse_metadata(path: Path) -> Tuple[Dict[str, str], Set[Tuple[str, str]], Set[Tuple[str, str]], Set[ArtifactEntry]]:
     tree = ET.parse(path)
     root = tree.getroot()
@@ -57,29 +75,12 @@ def _parse_metadata(path: Path) -> Tuple[Dict[str, str], Set[Tuple[str, str]], S
                         if _local_tag(tk.tag) != "trusted-key":
                             continue
                         key_id = tk.attrib.get("id", "")
+                        trusting_children = [sub for sub in tk if _local_tag(sub.tag) == "trusting"]
                         scopes: List[str] = []
-                        if "group" in tk.attrib:
-                            scope = tk.attrib["group"]
-                            if "name" in tk.attrib:
-                                scope += f":{tk.attrib['name']}"
-                            if "version" in tk.attrib:
-                                scope += f":{tk.attrib['version']}"
-                            if tk.attrib.get("regex") == "true":
-                                scope += " (regex)"
-                            scopes.append(scope)
-                        for sub in tk:
-                            if _local_tag(sub.tag) != "trusting":
-                                continue
-                            scope = sub.attrib.get("group", "")
-                            if "name" in sub.attrib:
-                                scope += f":{sub.attrib['name']}"
-                            if "version" in sub.attrib:
-                                scope += f":{sub.attrib['version']}"
-                            if sub.attrib.get("regex") == "true":
-                                scope += " (regex)"
-                            scopes.append(scope)
-                        if not scopes:
-                            scopes.append("(unscoped)")
+                        if "group" in tk.attrib or not trusting_children:
+                            scopes.append(_format_scope(tk))
+                        for sub in trusting_children:
+                            scopes.append(_format_scope(sub))
                         for scope in scopes:
                             trusted_keys.add((key_id, scope))
                 elif ctag == "ignored-keys":
@@ -139,6 +140,14 @@ def summarize_diff(before_path: Path, after_path: Path) -> Tuple[str, bool]:
         raise ValueError("Strict verification invariants violated:\n  - " + "\n  - ".join(cfg_errors))
 
     added_tk = sorted(after_tk - before_tk)
+    unscoped_added_tk = [kid for kid, scope in added_tk if scope == "(unscoped)"]
+    if unscoped_added_tk:
+        keys_desc = ", ".join(unscoped_added_tk)
+        raise ValueError(
+            "Strict verification invariants violated:\n"
+            f"  - Newly added unscoped <trusted-key> entries are forbidden (must specify a non-empty Maven group): {keys_desc}"
+        )
+
     removed_tk = sorted(before_tk - after_tk)
     added_ik = sorted(after_ik - before_ik)
     removed_ik = sorted(before_ik - after_ik)
