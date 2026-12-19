@@ -117,7 +117,7 @@ jobs:
 
       - name: Check out trusted default branch to stage diff summarizer
         if: steps.validate.outputs.should_run == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: trusted-base
           sparse-checkout: |
@@ -133,7 +133,7 @@ jobs:
 
       - name: Check out Dependabot PR commit
         if: steps.validate.outputs.should_run == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.validate.outputs.head_sha }}
           fetch-depth: 0
