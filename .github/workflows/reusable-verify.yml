@@ -255,7 +255,7 @@ jobs:
 
       - name: Upload core and mockgrid JUnit XML test reports
         if: failure() && needs.preflight.outputs.jvm_tests == 'true'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: core-junit-reports-${{ github.run_attempt }}
           path: |
@@ -360,7 +360,7 @@ jobs:
 
       - name: Upload app JUnit XML and Android Lint reports
         if: failure() && needs.preflight.outputs.app == 'true'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-test-and-lint-reports-${{ github.run_attempt }}
           path: |
@@ -446,7 +446,7 @@ jobs:
 
       - name: Upload release Android Lint reports
         if: failure()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-build-lint-reports-${{ github.run_attempt }}
           path: |
@@ -532,7 +532,7 @@ jobs:
 
       - name: Upload instrumentation JUnit XML and HTML failure reports
         if: failure()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-instrumentation-reports-${{ github.run_attempt }}
           path: |
