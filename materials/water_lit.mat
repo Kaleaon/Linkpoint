@@ -1,0 +1,339 @@
+// Directional shadow-receiving lit water surface (Standard / High tiers when sun shadows are active).
+// Mirrors materials/water.mat uniforms and EEP refraction/reflection/shoreline-foam behavior while
+// routing directional sun/moon diffuse darkening and GGX specular glint through Filament's lit BRDF
+// so 4-cascade CSM shadows from bridges, cliffs, and buildings darken the water surface and occlude
+// sun/moon glare cleanly. Unshadowed EEP refracted scene, sky reflection, and ambient-lit shoreline
+// foam are emitted via material.emissive (exposure weight 1.0) so Filament applies both view fog
+// and camera exposure to the full water surface.
+// Keeps user sampler count at 6 (<= 9 Feature Level 1 limit).
+material {
+    name : water_lit,
+    shadingModel : lit,
+    blending : transparent,
+    culling : none,
+    depthWrite : false,
+    depthCulling : true,
+    specularAntiAliasing : true,
+    specularAmbientOcclusion : bentNormals,
+    multiBounceAmbientOcclusion : true,
+    variantFilter : [ skinning, stereo, motionVectors ],
+    requires : [ tangents ],
+    variables : [
+        world
+    ],
+    parameters : [
+        { type : float3, name : uBlueHorizon },
+        { type : float3, name : uBlueDensity },
+        { type : float3, name : uAmbient },
+        { type : float3, name : uSunlight },
+        { type : float3, name : uGlow },
+        { type : float3, name : uLightNorm },
+        { type : float,  name : uHazeHorizon },
+        { type : float,  name : uHazeDensity },
+        { type : float,  name : uDensityMultiplier },
+        { type : float,  name : uMaxY },
+        { type : float,  name : uCloudShadow },
+        { type : float,  name : uSunUp },
+        { type : float,  name : uSunMoonGlow },
+        { type : float3, name : uFogColor },
+        { type : float,  name : uFogDensity },
+        { type : float,  name : uFresnelScale },
+        { type : float,  name : uFresnelOffset },
+        { type : float3, name : uLightDir },
+        { type : float3, name : uLightColor },
+        { type : float3, name : uSurfaceAmbient },
+        { type : float,  name : uTime },
+        { type : float,  name : uPixelAngle },
+        { type : float,  name : uNormalScale },
+        { type : float,  name : uWaterHeight },
+        { type : float4, name : uFrequency },
+        { type : float4, name : uPhase },
+        { type : float4, name : uAmplitude },
+        { type : float4, name : uDirection01 },
+        { type : float4, name : uDirection23 },
+        { type : sampler2d, name : uNormalMap },
+        { type : sampler2d, name : uNormalMap2 },
+        { type : float,  name : uWaterBlend },
+        { type : float,  name : uUseNormalMap },
+        { type : float2, name : uWaveDir1 },
+        { type : float2, name : uWaveDir2 },
+        { type : float3, name : uNormalScaleMap },
+        { type : samplerCubemap, name : uEnvironmentMap },
+        { type : float,  name : uUseEnvironmentMap },
+        { type : float,  name : uRoughness },
+        { type : float,  name : uReflectionLod },
+        { type : float3, name : uSpecular },
+        { type : float,  name : uDisplacerCount },
+        { type : float4, name : uDisplacerRect0 },
+        { type : float4, name : uDisplacerRect1 },
+        { type : float4, name : uDisplacerRect2 },
+        { type : float4, name : uDisplacerRect3 },
+        { type : float,  name : uDisplacerWake0 },
+        { type : float,  name : uDisplacerWake1 },
+        { type : float,  name : uDisplacerWake2 },
+        { type : float,  name : uDisplacerWake3 },
+        { type : float,  name : uTurbulence },
+        { type : float,  name : uDynamicWaves, default : 1.0 },
+        { type : float,  name : uCaustics, default : 0.0 },
+        { type : sampler2d, name : uRefractionMap },
+        { type : sampler2d, name : uRefractionDepthMap },
+        { type : float,  name : uUseRefraction, default : 0.0 },
+        { type : float,  name : uUseRefractionDepth, default : 0.0 },
+        { type : float,  name : uRefractionOffset, default : 0.0 },
+        { type : float,  name : uRefractionEta, default : 0.0 },
+        { type : float,  name : uRefractionDispersion, default : 0.0 },
+        { type : float,  name : uRefractionDepth, default : 1.0 },
+        { type : sampler2d, name : uRippleMap },
+        { type : float4, name : uRippleBounds },
+        { type : float,  name : uUseRippleMap, default : 0.0 },
+        { type : float,  name : uMeniscusFactor, default : 0.0 },
+        { type : float,  name : uShoreFadeDepth, default : 0.35 },
+        { type : float,  name : uShoreFoamDepth, default : 0.65 },
+        { type : float,  name : uShoreFoamStrength, default : 0.55 }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.worldPosition = vec4(getPosition().xy, materialParams.uWaterHeight, 1.0);
+        material.world = vec4(material.worldPosition.xyz, 0.0);
+    }
+}
+
+fragment {
+//!include atmosphere.glsl
+
+    bool displacerCut(vec2 p, vec4 rect, float wake, float time, inout vec2 wakeSlope) {
+        vec2 toEdge = p - clamp(p, rect.xy, rect.zw);
+        float sd = length(toEdge);
+        if (sd <= 0.0) return true;
+        if (wake > 0.0 && sd < 1.0) {
+            float falloff = 1.0 - sd;
+            vec2 dir = toEdge / max(sd, 1e-4);
+            wakeSlope += dir * (wake / 10.0) * 0.15 * falloff * sin(sd * 6.0 - time * 3.0);
+        }
+        return false;
+    }
+
+    highp float linearizeRefractionDepth(highp float depth) {
+        const highp float preventDiv0 = 1.0 / 16777216.0;
+        highp mat4 p = getViewFromClipMatrix();
+        return (depth * p[2].z + p[3].z) / max(depth * p[2].w + p[3].w, preventDiv0);
+    }
+
+    void material(inout MaterialInputs material) {
+        vec3 vWorld = variable_world.xyz;
+        vec3 toCamera = getWorldCameraPosition() - vWorld;
+        float distanceToCamera = length(toCamera);
+        vec3 viewDir = toCamera / max(distanceToCamera, 0.0001);
+
+        vec2 wakeSlope = vec2(0.0);
+        if (materialParams.uDisplacerCount > 0.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect0, materialParams.uDisplacerWake0, materialParams.uTime, wakeSlope)) discard;
+        if (materialParams.uDisplacerCount > 1.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect1, materialParams.uDisplacerWake1, materialParams.uTime, wakeSlope)) discard;
+        if (materialParams.uDisplacerCount > 2.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect2, materialParams.uDisplacerWake2, materialParams.uTime, wakeSlope)) discard;
+        if (materialParams.uDisplacerCount > 3.5 && displacerCut(vWorld.xy, materialParams.uDisplacerRect3, materialParams.uDisplacerWake3, materialParams.uTime, wakeSlope)) discard;
+
+        vec3 normal;
+        vec3 normalIbl;
+        float reflectance;
+        float radianceScale;
+        if (materialParams.uUseNormalMap > 0.5) {
+            float t = materialParams.uTime * 0.5 * materialParams.uDynamicWaves;
+            vec2 bigWave = vWorld.xy * vec2(0.04, 0.04) + materialParams.uWaveDir1 * t * 0.055;
+            vec2 littleA = vWorld.xy * vec2(0.45, 0.9) + materialParams.uWaveDir2 * t * 0.13;
+            vec2 littleB = vWorld.xy * vec2(0.1, 0.2) + materialParams.uWaveDir1 * t * 0.1;
+            vec3 wave1 = mix(texture(materialParams_uNormalMap, bigWave).rgb * 2.0 - 1.0,
+                              texture(materialParams_uNormalMap2, bigWave).rgb * 2.0 - 1.0,
+                              materialParams.uWaterBlend);
+            vec3 wave2 = mix(texture(materialParams_uNormalMap, littleA).rgb * 2.0 - 1.0,
+                              texture(materialParams_uNormalMap2, littleA).rgb * 2.0 - 1.0,
+                              materialParams.uWaterBlend);
+            vec3 wave3 = mix(texture(materialParams_uNormalMap, littleB).rgb * 2.0 - 1.0,
+                              texture(materialParams_uNormalMap2, littleB).rgb * 2.0 - 1.0,
+                              materialParams.uWaterBlend);
+            vec3 wavef = (wave1 + wave2 * 0.4 * (1.0 + materialParams.uTurbulence) + wave3 * 0.6 * (1.0 + materialParams.uTurbulence)) * 0.5;
+            normal = normalize(wavef);
+            vec3 waveIbl = wavef * materialParams.uNormalScaleMap;
+            waveIbl.z *= 2.0;
+            normalIbl = normalize(waveIbl);
+            float fs = materialParams.uFresnelScale;
+            float fo = materialParams.uFresnelOffset;
+            vec3 df3 = vec3(
+                max(0.0, fo - fs * dot(viewDir, wave1)),
+                max(0.0, fo - fs * dot(viewDir, (wave2 + wave3) * 0.5)),
+                max(0.0, fo - fs * dot(viewDir, wave3)));
+            df3 *= df3;
+            reflectance = min(1.0, df3.x + df3.y + df3.z);
+            radianceScale = max(0.0, fo - fs * dot(viewDir, normalize(wavef)));
+        } else {
+            vec4 frequency = materialParams.uFrequency;
+            vec4 phase = materialParams.uPhase;
+            vec4 amplitude = materialParams.uAmplitude;
+            vec2 direction[4];
+            direction[0] = materialParams.uDirection01.xy;
+            direction[1] = materialParams.uDirection01.zw;
+            direction[2] = materialParams.uDirection23.xy;
+            direction[3] = materialParams.uDirection23.zw;
+
+            float footprint = distanceToCamera * materialParams.uPixelAngle / max(viewDir.z, 0.1);
+            vec2 slope = vec2(0.0);
+            for (int i = 0; i < 4; i++) {
+                float weight = clamp(1.0 - footprint * frequency[i] / 3.14159, 0.0, 1.0);
+                float arg = dot(direction[i], vWorld.xy) * frequency[i] + materialParams.uTime * materialParams.uDynamicWaves * phase[i];
+                slope += direction[i] * amplitude[i] * frequency[i] * cos(arg) * weight;
+            }
+            slope *= 1.0 + materialParams.uTurbulence;
+            normal = normalize(vec3(-slope * materialParams.uNormalScale, 1.0));
+            normalIbl = normal;
+            float cosV = max(dot(normal, viewDir), 0.0);
+            float f1 = clamp(materialParams.uFresnelOffset - materialParams.uFresnelScale * cosV, 0.0, 1.0);
+            reflectance = clamp(f1 * f1 * 4.0, 0.0, 1.0);
+            radianceScale = 1.0;
+        }
+        if (materialParams.uUseRippleMap > 0.5) {
+            vec2 rippleUv = (vWorld.xy - materialParams.uRippleBounds.xy) * materialParams.uRippleBounds.z + vec2(0.5);
+            if (all(greaterThan(rippleUv, vec2(0.01))) && all(lessThan(rippleUv, vec2(0.99)))) {
+                vec2 localSlope = texture(materialParams_uRippleMap, rippleUv).rg * 2.0 - 1.0;
+                float edgeDist = length(rippleUv - vec2(0.5));
+                float edgeFade = smoothstep(0.5, 0.34, edgeDist);
+                wakeSlope -= localSlope * materialParams.uRippleBounds.w * edgeFade;
+            }
+        }
+        if (wakeSlope.x != 0.0 || wakeSlope.y != 0.0) {
+            normal = normalize(vec3(normal.xy + wakeSlope, normal.z));
+            normalIbl = normalize(vec3(normalIbl.xy + wakeSlope, normalIbl.z));
+        }
+
+        // Set distance-flattened wave normal before prepareMaterial(material) so Filament's
+        // directional CSM lit BRDF evaluates both sun/moon specular glint and diffuse shadow
+        // reception with the exact world-space wave normal (identity Z-up vertex tangent frame).
+        float vdu = clamp(2.0 * viewDir.z, 0.0, 1.0);
+        vec3 puncN = normalize(normal + vec3(0.0, 0.0, 1.0) * (max(distanceToCamera, 32.0) / 32.0 * (1.0 - vdu)));
+        material.normal = puncN;
+        prepareMaterial(material);
+
+        vec3 reflectDir = reflect(-viewDir, normalIbl);
+        reflectDir.z = abs(reflectDir.z);
+        vec3 skyReflection;
+        if (materialParams.uUseEnvironmentMap > 0.5) {
+            skyReflection = textureLod(materialParams_uEnvironmentMap, reflectDir, materialParams.uReflectionLod).rgb;
+        } else {
+            skyReflection = atmosphereColor(reflectDir);
+        }
+
+        // Unshadowed ambient water body tint; directional sun/moon diffuse contribution rides
+        // through Filament's lit BRDF below so cast shadows darken the water surface cleanly.
+        vec3 fogLinear = pow(materialParams.uFogColor, vec3(2.2));
+        vec3 refracted = clamp(fogLinear * materialParams.uSurfaceAmbient * 1.6, 0.0, 1.0);
+
+        float cameraExposure = getExposure();
+        bool refractionActive = false;
+        float shoreFade = 1.0;
+        float shoreFoam = 0.0;
+        float refractFog = 1.0;
+        vec3 shoreSceneColor = vec3(0.0);
+        if (materialParams.uUseRefraction > 0.5) {
+            refractionActive = true;
+            highp vec3 viewportCoord = getNormalizedViewportCoord();
+            vec2 refractUv = viewportCoord.xy;
+            highp float waterDepth = viewportCoord.z;
+            vec3 worldOffset = vec3(normal.xy, 0.0);
+            if (materialParams.uRefractionEta > 0.001) {
+                vec3 refr = refract(-viewDir, normal, materialParams.uRefractionEta);
+                if (dot(refr, refr) > 0.0001) worldOffset = refr - (-viewDir);
+            }
+            vec2 offsetDir = (mat3(getViewFromWorldMatrix()) * worldOffset).xy;
+            float refractOff = materialParams.uRefractionOffset;
+            float refractDisp = materialParams.uRefractionDispersion;
+            vec2 baseRtUv = uvToRenderTargetUV(clamp(refractUv, vec2(0.002), vec2(0.998)));
+            float columnDepth = max(materialParams.uRefractionDepth, 0.01);
+            if (materialParams.uUseRefractionDepth > 0.5) {
+                highp float baseDepth = texture(materialParams_uRefractionDepthMap, baseRtUv).r;
+                highp float baseWaterViewZ = linearizeRefractionDepth(waterDepth);
+                highp float baseSceneViewZ = linearizeRefractionDepth(baseDepth);
+                float baseColumnDepth = clamp(baseWaterViewZ - baseSceneViewZ, 0.0, 100.0);
+                refractOff *= smoothstep(0.0, max(materialParams.uShoreFadeDepth, 0.05), baseColumnDepth);
+            }
+            vec2 uvR = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 + refractDisp), vec2(0.002), vec2(0.998)));
+            vec2 uvG = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff, vec2(0.002), vec2(0.998)));
+            vec2 uvB = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 - refractDisp), vec2(0.002), vec2(0.998)));
+            if (materialParams.uUseRefractionDepth > 0.5) {
+                highp float depthR = texture(materialParams_uRefractionDepthMap, uvR).r;
+                highp float depthG = texture(materialParams_uRefractionDepthMap, uvG).r;
+                highp float depthB = texture(materialParams_uRefractionDepthMap, uvB).r;
+                if (depthR > waterDepth) uvR = baseRtUv;
+                if (depthG > waterDepth) {
+                    uvG = baseRtUv;
+                    depthG = texture(materialParams_uRefractionDepthMap, baseRtUv).r;
+                }
+                if (depthB > waterDepth) uvB = baseRtUv;
+                highp float waterViewZ = linearizeRefractionDepth(waterDepth);
+                highp float sceneViewZ = linearizeRefractionDepth(depthG);
+                columnDepth = clamp(waterViewZ - sceneViewZ, 0.0, 100.0);
+                shoreFade = smoothstep(0.0, max(materialParams.uShoreFadeDepth, 0.05), columnDepth);
+                float foamDepthBand = 1.0 - smoothstep(0.02, max(materialParams.uShoreFoamDepth, 0.05), columnDepth);
+                if (foamDepthBand > 0.001 && materialParams.uShoreFoamStrength > 0.001) {
+                    float foamTime = materialParams.uTime * 0.5;
+                    vec2 fUv1 = vWorld.xy * 1.15 + materialParams.uWaveDir1 * foamTime * 0.35 + normal.xy * 1.4;
+                    vec2 fUv2 = vWorld.xy * 2.45 - materialParams.uWaveDir2 * foamTime * 0.48 - normal.xy * 0.9;
+                    float ripple1 = sin(fUv1.x * 3.1 + sin(fUv1.y * 2.7)) * 0.5 + 0.5;
+                    float ripple2 = sin(fUv2.y * 4.3 + cos(fUv2.x * 3.7)) * 0.5 + 0.5;
+                    float crestMask = smoothstep(0.32, 0.82, ripple1 * 0.6 + ripple2 * 0.4);
+                    float slopeBoost = clamp(length(normal.xy) * 2.5 + length(wakeSlope) * 6.0, 0.0, 1.0);
+                    float lapBand = smoothstep(0.0, 0.14, columnDepth);
+                    shoreFoam = foamDepthBand * lapBand * clamp(crestMask * 0.75 + slopeBoost * 0.45, 0.0, 1.0) * materialParams.uShoreFoamStrength;
+                }
+            }
+            vec3 sampled;
+            sampled.r = texture(materialParams_uRefractionMap, uvR).r;
+            sampled.g = texture(materialParams_uRefractionMap, uvG).g;
+            sampled.b = texture(materialParams_uRefractionMap, uvB).b;
+            sampled /= max(cameraExposure, 1e-4);
+            shoreSceneColor = sampled;
+            refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * columnDepth);
+            // Attenuate unshadowed refraction sample slightly (0.85) so the shadowed directional
+            // diffuse term below restores full sunlit brightness and darkens under cast shadows.
+            refracted = mix(sampled * 0.85, refracted, refractFog);
+        }
+
+        float caustic = pow(clamp((1.0 - normal.z) * 4.0, 0.0, 1.0), 2.0);
+        refracted *= 1.0 + materialParams.uCaustics * 0.1 * caustic;
+
+        float facing = max(viewDir.z, 0.12);
+        float opacity = clamp(1.0 - exp(-materialParams.uFogDensity * 0.6 / facing), 0.45, 0.97);
+        float alpha = refractionActive ? 1.0 : clamp(max(opacity, reflectance), 0.0, 1.0);
+        if (!refractionActive && materialParams.uMeniscusFactor > 0.001) {
+            float meniscusSoft = clamp(materialParams.uMeniscusFactor, 0.0, 1.0);
+            alpha = mix(alpha, max(alpha * 0.82, 0.38), meniscusSoft * 0.5);
+        }
+
+        float foamAmount = clamp(shoreFoam, 0.0, 0.85);
+        vec3 foamAmbient = clamp(materialParams.uSurfaceAmbient, vec3(0.0), vec3(1.0));
+        vec3 waterSurface = mix(refracted, skyReflection * radianceScale, reflectance * shoreFade);
+        waterSurface = mix(waterSurface, foamAmbient, foamAmount);
+        vec3 unshadowedColor = refractionActive ? mix(shoreSceneColor, waterSurface, shoreFade) : waterSurface;
+
+        // Route directional sun/moon diffuse darkening and GGX specular glint through Filament's
+        // lit BRDF so 4-cascade CSM shadows darken the water surface and occlude sun glint.
+        // Zero ambientOcclusion suppresses Filament's built-in IBL so custom EEP skyReflection is
+        // never double-lit.
+        vec3 waterDirDiffuse = mix(
+            refractionActive ? shoreSceneColor * 0.15 : vec3(0.0),
+            fogLinear * 0.96,
+            refractionActive ? refractFog : 1.0);
+        vec3 dirDiffuse = mix(
+            waterDirDiffuse * (1.0 - reflectance * shoreFade),
+            vec3(0.85),
+            foamAmount) * shoreFade;
+        float rough = clamp(max(materialParams.uRoughness, 8.0 / 255.0), 0.045, 1.0);
+        vec3 specColor = pow(materialParams.uSpecular, vec3(2.2));
+        float specPeak = max(max(specColor.r, specColor.g), specColor.b);
+
+        material.baseColor = vec4(dirDiffuse * alpha, alpha);
+        material.metallic = 0.0;
+        material.roughness = rough;
+        material.reflectance = clamp(sqrt(max(specPeak, 0.02) / 0.16), 0.0, 1.0) * shoreFade;
+        material.ambientOcclusion = 0.0;
+        material.emissive = vec4(unshadowedColor * alpha, 1.0);
+    }
+}

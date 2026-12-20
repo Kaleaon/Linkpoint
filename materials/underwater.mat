@@ -1,0 +1,150 @@
+// The water surface seen from BELOW (design §6, water bullet; session 249,
+// all-effects audit E-4): the trunk port of the viewer's gUnderWaterProgram
+// (class3/environment/underWaterF.glsl, 87 lines; selected in
+// lldrawpoolwater.cpp renderPostDeferred when cameraUnderWater(), sharing the
+// waterV vertex shader with gWaterProgram). The viewer variant is stripped —
+// no PBR, no atmospherics, no fresnel, no blur, no reflection probes, no
+// depth/shoreline fade — just bump distortion, the exclusion mask, the
+// framebuffer sample (or fog colour) and water fog (main() :60-87).
+//
+// Trunk translation: the trunk has no screenTex framebuffer copy and no
+// exclusionTex, so there is nothing for the bump distortion to distort and
+// no mask — this material has no bump fetch at all. What remains is the
+// refracted fog colour (the same term water.mat uses, the trunk's analogue
+// of the framebuffer sample) plus the WaterFog fog term in-shader
+// (getWaterFogViewNoClip, waterFogF.glsl:40-73, ported from WaterFog.kt;
+// the eye is always below the plane while this material is bound, so only
+// that branch is implemented). No reflection, no glint, no fresnel.
+// The viewer's water pass runs with blending DISABLED (it overwrites the
+// framebuffer with its own screen sample); the trunk keeps its transparent
+// blending (it has no screen sample to overwrite with) and reuses
+// water.mat's fog-density opacity — recorded deviation. Bound by
+// EnvironmentRenderer, which swaps the water entity's material instance to
+// this one when the eye crosses the plane.
+material {
+    name : underwater,
+    shadingModel : unlit,
+    blending : transparent,
+    culling : none,
+    depthWrite : false,
+    depthCulling : true,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
+    variables : [
+        world
+    ],
+    parameters : [
+        { type : float3, name : uFogColor },
+        { type : float,  name : uFogDensity },
+        { type : float,  name : uFogKS },
+        { type : float,  name : uWaterHeight },
+        { type : float3, name : uSurfaceAmbient },
+        { type : float3, name : uLightColor },
+        // Volumetric lighting (Killer Frost water prims, spec §3 `V`, 0/1;
+        // Phase 5 track, step (c)+(d)): see the fragment below. The sun
+        // direction rides beside it (set by the prim renderer every sync,
+        // like uLightColor); the region water never sets either and stays
+        // at the .mat default 0 — a prim without the key renders exactly
+        // as before.
+        { type : float3, name : uLightDir },
+        { type : float,  name : uVolumetric, default : 0.0 },
+        // Analytic Snell's window (critical cone ~48.6 deg) and smooth waterline meniscus band.
+        // Zero texture fetches: uSkyZenithColor is supplied from EEP sky evaluation on CPU.
+        { type : float,  name : uSnellStrength, default : 0.0 },
+        { type : float,  name : uMeniscusFactor, default : 0.0 },
+        { type : float3, name : uSkyZenithColor }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.worldPosition = vec4(getPosition().xy, materialParams.uWaterHeight, 1.0);
+        material.world = vec4(material.worldPosition.xyz, 0.0);
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec3 vWorld = variable_world.xyz;
+        vec3 eyePos = getWorldCameraPosition();
+        vec3 toCamera = eyePos - vWorld;
+        float distanceToCamera = length(toCamera);
+        vec3 viewDir = toCamera / max(distanceToCamera, 0.0001);
+
+        // Linearise uFogColor once so surface tint and fogLinear combine in linear
+        // scene-referred space before premultiplied alpha output.
+        vec3 fogLinear = pow(materialParams.uFogColor, vec3(2.2));
+        // Refracted colour: the water's linearised fog tint, lit by what reaches the
+        // surface — the same term water.mat uses.
+        vec3 color = clamp(fogLinear
+            * (materialParams.uSurfaceAmbient + materialParams.uLightColor * 0.6) * 1.6, 0.0, 1.0);
+
+        // Water fog (WaterFog.getWaterFogViewNoClip, waterFogF.glsl:40-73,
+        // world-space port): the eye is below the plane while this material
+        // is bound, so the ray starts at the eye (int_v = eye) and l is the
+        // eye-to-fragment distance.
+        vec3 view = -viewDir;
+        float es = -view.z;
+        float e0 = max(materialParams.uWaterHeight - eyePos.z, 0.0);
+        float l = max(distanceToCamera, 0.1);
+        float kd = materialParams.uFogDensity;
+        float ks = materialParams.uFogKS;
+        float t1 = -kd * pow(0.98, ks * e0);
+        float t2 = kd + ks * es;
+        float t3 = pow(0.98, t2 * l) - 1.0;
+        float inscatter = abs(t2) < 1e-4 ? t1 * l * log(0.98) : t1 / t2 * t3;
+        float fogL = pow(clamp(inscatter, 0.0, 1.0), 1.0 / 1.7);
+        float fogD = pow(0.98, l * kd);
+        // Volumetric lighting (Killer Frost water prims, spec §3 `V`, 0/1;
+        // Phase 5 track, step (c)+(d)): a trunk choice — the spec gives
+        // the key but no formula, and a true light-shaft pass (a
+        // screen-space ray march through the volume) is out of scope for
+        // this chunk. This surface form brightens the underwater fog
+        // where the eye looks toward the sun: volumetric =
+        // max(dot(view, lightDir), 0)^2, so looking straight at the sun
+        // doubles the fog contribution at V = 1 and looking away leaves
+        // it untouched; V = 0 is today's fog exactly. Only the fog term
+        // is modulated — the refracted surface tint (color * fogD) is
+        // not. The term is gated on uVolumetric: the region water never
+        // sets the uniform (its .mat default is 0) and its uLightDir
+        // stays unset, so the normalize below only ever runs when the
+        // prim renderer has set a real sun direction beside
+        // uVolumetric = 1. water.mat (the surface) and the finite-box
+        // walls have no fog term of their own and do not consume V.
+        float volumetric = 0.0;
+        if (materialParams.uVolumetric > 0.5) {
+            volumetric = pow(max(dot(view, normalize(materialParams.uLightDir)), 0.0), 2.0);
+        }
+        color = color * fogD + fogLinear * fogL * (1.0 + materialParams.uVolumetric * volumetric);
+
+        // Opacity from the fog density along the view path, as in water.mat.
+        // Viewed from below the water plane viewDir.z is negative, so negating it
+        // yields positive facing near 1.0 looking straight up (clear zenith) and
+        // clamps to 0.12 toward grazing angles (opaque).
+        float facing = max(-viewDir.z, 0.12);
+        float opacity = clamp(1.0 - exp(-materialParams.uFogDensity * 0.6 / facing), 0.45, 0.97);
+        // Analytic Snell's window & total internal reflection (air/water IOR = 1.333, critical cos ~= 0.661):
+        // Looking upward within the critical cone transmits depth-attenuated zenith sky light;
+        // outside the critical cone total internal reflection tints toward deep water fog.
+        if (materialParams.uSnellStrength > 0.001) {
+            float snellWeight = clamp(materialParams.uSnellStrength, 0.0, 1.0);
+            float upCos = clamp(-viewDir.z, 0.0, 1.0);
+            float snellWindow = smoothstep(0.58, 0.74, upCos);
+            float depthTrans = exp(-e0 * kd * 0.12) * fogD;
+            vec3 skyTransmit = materialParams.uSkyZenithColor * depthTrans;
+            vec3 tirColor = color * 0.68 + fogLinear * 0.18;
+            vec3 snellColor = mix(tirColor, mix(color, skyTransmit, 0.55), snellWindow);
+            color = mix(color, snellColor, snellWeight);
+            opacity = mix(opacity, mix(min(opacity + 0.18, 0.98), max(opacity * 0.72, 0.28), snellWindow), snellWeight);
+        }
+        // Smooth waterline meniscus transition band as the camera crosses uWaterHeight.
+        if (materialParams.uMeniscusFactor > 0.001) {
+            float meniscus = clamp(materialParams.uMeniscusFactor, 0.0, 1.0);
+            float rim = pow(clamp(1.0 - abs(viewDir.z), 0.0, 1.0), 3.0);
+            color += (materialParams.uSkyZenithColor * 0.25 + fogLinear * 0.35) * rim * meniscus;
+            opacity = mix(opacity, max(opacity * 0.82, 0.38), meniscus * 0.5);
+        }
+        // Premultiply RGB by alpha for Filament's transparent (ONE, ONE_MINUS_SRC_ALPHA) blend mode.
+        material.baseColor = vec4(color * getExposure() * opacity, opacity);
+    }
+}

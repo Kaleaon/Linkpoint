@@ -1,0 +1,20 @@
+# Binary assets: never let a text importer/converter rewrite these bytes.
+*.ppm binary
+*.pgm binary
+*.j2k binary
+*.filamat binary
+*.keystore binary
+*.jar binary
+*.gpg binary
+
+# Shell scripts, Git hooks, and ASCII-armored keyrings must keep LF line endings across OSes.
+gradlew text eol=lf
+.githooks/* text eol=lf
+*.keys text eol=lf
+
+# Key-level XML three-way merge driver for localized Android string catalogs.
+app/src/main/res/values*/strings*.xml merge=android-strings
+wear/src/main/res/values*/strings*.xml merge=android-strings
+
+# Component-level XML three-way merge driver for Gradle dependency verification metadata.
+gradle/verification-metadata.xml merge=gradle-verification-metadata

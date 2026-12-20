@@ -1,0 +1,174 @@
+// Atmospheric sky dome: sun and moon discs over the scattering model in include/atmosphere.glsl.
+// Port of SKY_VERTEX_SHADER / SKY_FRAGMENT_SHADER in src/linkpoint/sky.ts.
+//
+// Draw a unit icosphere (createSkyDome) with an identity transform at renderable priority 0.
+// The dome follows the camera and is pinned to the far plane, so any radius works. The fragment
+// output is linear scene-referred radiance for Filament's post-processing ColorGrading pipeline.
+material {
+    name : sky,
+    shadingModel : unlit,
+    blending : opaque,
+    culling : none,
+    depthWrite : false,
+    depthCulling : true,
+    vertexDomain : world,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
+    variables : [
+        direction
+    ],
+    parameters : [
+        { type : float3, name : uBlueHorizon },
+        { type : float3, name : uBlueDensity },
+        { type : float3, name : uAmbient },
+        { type : float3, name : uSunlight },
+        { type : float3, name : uGlow },
+        { type : float3, name : uLightNorm },
+        { type : float,  name : uHazeHorizon },
+        { type : float,  name : uHazeDensity },
+        { type : float,  name : uDensityMultiplier },
+        { type : float,  name : uMaxY },
+        { type : float,  name : uCloudShadow },
+        { type : float,  name : uSunUp },
+        { type : float,  name : uSunMoonGlow },
+        { type : float3, name : uSunDir },
+        { type : float3, name : uMoonDir },
+        { type : float,  name : uSunScale },
+        { type : float,  name : uMoonScale },
+        { type : float,  name : uMoonBrightness },
+        { type : float,  name : uMoonUp },
+        { type : sampler2d, name : uSunTexture },
+        { type : sampler2d, name : uSunTextureNext },
+        { type : sampler2d, name : uMoonTexture },
+        { type : float,  name : uSunBlend },
+        { type : float,  name : uUseSunTexture },
+        { type : float,  name : uUseMoonTexture },
+        { type : sampler2d, name : uRainbowTexture },
+        { type : sampler2d, name : uHaloTexture },
+        { type : float,  name : uMoistureLevel },
+        { type : float,  name : uDropletRadius },
+        { type : float,  name : uIceLevel },
+        { type : float,  name : uUseRainbowTexture },
+        { type : float,  name : uUseHaloTexture }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec3 p = getPosition().xyz;
+        material.direction = vec4(p, 0.0);
+        // Camera-centered world-space dome at 1060m (< CAMERA_FAR = 1100m, behind stars/aurora/clouds)
+        // so Filament applies its own reversed-Z / GLES / Vulkan / stereo projection cleanly.
+        material.worldPosition = vec4(getWorldCameraPosition() + p * 1060.0, 1.0);
+    }
+}
+
+fragment {
+//!include atmosphere.glsl
+
+    // sRGB->linear EOTF for raw non-sRGB sky disc and optical effect textures.
+    vec3 srgbToLinear(vec3 c) {
+        vec3 low = c / vec3(12.92);
+        vec3 high = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(c, vec3(0.04045)));
+    }
+
+    // UV of the disc texture for a sky-dome direction on a heavenly-body quad: the tangent-plane
+    // projection of the viewer's quad (llvosky.cpp:1100-1142) — right = dir × z (zenith fallback
+    // dir × y, :1119-1123), up = right × dir; the ray meets the quad plane at dir / cos(angle).
+    // Half-tangents: sun 0.05 × scale (0.1 × SUN_DISK_RADIUS 0.5), moon 0.045 × scale (0.1 ×
+    // MOON_DISK_RADIUS 0.45), each stretched by the horizon enlargement (1 + (1 − z) × 0.3 wide,
+    // × 0.2 tall, :1129-1132). UVs outside [0,1]² — or a direction behind the quad plane — are
+    // outside the quad and masked out by the caller. The core twin is Env.discUv.
+    vec2 discUV(vec3 dir, vec3 bodyDir, float halfTanX, float halfTanY) {
+        vec3 right = cross(bodyDir, vec3(0.0, 0.0, 1.0));
+        if (bodyDir.z > 0.99) right = cross(bodyDir, vec3(0.0, 1.0, 0.0));
+        right = normalize(right);
+        vec3 up = cross(right, bodyDir);
+        float d = dot(dir, bodyDir);
+        if (d < 0.000001) return vec2(2.0);
+        vec3 p = (dir - bodyDir * d) / d;
+        return vec2(0.5 + dot(p, right) / (2.0 * halfTanX), 0.5 + dot(p, up) / (2.0 * halfTanY));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec3 dir = normalize(variable_direction.xyz);
+        vec3 color = atmosphereColor(dir);
+        // Sun and moon discs: the viewer's textured quads (LLDrawPoolWLSky::renderHeavenlyBodies(),
+        // lldrawpoolwlsky.cpp:354-468), sampled on the dome with the quad's own UV math — the sampled
+        // pixels are the quad's pixels. The textures are fetched + bound by EnvironmentRenderer;
+        // uUseSunTexture/uUseMoonTexture stay 0 until the first fetch lands, so no disc is ever
+        // drawn from the white placeholder.
+        vec3 sunDir = normalize(materialParams.uSunDir);
+        vec3 moonDir = normalize(materialParams.uMoonDir);
+        // Sun: the texture as-is, cross-faded by blend_factor (sunDiscF.glsl:40-42) — no brightness
+        // multiplier, no horizon fade (sun_fade's application is commented out). Drawn only while
+        // the sun is up (LLVOSky::updateGeometry ANDs the draw flag with getIsSunUp()).
+        if (materialParams.uUseSunTexture > 0.5 && materialParams.uSunUp > 0.5) {
+            float sunHalf = 0.05 * materialParams.uSunScale;
+            float sunHoriz = 1.0 + (1.0 - sunDir.z) * 0.3;
+            float sunVert = 1.0 + (1.0 - sunDir.z) * 0.2;
+            vec2 sunUV = discUV(dir, sunDir, sunHalf * sunHoriz, sunHalf * sunVert);
+            float sunMask = step(0.0, sunUV.x) * step(sunUV.x, 1.0) * step(0.0, sunUV.y) * step(sunUV.y, 1.0);
+            vec4 sunTex = mix(texture(materialParams_uSunTexture, sunUV), texture(materialParams_uSunTextureNext, sunUV), materialParams.uSunBlend);
+            if (materialParams.uUseSunTexture > 1.5) {
+                sunTex.rgb = srgbToLinear(sunTex.rgb);
+            }
+            color += sunTex.rgb * sunTex.a * sunMask;
+        }
+        // Moon: the texture × moon_brightness, alpha × the horizon fade (moonF.glsl:40-54) —
+        // fade = clamp(moon_dir.z² × 4, 0, 1) while the moon is above the horizon, 1.0 below it
+        // (the moon is not drawn at all while down — the draw flag is ANDed with getIsMoonUp()).
+        // No cross-fade: the moon's blend lines are commented out, only the current texture binds.
+        // No discard: a discard in the dome shader would punch a hole in the sky; the
+        // alpha-weighted add makes the 2/255 threshold moot.
+        if (materialParams.uUseMoonTexture > 0.5 && materialParams.uMoonUp > 0.5) {
+            float moonHalf = 0.045 * materialParams.uMoonScale;
+            float moonHoriz = 1.0 + (1.0 - moonDir.z) * 0.3;
+            float moonVert = 1.0 + (1.0 - moonDir.z) * 0.2;
+            vec2 moonUV = discUV(dir, moonDir, moonHalf * moonHoriz, moonHalf * moonVert);
+            float moonMask = step(0.0, moonUV.x) * step(moonUV.x, 1.0) * step(0.0, moonUV.y) * step(moonUV.y, 1.0);
+            float fade = 1.0;
+            if (moonDir.z > 0.0) fade = clamp(moonDir.z * moonDir.z * 4.0, 0.0, 1.0);
+            vec4 moonTex = texture(materialParams_uMoonTexture, moonUV);
+            if (materialParams.uUseMoonTexture > 1.5) {
+                moonTex.rgb = srgbToLinear(moonTex.rgb);
+            }
+            color += moonTex.rgb * materialParams.uMoonBrightness * moonTex.a * fade * moonMask;
+        }
+        // Rainbow + 22° halo: class1/deferred/skyF.glsl rainbow() :79-96 / halo22() :98-103,
+        // call site :204-209. Both take optic_d = dot(view direction, lightnorm) — the trunk's
+        // uLightNorm is already the light direction (sun if up, else moon; design §6, W-8).
+        // The halo's "22°" is baked into the halo texture — there is no 22° constant in the
+        // shader. The rainbow band lands on the anti-sun side (d in [-0.825,-0.75]); the halo
+        // is centred on the light. The viewer's ×2/clamp-5 post-scale is NOT reproduced — Filament's
+        // post-processing ColorGrading pipeline tone-maps the linear HDR dome radiance once per frame;
+        // the rainbow pow(..., 1.8) IS reproduced. The no-light hobble (moisture/ice zeroed when neither
+        // body is up) is applied by the renderer when it sets the uniforms, not here.
+        if (materialParams.uUseRainbowTexture > 0.5 || materialParams.uUseHaloTexture > 0.5) {
+            float optic_d = dot(dir, normalize(materialParams.uLightNorm));
+            if (materialParams.uUseRainbowTexture > 0.5) {
+                float rd = clamp(-0.575 - optic_d, 0.0, 1.0);
+                float interior = max(0.0, rd - 0.25) * 4.2857;
+                float rcoord = clamp(rd, 0.0, 0.25) + interior;
+                float rad = (materialParams.uDropletRadius - 5.0) / 1024.0;
+                vec3 rainbowTex = texture(materialParams_uRainbowTexture, vec2(rad + 0.5, rcoord)).rgb;
+                if (materialParams.uUseRainbowTexture > 1.5) {
+                    rainbowTex = srgbToLinear(rainbowTex);
+                }
+                color += pow(rainbowTex, vec3(1.8)) * materialParams.uMoistureLevel;
+            }
+            if (materialParams.uUseHaloTexture > 0.5) {
+                float hd = clamp(optic_d, 0.1, 1.0);
+                float hv = sqrt(clamp(1.0 - hd * hd, 0.0, 1.0));
+                vec3 haloTex = texture(materialParams_uHaloTexture, vec2(0.0, hv)).rgb;
+                if (materialParams.uUseHaloTexture > 1.5) {
+                    haloTex = srgbToLinear(haloTex);
+                }
+                color += haloTex * materialParams.uIceLevel;
+            }
+        }
+        color = clamp(color, vec3(0.0), vec3(6.0));
+        material.baseColor = vec4(color * getExposure(), 1.0);
+    }
+}
