@@ -1,6 +1,8 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.login.LoginResult
+import app.linkpoint.core.mock.ObjectPackets
+import app.linkpoint.core.mock.ObjectSpec
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Incoming
@@ -262,6 +264,60 @@ class FollowCamTest {
 
         // Retaining an empty set clears the entire stack.
         assertNull(stack.retainObjects(emptySet()))
+        assertEquals(0, stack.size)
+        assertTrue(stack.objectIds().isEmpty())
+    }
+
+    @Test
+    fun sourceStackClearObjectsBulkRemovesPreservesFallbackAndHandlesNoOps() {
+        val stack = FollowCamSourceStack()
+        val hudId = UUID.randomUUID()
+        val seatId = UUID.randomUUID()
+        val childPrimId = UUID.randomUUID()
+        val unrelatedId = UUID.randomUUID()
+
+        // Empty stack no-ops cleanly.
+        assertNull(stack.clearObjects(emptyList()))
+        assertNull(stack.clearObjects(listOf(unrelatedId)))
+
+        val _ = stack.applyProperties(
+            hudId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 6f),
+            ),
+        )
+        val _ = stack.applyProperties(
+            seatId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 12f),
+            ),
+        )
+        val topBefore = stack.applyProperties(
+            childPrimId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 18f),
+            ),
+        )
+        assertEquals(childPrimId, topBefore!!.sourceObjectId)
+        assertEquals(3, stack.size)
+
+        // Clearing empty or unrelated IDs leaves the stack and active snapshot unchanged.
+        assertEquals(topBefore, stack.clearObjects(emptySet()))
+        assertEquals(topBefore, stack.clearObjects(setOf(unrelatedId)))
+        assertEquals(3, stack.size)
+
+        // Bulk-removing seat and child prim falls back to HUD.
+        val afterBulkClear = stack.clearObjects(listOf(seatId, childPrimId))
+        assertNotNull(afterBulkClear)
+        assertEquals(hudId, afterBulkClear!!.sourceObjectId)
+        assertEquals(6f, afterBulkClear.distance, 1e-5f)
+        assertEquals(setOf(hudId), stack.objectIds())
+
+        // Removing the remaining source yields null and empties the stack.
+        assertNull(stack.clearObjects(setOf(hudId)))
         assertEquals(0, stack.size)
         assertTrue(stack.objectIds().isEmpty())
     }
@@ -1093,6 +1149,213 @@ class FollowCamTest {
             session.logout()
             assertNull(session.followCam.value)
             sc.cancel()
+        }
+    }
+
+    @Test
+    fun sessionKillObjectClearsSingleSourceFollowCam() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val session = createTestViewerSession(noHttp, sc)
+            try {
+                session.connect(login(sim))
+                val vehicleLocalId = 101L
+                val vehicleFullId = UUID.randomUUID()
+
+                sim.inject(
+                    Outgoing(
+                        Msg.ObjectUpdate,
+                        ObjectPackets.full(
+                            ObjectSpec(
+                                localId = vehicleLocalId,
+                                fullId = vehicleFullId,
+                                position = Vec3(128f, 128f, 25f),
+                            ),
+                        ),
+                        true,
+                    ),
+                )
+                val _ = session.scene.awaitObject(vehicleLocalId)
+
+                sim.inject(
+                    Outgoing(
+                        Msg.SetFollowCamProperties,
+                        setFollowCamBody(
+                            vehicleFullId,
+                            FollowCamParam.ACTIVE to 1f,
+                            FollowCamParam.DISTANCE to 9f,
+                        ),
+                        true,
+                    ),
+                )
+                val active = session.followCam.awaitStateValue(what = "Vehicle followCam active") {
+                    it?.takeIf { p -> p.sourceObjectId == vehicleFullId }
+                }
+                assertEquals(9f, active.distance, 1e-5f)
+
+                sim.inject(Outgoing(Msg.KillObject, ObjectPackets.kill(listOf(vehicleLocalId)), true))
+                val _ = session.followCam.awaitState(what = "Vehicle followCam cleared on KillObject") { it == null }
+                assertNull(session.followCam.value)
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun sessionKillObjectFallsBackToHudAndClearsChildPrimFollowCam() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val session = createTestViewerSession(noHttp, sc)
+            try {
+                session.connect(login(sim))
+                val hudId = UUID.randomUUID()
+                val seatLocalId = 201L
+                val seatFullId = UUID.randomUUID()
+                val rootLocalId = 202L
+                val rootFullId = UUID.randomUUID()
+                val childLocalId = 203L
+                val childFullId = UUID.randomUUID()
+
+                for (spec in listOf(
+                    ObjectSpec(localId = seatLocalId, fullId = seatFullId, position = Vec3(128f, 128f, 25f)),
+                    ObjectSpec(localId = rootLocalId, fullId = rootFullId, position = Vec3(130f, 128f, 25f)),
+                    ObjectSpec(
+                        localId = childLocalId,
+                        fullId = childFullId,
+                        parent = rootLocalId,
+                        position = Vec3(0f, 0f, 1f),
+                    ),
+                )) {
+                    sim.inject(Outgoing(Msg.ObjectUpdate, ObjectPackets.full(spec), true))
+                }
+                val _ = session.scene.awaitObject(seatLocalId)
+                val _ = session.scene.awaitObject(rootLocalId)
+                val _ = session.scene.awaitObject(childLocalId)
+
+                // 1. HUD activates follow-cam.
+                sim.inject(
+                    Outgoing(
+                        Msg.SetFollowCamProperties,
+                        setFollowCamBody(
+                            hudId,
+                            FollowCamParam.ACTIVE to 1f,
+                            FollowCamParam.DISTANCE to 7f,
+                        ),
+                        true,
+                    ),
+                )
+                val _ = session.followCam.awaitStateValue(what = "HUD followCam active") {
+                    it?.takeIf { p -> p.sourceObjectId == hudId }
+                }
+
+                // 2. Seat overrides follow-cam; killing seat falls back to HUD.
+                sim.inject(
+                    Outgoing(
+                        Msg.SetFollowCamProperties,
+                        setFollowCamBody(
+                            seatFullId,
+                            FollowCamParam.ACTIVE to 1f,
+                            FollowCamParam.DISTANCE to 14f,
+                        ),
+                        true,
+                    ),
+                )
+                val _ = session.followCam.awaitStateValue(what = "Seat followCam active") {
+                    it?.takeIf { p -> p.sourceObjectId == seatFullId }
+                }
+                sim.inject(Outgoing(Msg.KillObject, ObjectPackets.kill(listOf(seatLocalId)), true))
+                val restoredFromSeat = session.followCam.awaitStateValue(what = "HUD followCam restored after seat kill") {
+                    it?.takeIf { p -> p.sourceObjectId == hudId }
+                }
+                assertEquals(7f, restoredFromSeat.distance, 1e-5f)
+
+                // 3. Child prim in a linkset overrides follow-cam; killing the root prim removes the child prim too.
+                sim.inject(
+                    Outgoing(
+                        Msg.SetFollowCamProperties,
+                        setFollowCamBody(
+                            childFullId,
+                            FollowCamParam.ACTIVE to 1f,
+                            FollowCamParam.DISTANCE to 19f,
+                        ),
+                        true,
+                    ),
+                )
+                val _ = session.followCam.awaitStateValue(what = "Child prim followCam active") {
+                    it?.takeIf { p -> p.sourceObjectId == childFullId }
+                }
+                sim.inject(Outgoing(Msg.KillObject, ObjectPackets.kill(listOf(rootLocalId)), true))
+                val restoredFromChild = session.followCam.awaitStateValue(what = "HUD followCam restored after root kill") {
+                    it?.takeIf { p -> p.sourceObjectId == hudId }
+                }
+                assertEquals(7f, restoredFromChild.distance, 1e-5f)
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun sessionKillObjectForUnrelatedObjectPreservesActiveFollowCam() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val session = createTestViewerSession(noHttp, sc)
+            try {
+                session.connect(login(sim))
+                val controllerLocalId = 301L
+                val controllerFullId = UUID.randomUUID()
+                val unrelatedLocalId = 302L
+                val unrelatedFullId = UUID.randomUUID()
+
+                for (spec in listOf(
+                    ObjectSpec(localId = controllerLocalId, fullId = controllerFullId, position = Vec3(128f, 128f, 25f)),
+                    ObjectSpec(localId = unrelatedLocalId, fullId = unrelatedFullId, position = Vec3(135f, 128f, 25f)),
+                )) {
+                    sim.inject(Outgoing(Msg.ObjectUpdate, ObjectPackets.full(spec), true))
+                }
+                val _ = session.scene.awaitObject(controllerLocalId)
+                val _ = session.scene.awaitObject(unrelatedLocalId)
+
+                sim.inject(
+                    Outgoing(
+                        Msg.SetFollowCamProperties,
+                        setFollowCamBody(
+                            controllerFullId,
+                            FollowCamParam.ACTIVE to 1f,
+                            FollowCamParam.DISTANCE to 11f,
+                        ),
+                        true,
+                    ),
+                )
+                val active = session.followCam.awaitStateValue(what = "Controller followCam active") {
+                    it?.takeIf { p -> p.sourceObjectId == controllerFullId }
+                }
+                assertEquals(11f, active.distance, 1e-5f)
+
+                // Kill an unrelated object followed by an ordered UUIDNameReply barrier so we assert strictly after
+                // onMessage has processed the KillObject cleanup path.
+                sim.inject(Outgoing(Msg.KillObject, ObjectPackets.kill(listOf(unrelatedLocalId)), true))
+                val barrierId = UUID.randomUUID()
+                sim.inject(
+                    Outgoing(
+                        Msg.UUIDNameReply,
+                        WireWriter().u8(1).uuid(barrierId).str1("Kill").str1("Barrier").toByteArray(),
+                        true,
+                    ),
+                )
+                val _ = session.knownNames.awaitState(what = "Unrelated KillObject barrier processed") { barrierId in it }
+
+                val stillActive = session.followCam.value
+                assertNotNull(stillActive)
+                assertEquals(controllerFullId, stillActive!!.sourceObjectId)
+                assertEquals(11f, stillActive.distance, 1e-5f)
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
         }
     }
 }

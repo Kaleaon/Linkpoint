@@ -7415,6 +7415,7 @@ class ViewerSession(
                 for (fullId in killed.nonAttachedFullIds) rlva.releaseObject(fullId)
                 _rlvaRestrictions.value = rlva.activeRestrictions()
                 _rlvaVisionSphere.value = rlva.visionSphereState()
+                clearFollowCamObjects(killed)
             }
             reconcileAttachmentLifecycle()
             checkObjectMedia(killed.allFullIds)
@@ -25308,6 +25309,13 @@ class ViewerSession(
     private fun retainFollowCamObjects(keepIds: Set<UUID>) {
         synchronized(followCamLock) {
             _followCam.value = followCamStack.retainObjects(keepIds)
+        }
+    }
+
+    private fun clearFollowCamObjects(killedIds: Set<UUID>) {
+        if (killedIds.isEmpty()) return
+        synchronized(followCamLock) {
+            _followCam.value = followCamStack.clearObjects(killedIds)
         }
     }
 

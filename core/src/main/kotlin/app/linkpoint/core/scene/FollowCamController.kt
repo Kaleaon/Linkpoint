@@ -249,6 +249,16 @@ class FollowCamSourceStack(
         return activeParams()
     }
 
+    /** Remove all [objectIds] from the stack and return the remaining active snapshot (or null). */
+    fun clearObjects(objectIds: Collection<UUID>): FollowCamParams? {
+        if (objectIds.isNotEmpty() && entries.isNotEmpty()) {
+            for (objectId in objectIds) {
+                val _ = entries.remove(objectId)
+            }
+        }
+        return activeParams()
+    }
+
     /**
      * Retain only entries whose source object ID is in [keepIds], preserving recency order of
      * surviving entries, and return the remaining active snapshot (or null).
