@@ -297,4 +297,48 @@ class CategoryBeaconCollectorTest {
         assertTrue(cleared.isEmpty())
         assertEquals(1L, collector.collectionCount)
     }
+
+    @Test
+    fun sceneStoreClearInvalidatesCachedBeaconsAcrossTeleport() {
+        val scene = SceneStore()
+        scene.putForTest(scriptedObject(1L, Vec3(10f, 0f, 0f)))
+
+        val collector = CategoryBeaconCollector()
+        val refreshNs = 500_000_000L
+        val first = collector.collect(
+            scene = scene,
+            cameraPosX = 0f,
+            cameraPosY = 0f,
+            cameraPosZ = 0f,
+            cameraLookAtX = 10f,
+            cameraLookAtY = 0f,
+            cameraLookAtZ = 0f,
+            enabledCategoryMask = BeaconCategory.SCRIPTED.bit,
+            maxRangeMeters = 128f,
+            maxBeacons = 64,
+            refreshIntervalNs = refreshNs,
+            nowNanos = 1_000_000_000L,
+        )
+        assertEquals(1L, collector.collectionCount)
+        assertEquals(listOf(1L), first.map { it.localId })
+
+        scene.clear()
+
+        val afterClear = collector.collect(
+            scene = scene,
+            cameraPosX = 0f,
+            cameraPosY = 0f,
+            cameraPosZ = 0f,
+            cameraLookAtX = 10f,
+            cameraLookAtY = 0f,
+            cameraLookAtZ = 0f,
+            enabledCategoryMask = BeaconCategory.SCRIPTED.bit,
+            maxRangeMeters = 128f,
+            maxBeacons = 64,
+            refreshIntervalNs = refreshNs,
+            nowNanos = 1_016_000_000L,
+        )
+        assertEquals(2L, collector.collectionCount)
+        assertTrue(afterClear.isEmpty())
+    }
 }

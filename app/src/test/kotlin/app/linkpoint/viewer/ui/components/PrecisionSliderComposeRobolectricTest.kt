@@ -1,8 +1,10 @@
 package app.linkpoint.viewer.ui.components
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -31,6 +33,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
 
 /**
  * Behavioral Robolectric Compose UI tests for opt-in precision controls on [ThemedLabeledSlider]
@@ -38,7 +41,7 @@ import org.robolectric.annotation.Config
  * numeric entry validation, double-tap reset, and compact-mode preservation.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class PrecisionSliderComposeRobolectricTest {
 
     @get:Rule
@@ -163,6 +166,87 @@ class PrecisionSliderComposeRobolectricTest {
     }
 
     @Test
+    fun numericEntryDialogAcceptsNegativeUnicodeMinusAndArabicIndicDigits() {
+        var current by mutableFloatStateOf(0f)
+        var finishedCount = 0
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ThemedLabeledSlider(
+                    label = "Head Pitch",
+                    value = current,
+                    onValueChange = { current = it },
+                    onValueChangeFinished = { finishedCount++ },
+                    valueRange = -120f..120f,
+                    unit = SliderValueUnit.DEGREES,
+                    precisionStep = 1f,
+                    defaultValue = 0f,
+                    allowDirectInput = true,
+                    testTagPrefix = "test_signed_pitch",
+                )
+            }
+        }
+
+        fun openDialog() {
+            val _ = composeRule.onNodeWithTag("test_signed_pitch_value_pill").performClick()
+            composeRule.mainClock.advanceTimeBy(500L)
+            composeRule.waitForIdle()
+        }
+
+        // 1. Standard ASCII negative value
+        openDialog()
+        val input = composeRule.onNodeWithTag("test_signed_pitch_numeric_input")
+        val confirm = composeRule.onNodeWithTag("test_signed_pitch_numeric_confirm")
+        val _ = input.assertIsDisplayed()
+
+        // Non-numeric text (possible with KeyboardType.Text) is rejected with inline error
+        input.performTextClearance()
+        input.performTextInput("abc")
+        val _ = confirm.performClick()
+        composeRule.waitForIdle()
+        assertEquals(0f, current, 0.001f)
+        assertEquals(0, finishedCount)
+        val _ = composeRule.onNodeWithText("Enter a valid number").assertIsDisplayed()
+
+        // Out-of-range negative value is rejected with range error
+        input.performTextClearance()
+        input.performTextInput("-150")
+        val _ = confirm.performClick()
+        composeRule.waitForIdle()
+        assertEquals(0f, current, 0.001f)
+        assertEquals(0, finishedCount)
+        val _ = composeRule.onNodeWithText("Value must be between -120 and 120").assertIsDisplayed()
+
+        // Valid ASCII negative value applies cleanly
+        input.performTextClearance()
+        input.performTextInput("-45")
+        val _ = confirm.performClick()
+        composeRule.waitForIdle()
+        assertEquals(-45f, current, 0.001f)
+        assertEquals(1, finishedCount)
+
+        // 2. Unicode minus sign (U+2212)
+        openDialog()
+        val _ = input.assertIsDisplayed()
+        input.performTextClearance()
+        input.performTextInput("\u221230")
+        val _ = confirm.performClick()
+        composeRule.waitForIdle()
+        assertEquals(-30f, current, 0.001f)
+        assertEquals(2, finishedCount)
+
+        // 3. Arabic-Indic digits with Unicode minus and Arabic decimal separator (U+066B)
+        openDialog()
+        val _ = input.assertIsDisplayed()
+        input.performTextClearance()
+        input.performTextInput("\u2212٤٥٫٥")
+        val _ = confirm.performClick()
+        composeRule.waitForIdle()
+        assertEquals(-45.5f, current, 0.001f)
+        assertEquals(3, finishedCount)
+    }
+
+    @Test
     fun defaultSliderWithoutPrecisionOptionsPreservesCompactLayout() {
         composeRule.setContent {
             LinkpointTheme(palette = Palettes.ALL.first()) {
@@ -180,6 +264,160 @@ class PrecisionSliderComposeRobolectricTest {
         composeRule.onNodeWithTag("compact_slider_step_dec").assertDoesNotExist()
         composeRule.onNodeWithTag("compact_slider_step_inc").assertDoesNotExist()
         composeRule.onNodeWithTag("compact_slider_value_pill").assertDoesNotExist()
+    }
+
+    @Test
+    fun numericInputSliderSupportsDoubleTapAndAccessibilityResetToDefault() {
+        var current by mutableFloatStateOf(0.80f)
+        val committed = mutableListOf<Float>()
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ThemedLabeledSlider(
+                    label = "Body Height",
+                    value = current,
+                    onValueChange = { current = it },
+                    valueRange = 0f..1f,
+                    unit = SliderValueUnit.PERCENT,
+                    precisionStep = 0.01f,
+                    defaultValue = 0.50f,
+                    allowDirectInput = true,
+                    numericInputConfig = SliderNumericInputConfig(
+                        mode = SliderNumericInputMode.INTEGER_0_TO_100,
+                        onNumericCommit = { next ->
+                            committed += next
+                            current = next
+                        },
+                    ),
+                    valueChipTestTag = "numeric_height_chip",
+                    numericFieldTestTag = "numeric_height_field",
+                )
+            }
+        }
+
+        val chip = composeRule.onNodeWithTag("numeric_height_chip")
+        val _ = chip.assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        val _ = chip.assert(
+            SemanticsMatcher("Has Reset custom action") { node ->
+                node.config.getOrElse(SemanticsActions.CustomActions) { emptyList() }
+                    .any { it.label.contains("Reset") }
+            },
+        )
+
+        // Double-tap resets to defaultValue via onNumericCommit without entering inline editing.
+        val _ = chip.performTouchInput { doubleClick() }
+        composeRule.waitForIdle()
+        assertEquals(0.50f, current, 0.001f)
+        assertEquals(listOf(0.50f), committed)
+        composeRule.onNodeWithTag("numeric_height_field").assertDoesNotExist()
+
+        // Double-tapping when already at defaultValue stays safe and does not enter inline edit mode.
+        val _ = chip.performTouchInput { doubleClick() }
+        composeRule.waitForIdle()
+        assertEquals(0.50f, current, 0.001f)
+        assertEquals(listOf(0.50f, 0.50f), committed)
+        composeRule.onNodeWithTag("numeric_height_field").assertDoesNotExist()
+
+        // Mutate value, then invoke TalkBack CustomAccessibilityAction to reset via onNumericCommit.
+        composeRule.runOnUiThread { current = 0.25f }
+        composeRule.waitForIdle()
+        val resetAction = chip.fetchSemanticsNode().config
+            .getOrElse(SemanticsActions.CustomActions) { emptyList() }
+            .first { it.label.contains("Reset") }
+        composeRule.runOnUiThread {
+            assertTrue(resetAction.action())
+        }
+        composeRule.waitForIdle()
+        assertEquals(0.50f, current, 0.001f)
+        assertEquals(listOf(0.50f, 0.50f, 0.50f), committed)
+
+        // Single-tap (after double-tap timeout) still opens inline numeric editing.
+        composeRule.mainClock.autoAdvance = false
+        try {
+            val _ = chip.performClick()
+            composeRule.mainClock.advanceTimeBy(500L)
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("numeric_height_field").assertIsDisplayed()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun numericInputSliderDisablesResetWhenDisabledAndOmitsResetActionWithoutDefault() {
+        var disabledCurrent by mutableFloatStateOf(0.80f)
+        var disabledCommitCount = 0
+        var noDefaultCurrent by mutableFloatStateOf(0.40f)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                Column {
+                    ThemedLabeledSlider(
+                        label = "Disabled Height",
+                        value = disabledCurrent,
+                        onValueChange = { disabledCurrent = it },
+                        valueRange = 0f..1f,
+                        enabled = false,
+                        defaultValue = 0.50f,
+                        numericInputConfig = SliderNumericInputConfig(
+                            mode = SliderNumericInputMode.INTEGER_0_TO_100,
+                            onNumericCommit = {
+                                disabledCommitCount++
+                                disabledCurrent = it
+                            },
+                        ),
+                        valueChipTestTag = "disabled_numeric_chip",
+                    )
+                    ThemedLabeledSlider(
+                        label = "No Default Width",
+                        value = noDefaultCurrent,
+                        onValueChange = { noDefaultCurrent = it },
+                        valueRange = 0f..1f,
+                        numericInputConfig = SliderNumericInputConfig(
+                            mode = SliderNumericInputMode.INTEGER_0_TO_100,
+                            onNumericCommit = { noDefaultCurrent = it },
+                        ),
+                        valueChipTestTag = "no_default_numeric_chip",
+                        numericFieldTestTag = "no_default_numeric_field",
+                    )
+                }
+            }
+        }
+
+        val disabledChip = composeRule.onNodeWithTag("disabled_numeric_chip")
+        val _ = disabledChip.assert(
+            SemanticsMatcher("No Reset custom action when disabled") { node ->
+                node.config.getOrElse(SemanticsActions.CustomActions) { emptyList() }
+                    .none { it.label.contains("Reset") }
+            },
+        )
+        val _ = disabledChip.performTouchInput { doubleClick() }
+        composeRule.waitForIdle()
+        assertEquals(0.80f, disabledCurrent, 0.001f)
+        assertEquals(0, disabledCommitCount)
+
+        val noDefaultChip = composeRule.onNodeWithTag("no_default_numeric_chip")
+        val _ = noDefaultChip.assert(
+            SemanticsMatcher("No Reset custom action when defaultValue is null") { node ->
+                node.config.getOrElse(SemanticsActions.CustomActions) { emptyList() }
+                    .none { it.label.contains("Reset") }
+            },
+        )
+        // Without defaultValue, single-click opens inline edit immediately without double-tap delay.
+        composeRule.mainClock.autoAdvance = false
+        try {
+            val _ = noDefaultChip.performClick()
+            Snapshot.sendApplyNotifications()
+            ShadowLooper.idleMainLooper()
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.advanceTimeBy(100L)
+            composeRule.mainClock.advanceTimeByFrame()
+            ShadowLooper.idleMainLooper()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("no_default_numeric_field").assertIsDisplayed()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
     }
 
     @Test

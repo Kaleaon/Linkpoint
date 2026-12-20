@@ -13,6 +13,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
@@ -37,7 +38,7 @@ import java.io.IOException
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class RemoveOutfitFolderUiTest {
 
     @get:Rule
@@ -87,6 +88,14 @@ class RemoveOutfitFolderUiTest {
         field.isAccessible = true
         @Suppress("UNCHECKED_CAST")
         val flow = field.get(session) as kotlinx.coroutines.flow.MutableStateFlow<InventoryState>
+        flow.value = state
+    }
+
+    private fun setConnectionState(session: app.linkpoint.core.ViewerSession, state: ConnectionState) {
+        val field = app.linkpoint.core.ViewerSession::class.java.getDeclaredField("_state")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val flow = field.get(session) as kotlinx.coroutines.flow.MutableStateFlow<ConnectionState>
         flow.value = state
     }
 
@@ -207,55 +216,60 @@ class RemoveOutfitFolderUiTest {
         val inv = sampleInventoryState()
         val folder = inv.folders[outfitFolderId]!!
         val removedFolders = mutableListOf<UUID>()
+        setConnectionState(host.session, ConnectionState.CONNECTED)
 
-        composeRule.setContent {
-            LinkpointTheme(palette = Palettes.ALL.first()) {
-                InventoryActionBottomSheet(
-                    target = InventoryTarget.Folder(folder),
-                    inv = inv,
-                    host = host,
-                    onDismiss = {},
-                    onPrimaryLandmarkTeleport = {},
-                    onPrimaryReadNotecard = {},
-                    onPreviewTexture = {},
-                    onEditNotecard = {},
-                    onNewNotecard = {},
-                    onWearFolderOutfit = { _, _ -> },
-                    onRemoveFolderOutfit = { removedFolders += it.id },
-                    onOpenAttachmentPicker = {},
-                    onOutfitNotice = {},
-                    onOutfitError = {},
-                    onUnpackBox = {},
-                    onRezItem = {},
-                    onAddAnimationToAo = {},
-                    onCreateSubfolder = {},
-                    onRename = {},
-                    onMove = {},
-                    onCopy = {},
-                    onShare = {},
-                    onProperties = {},
-                    onCreateLink = {},
-                    onRestoreFromTrash = {},
-                    onMoveToTrash = {},
-                    onDeletePermanentlyRequest = {},
-                    onEmptyTrashRequest = {},
-                )
+        try {
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    InventoryActionBottomSheet(
+                        target = InventoryTarget.Folder(folder),
+                        inv = inv,
+                        host = host,
+                        onDismiss = {},
+                        onPrimaryLandmarkTeleport = {},
+                        onPrimaryReadNotecard = {},
+                        onPreviewTexture = {},
+                        onEditNotecard = {},
+                        onNewNotecard = {},
+                        onWearFolderOutfit = { _, _ -> },
+                        onRemoveFolderOutfit = { removedFolders += it.id },
+                        onOpenAttachmentPicker = {},
+                        onOutfitNotice = {},
+                        onOutfitError = {},
+                        onUnpackBox = {},
+                        onRezItem = {},
+                        onAddAnimationToAo = {},
+                        onCreateSubfolder = {},
+                        onRename = {},
+                        onMove = {},
+                        onCopy = {},
+                        onShare = {},
+                        onProperties = {},
+                        onCreateLink = {},
+                        onRestoreFromTrash = {},
+                        onMoveToTrash = {},
+                        onDeletePermanentlyRequest = {},
+                        onEmptyTrashRequest = {},
+                    )
+                }
             }
-        }
-        composeRule.waitForIdle()
+            composeRule.waitForIdle()
 
-        val removeRow = composeRule.onNodeWithTag("inventory_sheet_remove_folder")
-        val _ = removeRow.assertIsDisplayed()
-        val _ = removeRow.assertHeightIsAtLeast(48.dp)
-        val _ = removeRow.assert(
-            SemanticsMatcher.expectValue(
-                SemanticsProperties.ContentDescription,
-                listOf("Remove from Current Outfit, Winter Accessories"),
-            ),
-        )
-        val _ = removeRow.performSemanticsAction(SemanticsActions.OnClick)
-        composeRule.waitForIdle()
-        assertEquals(listOf(outfitFolderId), removedFolders)
+            val removeRow = composeRule.onNodeWithTag("inventory_sheet_remove_folder")
+            val _ = removeRow.assertIsDisplayed()
+            val _ = removeRow.assertHeightIsAtLeast(48.dp)
+            val _ = removeRow.assert(
+                SemanticsMatcher.expectValue(
+                    SemanticsProperties.ContentDescription,
+                    listOf("Remove from Current Outfit, Winter Accessories"),
+                ),
+            )
+            val _ = removeRow.performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitForIdle()
+            assertEquals(listOf(outfitFolderId), removedFolders)
+        } finally {
+            setConnectionState(host.session, ConnectionState.DISCONNECTED)
+        }
     }
 
     @Test
@@ -274,54 +288,59 @@ class RemoveOutfitFolderUiTest {
             assetId = linkedFolderId,
         )
         val removedFolders = mutableListOf<UUID>()
+        setConnectionState(host.session, ConnectionState.CONNECTED)
 
-        composeRule.setContent {
-            LinkpointTheme(palette = Palettes.ALL.first()) {
-                InventoryActionBottomSheet(
-                    target = InventoryTarget.Item(linkFolderItem),
-                    inv = inv,
-                    host = host,
-                    onDismiss = {},
-                    onPrimaryLandmarkTeleport = {},
-                    onPrimaryReadNotecard = {},
-                    onPreviewTexture = {},
-                    onEditNotecard = {},
-                    onNewNotecard = {},
-                    onWearFolderOutfit = { _, _ -> },
-                    onRemoveFolderOutfit = { removedFolders += it.id },
-                    onOpenAttachmentPicker = {},
-                    onOutfitNotice = {},
-                    onOutfitError = {},
-                    onUnpackBox = {},
-                    onRezItem = {},
-                    onAddAnimationToAo = {},
-                    onCreateSubfolder = {},
-                    onRename = {},
-                    onMove = {},
-                    onCopy = {},
-                    onShare = {},
-                    onProperties = {},
-                    onCreateLink = {},
-                    onRestoreFromTrash = {},
-                    onMoveToTrash = {},
-                    onDeletePermanentlyRequest = {},
-                    onEmptyTrashRequest = {},
-                )
+        try {
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    InventoryActionBottomSheet(
+                        target = InventoryTarget.Item(linkFolderItem),
+                        inv = inv,
+                        host = host,
+                        onDismiss = {},
+                        onPrimaryLandmarkTeleport = {},
+                        onPrimaryReadNotecard = {},
+                        onPreviewTexture = {},
+                        onEditNotecard = {},
+                        onNewNotecard = {},
+                        onWearFolderOutfit = { _, _ -> },
+                        onRemoveFolderOutfit = { removedFolders += it.id },
+                        onOpenAttachmentPicker = {},
+                        onOutfitNotice = {},
+                        onOutfitError = {},
+                        onUnpackBox = {},
+                        onRezItem = {},
+                        onAddAnimationToAo = {},
+                        onCreateSubfolder = {},
+                        onRename = {},
+                        onMove = {},
+                        onCopy = {},
+                        onShare = {},
+                        onProperties = {},
+                        onCreateLink = {},
+                        onRestoreFromTrash = {},
+                        onMoveToTrash = {},
+                        onDeletePermanentlyRequest = {},
+                        onEmptyTrashRequest = {},
+                    )
+                }
             }
-        }
-        composeRule.waitForIdle()
+            composeRule.waitForIdle()
 
-        val linkedRemoveRow = composeRule.onNodeWithTag("inventory_sheet_remove_folder")
-        val _ = linkedRemoveRow.assertIsDisplayed()
-        val _ = linkedRemoveRow.assertHeightIsAtLeast(48.dp)
-        val _ = linkedRemoveRow.assert(
-            SemanticsMatcher.expectValue(
-                SemanticsProperties.ContentDescription,
-                listOf("Remove from Current Outfit, ${linkedFolder.name}"),
-            ),
-        )
-        val _ = linkedRemoveRow.performSemanticsAction(SemanticsActions.OnClick)
-        composeRule.waitForIdle()
-        assertEquals(listOf(linkedFolderId), removedFolders)
+            val linkedRemoveRow = composeRule.onNodeWithTag("inventory_sheet_remove_folder")
+            val _ = linkedRemoveRow.assertIsDisplayed()
+            val _ = linkedRemoveRow.assertHeightIsAtLeast(48.dp)
+            val _ = linkedRemoveRow.assert(
+                SemanticsMatcher.expectValue(
+                    SemanticsProperties.ContentDescription,
+                    listOf("Remove from Current Outfit, ${linkedFolder.name}"),
+                ),
+            )
+            val _ = linkedRemoveRow.performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitForIdle()
+            assertEquals(listOf(linkedFolderId), removedFolders)
+        } finally {
+            setConnectionState(host.session, ConnectionState.DISCONNECTED)
+        }
     }
 }

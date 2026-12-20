@@ -399,4 +399,72 @@ class ReflectionsManagerAsyncTest {
             val _ = executor.shutdownNow()
         }
     }
+
+    @Test
+    fun `shouldUseGpuPrefilter disables GPU cubemap prefiltering when allowGpuPrefilter is false`() {
+        assertFalse(
+            "Software OpenGL ES must bypass GPU cubemap mipmap + 42-pass GGX prefilter even when format is mipmappable",
+            ReflectionsManager.shouldUseGpuPrefilter(
+                allowGpuPrefilter = false,
+                gpuPrefilterFailed = false,
+                formatMipmappable = true,
+                passAvailable = true,
+            ),
+        )
+        assertTrue(
+            "Hardware GPUs and Vulkan keep GPU cubemap GGX prefiltering when supported and available",
+            ReflectionsManager.shouldUseGpuPrefilter(
+                allowGpuPrefilter = true,
+                gpuPrefilterFailed = false,
+                formatMipmappable = true,
+                passAvailable = true,
+            ),
+        )
+        assertFalse(
+            "GPU prefilter stays disabled after a runtime failure",
+            ReflectionsManager.shouldUseGpuPrefilter(
+                allowGpuPrefilter = true,
+                gpuPrefilterFailed = true,
+                formatMipmappable = true,
+                passAvailable = true,
+            ),
+        )
+        assertFalse(
+            "GPU prefilter stays disabled when format is not mipmappable",
+            ReflectionsManager.shouldUseGpuPrefilter(
+                allowGpuPrefilter = true,
+                gpuPrefilterFailed = false,
+                formatMipmappable = false,
+                passAvailable = true,
+            ),
+        )
+        assertFalse(
+            "GPU prefilter stays disabled when prefilter pass is unavailable",
+            ReflectionsManager.shouldUseGpuPrefilter(
+                allowGpuPrefilter = true,
+                gpuPrefilterFailed = false,
+                formatMipmappable = true,
+                passAvailable = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `shutdownWorkerOnly shuts down owned worker executor without touching Filament handles`() {
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val manager = ReflectionsManager(
+                initialSkybox = null,
+                workerExecutor = executor,
+                allowGpuPrefilter = false,
+            )
+            manager.shutdownWorkerOnly()
+            assertNull(manager.activeSkybox)
+            assertNull(manager.reflections)
+            assertFalse(manager.installed)
+            assertFalse("External executor must not be shut down by ReflectionsManager", executor.isShutdown)
+        } finally {
+            val _ = executor.shutdownNow()
+        }
+    }
 }

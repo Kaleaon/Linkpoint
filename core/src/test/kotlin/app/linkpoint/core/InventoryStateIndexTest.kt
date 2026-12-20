@@ -203,6 +203,48 @@ class InventoryStateIndexTest {
     }
 
     @Test
+    fun `landmark link resolves through landmark index without initializing itemById`() {
+        val landmarksId = UUID(0, 3)
+        val favoritesId = UUID(0, 23)
+        val landmarkId = UUID(1, 3)
+        val landmarkAssetId = UUID(2, 3)
+        val landmark = InventoryItem(
+            id = landmarkId,
+            parentId = landmarksId,
+            name = "Alpha Plaza",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = landmarkAssetId,
+        )
+        val favoriteLink = InventoryItem(
+            id = UUID(1, 23),
+            parentId = favoritesId,
+            name = "Alpha Plaza",
+            assetType = 24,
+            invType = 3,
+            description = "",
+            assetId = landmarkId,
+        )
+        val inv = InventoryState(
+            rootId = UUID(0, 1),
+            folders = mapOf(
+                landmarksId to InventoryFolder(landmarksId, UUID(0, 1), "Landmarks", typeDefault = 3, version = 1),
+                favoritesId to InventoryFolder(favoritesId, UUID(0, 1), "Favorites", typeDefault = 23, version = 1),
+            ),
+            items = mapOf(landmarksId to listOf(landmark), favoritesId to listOf(favoriteLink)),
+            loaded = setOf(landmarksId, favoritesId),
+        )
+
+        assertEquals(landmark, inv.resolveItem(favoriteLink))
+        assertEquals(landmarkId, inv.linkTargetId(favoriteLink))
+        assertFalse(
+            "tracked landmark link resolution must not initialize itemById",
+            inv.isItemByIdInitialized(),
+        )
+    }
+
+    @Test
     fun `subtreeFolderIds handles cyclic parent pointers without looping`() {
         val a = UUID(0, 100)
         val b = UUID(0, 101)
@@ -471,5 +513,60 @@ class InventoryStateIndexTest {
 
         val removed = withPersonal.copy(folders = withPersonal.folders - personalLostAndFoundId)
         assertNull(removed.lostAndFoundFolderId())
+    }
+
+    @Test
+    fun `isItemOrTargetInTrash checks direct items, trash subfolders, resolved links, and pre-resolved targets`() {
+        val rootId = UUID(0, 1)
+        val clothingId = UUID(0, 2)
+        val outfitId = UUID(0, 3)
+        val trashId = UUID(0, 4)
+        val trashSubfolderId = UUID(0, 5)
+
+        val liveShirt = InventoryItem(UUID(1, 1), clothingId, "Live Shirt", 5, 18, "", UUID(2, 1), flags = WearableType.SHIRT.code)
+        val trashedJacket = InventoryItem(UUID(1, 2), trashId, "Trashed Jacket", 5, 18, "", UUID(2, 2), flags = WearableType.JACKET.code)
+        val nestedTrashedBoots = InventoryItem(UUID(1, 3), trashSubfolderId, "Nested Trashed Boots", 5, 18, "", UUID(2, 3), flags = WearableType.SHOES.code)
+        val linkToLive = InventoryItem(UUID(1, 4), outfitId, "Link to Live", 24, 18, "", liveShirt.id, flags = WearableType.SHIRT.code)
+        val linkToTrashed = InventoryItem(UUID(1, 5), outfitId, "Link to Trashed", 24, 18, "", trashedJacket.id, flags = WearableType.JACKET.code)
+        val chainedLinkToNestedTrash = InventoryItem(UUID(1, 6), outfitId, "Chained Link", 24, 18, "", UUID(1, 7), flags = WearableType.SHOES.code)
+        val intermediateLink = InventoryItem(UUID(1, 7), clothingId, "Intermediate Link", 24, 18, "", nestedTrashedBoots.id, flags = WearableType.SHOES.code)
+        val trashedLinkToLive = InventoryItem(UUID(1, 8), trashId, "Trashed Link to Live", 24, 18, "", liveShirt.id, flags = WearableType.SHIRT.code)
+        val brokenLink = InventoryItem(UUID(1, 9), outfitId, "Broken Link", 24, 18, "", UUID(9, 9), flags = WearableType.SHIRT.code)
+
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", typeDefault = 8, version = 1),
+                clothingId to InventoryFolder(clothingId, rootId, "Clothing", typeDefault = 5, version = 1),
+                outfitId to InventoryFolder(outfitId, rootId, "Night Out", typeDefault = 47, version = 1),
+                trashId to InventoryFolder(trashId, rootId, "Trash", typeDefault = 14, version = 1),
+                trashSubfolderId to InventoryFolder(trashSubfolderId, trashId, "Old Box", typeDefault = -1, version = 1),
+            ),
+            items = mapOf(
+                clothingId to listOf(liveShirt, intermediateLink),
+                outfitId to listOf(linkToLive, linkToTrashed, chainedLinkToNestedTrash, brokenLink),
+                trashId to listOf(trashedJacket, trashedLinkToLive),
+                trashSubfolderId to listOf(nestedTrashedBoots),
+            ),
+            loaded = setOf(rootId, clothingId, outfitId, trashId, trashSubfolderId),
+        )
+
+        assertFalse(inv.isItemOrTargetInTrash(liveShirt))
+        assertFalse(inv.isItemOrTargetInTrash(linkToLive))
+        assertFalse(inv.isItemOrTargetInTrash(linkToLive, liveShirt))
+        assertFalse(inv.isItemOrTargetInTrash(brokenLink))
+
+        assertTrue(inv.isItemOrTargetInTrash(trashedJacket))
+        assertTrue(inv.isItemOrTargetInTrash(nestedTrashedBoots))
+        assertTrue(inv.isItemOrTargetInTrash(linkToTrashed))
+        assertTrue(inv.isItemOrTargetInTrash(linkToTrashed, trashedJacket))
+        assertTrue(inv.isItemOrTargetInTrash(chainedLinkToNestedTrash))
+        assertTrue(inv.isItemOrTargetInTrash(trashedLinkToLive))
+        assertTrue(inv.isItemOrTargetInTrash(trashedLinkToLive, liveShirt))
+
+        // Without a Trash folder in InventoryState, fast path returns false for all items and links.
+        val withoutTrash = inv.copy(folders = inv.folders - trashId - trashSubfolderId)
+        assertFalse(withoutTrash.isItemOrTargetInTrash(trashedJacket))
+        assertFalse(withoutTrash.isItemOrTargetInTrash(linkToTrashed))
     }
 }

@@ -66,7 +66,7 @@ class TextureLifecycleGuardTest {
         val src = worldFile("WorldRenderer.kt")
         assertTrue("WorldRenderer wires gpuTextures.onBeforeDestroyTexture", src.contains("gpuTextures.onBeforeDestroyTexture ="))
         assertTrue("WorldRenderer forwards to materials.onBeforeDestroyTexture", src.contains("materials.onBeforeDestroyTexture(oldTexture, replacement, replacementRequiresShaderSrgbDecode)"))
-        assertTrue("WorldRenderer forwards to environmentRenderer.onBeforeDestroyTexture", src.contains("environmentRenderer.onBeforeDestroyTexture(oldTexture, replacement)"))
+        assertTrue("WorldRenderer forwards to environmentRenderer.onBeforeDestroyTexture", src.contains("environmentRenderer.onBeforeDestroyTexture(oldTexture, replacement, replacementRequiresShaderSrgbDecode)"))
         assertTrue("WorldRenderer forwards to waterPrimRenderer.onBeforeDestroyTexture", src.contains("waterPrimRenderer.onBeforeDestroyTexture(oldTexture, replacement)"))
         assertTrue("WorldRenderer forwards to terrain.onBeforeDestroyTexture", src.contains("terrain.onBeforeDestroyTexture(oldTexture, replacement)"))
 
@@ -121,9 +121,14 @@ class TextureLifecycleGuardTest {
         )
 
         val destroyBody = src.substring(destroyStart)
-        val destroyInstAt = destroyBody.indexOf("engine.destroyMaterialInstance(instance)")
+        val destroyInstMatch = Regex(
+            """materialOwnership\.destroy\([\s\S]*?destroyInstance\s*=\s*\{\s*engine\.destroyMaterialInstance\(""",
+        ).find(destroyBody)
         val destroyCompAt = destroyBody.indexOf("composition?.let { engine.destroyTexture(it) }")
-        assertTrue("Terrain destroys MaterialInstance before composition texture", destroyInstAt in 0 until destroyCompAt)
+        assertTrue(
+            "Terrain destroys MaterialInstance before composition texture",
+            destroyInstMatch != null && destroyInstMatch.range.last < destroyCompAt,
+        )
     }
 
     @Test

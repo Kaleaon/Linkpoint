@@ -178,6 +178,94 @@ class FollowCamTest {
         assertNull(stack.applyProperties(hudId, listOf(Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 0f))))
     }
 
+    @Test
+    fun sourceStackRetainObjectsPreservesOrderAndFallsBackWhenTopPruned() {
+        val stack = FollowCamSourceStack()
+        val hudId = UUID.randomUUID()
+        val vehicleId = UUID.randomUUID()
+        val stationaryId = UUID.randomUUID()
+
+        val _ = stack.applyProperties(
+            hudId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 6f),
+            ),
+        )
+        val _ = stack.applyProperties(
+            vehicleId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 12f),
+            ),
+        )
+        val topBefore = stack.applyProperties(
+            stationaryId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 20f),
+            ),
+        )
+        assertEquals(stationaryId, topBefore!!.sourceObjectId)
+        assertEquals(3, stack.size)
+
+        // Prune stationary old-region source while keeping HUD and vehicle -> falls back to vehicle (most recent survivor).
+        val afterPrune = stack.retainObjects(setOf(hudId, vehicleId))
+        assertNotNull(afterPrune)
+        assertEquals(vehicleId, afterPrune!!.sourceObjectId)
+        assertEquals(12f, afterPrune.distance, 1e-5f)
+        assertEquals(setOf(hudId, vehicleId), stack.objectIds())
+
+        // Clearing vehicle falls back to HUD, confirming stack order was preserved.
+        val afterClearVehicle = stack.clearObject(vehicleId)
+        assertNotNull(afterClearVehicle)
+        assertEquals(hudId, afterClearVehicle!!.sourceObjectId)
+        assertEquals(6f, afterClearVehicle.distance, 1e-5f)
+    }
+
+    @Test
+    fun sourceStackRetainObjectsEmptySetClearsAllAndHandlesInactiveSurvivors() {
+        val stack = FollowCamSourceStack()
+        val inactiveHudId = UUID.randomUUID()
+        val activeStationaryId = UUID.randomUUID()
+
+        assertNull(
+            stack.applyProperties(
+                inactiveHudId,
+                listOf(
+                    Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 0f),
+                    Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 8f),
+                ),
+            ),
+        )
+        val activeTop = stack.applyProperties(
+            activeStationaryId,
+            listOf(
+                Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f),
+                Incoming.FollowCamProperty(FollowCamParam.DISTANCE, 15f),
+            ),
+        )
+        assertEquals(activeStationaryId, activeTop!!.sourceObjectId)
+
+        // Retaining only the inactive HUD removes the active stationary entry and yields null active snapshot.
+        assertNull(stack.retainObjects(setOf(inactiveHudId)))
+        assertEquals(setOf(inactiveHudId), stack.objectIds())
+        assertEquals(1, stack.size)
+
+        // Re-activating the surviving HUD preserves its previously configured distance.
+        val reactivated = stack.applyProperties(
+            inactiveHudId,
+            listOf(Incoming.FollowCamProperty(FollowCamParam.ACTIVE, 1f)),
+        )
+        assertNotNull(reactivated)
+        assertEquals(8f, reactivated!!.distance, 1e-5f)
+
+        // Retaining an empty set clears the entire stack.
+        assertNull(stack.retainObjects(emptySet()))
+        assertEquals(0, stack.size)
+        assertTrue(stack.objectIds().isEmpty())
+    }
+
     // ---- FollowCamController math & CameraRig integration ---------------------------------------
 
     @Test
@@ -788,6 +876,124 @@ class FollowCamTest {
         // applyFollowCam(null) still clears the active FollowCam.
         newRig.applyFollowCam(null)
         assertFalse(newRig.isFollowCamActive)
+    }
+
+    @Test
+    fun locomotionTurnPreservesActiveFollowCamAndTracksNewHeading() {
+        val avatarPos = Vec3(100f, 100f, 20f)
+        val eyeHeight = 1.62f
+        val rig = CameraRig()
+        rig.applyFollowCam(
+            FollowCamParams(
+                sourceObjectId = UUID.randomUUID(),
+                active = true,
+                distance = 6f,
+                pitchDegrees = 0f,
+                positionLag = 0f,
+                focusLag = 0f,
+                positionThreshold = 0f,
+                focusThreshold = 0f,
+                behindnessAngleDegrees = 0f,
+                behindnessLag = 0f,
+            ),
+        )
+
+        rig.stepFollowCam(0.016f, avatarPos, eyeHeight, rig.yaw)
+        val beforePose = rig.resolveMono(avatarPos, eyeHeight)
+        assertFalse(rig.scriptedCameraSuspended)
+        assertEquals(avatarPos.x - 6f, beforePose.eye.x, 1e-3f)
+        assertEquals(avatarPos.y, beforePose.eye.y, 1e-3f)
+
+        val deltaYaw = (Math.PI / 2.0).toFloat()
+        rig.applyLocomotionTurn(deltaYaw)
+        assertFalse("Locomotion turn must not suspend FollowCam", rig.scriptedCameraSuspended)
+        assertTrue(rig.isFollowCamActive)
+        assertEquals(deltaYaw, rig.yaw, 1e-4f)
+
+        rig.stepFollowCam(0.016f, avatarPos, eyeHeight, rig.yaw)
+        val afterPose = rig.resolveMono(avatarPos, eyeHeight)
+        assertFalse(rig.scriptedCameraSuspended)
+        assertEquals(avatarPos.x, afterPose.eye.x, 1e-3f)
+        assertEquals(avatarPos.y - 6f, afterPose.eye.y, 1e-3f)
+
+        // Subsequent manual orbit still suspends FollowCam and resetToDefault restores it.
+        rig.orbit(deltaYaw = 0.5f, deltaPitch = 0.1f)
+        assertTrue(rig.scriptedCameraSuspended)
+        rig.resetToDefault(avatarYaw = deltaYaw)
+        assertFalse(rig.scriptedCameraSuspended)
+        rig.stepFollowCam(0.016f, avatarPos, eyeHeight, rig.yaw)
+        val restored = rig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(avatarPos.x, restored.eye.x, 1e-3f)
+        assertEquals(avatarPos.y - 6f, restored.eye.y, 1e-3f)
+    }
+
+    @Test
+    fun locomotionTurnPreservesPrimSitCameraAndUpdatesYaw() {
+        val avatarPos = Vec3(50f, 60f, 25f)
+        val eyeHeight = 1.62f
+        val rig = CameraRig()
+        rig.applySitCamera(
+            eyeOffset = Vec3(-3f, 1.5f, 2f),
+            atOffset = Vec3(2f, 0f, 1f),
+            forceMouselook = false,
+        )
+        assertFalse(rig.scriptedCameraSuspended)
+
+        val beforePose = rig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(avatarPos.x - 3f, beforePose.eye.x, 1e-4f)
+        assertEquals(avatarPos.y + 1.5f, beforePose.eye.y, 1e-4f)
+        assertEquals(avatarPos.z + 2f, beforePose.eye.z, 1e-4f)
+
+        rig.applyLocomotionTurn(deltaYaw = 0.65f)
+        assertFalse("Locomotion turn must not suspend sit camera", rig.scriptedCameraSuspended)
+        assertEquals(0.65f, rig.yaw, 1e-4f)
+
+        val afterPose = rig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(beforePose.eye.x, afterPose.eye.x, 1e-4f)
+        assertEquals(beforePose.eye.y, afterPose.eye.y, 1e-4f)
+        assertEquals(beforePose.eye.z, afterPose.eye.z, 1e-4f)
+        assertEquals(beforePose.center.x, afterPose.center.x, 1e-4f)
+        assertEquals(beforePose.center.y, afterPose.center.y, 1e-4f)
+        assertEquals(beforePose.center.z, afterPose.center.z, 1e-4f)
+    }
+
+    @Test
+    fun locomotionTurnSyncsGyroAnchorHandlesMouselookAndIgnoresDecoupledModes() {
+        val rig = CameraRig()
+        rig.beginGyroViewfinder()
+        rig.applyLocomotionTurn(deltaYaw = 2.8f)
+        rig.applyLocomotionTurn(deltaYaw = 1.0f)
+        val expectedWrappedYaw = CameraRig.wrapAngle(3.8f)
+        assertEquals(expectedWrappedYaw, rig.yaw, 1e-4f)
+        // Zero-delta gyro viewfinder update must keep the locomotion-turned yaw via gyroAnchorYaw.
+        rig.applyGyroViewfinderDelta(deltaYawRad = 0f, deltaPitchRad = 0f)
+        assertEquals(expectedWrappedYaw, rig.yaw, 1e-4f)
+        rig.endGyroViewfinder()
+
+        // Non-finite and zero deltas are no-ops.
+        rig.applyLocomotionTurn(deltaYaw = 0f)
+        rig.applyLocomotionTurn(deltaYaw = Float.NaN)
+        rig.applyLocomotionTurn(deltaYaw = Float.POSITIVE_INFINITY)
+        assertEquals(expectedWrappedYaw, rig.yaw, 1e-4f)
+
+        // Mouselook is a coupled mode and preserves lockedYawOffset heading resolution.
+        rig.mode = CameraMode.MOUSELOOK
+        rig.yaw = 0.5f
+        rig.lockedYawOffset = 0.1f
+        rig.applyLocomotionTurn(deltaYaw = 0.25f)
+        assertEquals(0.75f, rig.yaw, 1e-4f)
+        assertEquals(0.65f, rig.avatarHeadingForMovement(currentAvatarYaw = 0f), 1e-4f)
+
+        // Decoupled modes (FOCUS, FREE_PAN) ignore locomotion turns.
+        rig.enterCameraOnlyOrbit()
+        val focusYaw = rig.yaw
+        rig.applyLocomotionTurn(deltaYaw = 0.4f)
+        assertEquals(focusYaw, rig.yaw, 1e-4f)
+
+        rig.enterCameraOnlyPan()
+        val panYaw = rig.yaw
+        rig.applyLocomotionTurn(deltaYaw = -0.4f)
+        assertEquals(panYaw, rig.yaw, 1e-4f)
     }
 
     // ---- ViewerSession integration --------------------------------------------------------------

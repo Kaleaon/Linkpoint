@@ -577,4 +577,129 @@ class GroupChatRosterModerationTest {
             }
         }
     }
+
+    @Test
+    fun liveGroupRosterIgnoresInactiveGroupsEnforcesCapsAndBoundsNameLookups() = runBlocking {
+        GroupRosterTestSim().use { sim ->
+            val http = FakeModerationHttp()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = createTestViewerSession(
+                http = http,
+                scope = scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+                deviceTier = DeviceTier.CONSTRAINED,
+            )
+            try {
+                session.connect(login(sim))
+                val constrained = DeviceTierDefaults.CONSTRAINED
+
+                // 1. Group present in _groups (via AgentGroupDataUpdate) but NOT started as an active session is ignored.
+                val inactiveGroupId = UUID.randomUUID()
+                val inactiveMemberId = UUID.randomUUID()
+                sim.send(
+                    Outgoing(
+                        Msg.AgentGroupDataUpdate,
+                        WireWriter()
+                            .uuid(sim.agent)
+                            .u8(1)
+                            .uuid(inactiveGroupId)
+                            .s32(0)
+                            .uuid(Messages.NULL_UUID)
+                            .u64(0L)
+                            .bool(true)
+                            .str1("Inactive Group")
+                            .toByteArray(),
+                        true,
+                    ),
+                )
+                val _ = session.groups.awaitState(what = "inactive group loaded in _groups") { groups ->
+                    groups.any { it.id == inactiveGroupId }
+                }
+                http.eqEvents.add(
+                    mapOf(
+                        "message" to "ChatterBoxSessionAgentListUpdates",
+                        "body" to mapOf(
+                            "session_id" to inactiveGroupId,
+                            "agent_updates" to mapOf(
+                                inactiveMemberId.toString() to mapOf("transition" to "ENTER", "name" to "Ignored Member"),
+                            ),
+                        ),
+                    ),
+                )
+
+                // 2. Start more active group sessions than CONSTRAINED groupSessionRosterGroupsCap (4) and verify LRU eviction.
+                val startedGroups = List(constrained.groupSessionRosterGroupsCap + 2) { UUID.randomUUID() }
+                for ((idx, gid) in startedGroups.withIndex()) {
+                    session.startGroupSession(gid)
+                    val memberId = UUID(0x7000L, idx.toLong() + 1L)
+                    http.eqEvents.add(
+                        mapOf(
+                            "message" to "ChatterBoxSessionAgentListUpdates",
+                            "body" to mapOf(
+                                "session_id" to gid,
+                                "agent_updates" to mapOf(
+                                    memberId.toString() to mapOf("transition" to "ENTER", "name" to "Member $idx"),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                val lastGroup = startedGroups.last()
+                val _ = session.groupSessionRosters.awaitState(what = "last started group roster populated") {
+                    lastGroup in it
+                }
+                assertNull(
+                    "Inactive group in _groups without an active session must not populate _groupSessionRosters",
+                    session.groupSessionRosters.value[inactiveGroupId],
+                )
+                assertEquals(
+                    "Live group rosters must be bounded by CONSTRAINED groupSessionRosterGroupsCap",
+                    constrained.groupSessionRosterGroupsCap,
+                    session.groupSessionRosters.value.size,
+                )
+                assertNull("Oldest group roster should be evicted by LRU", session.groupSessionRosters.value[startedGroups.first()])
+
+                // 3. Push more participants than CONSTRAINED groupSessionRosterMaxParticipantsPerGroup (250) with unknown names.
+                val baselineRequestedNames = sim.requestedNameIds.size
+                val overflowCount = constrained.groupSessionRosterMaxParticipantsPerGroup + 40
+                val bulkUpdates = LinkedHashMap<String, Any>(overflowCount + 1)
+                bulkUpdates[sim.agent.toString()] = mapOf(
+                    "transition" to "ENTER",
+                    "name" to "Avery Vance",
+                    "info" to mapOf("is_moderator" to true),
+                )
+                for (i in 1..overflowCount) {
+                    val aid = UUID(0x8800L, i.toLong())
+                    bulkUpdates[aid.toString()] = mapOf("transition" to "ENTER")
+                }
+                http.eqEvents.add(
+                    mapOf(
+                        "message" to "ChatterBoxSessionAgentListUpdates",
+                        "body" to mapOf(
+                            "session_id" to lastGroup,
+                            "agent_updates" to bulkUpdates,
+                        ),
+                    ),
+                )
+
+                val cappedRoster = session.groupSessionRosters.awaitStateValue(what = "bulk roster capped") { rosters ->
+                    rosters[lastGroup]?.takeIf { it.size == constrained.groupSessionRosterMaxParticipantsPerGroup }
+                }
+                assertEquals(constrained.groupSessionRosterMaxParticipantsPerGroup, cappedRoster.size)
+                assertTrue("Self participant should be preserved during participant cap trim", sim.agent in cappedRoster)
+
+                val requestedInBatch = sim.nameRequestSignal.awaitValue(what = "capped UUIDNameRequest batch") {
+                    val delta = sim.requestedNameIds.size - baselineRequestedNames
+                    if (delta > 0) delta else null
+                }
+                assertTrue(
+                    "Unknown name lookups ($requestedInBatch) must not exceed groupRosterInitialNameLookupCap (${constrained.groupRosterInitialNameLookupCap})",
+                    requestedInBatch <= constrained.groupRosterInitialNameLookupCap,
+                )
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
 }

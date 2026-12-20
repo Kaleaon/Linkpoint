@@ -159,6 +159,11 @@ class TerrainTest {
         assertEquals(0.0, TerrainComposition.noise2(3.0, 4.0), 1e-9) // lattice points are zero
     }
 
+    @Test fun terrainCompositionToBytesHandlesNaNLikeMathRound() {
+        val bytes = TerrainComposition.toBytes(floatArrayOf(Float.NaN, 0f, 3f, Float.NaN))
+        assertArrayEquals(byteArrayOf(0, 0, (-1).toByte(), 0), bytes)
+    }
+
     @Test fun cachedCompositionIsBitIdenticalAcrossHeightsAndInvalidatesOnOriginOrSizeChange() {
         val size = 64
         val count = size * size
@@ -518,5 +523,82 @@ class TerrainTest {
         assertEquals(38f, hit!!.worldPoint.x, 1e-2f)
         assertEquals(8f, hit.worldPoint.y, 1e-2f)
         assertEquals(25f, hit.worldPoint.z, 1e-2f)
+    }
+
+    @Test fun dirtyRectForPatchesComputesTightBounds() {
+        val patchesPerEdge = Heightmap.PATCHES_PER_EDGE
+        val empty = BooleanArray(patchesPerEdge * patchesPerEdge)
+        assertNull(TerrainComposition.dirtyRectForPatches(empty))
+
+        val single = BooleanArray(patchesPerEdge * patchesPerEdge)
+        single[5 * patchesPerEdge + 3] = true
+        assertEquals(
+            TerrainComposition.DirtyRect(x = 48, y = 80, width = 16, height = 16),
+            TerrainComposition.dirtyRectForPatches(single),
+        )
+
+        val multi = BooleanArray(patchesPerEdge * patchesPerEdge)
+        multi[2 * patchesPerEdge + 1] = true
+        multi[7 * patchesPerEdge + 10] = true
+        assertEquals(
+            TerrainComposition.DirtyRect(x = 16, y = 32, width = 160, height = 96),
+            TerrainComposition.dirtyRectForPatches(multi),
+        )
+
+        val full = BooleanArray(patchesPerEdge * patchesPerEdge) { true }
+        assertEquals(
+            TerrainComposition.DirtyRect(x = 0, y = 0, width = 256, height = 256),
+            TerrainComposition.dirtyRectForPatches(full),
+        )
+    }
+
+    @Test fun composeSubRectAndToSubRectBytesMatchFullComposeBitIdentically() {
+        val size = Heightmap.SIZE
+        val heights = FloatArray(size * size) { idx ->
+            val x = idx % size
+            val y = idx / size
+            18f + 0.12f * x + 5f * cos((y * PI / 24.0)).toFloat()
+        }
+        val params = TerrainComposition.Params(
+            startHeights = floatArrayOf(10f, 14f, 12f, 16f),
+            heightRanges = floatArrayOf(35f, 40f, 38f, 42f),
+            originX = 1000.0 * 256.0,
+            originY = 1001.0 * 256.0,
+        )
+
+        val fullValues = TerrainComposition.compose(heights, size, params)
+        val fullBytes = TerrainComposition.toBytes(fullValues)
+
+        val rects = listOf(
+            TerrainComposition.DirtyRect(0, 0, 16, 16),
+            TerrainComposition.DirtyRect(48, 80, 16, 16),
+            TerrainComposition.DirtyRect(240, 240, 16, 16),
+            TerrainComposition.DirtyRect(32, 64, 48, 32),
+        )
+        val scratchValues = FloatArray(size * size) { -1f }
+        val scratchBytes = ByteArray(size * size)
+
+        for (rect in rects) {
+            scratchValues.fill(-1f)
+            val composed = TerrainComposition.composeSubRect(heights, size, params, rect, scratchValues)
+            val subBytes = TerrainComposition.toSubRectBytes(composed, size, rect, scratchBytes)
+            var packedIdx = 0
+            for (j in rect.y until rect.y + rect.height) {
+                for (i in rect.x until rect.x + rect.width) {
+                    val fullIdx = j * size + i
+                    assertEquals(
+                        "Float mismatch at ($i, $j) for $rect",
+                        fullValues[fullIdx].toRawBits(),
+                        composed[fullIdx].toRawBits(),
+                    )
+                    assertEquals(
+                        "Byte mismatch at ($i, $j) for $rect",
+                        fullBytes[fullIdx],
+                        subBytes[packedIdx++],
+                    )
+                }
+            }
+            assertEquals(rect.sampleCount, packedIdx)
+        }
     }
 }

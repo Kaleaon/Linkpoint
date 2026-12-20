@@ -13,15 +13,17 @@ import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.Vec3
-import app.linkpoint.viewer.ui.resolveShadowBackendCapability
+import app.linkpoint.viewer.ui.resolveRenderBackendCapabilities
 import app.linkpoint.viewer.world.gles.GlesDrawItem
 import app.linkpoint.viewer.world.gles.GlesDrawListPlanner
 import app.linkpoint.viewer.world.gles.GlesLightUniform
 import app.linkpoint.viewer.world.gles.GlesPresentationPacingPolicy
 import app.linkpoint.viewer.world.gles.GlesProgram
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
+import app.linkpoint.viewer.world.gles.GlesShaderCatalogTestFixtures
 import app.linkpoint.viewer.world.gles.GlesShaderLibrary
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
+import app.linkpoint.viewer.world.gles.GlesUniformBuffers
 import app.linkpoint.viewer.world.gles.GlesVersionPolicy
 import app.linkpoint.viewer.world.gles.SHADER_TIME_WRAP_SECONDS
 import app.linkpoint.viewer.world.gles.computeGlesObjectSignature
@@ -73,7 +75,7 @@ class GlesEngineTest {
 
     @Test
     fun shaderCatalogProvidesCompleteEs3AndEs2PairsForEveryProgram() {
-        assertEquals(15, GlesShaderProgramId.entries.size)
+        assertEquals(16, GlesShaderProgramId.entries.size)
         for (id in GlesShaderProgramId.entries) {
             val es3 = GlesShaderCatalog.shaderPair(id, useEs3 = true)
             val es2 = GlesShaderCatalog.shaderPair(id, useEs3 = false)
@@ -94,11 +96,11 @@ class GlesEngineTest {
 
             val combinedEs3 = es3.vertexSource + "\n" + es3.fragmentSource
             val combinedEs2 = es2.vertexSource + "\n" + es2.fragmentSource
-            for (u in GlesShaderCatalog.requiredUniforms(id)) {
+            for (u in GlesShaderCatalogTestFixtures.requiredUniforms(id)) {
                 assertTrue("${id.name} ES3 missing uniform $u", combinedEs3.contains(u))
                 assertTrue("${id.name} ES2 missing uniform $u", combinedEs2.contains(u))
             }
-            for (u in GlesShaderCatalog.requiredEs3Uniforms(id)) {
+            for (u in GlesShaderCatalogTestFixtures.requiredEs3Uniforms(id)) {
                 assertTrue("${id.name} ES3 missing ES3-only uniform $u", combinedEs3.contains(u))
             }
             for (a in GlesShaderCatalog.requiredAttributes(id)) {
@@ -279,8 +281,12 @@ class GlesEngineTest {
                 }
             }
         }
-        assertEquals("Expected PRIM_LIT, PRIM_UNLIT, and RIGGED_MESH to share FrameUniforms across VS/FS", 3, sharedBlockChecks)
-        assertEquals("Expected RIGGED_MESH, SHADOW_RIGGED, and SHADOW_RIGGED_MASKED to declare BoneUniforms", 3, boneBlockChecks)
+        assertEquals(
+            "Expected TERRAIN, PRIM_LIT, PRIM_UNLIT, RIGGED_MESH, PARTICLE, and AVATAR_SILHOUETTE to share FrameUniforms across VS/FS",
+            6,
+            sharedBlockChecks,
+        )
+        assertEquals("Expected RIGGED_MESH, SHADOW_RIGGED, SHADOW_RIGGED_MASKED, and AVATAR_SILHOUETTE to declare BoneUniforms", 4, boneBlockChecks)
     }
 
     @Test
@@ -520,13 +526,23 @@ class GlesEngineTest {
             root.contains("key(renderEngineBackend)"),
         )
         assertTrue(
-            "WorldScreen must key inner AndroidView on renderEngineBackend and filamentGraphicsApi",
-            worldScreen.contains("key(renderEngineBackend, filamentGraphicsApi)"),
+            "WorldScreen must key inner AndroidView on renderEngineBackend, filamentGraphicsApi " +
+                "and transparentSurfaceActive (passthrough toggles Z-order/pixel format in the factory)",
+            worldScreen.contains("key(renderEngineBackend, filamentGraphicsApi, transparentSurfaceActive)"),
         )
         assertTrue(
             "WorldScreen must transfer camera and HUD state on engine swap",
-            worldScreen.contains("engine.cameraRig.copyFrom(previous.cameraRig)") &&
-                worldScreen.contains("engine.restoreHudLayout("),
+            worldScreen.contains(
+                Regex(
+                    "syncCameraRigForCreatedEngine\\(\\s*cameraRig = engine\\.cameraRig," +
+                        "\\s*previousCameraRig = previous\\?\\.cameraRig,[\\s\\S]*" +
+                        "fun syncCameraRigForCreatedEngine\\([\\s\\S]*" +
+                        "cameraRig\\.copyFrom\\(previousCameraRig\\)",
+                ),
+            ) &&
+                worldScreen.contains(
+                    Regex("engine\\.setGlobalHudLayout\\([\\s\\S]*engine\\.hudEditLayoutMode = previous\\.hudEditLayoutMode"),
+                ),
         )
         assertTrue(
             "GraphicsSettingsSection must expose RenderEngineBackend radio selector",
@@ -663,7 +679,7 @@ class GlesEngineTest {
         }
         assertTrue(
             "RIGGED_MESH requiredUniforms must include uFullbright",
-            "uFullbright" in GlesShaderCatalog.requiredUniforms(GlesShaderProgramId.RIGGED_MESH),
+            "uFullbright" in GlesShaderCatalogTestFixtures.requiredUniforms(GlesShaderProgramId.RIGGED_MESH),
         )
 
         val assetId = java.util.UUID.randomUUID()
@@ -762,8 +778,9 @@ class GlesEngineTest {
                 "vec3 linearToSrgb(vec3 c)" in es3Fs,
             )
             assertTrue(
-                "${program.name} ES3 PBR branch must decode tex.rgb separately from linear uColor.rgb",
-                "vec3 albedoLin = srgbToLinear(clamp(tex.rgb, 0.0, 1.0)) * uColor.rgb;" in es3Fs,
+                "${program.name} ES3 PBR branch must decode linear-fallback tex.rgb separately from linear uColor.rgb",
+                "vec3 texLin = (uColorTexLinear.x > 0.5) ? srgbToLinear(clamp(tex.rgb, 0.0, 1.0)) : clamp(tex.rgb, 0.0, 1.0);" in es3Fs &&
+                    "vec3 albedoLin = texLin * uColor.rgb;" in es3Fs,
             )
             assertFalse(
                 "${program.name} ES3 PBR branch must not double-linearize base.rgb",
@@ -818,7 +835,7 @@ class GlesEngineTest {
         )
         assertTrue(
             "GlesWorldRenderer must preload PBR materials in predictive preload",
-            glesRenderer.contains("peekMaterial = { id -> materialFetcher?.peek(id) }"),
+            glesRenderer.contains("peekMaterial = { id -> if (pbrMaterialsEnabled) materialFetcher?.peek(id) else null }"),
         )
         assertTrue(
             "GlesWorldRenderer must render directional sun shadow map before scene pass",
@@ -850,7 +867,7 @@ class GlesEngineTest {
     @Test
     fun shadowBackendCapabilityGatesOptionsPerActiveEngine() {
         val filament =
-            resolveShadowBackendCapability(
+            resolveRenderBackendCapabilities(
                 RenderBackendStatus(
                     requestedBackend = RenderEngineBackend.FILAMENT,
                     activeBackend = RenderEngineBackend.FILAMENT,
@@ -868,7 +885,7 @@ class GlesEngineTest {
         assertEquals(2, filament.effectiveSelectedDetail(2))
 
         val gles3 =
-            resolveShadowBackendCapability(
+            resolveRenderBackendCapabilities(
                 RenderBackendStatus(
                     requestedBackend = RenderEngineBackend.OPENGL_ES,
                     activeBackend = RenderEngineBackend.OPENGL_ES,
@@ -888,7 +905,7 @@ class GlesEngineTest {
         assertEquals(0, gles3.effectiveSelectedDetail(0))
 
         val gles2 =
-            resolveShadowBackendCapability(
+            resolveRenderBackendCapabilities(
                 RenderBackendStatus(
                     requestedBackend = RenderEngineBackend.OPENGL_ES,
                     activeBackend = RenderEngineBackend.OPENGL_ES,
@@ -1042,7 +1059,7 @@ class GlesEngineTest {
         }
 
         // World-space coordinates, FrameUniforms, tangent-frame derivatives, and shadow PCF in lit shaders.
-        assertEquals(108, GlesShaderCatalog.FRAME_UBO_FLOATS)
+        assertEquals(112, GlesShaderCatalog.FRAME_UBO_FLOATS)
         for (program in listOf(GlesShaderProgramId.PRIM_LIT, GlesShaderProgramId.RIGGED_MESH)) {
             val es3Fs = GlesShaderCatalog.shaderPair(program, useEs3 = true).fragmentSource
             val es2Fs = GlesShaderCatalog.shaderPair(program, useEs3 = false).fragmentSource
@@ -1093,14 +1110,31 @@ class GlesEngineTest {
             val label = if (useEs3) "ES3" else "ES2"
             val terrainFs = GlesShaderCatalog.shaderPair(GlesShaderProgramId.TERRAIN, useEs3 = useEs3).fragmentSource
             assertTrue("$label TERRAIN must qualify vWorldPos", terrainFs.contains("$vIn $q vec3 vWorldPos;"))
-            assertTrue("$label TERRAIN must qualify uCameraPos", terrainFs.contains("uniform $q vec3 uCameraPos;"))
             if (useEs3) {
+                val expectedUboFields = listOf(
+                    "highp mat4 uViewProj;",
+                    "highp vec4 uCameraPosCount;",
+                    "highp vec4 uLightPosRange[${GlesShaderCatalog.MAX_POINT_LIGHTS}];",
+                )
+                assertTrue(
+                    "ES3 TERRAIN FrameUniforms must qualify world-space fields",
+                    expectedUboFields.all { it in terrainFs },
+                )
                 assertTrue(
                     "ES3 TERRAIN must qualify shadow uniforms and sampleShadowPcf in highp",
                     terrainFs.contains("uniform highp mat4 uLightViewProj;") &&
                         terrainFs.contains("uniform highp sampler2D uShadowMap;") &&
                         terrainFs.contains("uniform highp vec4 uShadowParams;") &&
                         terrainFs.contains("float sampleShadowPcf(highp vec3 worldPos, float ndl)"),
+                )
+            } else {
+                val expectedEs2Uniforms = listOf(
+                    "uniform HIGHP vec3 uCameraPos;",
+                    "uniform HIGHP vec4 uLightPosRange[${GlesShaderCatalog.MAX_POINT_LIGHTS}];",
+                )
+                assertTrue(
+                    "ES2 TERRAIN must qualify uCameraPos and uLightPosRange",
+                    expectedEs2Uniforms.all { it in terrainFs },
                 )
             }
         }
@@ -1169,12 +1203,22 @@ class GlesEngineTest {
 
         val rendererSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
         assertTrue(
-            "GlesWorldRenderer must keep monotonic elapsedSeconds accumulation",
-            rendererSrc.contains("elapsedSeconds += dt"),
+            "GlesWorldRenderer must keep monotonic elapsedSeconds via FreezeFrameClock",
+            listOf(
+                "get() = freezeFrameClock.elapsedSeconds",
+                "val simDt = freezeFrameClock.advance(dt, frozen)",
+            ).all { rendererSrc.contains(it) },
         )
         assertTrue(
             "GlesWorldRenderer must keep monotonic elapsedSeconds for flexi-prim deformation",
-            rendererSrc.contains("flex.deformFace(baseFlex[i], elapsedSeconds)"),
+            rendererSrc.contains(
+                "flex.deformFace(\n" +
+                    "                                    baseFlex[i],\n" +
+                    "                                    elapsedSeconds,\n" +
+                    "                                    windDir = windDir,\n" +
+                    "                                    worldRot = d.worldCenterRot,\n" +
+                    "                                )",
+            ),
         )
         assertTrue(
             "GlesWorldRenderer must wrap elapsedSeconds for shader time uploads",
@@ -1541,5 +1585,174 @@ class GlesEngineTest {
             presentationTimeNanos = stalledTarget,
         )
         assertTrue("Genuine stall exceeding target frame period must still flag deadline miss", stalledResult.deadlineMissed)
+    }
+
+    @Test
+    fun worldShadersUseDedicatedEepWaterFogUniformsAndFilamentMath() {
+        assertEquals(112, GlesShaderCatalog.FRAME_UBO_FLOATS)
+
+        // Verify std140 float offsets packed by GlesUniformBuffers.packFrameArray.
+        val packed = FloatArray(GlesShaderCatalog.FRAME_UBO_FLOATS)
+        val viewProj = FloatArray(16) { (it + 1).toFloat() }
+        val lightPosRange = FloatArray(GlesShaderCatalog.MAX_POINT_LIGHTS * 4) { 100f + it }
+        val lightColorInt = FloatArray(GlesShaderCatalog.MAX_POINT_LIGHTS * 4) { 200f + it }
+        GlesUniformBuffers.packFrameArray(
+            out = packed,
+            viewProj = viewProj,
+            fogColor = floatArrayOf(0.55f, 0.70f, 0.90f),
+            waterHeight = 20.5f,
+            fogDensity = 0.008f,
+            fogHeightFalloff = 0.018f,
+            bloomStrength = 0.55f,
+            toneMapEnabled = 1f,
+            fogInscatter = floatArrayOf(0.95f, 0.85f, 0.65f),
+            waterFogColor = floatArrayOf(0.06f, 0.24f, 0.38f),
+            waterFogDensity = 2.75f,
+            waterFogKS = 1.45f,
+            camPos = floatArrayOf(128f, 132f, 18.25f),
+            lightCount = 3,
+            lightDir = floatArrayOf(0.2f, 0.3f, 0.93f),
+            lightColor = floatArrayOf(1.0f, 0.95f, 0.88f),
+            ambientColor = floatArrayOf(0.25f, 0.30f, 0.35f),
+            lightPosRange = lightPosRange,
+            lightColorInt = lightColorInt,
+        )
+        assertEquals(1f, packed[0], 1e-6f)
+        assertEquals(16f, packed[15], 1e-6f)
+        assertEquals(0.55f, packed[16], 1e-6f)
+        assertEquals(0.70f, packed[17], 1e-6f)
+        assertEquals(0.90f, packed[18], 1e-6f)
+        assertEquals(20.5f, packed[19], 1e-6f)
+        assertEquals(0.008f, packed[20], 1e-6f)
+        assertEquals(0.018f, packed[21], 1e-6f)
+        assertEquals(0.55f, packed[22], 1e-6f)
+        assertEquals(1f, packed[23], 1e-6f)
+        assertEquals(0.95f, packed[24], 1e-6f)
+        assertEquals(0.85f, packed[25], 1e-6f)
+        assertEquals(0.65f, packed[26], 1e-6f)
+        assertEquals(1.45f, packed[27], 1e-6f)
+        assertEquals(0.06f, packed[28], 1e-6f)
+        assertEquals(0.24f, packed[29], 1e-6f)
+        assertEquals(0.38f, packed[30], 1e-6f)
+        assertEquals(2.75f, packed[31], 1e-6f)
+        assertEquals(128f, packed[32], 1e-6f)
+        assertEquals(132f, packed[33], 1e-6f)
+        assertEquals(18.25f, packed[34], 1e-6f)
+        assertEquals(3f, packed[35], 1e-6f)
+        assertEquals(0.2f, packed[36], 1e-6f)
+        assertEquals(1.0f, packed[40], 1e-6f)
+        assertEquals(0.25f, packed[44], 1e-6f)
+        assertEquals(100f, packed[48], 1e-6f)
+        assertEquals(131f, packed[79], 1e-6f)
+        assertEquals(200f, packed[80], 1e-6f)
+        assertEquals(231f, packed[111], 1e-6f)
+
+        val worldPrograms =
+            listOf(
+                GlesShaderProgramId.PRIM_LIT,
+                GlesShaderProgramId.RIGGED_MESH,
+                GlesShaderProgramId.TERRAIN,
+                GlesShaderProgramId.PRIM_UNLIT,
+            )
+        for (program in worldPrograms) {
+            val req = GlesShaderCatalogTestFixtures.requiredUniforms(program)
+            assertTrue("${program.name} requiredUniforms must include uWaterFogColor", "uWaterFogColor" in req)
+            assertTrue("${program.name} requiredUniforms must include uWaterFogDensity", "uWaterFogDensity" in req)
+            assertTrue("${program.name} requiredUniforms must include uWaterFogKS", "uWaterFogKS" in req)
+
+            for (useEs3 in listOf(true, false)) {
+                val q = if (useEs3) "highp" else "HIGHP"
+                val label = "${program.name} ${if (useEs3) "ES3" else "ES2"}"
+                val fs = GlesShaderCatalog.shaderPair(program, useEs3 = useEs3).fragmentSource
+
+                assertFalse("$label must not scale fog density by 0.035", "uFogDensity * 0.035" in fs)
+                assertTrue(
+                    "$label must qualify applyWaterFog ray and height params as $q",
+                    "$q vec3 fragPos," in fs &&
+                        "$q vec3 eyePos," in fs &&
+                        "$q float waterHeight," in fs &&
+                        "$q vec3 int_v = mix(eyePos + view * t, eyePos, step(eyePos.z, waterHeight));" in fs,
+                )
+                assertTrue(
+                    "$label must clamp ray-plane denominator and preserve signed extinction t2 with near-zero guard like Filament pbr_water_fog.glsl",
+                    "min(view.z, -1e-6)" in fs &&
+                        "float t2 = kd + ks * es;" in fs &&
+                        "float inscatter = abs(t2) < 1e-4 ? t1 * l * log(0.98) : t1 / t2 * t3;" in fs &&
+                        "pow(0.98, l * kd)" in fs &&
+                        "pow(clamp(inscatter, 0.0, 1.0), 1.0 / 1.7)" in fs,
+                )
+                assertFalse("$label must not clamp signed extinction t2 to positive 1e-4", "max(kd + ks * es, 1e-4)" in fs)
+                assertTrue(
+                    "$label must apply water fog to submerged fragments and sky fog only when camera is above water",
+                    "if (vWorldPos.z <= uWaterHeight)" in fs &&
+                        "else if (uCameraPos.z > uWaterHeight)" in fs,
+                )
+                if (useEs3) {
+                    assertTrue(
+                        "$label must linearize uWaterFogColor via srgbToLinear",
+                        "vec3 waterFogRgb = srgbToLinear(fogColor);" in fs,
+                    )
+                    assertTrue(
+                        "$label FrameUniforms must carry uFogInscatterWaterKS and uWaterFogColorDensity",
+                        "highp vec4 uFogInscatterWaterKS;" in fs &&
+                            "highp vec4 uWaterFogColorDensity;" in fs,
+                    )
+                } else {
+                    assertTrue(
+                        "$label must keep sRGB waterFogRgb without srgbToLinear",
+                        "vec3 waterFogRgb = fogColor;" in fs,
+                    )
+                    assertTrue("$label must qualify uWaterHeight as HIGHP", "uniform HIGHP float uWaterHeight;" in fs)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun particleShaderDeclaresLightingGlowAndCanonicalParamsAcrossEs3AndEs2() {
+        assertEquals(
+            GlesShaderCatalog.ATTR_PARTICLE_PARAMS,
+            GlesShaderCatalog.canonicalAttribLocation("aParticleParams"),
+        )
+        assertTrue("aParticleParams" in GlesShaderCatalog.requiredAttributes(GlesShaderProgramId.PARTICLE))
+
+        val es3 = GlesShaderCatalog.shaderPair(GlesShaderProgramId.PARTICLE, useEs3 = true)
+        val es2 = GlesShaderCatalog.shaderPair(GlesShaderProgramId.PARTICLE, useEs3 = false)
+
+        for ((label, pair) in listOf("ES3" to es3, "ES2" to es2)) {
+            assertTrue("$label VS must read aParticleParams", "aParticleParams" in pair.vertexSource)
+            assertTrue("$label VS must pass vParticleParams", "vParticleParams" in pair.vertexSource)
+            assertTrue("$label FS must evaluate directional & ambient lighting", "uAmbientColor" in pair.fragmentSource && "uLightColor" in pair.fragmentSource && "uLightDir" in pair.fragmentSource)
+            assertFalse("$label FS must not call unguarded normalize(uLightDir)", "normalize(uLightDir)" in pair.fragmentSource)
+            assertTrue(
+                "$label FS must guard length(uLightDir) against zero before dividing",
+                "length(uLightDir)" in pair.fragmentSource && "lightLen > 1e-5 ? (uLightDir.z / lightLen) : 1.0" in pair.fragmentSource,
+            )
+            assertTrue("$label FS must skip directional/point-light evaluation when emissive >= 0.999", "if (emissive < 0.999)" in pair.fragmentSource)
+            assertTrue("$label FS must bypass lighting for emissive particles", "mix(outCol.rgb * sceneLight, outCol.rgb, emissive)" in pair.fragmentSource)
+            assertTrue("$label FS must apply uBloomStrength-aligned glow multiplier", "uBloomStrength" in pair.fragmentSource && "glow *" in pair.fragmentSource)
+        }
+
+        // ES 3.0 uses FrameUniforms UBO and evaluates local point lights.
+        assertTrue("ES3 particle VS must use FrameUniforms", "FrameUniforms" in es3.vertexSource)
+        assertTrue("ES3 particle FS must use FrameUniforms", "FrameUniforms" in es3.fragmentSource)
+        assertTrue("ES3 particle FS must evaluate local point lights", "uLightPosRange" in es3.fragmentSource && "uLightColorInt" in es3.fragmentSource && "uLightCount" in es3.fragmentSource)
+
+        // ES 2.0 declares standalone lighting and bloom uniforms without UBOs or point-light arrays.
+        assertTrue("ES2 particle FS must declare uniform vec3 uLightDir", "uniform vec3 uLightDir;" in es2.fragmentSource)
+        assertTrue("ES2 particle FS must declare uniform vec3 uLightColor", "uniform vec3 uLightColor;" in es2.fragmentSource)
+        assertTrue("ES2 particle FS must declare uniform vec3 uAmbientColor", "uniform vec3 uAmbientColor;" in es2.fragmentSource)
+        assertTrue("ES2 particle FS must declare uniform float uBloomStrength", "uniform float uBloomStrength;" in es2.fragmentSource)
+        assertFalse("ES2 particle FS must not use uLightPosRange", "uLightPosRange" in es2.fragmentSource)
+
+        // Standard emissive and non-emissive particles both use alpha blending (GL_ONE_MINUS_SRC_ALPHA).
+        assertEquals(
+            app.linkpoint.viewer.world.gles.GlesEnvironmentPasses.STANDARD_PARTICLE_BLEND_DST,
+            app.linkpoint.viewer.world.gles.GlesEnvironmentPasses.resolveStandardParticleBlendDstFactor(emissive = true),
+        )
+        assertEquals(
+            app.linkpoint.viewer.world.gles.GlesEnvironmentPasses.STANDARD_PARTICLE_BLEND_DST,
+            app.linkpoint.viewer.world.gles.GlesEnvironmentPasses.resolveStandardParticleBlendDstFactor(emissive = false),
+        )
     }
 }

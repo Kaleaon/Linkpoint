@@ -5,7 +5,7 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdList
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.net.HttpResponse
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -18,7 +18,7 @@ class VoiceSignalingTest {
 
     private fun lastBody(http: FakeHttp): Map<String, Any?> = Llsd.parseXml(http.requests.last().second).asLlsdMap()!!
 
-    @Test fun parcelVoiceInfoParsesCredentials() = runBlocking {
+    @Test fun parcelVoiceInfoParsesCredentials() = runTest {
         val http = FakeHttp { _, _ ->
             ok(
                 mapOf(
@@ -42,12 +42,12 @@ class VoiceSignalingTest {
         assertEquals(emptyMap<String, Any?>(), lastBody(http))
     }
 
-    @Test fun parcelVoiceInfoIsNullOnHttpError() = runBlocking {
+    @Test fun parcelVoiceInfoIsNullOnHttpError() = runTest {
         val http = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
         assertNull(VoiceSignaling(http).parcelVoiceInfo("https://sim/parcel"))
     }
 
-    @Test fun provisionParsesAnswerAndIceServers() = runBlocking {
+    @Test fun provisionParsesAnswerAndIceServers() = runTest {
         val http = FakeHttp { _, _ ->
             ok(
                 mapOf(
@@ -78,12 +78,12 @@ class VoiceSignalingTest {
         assertEquals("OFFER-SDP", jsep["sdp"])
     }
 
-    @Test fun provisionIsNullWithoutJsep() = runBlocking {
+    @Test fun provisionIsNullWithoutJsep() = runTest {
         val http = FakeHttp { _, _ -> ok(mapOf("viewer_session" to "vs-1")) }
         assertNull(VoiceSignaling(http).provision("https://sim/provision", emptyMap(), "OFFER"))
     }
 
-    @Test fun provisionResultClassifiesTransientAndPermanentOutcomes() = runBlocking {
+    @Test fun provisionResultClassifiesTransientAndPermanentOutcomes() = runTest {
         for (transientCode in listOf(408, 429, 500, 502, 503, 504)) {
             val http = FakeHttp { _, _ -> HttpResponse(transientCode, ByteArray(0)) }
             val result = VoiceSignaling(http).provisionResult("https://sim/provision", emptyMap(), "OFFER")
@@ -116,7 +116,7 @@ class VoiceSignalingTest {
         }
     }
 
-    @Test fun trickleSendsCandidatesXorCompletedNeverBoth() = runBlocking {
+    @Test fun trickleSendsCandidatesXorCompletedNeverBoth() = runTest {
         val http = FakeHttp { _, _ -> ok(emptyMap()) }
         val signaling = VoiceSignaling(http)
 
@@ -143,7 +143,7 @@ class VoiceSignalingTest {
         assertEquals(before, http.requests.size)
     }
 
-    @Test fun logoutTreats404AsBenign() = runBlocking {
+    @Test fun logoutTreats404AsBenign() = runTest {
         val gone = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
         assertTrue(VoiceSignaling(gone).logout("https://sim/provision", "vs-1"))
         val sent = lastBody(gone)
@@ -155,7 +155,7 @@ class VoiceSignalingTest {
         assertFalse(VoiceSignaling(broken).logout("https://sim/provision", "vs-1"))
     }
 
-    @Test fun simulatorFeaturesParsesNestedAndFlat() = runBlocking {
+    @Test fun simulatorFeaturesParsesNestedAndFlat() = runTest {
         val nested = FakeHttp { _, _ -> ok(mapOf("SimulatorFeatures" to mapOf("VoiceServerType" to "webrtc"))) }
         assertEquals("webrtc", VoiceSignaling(nested).simulatorFeatures("https://sim/seed")!!["VoiceServerType"])
 
@@ -266,7 +266,7 @@ class VoiceSignalingTest {
 
     // ---- U-62 moderation POST shapes (llnearbyvoicemoderation.cpp @ cf586871) ----
 
-    @Test fun moderateIndividualPostsOperandAndAgentId() = runBlocking {
+    @Test fun moderateIndividualPostsOperandAndAgentId() = runTest {
         val http = FakeHttp { _, _ -> ok(emptyMap()) }
         val target = UUID(9, 10)
         val reply = VoiceSignaling(http).moderate("https://sim/moderate", VoiceModeration.Operand.MUTE, target)
@@ -276,7 +276,7 @@ class VoiceSignalingTest {
         assertEquals(target, sent["agent_id"])
     }
 
-    @Test fun moderateAllOmitsAgentId() = runBlocking {
+    @Test fun moderateAllOmitsAgentId() = runTest {
         val http = FakeHttp { _, _ -> ok(emptyMap()) }
         val reply = VoiceSignaling(http).moderate("https://sim/moderate", VoiceModeration.Operand.MUTE_ALL, null)
         assertTrue(reply.successful)
@@ -285,20 +285,20 @@ class VoiceSignalingTest {
         assertFalse(sent.containsKey("agent_id"))
     }
 
-    @Test fun moderateUnmuteAllPostsUnmuteAll() = runBlocking {
+    @Test fun moderateUnmuteAllPostsUnmuteAll() = runTest {
         val http = FakeHttp { _, _ -> ok(emptyMap()) }
         assertTrue(VoiceSignaling(http).moderate("https://sim/moderate", VoiceModeration.Operand.UNMUTE_ALL, null).successful)
         assertEquals("unmute_all", lastBody(http)["operand"])
     }
 
-    @Test fun moderateReportsHttpFailure() = runBlocking {
+    @Test fun moderateReportsHttpFailure() = runTest {
         val http = FakeHttp { _, _ -> HttpResponse(500, ByteArray(0)) }
         val reply = VoiceSignaling(http).moderate("https://sim/moderate", VoiceModeration.Operand.MUTE, UUID(1, 2))
         assertFalse(reply.successful)
         assertEquals(500, reply.httpCode)
     }
 
-    @Test fun reofferPostsJsepOfferAndParsesRemoteAnswer() = runBlocking {
+    @Test fun reofferPostsJsepOfferAndParsesRemoteAnswer() = runTest {
         val http = FakeHttp { _, _ ->
             ok(mapOf("jsep" to mapOf("type" to "answer", "sdp" to "REOFFER-ANSWER-SDP")))
         }
@@ -313,7 +313,7 @@ class VoiceSignalingTest {
         assertEquals("RESTART-OFFER-SDP", jsep["sdp"])
     }
 
-    @Test fun reofferReturnsNullOnRejectionOrMissingSdp() = runBlocking {
+    @Test fun reofferReturnsNullOnRejectionOrMissingSdp() = runTest {
         val httpError = FakeHttp { _, _ -> HttpResponse(500, ByteArray(0)) }
         assertNull(VoiceSignaling(httpError).reoffer("https://sim/sig", "vs-42", "OFFER"))
 

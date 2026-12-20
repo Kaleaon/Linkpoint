@@ -6,6 +6,7 @@ import app.linkpoint.core.diagnostics.BugReportFormatter
 import app.linkpoint.core.diagnostics.BugReportSeverity
 import app.linkpoint.core.diagnostics.BugReportStatus
 import app.linkpoint.core.diagnostics.GitHubBugReportBuilder
+import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.ui.LoginCrashPromptLogic
 import com.sun.net.httpserver.HttpServer
@@ -14,6 +15,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -600,6 +606,7 @@ class CrashCaptureAndLoginPopupTest {
                     installDefaultHandler = false,
                     appKey = "test-bug-report-key",
                     ioDispatcher = testDispatcher,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
             reporter.captureEvent(
                 severity = BugReportSeverity.NATIVE_OR_ANR,
@@ -692,7 +699,8 @@ class CrashCaptureAndLoginPopupTest {
         )
         assertTrue(
             "Every bug report surface must expose Send to Reporting Endpoint CTA",
-            bugUiSrc.contains("Send to Reporting Endpoint") && errorRecoverySrc.contains("Send to Reporting Endpoint"),
+            bugUiSrc.contains("R.string.shell_bug_report_send_to_endpoint") &&
+                errorRecoverySrc.contains("R.string.shell_bug_report_send_to_endpoint"),
         )
         // D280: the bug-report card footer must reflow cleanly at flip width
         // (via ThemedFlowActionRow). Pin the footer region (Send button to the
@@ -860,11 +868,17 @@ class CrashCaptureAndLoginPopupTest {
 
     @Test
     fun endpointValidationAndAutomaticReportingUploadWithRetryWorkEndToEnd() {
-        // Strict endpoint validation rules
+        // Strict endpoint validation rules under default EndpointPolicy.PUBLIC_ONLY
         assertTrue(AutoBugReporter.isValidEndpoint("https://bugs.example.com/ingest"))
         assertTrue(AutoBugReporter.isValidEndpoint("https://bugs.example.com:8443/v1/reports"))
-        assertTrue(AutoBugReporter.isValidEndpoint("http://127.0.0.1:8080/ingest"))
-        assertTrue(AutoBugReporter.isValidEndpoint("http://localhost:9000/reports"))
+        assertFalse(AutoBugReporter.isValidEndpoint("http://127.0.0.1:8080/ingest"))
+        assertFalse(AutoBugReporter.isValidEndpoint("http://localhost:9000/reports"))
+        assertFalse(AutoBugReporter.isValidEndpoint("https://192.168.0.1/probe"))
+        assertFalse(AutoBugReporter.isValidEndpoint("https://169.254.169.254/latest/meta-data/"))
+        assertFalse(AutoBugReporter.isValidEndpoint("https://127.0.0.1:8443/probe"))
+        assertFalse(AutoBugReporter.isValidEndpoint("https://localhost:8443/probe"))
+        assertTrue(AutoBugReporter.isValidEndpoint("http://127.0.0.1:8080/ingest", EndpointPolicy.ALLOW_LOCAL))
+        assertTrue(AutoBugReporter.isValidEndpoint("http://localhost:9000/reports", EndpointPolicy.ALLOW_LOCAL))
         assertFalse(AutoBugReporter.isValidEndpoint(""))
         assertFalse(AutoBugReporter.isValidEndpoint("http://bugs.example.com/ingest"))
         assertFalse(AutoBugReporter.isValidEndpoint("https://user:pass@bugs.example.com/ingest"))
@@ -907,6 +921,7 @@ class CrashCaptureAndLoginPopupTest {
                     reportsDir = reportsDir,
                     installDefaultHandler = false,
                     appKey = "test-bug-report-key",
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
 
             // 1. Capture report with sensitive data, then simulate 2 consecutive HTTP 500s -> FAILED
@@ -942,12 +957,12 @@ class CrashCaptureAndLoginPopupTest {
                 receivedAuthHeaders.all { it == null },
             )
             assertTrue(receivedBodies.isNotEmpty())
-            val uploadedJson = org.json.JSONObject(receivedBodies.last())
-            assertEquals(1, uploadedJson.getInt("schema"))
-            assertEquals("android", uploadedJson.getString("platform"))
-            assertEquals("ERROR", uploadedJson.getString("kind"))
-            assertEquals("Linkpoint", uploadedJson.getJSONObject("context").getString("app"))
-            assertTrue(uploadedJson.get("logTail") is org.json.JSONArray)
+            val uploadedJson = Json.parseToJsonElement(receivedBodies.last()).jsonObject
+            assertEquals(1, uploadedJson.getValue("schema").jsonPrimitive.int)
+            assertEquals("android", uploadedJson.getValue("platform").jsonPrimitive.content)
+            assertEquals("ERROR", uploadedJson.getValue("kind").jsonPrimitive.content)
+            assertEquals("Linkpoint", uploadedJson.getValue("context").jsonObject.getValue("app").jsonPrimitive.content)
+            assertTrue(uploadedJson["logTail"] is JsonArray)
             assertFalse("Uploaded JSON must redact passwords", receivedBodies.last().contains("SuperSecretUploadPwd!"))
             assertFalse("Uploaded JSON must redact session IDs", receivedBodies.last().contains("sess_888777"))
         } finally {
@@ -1058,6 +1073,7 @@ class CrashCaptureAndLoginPopupTest {
                     installDefaultHandler = false,
                     appKey = "secret-worker-key",
                     ioDispatcher = testDispatcher,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 ).apply {
                     networkOnlineProvider = { online.get() }
                 }
@@ -1224,6 +1240,7 @@ class CrashCaptureAndLoginPopupTest {
                     },
                     appKey = "scene-snapshot-key",
                     ioDispatcher = testDispatcher,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 ).apply {
                     binaryDownloadsExporter = { _, fileName, bytes, mime ->
                         exportedBin += Triple(fileName, bytes, mime)
@@ -1301,14 +1318,14 @@ class CrashCaptureAndLoginPopupTest {
             val batch = reporter.uploadPendingReportsNow()
             assertEquals(1, batch.sent)
             assertEquals(1, uploadedBodies.size)
-            val json = org.json.JSONObject(uploadedBodies.single())
-            val ctxObj = json.getJSONObject("context")
-            assertEquals("true", ctxObj.getString("hasSceneReport"))
-            assertEquals("240", ctxObj.getString("sceneObjects"))
-            assertEquals("195", ctxObj.getString("sceneDrawn"))
-            assertEquals("true", ctxObj.getString("hasSnapshot"))
-            assertEquals("1280x720", ctxObj.getString("snapshotDimensions"))
-            val detail = json.getString("detail")
+            val json = Json.parseToJsonElement(uploadedBodies.single()).jsonObject
+            val ctxObj = json.getValue("context").jsonObject
+            assertEquals("true", ctxObj.getValue("hasSceneReport").jsonPrimitive.content)
+            assertEquals("240", ctxObj.getValue("sceneObjects").jsonPrimitive.content)
+            assertEquals("195", ctxObj.getValue("sceneDrawn").jsonPrimitive.content)
+            assertEquals("true", ctxObj.getValue("hasSnapshot").jsonPrimitive.content)
+            assertEquals("1280x720", ctxObj.getValue("snapshotDimensions").jsonPrimitive.content)
+            val detail = json.getValue("detail").jsonPrimitive.content
             assertTrue(detail.contains(thumbUri))
             assertTrue(detail.contains("WhiteCubeMesh"))
             assertFalse(detail.contains("hideSceneToken"))
@@ -1355,6 +1372,7 @@ class CrashCaptureAndLoginPopupTest {
                     installDefaultHandler = false,
                     urlLauncher = { _, _ -> true },
                     appKey = "single-upload-test-key",
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
 
             // Non-3D severities should all upload cleanly on explicit uploadReportByIdNow
@@ -1404,6 +1422,7 @@ class CrashCaptureAndLoginPopupTest {
                     reportsDir = reportsDir,
                     installDefaultHandler = false,
                     appKey = "",
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
             val queued =
                 noKeyReporter.captureEvent(
@@ -1562,6 +1581,7 @@ class CrashCaptureAndLoginPopupTest {
                     reportsDir = reportsDir,
                     installDefaultHandler = false,
                     appKey = "embedded-prod-key-do-not-leak",
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
             loopbackReporter.captureEvent(
                 severity = BugReportSeverity.NON_FATAL_ERROR,

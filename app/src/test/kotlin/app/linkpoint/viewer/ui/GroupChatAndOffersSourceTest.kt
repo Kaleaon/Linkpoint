@@ -42,7 +42,7 @@ class GroupChatAndOffersSourceTest {
         val infoSource = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/InfoScreens.kt").readText()
         assertTrue(systemDialogHostSource.contains("pending_offers_banner"))
         assertTrue(systemDialogHostSource.contains("group_invite_fee_badge"))
-        assertTrue(systemDialogHostSource.contains("Enrollment fee: L$"))
+        assertTrue(systemDialogHostSource.contains("R.string.system_dialog_group_enrollment_fee_paid"))
         assertTrue(systemDialogHostSource.contains("offer_accept_button"))
         assertTrue(systemDialogHostSource.contains("offer_decline_button"))
         assertTrue(infoSource.contains("notice_accept_attachment_"))

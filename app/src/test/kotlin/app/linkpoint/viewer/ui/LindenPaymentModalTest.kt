@@ -1,7 +1,10 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.ObjectPayPrice
 import app.linkpoint.core.model.PaymentValidationResult
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ui.components.CommerceConfirmationDialogDefaults
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -9,6 +12,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 class LindenPaymentModalTest {
@@ -99,7 +103,14 @@ class LindenPaymentModalTest {
             payPrice = null,
         )
         assertEquals(PaymentValidationResult.InvalidAmount, zeroEval.validation)
-        assertNotNull(LindenPaymentModalDefaults.validationMessage(zeroEval.validation))
+        assertEquals(R.string.commerce_linden_payment_error_invalid_amount, LindenPaymentModalDefaults.validationMessageRes(zeroEval.validation))
+        assertNotNull(
+            LindenPaymentModalDefaults.validationMessage(
+                validation = zeroEval.validation,
+                resolveString = { resId, _ -> "res:$resId" },
+                locale = Locale.US,
+            ),
+        )
         assertFalse(LindenPaymentModalDefaults.canAdvanceToConfirmation(PaymentModalStep.ENTRY, zeroEval.validation))
         assertFalse(LindenPaymentModalDefaults.canTransmitMoneyTransfer(PaymentModalStep.CONFIRM, zeroEval.validation))
 
@@ -114,13 +125,79 @@ class LindenPaymentModalTest {
             payPrice = null,
         )
         assertEquals(PaymentValidationResult.InsufficientBalance(500, 501), overBalanceEval.validation)
-        assertTrue(LindenPaymentModalDefaults.validationMessage(overBalanceEval.validation)!!.contains("L$ 500"))
+        assertEquals(R.string.commerce_linden_payment_error_insufficient_balance, LindenPaymentModalDefaults.validationMessageRes(overBalanceEval.validation))
+        val overBalanceMsg = LindenPaymentModalDefaults.validationMessage(
+            validation = overBalanceEval.validation,
+            resolveString = { _, args -> args.joinToString("|") },
+            locale = Locale.US,
+        )
+        assertNotNull(overBalanceMsg)
+        assertTrue("L$ 500" in overBalanceMsg!!)
+        assertTrue("L$ 501" in overBalanceMsg)
         assertFalse(LindenPaymentModalDefaults.canAdvanceToConfirmation(PaymentModalStep.ENTRY, overBalanceEval.validation))
         assertFalse(LindenPaymentModalDefaults.canTransmitMoneyTransfer(PaymentModalStep.CONFIRM, overBalanceEval.validation))
 
         // Sanitizes non-digit characters cleanly
         assertEquals("125", LindenPaymentModalDefaults.sanitizeDigitsInput("-12.5 L$"))
-        assertNull(LindenPaymentModalDefaults.validationMessage(PaymentValidationResult.Valid(125)))
+        assertNull(LindenPaymentModalDefaults.validationMessageRes(PaymentValidationResult.Valid(125)))
+        assertNull(
+            LindenPaymentModalDefaults.validationMessage(
+                validation = PaymentValidationResult.Valid(125),
+                resolveString = { resId, _ -> "res:$resId" },
+                locale = Locale.US,
+            ),
+        )
+    }
+
+    @Test
+    fun validationMessageResolvesStringResourcesAndFormatsLindenByLocale() {
+        assertNull(LindenPaymentModalDefaults.validationMessageRes(PaymentValidationResult.Valid(10)))
+        assertNull(LindenPaymentModalDefaults.validationMessageRes(PaymentValidationResult.EmptyAmount))
+
+        val errorCases = listOf(
+            PaymentValidationResult.InvalidAmount to R.string.commerce_linden_payment_error_invalid_amount,
+            PaymentValidationResult.InsufficientBalance(available = 500, requested = 1500) to R.string.commerce_linden_payment_error_insufficient_balance,
+            PaymentValidationResult.BalanceUnavailable to R.string.commerce_linden_payment_error_balance_unavailable,
+            PaymentValidationResult.SelfTransferNotAllowed to R.string.commerce_linden_payment_error_self_transfer,
+            PaymentValidationResult.CustomAmountHidden to R.string.commerce_linden_payment_error_custom_amount_hidden,
+            PaymentValidationResult.ObjectNotPayable to R.string.commerce_linden_payment_error_object_not_payable,
+        )
+        assertEquals(errorCases.size, errorCases.map { it.second }.toSet().size)
+        for ((validation, expectedRes) in errorCases) {
+            assertEquals(expectedRes, LindenPaymentModalDefaults.validationMessageRes(validation))
+        }
+
+        val insufficient = PaymentValidationResult.InsufficientBalance(available = 500, requested = 1500)
+        val usFormatted = LindenPaymentModalDefaults.validationMessage(
+            validation = insufficient,
+            resolveString = { resId, args -> "$resId:${args.joinToString("|")}" },
+            locale = Locale.US,
+        )
+        assertEquals("${R.string.commerce_linden_payment_error_insufficient_balance}:L$ 1,500|L$ 500", usFormatted)
+
+        val deFormatted = LindenPaymentModalDefaults.validationMessage(
+            validation = insufficient,
+            resolveString = { resId, args -> "$resId:${args.joinToString("|")}" },
+            locale = Locale.GERMANY,
+        )
+        assertEquals("${R.string.commerce_linden_payment_error_insufficient_balance}:L$ 1.500|L$ 500", deFormatted)
+
+        var capturedArabicArgs: List<Any> = emptyList()
+        LindenPaymentModalDefaults.validationMessage(
+            validation = insufficient,
+            resolveString = { _, args ->
+                capturedArabicArgs = args.toList()
+                args.joinToString("|")
+            },
+            locale = Locale.forLanguageTag("ar"),
+        )
+        assertEquals(2, capturedArabicArgs.size)
+        for (arg in capturedArabicArgs) {
+            val formatted = arg.toString()
+            assertTrue("Arabic L$ amount must start with LRI", formatted.startsWith("\u2066"))
+            assertTrue("Arabic L$ amount must end with PDI", formatted.endsWith("\u2069"))
+            assertTrue("Arabic L$ amount must preserve L$", "L$" in formatted)
+        }
     }
 
     @Test
@@ -186,5 +263,40 @@ class LindenPaymentModalTest {
             9,
             Regex("""(ShellHeaderRow\(\s*state\s*=\s*state|HeaderActionIcons\(\s*state\s*\))""").findAll(rootShellsSrc).count(),
         )
+    }
+
+    @Test
+    fun paymentModalUsesExplicitDismissalAndAdaptiveCommerceBreakpoints() {
+        val props = CommerceConfirmationDialogDefaults.dialogProperties(canDismiss = true)
+        assertFalse(props.dismissOnClickOutside)
+        assertTrue(props.dismissOnBackPress)
+        assertFalse(props.usePlatformDefaultWidth)
+        assertFalse(props.decorFitsSystemWindows)
+        assertEquals(440.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(700.dp))
+        assertEquals(460.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(900.dp))
+
+        // While biometric authentication is in flight the modal locks dismissal:
+        // Back/Escape cannot dismiss, and outside taps never dismiss either way.
+        val locked = CommerceConfirmationDialogDefaults.dialogProperties(canDismiss = false)
+        assertFalse(locked.dismissOnClickOutside)
+        assertFalse(locked.dismissOnBackPress)
+    }
+
+    @Test
+    fun biometricAttemptGuardDropsSupersededAndPostDismissalCallbacks() {
+        val guard = BiometricPaymentAttemptGuard()
+        val first = guard.begin()
+        assertTrue(guard.isCurrent(first))
+
+        // A newer prompt supersedes the earlier attempt.
+        val second = guard.begin()
+        assertFalse(guard.isCurrent(first))
+        assertTrue(guard.isCurrent(second))
+
+        // Dismissal/disposal invalidates the in-flight attempt for good:
+        // a late biometric success must never transmit.
+        guard.invalidate()
+        assertFalse(guard.isCurrent(second))
+        assertFalse(guard.isCurrent(guard.begin()))
     }
 }

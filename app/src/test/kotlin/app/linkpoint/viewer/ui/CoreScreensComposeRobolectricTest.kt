@@ -18,7 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class CoreScreensComposeRobolectricTest {
 
     @get:Rule
@@ -33,6 +33,7 @@ class CoreScreensComposeRobolectricTest {
             LinkpointApp(app.host)
         }
 
+        val _ = composeRule.onNodeWithTag("login_scroll_container").assertExists()
         val _ = composeRule.onNodeWithTag("login_grid_selector").assertExists()
         val _ = composeRule.onNodeWithTag("login_name_input").assertExists()
         val _ = composeRule.onNodeWithTag("login_password_input").assertExists()
@@ -86,5 +87,21 @@ class CoreScreensComposeRobolectricTest {
         composeRule.waitForIdle()
 
         val _ = composeRule.onNodeWithTag("login_header_swiss").assertExists()
+    }
+
+    @Test
+    fun loginGridSelectorExposesLocalGridPresetTagAndClearsTosBlocker() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+
+        composeRule.setContent {
+            LinkpointApp(app.host)
+        }
+
+        val _ = composeRule.onNodeWithTag("login_grid_selector").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("login_preset_grid_local").assertExists().performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("login_grid_selector").assertTextContains("On-device Local Region")
+        composeRule.onNodeWithTag("login_tos_checkbox").assertDoesNotExist()
     }
 }

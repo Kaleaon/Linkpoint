@@ -76,9 +76,20 @@ class InSessionDestinationsTest {
     @Test
     fun parseQuickTeleportInputHandlesSlurlsRegionCoordsAndBlankInput() {
         assertEquals(null, PlacesUiLogic.parseQuickTeleportInput("   "))
+        assertEquals(null, PlacesUiLogic.parseQuickTeleportInput("///"))
+        assertEquals(null, PlacesUiLogic.parseQuickTeleportInput("https://example.com"))
+        assertEquals(null, PlacesUiLogic.parseQuickTeleportInput("https://example.com/some/path"))
+        assertEquals(null, PlacesUiLogic.parseQuickTeleportInput("javascript:alert(1)"))
+        assertEquals(null, PlacesUiLogic.parseQuickTeleportInput("Ahern/notanumber/128/25"))
 
         val fromSlurl = PlacesUiLogic.parseQuickTeleportInput("secondlife://Ahern/64/192/32")
         assertEquals(QuickTeleportTarget("Ahern", 64f, 192f, 32f), fromSlurl)
+
+        val fromShortSlurl = PlacesUiLogic.parseQuickTeleportInput("sl://Ahern/64/192/32")
+        assertEquals(QuickTeleportTarget("Ahern", 64f, 192f, 32f), fromShortSlurl)
+
+        val fromHop = PlacesUiLogic.parseQuickTeleportInput("hop://osgrid.org:8002/Wright%20Plaza/128/128/25")
+        assertEquals(QuickTeleportTarget("Wright Plaza", 128f, 128f, 25f), fromHop)
 
         val fromHttpsSlurl = PlacesUiLogic.parseQuickTeleportInput("https://maps.secondlife.com/secondlife/Sandbox%20Cordova/140/96/22")
         assertEquals(QuickTeleportTarget("Sandbox Cordova", 140f, 96f, 22f), fromHttpsSlurl)
@@ -87,7 +98,7 @@ class InSessionDestinationsTest {
         assertEquals(QuickTeleportTarget("Caledon Oxbridge", 64f, 180f, 30f), fromSlashCoords)
 
         val fromRegionOnly = PlacesUiLogic.parseQuickTeleportInput("Ahern")
-        assertEquals(QuickTeleportTarget("Ahern", 128f, 128f, 25f), fromRegionOnly)
+        assertEquals(QuickTeleportTarget("Ahern", 128f, 128f, 30f), fromRegionOnly)
     }
 
     @Test
@@ -143,7 +154,7 @@ class InSessionDestinationsTest {
         assertTrue(splashSrc.contains("settings.allowContentAccess = false"))
         assertTrue(splashSrc.contains("settings.setGeolocationEnabled(false)"))
         assertTrue(splashSrc.contains("shouldBlockSplashNavigation(target)"))
-        assertTrue(splashSrc.contains("DisposableEffect(reloadKey, url, retryCount)"))
+        assertTrue(splashSrc.contains("DisposableEffect(reloadKey, url, retryCount, gridCacheKey, appLanguageTag)"))
 
         assertTrue(hostSrc.contains("val activeGrid: StateFlow<Grid>"))
         val confirmFn = hostSrc.substringAfter("fun confirmPendingTeleport()").substringBefore("fun toggleMasterMute()")

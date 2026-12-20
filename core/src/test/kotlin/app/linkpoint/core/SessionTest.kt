@@ -48,6 +48,10 @@ class FakeSim(val regionName: String = "Testville", val gridX: Int = 1000, val g
     val lureRequests = java.util.concurrent.CopyOnWriteArrayList<UUID>()
     val landmarkRequests = java.util.concurrent.CopyOnWriteArrayList<UUID>()
 
+    /** Optional hook invoked on inbound `Msg.TransferRequest` with `(sim, transferId, assetId, assetType)`. */
+    @Volatile
+    var onTransferRequest: ((FakeSim, UUID, UUID, Int) -> Unit)? = null
+
     /** Event-driven streams publishing inbound packets, chat, teleport requests, and circuit events. */
     private val _inboundPackets =
         MutableSharedFlow<Pair<Int, ByteArray>>(
@@ -138,6 +142,15 @@ class FakeSim(val regionName: String = "Testville", val gridX: Int = 1000, val g
 
     /** Regions this sim answers map-name lookups with: name, grid x, grid y. */
     val knownRegions = java.util.concurrent.CopyOnWriteArrayList<Triple<String, Int, Int>>()
+    val regionAccessByName = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    fun pushMapBlocks(vararg blocks: app.linkpoint.core.net.MapBlockInfo) {
+        val w = WireWriter().uuid(agent).u32(0).u8(blocks.size)
+        for (b in blocks) {
+            w.u16(b.x).u16(b.y).str1(b.name).u8(b.access).u32(b.regionFlags).u8(b.waterHeight).u8(b.agents).uuid(b.mapImageId)
+        }
+        send(Outgoing(Msg.MapBlockReply, w.toByteArray(), true))
+    }
 
     @Volatile var running = true
 
@@ -338,7 +351,10 @@ class FakeSim(val regionName: String = "Testville", val gridX: Int = 1000, val g
                     val wanted = r.str1()
                     val hits = knownRegions.filter { it.first.equals(wanted, true) }
                     val w = WireWriter().uuid(agent).u32(0).u8(hits.size)
-                    hits.forEach { w.u16(it.second).u16(it.third).str1(it.first).u8(13).u32(0).u8(20).u8(0).uuid(UUID(0, 0)) }
+                    hits.forEach {
+                        val access = regionAccessByName[it.first] ?: 13
+                        w.u16(it.second).u16(it.third).str1(it.first).u8(access).u32(0).u8(20).u8(0).uuid(UUID(0, 0))
+                    }
                     send(Outgoing(Msg.MapBlockReply, w.toByteArray(), true))
                 }
 
@@ -360,15 +376,26 @@ class FakeSim(val regionName: String = "Testville", val gridX: Int = 1000, val g
                     val r = WireReader(p.body)
                     val transferId = r.uuid()
                     val channelType = r.s32()
-                    send(
-                        Messages.transferInfo(
-                            transferId = transferId,
-                            channelType = channelType,
-                            status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE,
-                            size = 0,
-                        ),
-                        zero = true,
-                    )
+                    r.s32() // sourceType
+                    r.f32() // priority
+                    val params = r.bin2()
+                    val handler = onTransferRequest
+                    if (handler != null && params.size >= 20) {
+                        val pr = WireReader(params)
+                        val assetId = pr.uuid()
+                        val assetType = pr.s32()
+                        handler.invoke(this, transferId, assetId, assetType)
+                    } else {
+                        send(
+                            Messages.transferInfo(
+                                transferId = transferId,
+                                channelType = channelType,
+                                status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE,
+                                size = 0,
+                            ),
+                            zero = true,
+                        )
+                    }
                 }
 
                 Msg.RequestImage -> {
@@ -662,7 +689,7 @@ class SessionTest {
         val _ = mapPut.invoke(field("picksWaits").get(session), UUID.randomUUID(), picksWait)
         val _ = mapPut.invoke(field("cachedTextureWaits").get(session), 7, cachedTextureWait)
 
-        (field("wearableSerial").get(session) as java.util.concurrent.atomic.AtomicLong).set(42L)
+        session.wornWearablesStore.setSerialForTest(42L)
         (field("cachedTextureSerial").get(session) as java.util.concurrent.atomic.AtomicInteger).set(9)
         (field("eventQueuePollCount").get(session) as java.util.concurrent.atomic.AtomicLong).set(15L)
         field("eventQueueRecoveryAttempts").setInt(session, 3)
@@ -696,7 +723,7 @@ class SessionTest {
         assertTrue((field("picksWaits").get(session) as Map<*, *>).isEmpty())
         assertTrue((field("cachedTextureWaits").get(session) as Map<*, *>).isEmpty())
 
-        assertEquals(1L, (field("wearableSerial").get(session) as java.util.concurrent.atomic.AtomicLong).get())
+        assertEquals(1L, session.wornWearablesStore.currentSerial())
         assertEquals(1, (field("cachedTextureSerial").get(session) as java.util.concurrent.atomic.AtomicInteger).get())
         assertEquals(0L, (field("eventQueuePollCount").get(session) as java.util.concurrent.atomic.AtomicLong).get())
         assertEquals(0, field("eventQueueRecoveryAttempts").getInt(session))

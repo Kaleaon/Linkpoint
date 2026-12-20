@@ -35,7 +35,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ChatVoiceBarTest {
 
     @get:Rule
@@ -275,6 +275,9 @@ class ChatVoiceBarTest {
         val host = app.host
         host.setVoicePttEnabled(false)
         host.session.voice.setMicrophoneMuted(true)
+        // Mode cycling is gated on an active voice channel; mount the bar
+        // in the connected state it is shown in during a call.
+        setVoiceState(host.session.voice, VoiceSessionState.CONNECTED)
 
         composeRule.setContent {
             LinkpointTheme(palette = Palettes.ALL.first()) {
@@ -310,6 +313,7 @@ class ChatVoiceBarTest {
         assertFalse(host.session.voice.pttEnabled.value)
         assertTrue(host.session.voice.microphoneMuted.value)
         val _ = modeButton.assertTextContains("MUTED", substring = true)
+        setVoiceState(host.session.voice, VoiceSessionState.IDLE)
     }
 
     @Test
@@ -363,6 +367,7 @@ class ChatVoiceBarTest {
         val host = app.host
         host.setVoicePttEnabled(false)
         host.session.voice.setMicrophoneMuted(true)
+        setVoiceState(host.session.voice, VoiceSessionState.CONNECTED)
 
         composeRule.setContent {
             LinkpointTheme(palette = Palettes.ALL.first()) {
@@ -387,6 +392,7 @@ class ChatVoiceBarTest {
         val _ = muteButton.performClick()
         composeRule.waitForIdle()
         assertTrue(host.session.voice.microphoneMuted.value)
+        setVoiceState(host.session.voice, VoiceSessionState.IDLE)
     }
 
     @Test

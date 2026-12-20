@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.benchmark.BenchmarkReporter
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.cache.AvatarPrefetchHooks
 import app.linkpoint.core.cache.BackgroundAssetCacheEngine
@@ -145,17 +146,64 @@ class AvatarPrefetchBenchmarkTest {
                 return elapsed
             }
 
-            // Warmup
-            val _ = measureNs(sparseScene, 30)
-            val _ = measureNs(denseScene, 30)
+            // Warmup, interleaved so neither scene gets a colder JIT than the other.
+            repeat(3) {
+                val _ = measureNs(sparseScene, 50)
+                val _ = measureNs(denseScene, 50)
+            }
 
-            val sparseNs = measureNs(sparseScene, 150)
-            val denseNs = measureNs(denseScene, 150)
-            val ratio = denseNs.toDouble() / sparseNs.coerceAtLeast(1L).toDouble()
-            println(
-                "AvatarPrefetchBenchmarkTest: sparse=${sparseNs / 150_000.0}us/pass, " +
-                    "dense(15k prims)=${denseNs / 150_000.0}us/pass, ratio=${"%.2f".format(ratio)}x",
+            // 40 batches so the reporter's nearest-rank p95 is the 38th sample, not the
+            // max (at 15 batches p95 == max). 100 passes per batch makes each sample
+            // multi-ms, so one scheduler/GC pause is a small fraction of a sample
+            // instead of several times a ~250-570 us 10-pass batch; the reported
+            // us/pass unit (and baseline median comparability) is unchanged.
+            // Sparse and dense batches are interleaved (alternating order) so each
+            // ratio sample pairs measurements taken back-to-back under the same
+            // runner conditions, instead of pairing an early sparse batch with a
+            // dense batch measured after all sparse batches finished.
+            val batches = 40
+            val passesPerBatch = 100
+            val sparseSamplesUs = DoubleArray(batches)
+            val denseSamplesUs = DoubleArray(batches)
+            for (i in 0 until batches) {
+                if (i % 2 == 0) {
+                    sparseSamplesUs[i] =
+                        measureNs(sparseScene, passesPerBatch).toDouble() / (passesPerBatch * 1_000.0)
+                    denseSamplesUs[i] =
+                        measureNs(denseScene, passesPerBatch).toDouble() / (passesPerBatch * 1_000.0)
+                } else {
+                    denseSamplesUs[i] =
+                        measureNs(denseScene, passesPerBatch).toDouble() / (passesPerBatch * 1_000.0)
+                    sparseSamplesUs[i] =
+                        measureNs(sparseScene, passesPerBatch).toDouble() / (passesPerBatch * 1_000.0)
+                }
+            }
+            val sparseMedianUs = sparseSamplesUs.sorted()[batches / 2]
+            val denseMedianUs = denseSamplesUs.sorted()[batches / 2]
+            val ratio = denseMedianUs / sparseMedianUs.coerceAtLeast(1e-6)
+            val ratioSamples = DoubleArray(batches) { i ->
+                denseSamplesUs[i] / sparseSamplesUs[i].coerceAtLeast(1e-6)
+            }
+
+            BenchmarkReporter.recordSamples(
+                suite = "AvatarPrefetchBenchmarkTest",
+                metric = "sparse_prefetch_pass",
+                unit = "us/pass",
+                samples = sparseSamplesUs,
             )
+            BenchmarkReporter.recordSamples(
+                suite = "AvatarPrefetchBenchmarkTest",
+                metric = "dense_15k_prefetch_pass",
+                unit = "us/pass",
+                samples = denseSamplesUs,
+            )
+            BenchmarkReporter.recordSamples(
+                suite = "AvatarPrefetchBenchmarkTest",
+                metric = "dense_to_sparse_ratio",
+                unit = "ratio",
+                samples = ratioSamples,
+            )
+
             // Adding 15,000 world prims must not cause O(worldPrims) scaling (full snapshot would be >10x slower).
             assertTrue(
                 "Expected dense/sparse ratio < 4.0x with indexed queries, got ${"%.2f".format(ratio)}x",

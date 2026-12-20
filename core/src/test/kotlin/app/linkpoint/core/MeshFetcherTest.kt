@@ -1,5 +1,7 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.cache.DiskByteCache
+import app.linkpoint.core.diagnostics.AssetPipelineTelemetry
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.MeshFetcher
 import kotlinx.coroutines.*
@@ -7,7 +9,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.Deflater
 
 /** Minimal binary-LLSD writer for building fixtures (same shape as MeshAndSceneTest's). */
@@ -18,6 +22,10 @@ private class MeshB {
     fun key(k: String) = apply {
         raw('k'.code).i32(k.length)
         out.write(k.toByteArray())
+    }
+    fun str(s: String) = apply {
+        raw('s'.code).i32(s.length)
+        out.write(s.toByteArray())
     }
     fun int(v: Int) = apply { raw('i'.code).i32(v) }
     fun real(v: Double) = apply {
@@ -267,6 +275,121 @@ class MeshFetcherTest {
         }
     }
 
+    private fun riggedAsset(
+        jointNames: List<String>,
+        vertexJointWeights: List<List<Pair<Int, Int>>>,
+    ): ByteArray {
+        val verts = intArrayOf(0, 0, 0, 65535, 0, 0, 0, 65535, 0, 65535, 65535, 0)
+        val weightsOut = ByteArrayOutputStream()
+        for (v in 0 until 4) {
+            val influences = vertexJointWeights[v]
+            for ((jointIdx, w16) in influences) {
+                weightsOut.write(jointIdx and 0xFF)
+                weightsOut.write(w16 and 0xFF)
+                weightsOut.write((w16 ushr 8) and 0xFF)
+            }
+            if (influences.size < 4) {
+                weightsOut.write(0xFF)
+            }
+        }
+        val submeshBytes = MeshB().arr(1).map(6)
+            .key("Position").bin(u16s(*verts))
+            .key("Normal").bin(u16s(32768, 32768, 65535, 32768, 32768, 65535, 32768, 32768, 65535, 32768, 32768, 65535))
+            .key("TexCoord0").bin(u16s(0, 0, 65535, 0, 0, 65535, 65535, 65535))
+            .key("TriangleList").bin(u16s(0, 1, 2, 1, 3, 2))
+            .key("PositionDomain").map(2)
+            .key("Min").arr(3).real(-0.5).real(-0.5).real(-0.5).endArr()
+            .key("Max").arr(3).real(0.5).real(0.5).real(0.5).endArr()
+            .endMap()
+            .key("Weights").bin(weightsOut.toByteArray())
+            .endMap().endArr().bytes()
+
+        val skinBuilder = MeshB().map(2)
+            .key("joint_names").arr(jointNames.size)
+        for (name in jointNames) {
+            skinBuilder.str(name)
+        }
+        skinBuilder.endArr().key("inverse_bind_matrix").arr(jointNames.size)
+        val identity = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        repeat(jointNames.size) {
+            skinBuilder.arr(16)
+            for (v in identity) skinBuilder.real(v)
+            skinBuilder.endArr()
+        }
+        val skinBytes = skinBuilder.endArr().endMap().bytes()
+
+        val high = deflate(submeshBytes)
+        val skin = deflate(skinBytes)
+        val header = MeshB().map(2)
+            .key("high_lod").map(2).key("offset").int(0).key("size").int(high.size).endMap()
+            .key("skin").map(2).key("offset").int(high.size).key("size").int(skin.size).endMap()
+            .endMap().bytes()
+        return header + high + skin
+    }
+
+    @Test fun peekIsHeadRiggedCachesRiggedHeadClassificationAndResetsOnClear() = runBlocking {
+        val headId = UUID(0L, 101L)
+        val bodyId = UUID(0L, 102L)
+        val headAsset = riggedAsset(
+            jointNames = listOf("mNeck", "mHead", "mFaceJaw"),
+            vertexJointWeights = listOf(
+                listOf(1 to 65535),
+                listOf(2 to 65535),
+                listOf(1 to 32768, 2 to 32767),
+                listOf(1 to 65535),
+            ),
+        )
+        val bodyAsset = riggedAsset(
+            jointNames = listOf("mChest", "mNeck", "mHead"),
+            vertexJointWeights = listOf(
+                listOf(0 to 65535),
+                listOf(0 to 65535),
+                listOf(0 to 65535),
+                listOf(1 to 55000, 2 to 10535),
+            ),
+        )
+        val gets = intArrayOf(0)
+        val http = FakeHttp { url, _ ->
+            gets[0]++
+            when {
+                url.contains(headId.toString()) -> HttpResponse(200, headAsset)
+                url.contains(bodyId.toString()) -> HttpResponse(200, bodyAsset)
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = MeshFetcher(http, scope, { "http://sim.test/GetMesh2" })
+        try {
+            assertFalse("Before decode, peekIsHeadRigged must return false without downloading", f.peekIsHeadRigged(headId))
+            assertFalse(f.peekIsHeadRigged(bodyId))
+            assertEquals("peekIsHeadRigged must never trigger a download", 0, gets[0])
+
+            val v0 = f.decodeCompletionVersion
+            val decodedHead = f.request(headId)!!.await().getOrThrow()
+            assertTrue(decodedHead.isRiggedHeadRegion)
+            assertTrue("Decoded head-weighted mesh must report peekIsHeadRigged == true", f.peekIsHeadRigged(headId))
+            val v1 = f.decodeCompletionVersion
+            assertTrue("decodeCompletionVersion must advance after head mesh decode", v1 > v0)
+
+            val decodedBody = f.request(bodyId)!!.await().getOrThrow()
+            assertFalse(decodedBody.isRiggedHeadRegion)
+            assertFalse("Mesh body with minor neck-seam mHead weight must report peekIsHeadRigged == false", f.peekIsHeadRigged(bodyId))
+            val v2 = f.decodeCompletionVersion
+            assertTrue(v2 > v1)
+
+            f.clear()
+            assertFalse("clear() must drop cached head-rigged flags", f.peekIsHeadRigged(headId))
+            assertTrue("clear() must advance decodeCompletionVersion", f.decodeCompletionVersion > v2)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     @Test fun updateCacheLimitsEnforcesMaxDecodedCacheBytesAndEvictsExcessImmediately() = runBlocking {
         val asset = twoLodAsset()
         val (f, scope) = fetcher(asset = asset)
@@ -300,6 +423,119 @@ class MeshFetcherTest {
             )
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test fun requestBeforeCapabilityArrivesWithDiskCacheEnabledDoesNotPoisonMesh() = runBlocking {
+        val tempDir = Files.createTempDirectory("mesh-fetcher-cap-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val asset = twoLodAsset()
+            val gets = intArrayOf(0)
+            val capRef = AtomicReference<String?>(null)
+            val http = FakeHttp { url, _ ->
+                if (url.contains("mesh_id=")) {
+                    gets[0]++
+                    HttpResponse(200, asset)
+                } else {
+                    HttpResponse(404, ByteArray(0))
+                }
+            }
+            val diskCache = DiskByteCache(tempDir, initialMaxBytes = 4L * 1024 * 1024)
+            val f = MeshFetcher(http, scope, { capRef.get() }, diskCache = diskCache)
+
+            // Simulate teleporting into a new region: capabilities are temporarily cleared
+            // while the renderer runs its first frame with an enabled disk cache.
+            // CapabilityAssetCache probes disk off-thread without blocking the render thread,
+            // misses, and fails transiently with NoCapabilityException — MeshFetcher must NOT
+            // retain that failure in decoded[key].
+            val initialAttempt = f.request(id, preferredLod = "high_lod")
+            assertNotNull(initialAttempt)
+            assertTrue("disk miss with null capability must fail transiently", initialAttempt!!.await().isFailure)
+            assertNull(f.peekNonBlocking(id, "high_lod"))
+            assertNull("missing capability must not record a permanent failure", f.failure(id))
+            assertEquals(0, gets[0])
+
+            // Once GetMesh2 arrives from /seed, the very next render-frame retry must download and decode.
+            capRef.set("http://sim.test/GetMesh2")
+            val decoded = f.request(id, preferredLod = "high_lod")!!.await().getOrThrow()
+            assertEquals("high_lod", decoded.lod)
+            assertSame(decoded, f.peekNonBlocking(id, "high_lod"))
+            assertNull(f.failure(id))
+            assertEquals(1, gets[0])
+
+            // Subsequent region with already-disk-cached asset can still be served while capability is null.
+            capRef.set(null)
+            val f2 = MeshFetcher(http, scope, { capRef.get() }, diskCache = diskCache)
+            val cached = f2.request(id, preferredLod = "high_lod")!!.await().getOrThrow()
+            assertEquals("high_lod", cached.lod)
+            assertEquals("disk cache hit must not issue a second HTTP GET", 1, gets[0])
+
+            // Simulate 10 consecutive teleports where each region has a distinct mesh UUID
+            // and the renderer attempts a fetch while capabilities are temporarily cleared.
+            for (regionIndex in 1..10) {
+                val regionMeshId = UUID(0xD0D0D0D0L, regionIndex.toLong())
+                capRef.set(null)
+                assertTrue(f.request(regionMeshId, preferredLod = "high_lod")!!.await().isFailure)
+                assertNull("region $regionIndex must not be poisoned by null capability", f.failure(regionMeshId))
+
+                capRef.set("http://sim.test/GetMesh2?region=$regionIndex")
+                val regionDecoded = f.request(regionMeshId, preferredLod = "high_lod")!!.await().getOrThrow()
+                assertEquals("high_lod", regionDecoded.lod)
+                assertNull(f.failure(regionMeshId))
+            }
+            assertEquals("all 10 teleported regions must issue distinct /mesh requests", 11, gets[0])
+        } finally {
+            scope.cancel()
+            val _ = tempDir.deleteRecursively()
+        }
+    }
+
+    @Test fun telemetrySnapshotTracksRamHitsDiskHitsMissesHttpErrorsAndDecodeLatency() = runBlocking {
+        val tempDir = Files.createTempDirectory("mesh-fetcher-telemetry-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val asset = twoLodAsset()
+            val errorId = UUID(0xE0E0E0E0L, 99L)
+            val gets = intArrayOf(0)
+            val http = FakeHttp { url, _ ->
+                gets[0]++
+                if (url.contains(errorId.toString())) {
+                    HttpResponse(500, ByteArray(0))
+                } else {
+                    HttpResponse(200, asset)
+                }
+            }
+            val diskCache = DiskByteCache(tempDir, initialMaxBytes = 4L * 1024 * 1024)
+            val f1 = MeshFetcher(http, scope, { "http://sim.test/GetMesh2" }, diskCache = diskCache)
+
+            val _ = f1.request(id, preferredLod = "high_lod")!!.await().getOrThrow()
+            val _ = f1.peek(id, "high_lod")
+            val _ = f1.request(errorId, preferredLod = "high_lod")!!.await()
+
+            val snap1 = f1.telemetrySnapshot()
+            assertTrue("Expected at least 1 RAM hit from peek(), got ${snap1.ramHits}", snap1.ramHits >= 1L)
+            assertTrue("Expected at least 2 cache misses, got ${snap1.misses}", snap1.misses >= 2L)
+            assertTrue("Expected at least 1 HTTP error for 500 response, got ${snap1.httpErrors}", snap1.httpErrors >= 1L)
+            assertEquals("Active HTTP requests must settle to 0", 0, snap1.activeHttpRequests)
+            assertTrue("Expected at least 1 mesh decode, got ${snap1.decodeCount}", snap1.decodeCount >= 1L)
+            assertTrue("Decode avg ms must be non-negative", snap1.decodeAvgMs >= 0f)
+            assertTrue("Decode max ms must be >= avg ms", snap1.decodeMaxMs >= snap1.decodeAvgMs)
+
+            // Second fetcher sharing the same disk cache must record a disk hit with no extra HTTP GET.
+            val getsBeforeDiskHit = gets[0]
+            val f2 = MeshFetcher(http, scope, { "http://sim.test/GetMesh2" }, diskCache = diskCache)
+            val _ = f2.request(id, preferredLod = "high_lod")!!.await().getOrThrow()
+            assertEquals("Disk cache hit must not issue HTTP GET", getsBeforeDiskHit, gets[0])
+            val snap2 = f2.telemetrySnapshot()
+            assertTrue("Expected disk hit on second fetcher, got ${snap2.diskHits}", snap2.diskHits >= 1L)
+
+            val pipeline = AssetPipelineTelemetry(meshes = snap1)
+            assertTrue(pipeline.hasAnyActivity)
+            assertNotNull(pipeline.ramHitRate)
+        } finally {
+            scope.cancel()
+            val _ = tempDir.deleteRecursively()
         }
     }
 }

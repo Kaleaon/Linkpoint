@@ -121,10 +121,23 @@ class PrivacyShieldTest {
         val shieldOff = PrivacyShieldState(manualEnabled = false)
         val shieldOn = PrivacyShieldState(manualEnabled = true)
 
-        assertEquals("L$ 4250", shieldOff.formatBalance(4250, "L$ ••••"))
-        assertEquals("L$ —", shieldOff.formatBalance(null, "L$ ••••"))
-        assertEquals("L$ ••••", shieldOn.formatBalance(4250, "L$ ••••"))
-        assertEquals("L$ ••••", shieldOn.formatBalance(null, "L$ ••••"))
+        assertEquals("L$ 4,250", shieldOff.formatBalance(4250, "L$ ••••", java.util.Locale.US))
+        assertEquals("L$ 4.250", shieldOff.formatBalance(4250, "L$ ••••", java.util.Locale.GERMANY))
+        val arabicLocale = java.util.Locale.forLanguageTag("ar-EG")
+        val arabicBalance = shieldOff.formatBalance(4250, "L$ ••••", arabicLocale)
+        assertTrue(
+            "Arabic RTL balance should be wrapped in Unicode LRI/PDI isolation: $arabicBalance",
+            arabicBalance.startsWith("\u2066") && arabicBalance.endsWith("\u2069"),
+        )
+        assertTrue(
+            "Arabic RTL balance should preserve L$ token and grouped digits: $arabicBalance",
+            arabicBalance.contains("L$ "),
+        )
+        val arabicNullBalance = shieldOff.formatBalance(null, "L$ ••••", arabicLocale)
+        assertEquals("\u2066L$ —\u2069", arabicNullBalance)
+        assertEquals("L$ —", shieldOff.formatBalance(null, "L$ ••••", java.util.Locale.US))
+        assertEquals("L$ ••••", shieldOn.formatBalance(4250, "L$ ••••", java.util.Locale.US))
+        assertEquals("L$ ••••", shieldOn.formatBalance(null, "L$ ••••", java.util.Locale.US))
 
         val entry = ChatEntry(
             id = 42L,
@@ -430,8 +443,160 @@ class PrivacyShieldTest {
     }
 
     @Test
+    fun perWindowRecordingTokensKeepShieldActiveAcrossMainStopAndMultipleBubbles() {
+        val stateChanges = mutableListOf<PrivacyShieldState>()
+        val controller = PrivacyShieldController(
+            initialManualEnabled = false,
+            persistManualEnabled = {},
+            onStateChanged = { stateChanges += it },
+        )
+        val mainToken = Any()
+        val bubbleOneToken = Any()
+        val bubbleTwoToken = Any()
+
+        // MainActivity starts recording -> shield activates once.
+        controller.onScreenRecordingStateChanged(mainToken, true)
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertTrue(controller.state.value.isActive)
+        assertEquals(1, stateChanges.size)
+
+        // Bubble 1 and Bubble 2 also report recording -> no redundant state emissions.
+        controller.onScreenRecordingStateChanged(bubbleOneToken, true)
+        controller.onScreenRecordingStateChanged(bubbleTwoToken, true)
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertEquals(1, stateChanges.size)
+
+        // MainActivity stops and unregisters its bridge -> protection stays active for open bubbles.
+        controller.onScreenRecordingStateChanged(mainToken, false)
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertTrue(controller.state.value.isActive)
+        assertEquals(1, stateChanges.size)
+
+        // Closing Bubble 1 keeps protection active while Bubble 2 remains visible.
+        controller.onScreenRecordingStateChanged(bubbleOneToken, false)
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertTrue(controller.state.value.isActive)
+        assertEquals(1, stateChanges.size)
+
+        // Closing the last active window clears automatic recording protection.
+        controller.onScreenRecordingStateChanged(bubbleTwoToken, false)
+        assertFalse(controller.state.value.screenRecordingActive)
+        assertFalse(controller.state.value.isActive)
+        assertEquals(2, stateChanges.size)
+
+        // Removing an already-removed or unknown token is a no-op.
+        controller.onScreenRecordingStateChanged(bubbleTwoToken, false)
+        controller.onScreenRecordingStateChanged(Any(), false)
+        assertFalse(controller.state.value.screenRecordingActive)
+        assertEquals(2, stateChanges.size)
+    }
+
+    @Test
+    fun lastWindowStopRestoresManualPrivacyShieldPreference() {
+        var persistedManual = true
+        val controller = PrivacyShieldController(
+            initialManualEnabled = persistedManual,
+            persistManualEnabled = { persistedManual = it },
+        )
+        val mainToken = Any()
+        val bubbleToken = Any()
+
+        controller.onScreenRecordingStateChanged(mainToken, true)
+        controller.onScreenRecordingStateChanged(bubbleToken, true)
+        controller.onScreenRecordingStateChanged(mainToken, false)
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertTrue(controller.state.value.isActive)
+
+        // Last window stops recording -> manualEnabled stays true and shield remains active.
+        controller.onScreenRecordingStateChanged(bubbleToken, false)
+        assertFalse(controller.state.value.screenRecordingActive)
+        assertTrue(controller.state.value.manualEnabled)
+        assertTrue(controller.state.value.isActive)
+        assertTrue(persistedManual)
+    }
+
+    @Test
+    fun screenshotNoticeIsSuppressedWhileBubbleRecordingRemainsActive() {
+        val controller = PrivacyShieldController(
+            initialManualEnabled = false,
+            persistManualEnabled = {},
+        )
+        val mainToken = Any()
+        val bubbleToken = Any()
+
+        // Screenshot while inactive shows the reminder banner.
+        controller.onScreenCaptured()
+        assertTrue(controller.state.value.screenshotNoticeVisible)
+
+        // Bubble reporting active recording clears any pending screenshot banner.
+        controller.onScreenRecordingStateChanged(bubbleToken, true)
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertFalse(controller.state.value.screenshotNoticeVisible)
+
+        // MainActivity stopping does not clear bubble recording, so screenshots stay suppressed.
+        controller.onScreenRecordingStateChanged(mainToken, true)
+        controller.onScreenRecordingStateChanged(mainToken, false)
+        controller.onScreenCaptured()
+        assertTrue(controller.state.value.screenRecordingActive)
+        assertFalse(controller.state.value.screenshotNoticeVisible)
+
+        // Once the bubble stops recording, a new screenshot surfaces the notice again.
+        controller.onScreenRecordingStateChanged(bubbleToken, false)
+        assertFalse(controller.state.value.screenRecordingActive)
+        controller.onScreenCaptured()
+        assertTrue(controller.state.value.screenshotNoticeVisible)
+    }
+
+    @Test
     fun privacyShieldManualPrefKeyIsAllowlistedInPrefsKeyRegistry() {
         assertFalse(PrefsKeyRegistry.isExcludedKey(Prefs.KEY_PRIVACY_SHIELD_MANUAL_ENABLED))
         assertNotNull(PrefsKeyRegistry.resolve(Prefs.KEY_PRIVACY_SHIELD_MANUAL_ENABLED))
+    }
+
+    @Test
+    fun headerPillTapDisablesManualShieldOnlyWhenScreenRecordingIsInactive() {
+        var disableCalls = 0
+
+        // Inactive shield -> no-op.
+        assertEquals(
+            PrivacyShieldPolicy.HeaderTapOutcome.NO_OP,
+            PrivacyShieldPolicy.handleHeaderPillTap(PrivacyShieldState()) {
+                disableCalls += 1
+            },
+        )
+        assertEquals(0, disableCalls)
+
+        // Manual shield without screen recording -> disables manual shield.
+        assertEquals(
+            PrivacyShieldPolicy.HeaderTapOutcome.DISABLED_MANUAL,
+            PrivacyShieldPolicy.handleHeaderPillTap(
+                PrivacyShieldState(manualEnabled = true, screenRecordingActive = false),
+            ) {
+                disableCalls += 1
+            },
+        )
+        assertEquals(1, disableCalls)
+
+        // Automatic screen recording protection -> stays active, shows notice, does not disable.
+        assertEquals(
+            PrivacyShieldPolicy.HeaderTapOutcome.SHOW_RECORDING_LOCKED_NOTICE,
+            PrivacyShieldPolicy.handleHeaderPillTap(
+                PrivacyShieldState(manualEnabled = false, screenRecordingActive = true),
+            ) {
+                disableCalls += 1
+            },
+        )
+        assertEquals(1, disableCalls)
+
+        // Both manual and screen recording active -> keeps manual untouched while recording is active.
+        assertEquals(
+            PrivacyShieldPolicy.HeaderTapOutcome.SHOW_RECORDING_LOCKED_NOTICE,
+            PrivacyShieldPolicy.handleHeaderPillTap(
+                PrivacyShieldState(manualEnabled = true, screenRecordingActive = true),
+            ) {
+                disableCalls += 1
+            },
+        )
+        assertEquals(1, disableCalls)
     }
 }

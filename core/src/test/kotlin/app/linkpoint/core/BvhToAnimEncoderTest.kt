@@ -87,4 +87,69 @@ class BvhToAnimEncoderTest {
             BvhToAnimEncoder.encodeBvh(tooLongBvh)
         }
     }
+
+    @Test
+    fun poserBvhDelegatesToSlBasisSubtractsHipHeightAndStripsUnmovedLimbs() {
+        val poserBvh = """
+            HIERARCHY
+            ROOT hips
+            {
+              OFFSET 0.0 40.0 0.0
+              CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+              JOINT waist
+              {
+                OFFSET 0.0 5.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 5.0 0.0
+                }
+              }
+              JOINT lThigh
+              {
+                OFFSET 4.0 -2.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 -18.0 0.0
+                }
+              }
+            }
+            MOTION
+            Frames: 3
+            Frame Time: 0.25
+            0.0 40.0 0.0  0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0
+            0.0 42.0 0.0  0.0 0.0 90.0  0.0 90.0 0.0  0.0 0.0 0.0
+            0.0 40.0 0.0  0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val encoded = BvhToAnimEncoder.encodeBvh(
+            poserBvh,
+            BvhEncodeOptions(priority = 4, loop = true, loopInFraction = 0.5f, loopOutFraction = 1.0f),
+        )
+        assertEquals(3, encoded.frameCount)
+        assertEquals(2, encoded.jointCount)
+        assertEquals(0.5f, encoded.durationSec, 1e-4f)
+
+        val decoded = AnimDecoder.decode(encoded.animBytes)
+        assertEquals(listOf("mPelvis", "mTorso"), decoded.joints.map { it.name })
+        assertEquals(0.25f, decoded.loopInPoint, 1e-3f)
+        assertEquals(0.5f, decoded.loopOutPoint, 1e-3f)
+
+        val pelvis = decoded.joints[0]
+        assertEquals(0f, pelvis.positions[0].position.x, 1e-3f)
+        assertEquals(0f, pelvis.positions[0].position.y, 1e-3f)
+        assertEquals(0f, pelvis.positions[0].position.z, 1e-3f)
+        assertEquals(2f * 0.0254f, pelvis.positions[1].position.z, 1e-3f)
+        // BVH Yrotation (yaw) -> SL Z axis.
+        assertEquals(0f, pelvis.rotations[1].rotation.x, 1e-2f)
+        assertEquals(0f, pelvis.rotations[1].rotation.y, 1e-2f)
+        assertEquals(0.7071f, pelvis.rotations[1].rotation.z, 1e-2f)
+
+        // BVH Xrotation (pitch) -> SL Y axis.
+        val torso = decoded.joints[1]
+        assertEquals(0f, torso.rotations[1].rotation.x, 1e-2f)
+        assertEquals(0.7071f, torso.rotations[1].rotation.y, 1e-2f)
+        assertEquals(0f, torso.rotations[1].rotation.z, 1e-2f)
+    }
 }

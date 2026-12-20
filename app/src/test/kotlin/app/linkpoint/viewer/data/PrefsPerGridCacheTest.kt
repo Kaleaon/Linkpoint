@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.login.AccountKey
 import app.linkpoint.core.login.Grid
+import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.model.NotificationCategory
 import app.linkpoint.core.model.NotificationKind
 import app.linkpoint.core.model.NotificationRecord
@@ -404,6 +405,10 @@ class PrefsPerGridCacheTest {
         prefs.saveAssetBlacklist(customAcct, listOf(AssetBlacklistEntry(agentId, "Blocked", AssetBlacklistType.OBJECT, "Reg", 1L)))
         prefs.saveAvatarOverrides(mapOf(agentId to AvatarRenderOverride.ALWAYS_RENDER), customScope)
         prefs.setAvatarHoverHeight(agentId, 0.3f, customScope)
+        val agniOutfitId = UUID.randomUUID()
+        val customOutfitId = UUID.randomUUID()
+        prefs.savePinnedOutfitIds(agniAcct, setOf(agniOutfitId))
+        prefs.savePinnedOutfitIds(customAcct, setOf(customOutfitId))
 
         // Seed ephemeral session caches on both grids + dead last_mute_crc.
         sp.data["last_mute_crc"] = 42L
@@ -427,6 +432,8 @@ class PrefsPerGridCacheTest {
         prefs.saveNotifications(agentId, sampleNotif, customScope)
         prefs.saveCachedFavoriteLandmarks(Grid.AGNI.key, "Jane Resident", listOf(CachedFavoriteLandmark("A", "Ahern", 1, 2, 3)))
         prefs.saveCachedFavoriteLandmarks(customGrid.key, "Jane Resident", listOf(CachedFavoriteLandmark("C", "CustomReg", 1, 2, 3)))
+        prefs.saveCachedOutfitMetadata(agniAcct, listOf(CachedOutfitMetadata(agniOutfitId, "Agni Look", 5)))
+        prefs.saveCachedOutfitMetadata(customAcct, listOf(CachedOutfitMetadata(customOutfitId, "Custom Look", 3)))
         prefs.saveRecentTeleportLocations(Grid.AGNI.key, listOf(TeleportHistoryEntry("Ahern", 1L, 1f, 2f, 3f, 100L)))
         prefs.saveRecentTeleportLocations(customGrid.key, listOf(TeleportHistoryEntry("CustomReg", 2L, 1f, 2f, 3f, 200L)))
 
@@ -437,15 +444,17 @@ class PrefsPerGridCacheTest {
         assertNull(prefs.loadCachedMuteList(agentId, customScope))
         assertNull(prefs.loadNotifications(agentId, customScope))
         assertTrue(prefs.loadCachedFavoriteLandmarks(customGrid.key, "Jane Resident").isEmpty())
+        assertTrue(prefs.loadCachedOutfitMetadata(customAcct).isEmpty())
         assertTrue(prefs.loadRecentTeleportLocations(customGrid.key).isEmpty())
 
         // Agni session caches untouched.
         assertNotNull(prefs.loadCachedMuteList(agentId, agniScope))
         assertNotNull(prefs.loadNotifications(agentId, agniScope))
         assertEquals(1, prefs.loadCachedFavoriteLandmarks(Grid.AGNI.key, "Jane Resident").size)
+        assertEquals(listOf(CachedOutfitMetadata(agniOutfitId, "Agni Look", 5)), prefs.loadCachedOutfitMetadata(agniAcct))
         assertEquals(1, prefs.loadRecentTeleportLocations(Grid.AGNI.key).size)
 
-        // Shared prefs, credentials, ToS, AO, blacklist, overrides, hover heights preserved.
+        // Shared prefs, credentials, ToS, AO, blacklist, overrides, hover heights, pinned outfits preserved.
         assertEquals("lcars", prefs.paletteKey)
         assertTrue(prefs.tosAccepted(customGrid.key))
         assertTrue(sp.contains(customPwdKey))
@@ -453,6 +462,8 @@ class PrefsPerGridCacheTest {
         assertEquals(1, prefs.loadAssetBlacklist(customAcct).size)
         assertEquals(mapOf(agentId to AvatarRenderOverride.ALWAYS_RENDER), prefs.loadAvatarOverrides(customScope))
         assertEquals(0.3f, prefs.avatarHoverHeight(agentId, customScope), 0.0001f)
+        assertEquals(setOf(agniOutfitId), prefs.loadPinnedOutfitIds(agniAcct))
+        assertEquals(setOf(customOutfitId), prefs.loadPinnedOutfitIds(customAcct))
 
         // Clear ALL grid session caches.
         sp.data["last_mute_crc"] = 77L
@@ -462,14 +473,17 @@ class PrefsPerGridCacheTest {
         assertNull(prefs.loadCachedMuteList(agentId, agniScope))
         assertNull(prefs.loadNotifications(agentId, agniScope))
         assertTrue(prefs.loadCachedFavoriteLandmarks(Grid.AGNI.key, "Jane Resident").isEmpty())
+        assertTrue(prefs.loadCachedOutfitMetadata(agniAcct).isEmpty())
         assertTrue(prefs.loadRecentTeleportLocations(Grid.AGNI.key).isEmpty())
 
-        // Shared prefs, credentials, ToS, AO, blacklist, overrides, hover heights STILL preserved.
+        // Shared prefs, credentials, ToS, AO, blacklist, overrides, hover heights, pinned outfits STILL preserved.
         assertEquals("lcars", prefs.paletteKey)
         assertTrue(prefs.tosAccepted(Grid.AGNI.key))
         assertTrue(sp.contains(agniPwdKey))
         assertEquals("agni-ao", prefs.loadAoProfile(agniAcct).activeSetId)
         assertEquals(1, prefs.loadAssetBlacklist(customAcct).size)
+        assertEquals(setOf(agniOutfitId), prefs.loadPinnedOutfitIds(agniAcct))
+        assertEquals(setOf(customOutfitId), prefs.loadPinnedOutfitIds(customAcct))
     }
 
     @Test
@@ -705,6 +719,10 @@ class PrefsPerGridCacheTest {
         val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
         val cloneScope = GridCacheKey.fromGrid(agniClone)
         assertTrue("Expected clone canonical scope to start with agni_", cloneScope.startsWith("agni_"))
+        val agniAcct = prefs.canonicalAccountScope(Grid.AGNI.key, "Bob Resident")
+        val cloneAcct = prefs.canonicalAccountScope(agniClone.key, "Bob Resident")
+        val agniOutfitId = UUID.randomUUID()
+        val cloneOutfitId = UUID.randomUUID()
 
         val notif = PersistedNotifications(emptyList(), false)
         prefs.saveCachedMuteList(agentId, "1 $agentId Agni|0\n", 10L, agniScope)
@@ -713,6 +731,8 @@ class PrefsPerGridCacheTest {
         prefs.saveNotifications(agentId, notif, cloneScope)
         prefs.saveCachedFavoriteLandmarks(Grid.AGNI.key, "Bob Resident", listOf(CachedFavoriteLandmark("A", "Ahern", 1, 2, 3)))
         prefs.saveCachedFavoriteLandmarks(agniClone.key, "Bob Resident", listOf(CachedFavoriteLandmark("C", "CloneReg", 4, 5, 6)))
+        prefs.saveCachedOutfitMetadata(agniAcct, listOf(CachedOutfitMetadata(agniOutfitId, "Agni Look", 2)))
+        prefs.saveCachedOutfitMetadata(cloneAcct, listOf(CachedOutfitMetadata(cloneOutfitId, "Clone Look", 4)))
         prefs.saveRecentTeleportLocations(Grid.AGNI.key, listOf(TeleportHistoryEntry("Ahern", 1L, 1f, 2f, 3f, 100L)))
         prefs.saveRecentTeleportLocations(agniClone.key, listOf(TeleportHistoryEntry("CloneReg", 2L, 1f, 2f, 3f, 200L)))
 
@@ -722,12 +742,14 @@ class PrefsPerGridCacheTest {
         assertNull(prefs.loadCachedMuteList(agentId, agniScope))
         assertNull(prefs.loadNotifications(agentId, agniScope))
         assertTrue(prefs.loadCachedFavoriteLandmarks(Grid.AGNI.key, "Bob Resident").isEmpty())
+        assertTrue(prefs.loadCachedOutfitMetadata(agniAcct).isEmpty())
         assertTrue(prefs.loadRecentTeleportLocations(Grid.AGNI.key).isEmpty())
 
         // agni_opensim_example_8002-<16hex> session caches completely untouched.
         assertEquals(20L, prefs.loadCachedMuteList(agentId, cloneScope)?.crc)
         assertNotNull(prefs.loadNotifications(agentId, cloneScope))
         assertEquals(1, prefs.loadCachedFavoriteLandmarks(agniClone.key, "Bob Resident").size)
+        assertEquals(listOf(CachedOutfitMetadata(cloneOutfitId, "Clone Look", 4)), prefs.loadCachedOutfitMetadata(cloneAcct))
         assertEquals(1, prefs.loadRecentTeleportLocations(agniClone.key).size)
     }
 
@@ -870,6 +892,68 @@ class PrefsPerGridCacheTest {
         assertTrue(viewerHostSrc.contains("chatLogStore.clearGrid("))
         assertTrue(viewerHostSrc.contains("recentTeleportLocations.value = prefs.loadRecentTeleportLocations(prefs.gridKey)"))
         assertTrue(viewerHostSrc.contains("switchActiveGridCacheLocked(Grid.AGNI)"))
+    }
+
+    @Test
+    fun removeCustomGridSkipsSharedScopeCachePurgeWhenSurvivingGridAliasesCacheKey() {
+        val sp = PerGridTestSharedPreferences()
+        val prefs = Prefs(sp)
+        val sharedAgentId = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        val localScope = GridCacheKey.fromGrid(Grid.LOCAL)
+
+        prefs.gridKey = Grid.LOCAL.key
+        prefs.activeGridCacheKey = localScope
+        prefs.muteCacheStore.save(sharedAgentId, "1 $sharedAgentId LocalMuted|0\n", 777L)
+        prefs.saveAvatarOverrides(mapOf(sharedAgentId to AvatarRenderOverride.ALWAYS_RENDER), localScope)
+        val tpEntry = TeleportHistoryEntry("LocalRegion", 42L, 128f, 128f, 25f, 1_700_000_010_000L)
+        prefs.saveRecentTeleportLocations(Grid.LOCAL.key, listOf(tpEntry))
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(Grid.LOCAL.key, Grid.LOCAL.label, "Local Resident"))
+
+        // Deleting legacy "mock" (which resolves to Grid.LOCAL's GridCacheKey) must leave Grid.LOCAL's caches intact.
+        val _ = prefs.removeCustomGrid(Grid.LEGACY_MOCK_KEY)
+
+        assertEquals(localScope, prefs.activeGridCacheKey)
+        assertEquals(777L, prefs.loadCachedMuteList(sharedAgentId, localScope)?.crc)
+        assertEquals(mapOf(sharedAgentId to AvatarRenderOverride.ALWAYS_RENDER), prefs.loadAvatarOverrides(localScope))
+        assertEquals(listOf(tpEntry), prefs.loadRecentTeleportLocations(Grid.LOCAL.key))
+        assertEquals(listOf(Grid.LOCAL.key), prefs.loadSavedAccounts().map { it.gridKey })
+
+        // Deleting a built-in preset key directly must also preserve its own caches and saved accounts.
+        val _ = prefs.removeCustomGrid(Grid.LOCAL.key)
+        assertEquals(localScope, prefs.activeGridCacheKey)
+        assertEquals(777L, prefs.loadCachedMuteList(sharedAgentId, localScope)?.crc)
+        assertEquals(listOf(Grid.LOCAL.key), prefs.loadSavedAccounts().map { it.gridKey })
+
+        // Adding and removing a custom-* grid whose login URI matches a built-in preset must share
+        // the preset cache namespace and leave the built-in preset's caches intact on removal.
+        val osgridScope = GridCacheKey.fromGrid(Grid.OSGRID)
+        val osgridAgentId = UUID.fromString("33333333-4444-5555-6666-777777777777")
+        val osgridTpEntry = TeleportHistoryEntry("OSgridPlaza", 99L, 128f, 128f, 25f, 1_700_000_020_000L)
+        prefs.gridKey = Grid.OSGRID.key
+        prefs.activeGridCacheKey = osgridScope
+        prefs.muteCacheStore.save(osgridAgentId, "1 $osgridAgentId OSgridMuted|0\n", 888L)
+        prefs.saveAvatarOverrides(mapOf(osgridAgentId to AvatarRenderOverride.ALWAYS_RENDER), osgridScope)
+        prefs.saveRecentTeleportLocations(Grid.OSGRID.key, listOf(osgridTpEntry))
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(Grid.OSGRID.key, Grid.OSGRID.label, "OSgrid Resident"))
+
+        val aliasingCustomGrid = Grid(
+            key = LoginClient.customGridKey(Grid.OSGRID.loginUrl, "osgrid-alias"),
+            label = "My OSgrid Alias",
+            loginUrl = "HTTPS://LOGIN.OSGRID.ORG:443/",
+        )
+        assertEquals(osgridScope, GridCacheKey.fromGrid(aliasingCustomGrid))
+        val _ = prefs.addCustomGrid(aliasingCustomGrid)
+        assertTrue(prefs.loadCustomGrids().any { it.key == aliasingCustomGrid.key })
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(aliasingCustomGrid.key, aliasingCustomGrid.label, "Alias Resident"))
+
+        val remainingCustom = prefs.removeCustomGrid(aliasingCustomGrid.key)
+        assertTrue(remainingCustom.none { it.key == aliasingCustomGrid.key })
+        assertEquals(osgridScope, prefs.activeGridCacheKey)
+        assertEquals(888L, prefs.loadCachedMuteList(osgridAgentId, osgridScope)?.crc)
+        assertEquals(mapOf(osgridAgentId to AvatarRenderOverride.ALWAYS_RENDER), prefs.loadAvatarOverrides(osgridScope))
+        assertEquals(listOf(osgridTpEntry), prefs.loadRecentTeleportLocations(Grid.OSGRID.key))
+        assertTrue(prefs.loadSavedAccounts().any { it.gridKey == Grid.OSGRID.key })
+        assertTrue(prefs.loadSavedAccounts().none { it.gridKey == aliasingCustomGrid.key })
     }
 
     private fun PerGridTestSharedPreferences.keysContaining(fragment: String): Boolean = data.keys.any { it.contains(fragment) && it != "custom_grids" && it != "saved_account_profiles" }

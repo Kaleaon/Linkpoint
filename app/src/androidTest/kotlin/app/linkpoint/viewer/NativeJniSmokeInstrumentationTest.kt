@@ -1,24 +1,37 @@
 package app.linkpoint.viewer
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.linkpoint.core.audio.WavPcmParser
 import app.linkpoint.core.image.J2kDecoder
 import app.linkpoint.core.image.J2kEncoder
 import app.linkpoint.core.image.J2kException
 import app.linkpoint.core.image.TexturePixelFormat
 import app.linkpoint.core.image.TextureUsage
 import app.linkpoint.core.voice.VoiceProcessingSettings
+import app.linkpoint.viewer.audio.AndroidVorbisAudioTranscoder
+import app.linkpoint.viewer.audio.NativeVorbisEncoder
+import app.linkpoint.viewer.ui.AssetUploadLogic
+import app.linkpoint.viewer.ui.MeshConversionStage
+import app.linkpoint.viewer.ui.UploadAssetKind
 import app.linkpoint.viewer.voice.LinkpointAudioProcessingFactory
 import app.linkpoint.viewer.voice.NativeVoiceApmBridge
 import app.linkpoint.viewer.world.NativeJ2kDecoder
 import app.linkpoint.viewer.world.NativeTextureCompressor
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @RunWith(AndroidJUnit4::class)
 class NativeJniSmokeInstrumentationTest {
@@ -215,5 +228,215 @@ class NativeJniSmokeInstrumentationTest {
             ),
         )
         factory.release()
+    }
+
+    @Test
+    fun nativeVorbisEncoderTranscodes8Bit16Bit24BitWavAndPassesUploadReadiness() = runBlocking {
+        assertTrue(
+            "Expected liblinkpoint_vorbis.so to load and report available on Android runtime",
+            NativeVorbisEncoder.isAvailable,
+        )
+
+        val transcoder = AndroidVorbisAudioTranscoder()
+        val cases = listOf(
+            Triple("mono8_44k.wav", 1, 8) to 44_100,
+            Triple("stereo16_48k.wav", 2, 16) to 48_000,
+            Triple("mono24_22k.wav", 1, 24) to 22_050,
+        )
+
+        for ((spec, sampleRate) in cases) {
+            val (fileName, channels, bitsPerSample) = spec
+            val wavBytes = buildSineWav(
+                channels = channels,
+                sampleRate = sampleRate,
+                bitsPerSample = bitsPerSample,
+                durationSec = 1.0f,
+                freqHz = 440.0,
+            )
+            val result = transcoder.transcodeToVorbis(wavBytes, fileName)
+            assertFalse("Expected WAV transcode (wasAlreadyOgg=false) for $fileName", result.wasAlreadyOgg)
+            assertEquals(WavPcmParser.SL_SAMPLE_RATE_HZ, result.sampleRateHz)
+            assertEquals(1, result.channels)
+            assertEquals(1.0f, result.durationSec, 0.02f)
+            assertTrue("Expected OggS container for $fileName", WavPcmParser.isOggContainer(result.oggVorbisBytes))
+
+            val oggStats = parseOggVorbisStreamStats(result.oggVorbisBytes)
+            assertTrue("Missing BOS page for $fileName", oggStats.sawBos)
+            assertTrue("Missing EOS page for $fileName", oggStats.sawEos)
+            assertTrue("Missing Vorbis ID header for $fileName", oggStats.sawIdHeader)
+            assertTrue("Missing Vorbis comment header for $fileName", oggStats.sawCommentHeader)
+            assertTrue("Missing Vorbis setup header for $fileName", oggStats.sawSetupHeader)
+            assertTrue("Expected non-empty audio pages for $fileName", oggStats.audioPages > 0)
+            assertTrue(
+                "Expected final granule near 44100 samples for $fileName, got ${oggStats.lastGranule}",
+                oggStats.lastGranule in 43_000L..45_200L,
+            )
+
+            val inspection = AssetUploadLogic.inspectSound(wavBytes, fileName, transcoded = result)
+            assertTrue("Expected isGridUploadable=true for $fileName", inspection.isGridUploadable)
+            assertTrue("Expected wasTranscoded=true for $fileName", inspection.wasTranscoded)
+            assertTrue(
+                "Expected isPayloadReadyForQuote=true for $fileName",
+                AssetUploadLogic.isPayloadReadyForQuote(
+                    kind = UploadAssetKind.SOUND,
+                    meshStage = MeshConversionStage.NO_FILE,
+                    inspection = inspection,
+                    rawBytes = wavBytes,
+                    parseError = null,
+                ),
+            )
+
+            // Pre-encoded .ogg passthrough must preserve bytes unchanged.
+            val passthrough = transcoder.transcodeToVorbis(result.oggVorbisBytes, "already.ogg")
+            assertTrue(passthrough.wasAlreadyOgg)
+            assertArrayEquals(result.oggVorbisBytes, passthrough.oggVorbisBytes)
+        }
+
+        // Invalid and over-length inputs must fail gracefully with explicit error statuses.
+        val emptyErr = NativeVorbisEncoder.encodePcm16Mono(ShortArray(0))
+        assertEquals(
+            NativeVorbisEncoder.Status.INVALID_INPUT,
+            (emptyErr as NativeVorbisEncoder.EncodeResult.Error).status,
+        )
+        val overErr = NativeVorbisEncoder.encodePcm16Mono(
+            ShortArray(NativeVorbisEncoder.MAX_SECOND_LIFE_SAMPLES + 1),
+        )
+        assertEquals(
+            NativeVorbisEncoder.Status.DURATION_TOO_LONG,
+            (overErr as NativeVorbisEncoder.EncodeResult.Error).status,
+        )
+    }
+
+    private data class OggStreamStats(
+        val sawBos: Boolean,
+        val sawEos: Boolean,
+        val sawIdHeader: Boolean,
+        val sawCommentHeader: Boolean,
+        val sawSetupHeader: Boolean,
+        val audioPages: Int,
+        val lastGranule: Long,
+    )
+
+    private fun parseOggVorbisStreamStats(bytes: ByteArray): OggStreamStats {
+        var pos = 0
+        var sawBos = false
+        var sawEos = false
+        var sawId = false
+        var sawComment = false
+        var sawSetup = false
+        var audioPages = 0
+        var lastGranule = -1L
+
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        while (pos + 27 <= bytes.size) {
+            if (bytes[pos] != 'O'.code.toByte() ||
+                bytes[pos + 1] != 'g'.code.toByte() ||
+                bytes[pos + 2] != 'g'.code.toByte() ||
+                bytes[pos + 3] != 'S'.code.toByte()
+            ) {
+                break
+            }
+            val headerType = bytes[pos + 5].toInt() and 0xFF
+            val granule = bb.getLong(pos + 6)
+            val segCount = bytes[pos + 26].toInt() and 0xFF
+            if (pos + 27 + segCount > bytes.size) break
+            var bodyLen = 0
+            for (i in 0 until segCount) {
+                bodyLen += bytes[pos + 27 + i].toInt() and 0xFF
+            }
+            val bodyStart = pos + 27 + segCount
+            if (bodyStart + bodyLen > bytes.size) break
+
+            if ((headerType and 0x02) != 0) sawBos = true
+            if ((headerType and 0x04) != 0) sawEos = true
+            if (granule > 0L) {
+                audioPages++
+                lastGranule = granule
+            }
+
+            // Scan packets inside header pages for \x01vorbis, \x03vorbis, \x05vorbis.
+            if (granule == 0L) {
+                var pktStart = bodyStart
+                var pktLen = 0
+                for (i in 0 until segCount) {
+                    val lace = bytes[pos + 27 + i].toInt() and 0xFF
+                    pktLen += lace
+                    if (lace < 255) {
+                        if (pktLen >= 7 && String(bytes, pktStart + 1, 6, Charsets.US_ASCII) == "vorbis") {
+                            when (bytes[pktStart].toInt() and 0xFF) {
+                                1 -> sawId = true
+                                3 -> sawComment = true
+                                5 -> sawSetup = true
+                            }
+                        }
+                        pktStart += pktLen
+                        pktLen = 0
+                    }
+                }
+            }
+            pos = bodyStart + bodyLen
+        }
+        return OggStreamStats(
+            sawBos = sawBos,
+            sawEos = sawEos,
+            sawIdHeader = sawId,
+            sawCommentHeader = sawComment,
+            sawSetupHeader = sawSetup,
+            audioPages = audioPages,
+            lastGranule = lastGranule,
+        )
+    }
+
+    private fun buildSineWav(
+        channels: Int,
+        sampleRate: Int,
+        bitsPerSample: Int,
+        durationSec: Float,
+        freqHz: Double,
+    ): ByteArray {
+        val frames = (sampleRate * durationSec).roundToInt()
+        val bytesPerSample = bitsPerSample / 8
+        val dataSize = frames * channels * bytesPerSample
+        val byteRate = sampleRate * channels * bytesPerSample
+        val blockAlign = channels * bytesPerSample
+        val bb = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray(Charsets.US_ASCII))
+        bb.putInt(36 + dataSize)
+        bb.put("WAVE".toByteArray(Charsets.US_ASCII))
+        bb.put("fmt ".toByteArray(Charsets.US_ASCII))
+        bb.putInt(16)
+        bb.putShort(1) // PCM
+        bb.putShort(channels.toShort())
+        bb.putInt(sampleRate)
+        bb.putInt(byteRate)
+        bb.putShort(blockAlign.toShort())
+        bb.putShort(bitsPerSample.toShort())
+        bb.put("data".toByteArray(Charsets.US_ASCII))
+        bb.putInt(dataSize)
+
+        for (i in 0 until frames) {
+            val v = sin(2.0 * PI * freqHz * i.toDouble() / sampleRate.toDouble()) * 0.5
+            for (ch in 0 until channels) {
+                when (bitsPerSample) {
+                    8 -> {
+                        val u8 = ((v * 127.0).roundToInt() + 128).coerceIn(0, 255)
+                        bb.put(u8.toByte())
+                    }
+
+                    16 -> {
+                        val s16 = (v * 32767.0).roundToInt().coerceIn(-32768, 32767)
+                        bb.putShort(s16.toShort())
+                    }
+
+                    24 -> {
+                        val s24 = (v * 8388607.0).roundToInt().coerceIn(-8388608, 8388607)
+                        bb.put((s24 and 0xFF).toByte())
+                        bb.put(((s24 ushr 8) and 0xFF).toByte())
+                        bb.put(((s24 ushr 16) and 0xFF).toByte())
+                    }
+                }
+            }
+        }
+        return bb.array()
     }
 }

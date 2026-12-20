@@ -5,18 +5,27 @@ import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.DeviceTierThresholds
 import app.linkpoint.core.classifyDeviceTier
+import app.linkpoint.core.diagnostics.MouselookSelfVisibility
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.scene.AlphaMode
 import app.linkpoint.core.scene.AlphaResolver
+import app.linkpoint.core.scene.CinematicLook
+import app.linkpoint.core.scene.CinematicLookSettings
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.FilamentPowerLoadPolicy
 import app.linkpoint.core.scene.FilamentQualityLevel
 import app.linkpoint.core.scene.FilamentRenderPolicy
+import app.linkpoint.core.scene.FilamentSsrQualityPlan
+import app.linkpoint.core.scene.FilamentTaaBoxType
+import app.linkpoint.core.scene.FilamentTaaQualityPlan
 import app.linkpoint.core.scene.LegacyAlphaMode
 import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.ResolvedAlphaKind
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
+import app.linkpoint.core.scene.ToneMapperCurve
+import app.linkpoint.core.scene.WaterRenderLayers
 import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
 import app.linkpoint.viewer.world.shared.SharedEffectsBudgetResolver
 import org.junit.Assert.assertEquals
@@ -79,14 +88,22 @@ class WorldRenderOptimizationTest {
                 "${curr.label} anisotropy level should not regress",
                 curr.anisotropyLevel >= prev.anisotropyLevel,
             )
+            assertTrue(
+                "${curr.label} terrain triplanar should not regress",
+                !prev.terrainTriplanarEnabled || curr.terrainTriplanarEnabled,
+            )
         }
 
         assertEquals(0f, GraphicsPreset.LOW.anisotropyLevel, 0.001f)
         assertEquals(2f, GraphicsPreset.LOW_MID.anisotropyLevel, 0.001f)
         assertEquals(4f, GraphicsPreset.MID.anisotropyLevel, 0.001f)
         assertEquals(4f, GraphicsPreset.MID_HIGH.anisotropyLevel, 0.001f)
+        for (preset in listOf(GraphicsPreset.LOW, GraphicsPreset.LOW_MID, GraphicsPreset.MID, GraphicsPreset.MID_HIGH)) {
+            assertFalse("${preset.label} should disable terrain triplanar", preset.terrainTriplanarEnabled)
+        }
         for (preset in listOf(GraphicsPreset.HIGH, GraphicsPreset.HIGH_ULTRA, GraphicsPreset.ULTRA)) {
             assertEquals(8f, preset.anisotropyLevel, 0.001f)
+            assertTrue("${preset.label} should enable terrain triplanar", preset.terrainTriplanarEnabled)
         }
 
         for (preset in listOf(GraphicsPreset.HIGH, GraphicsPreset.HIGH_ULTRA, GraphicsPreset.ULTRA)) {
@@ -160,6 +177,244 @@ class WorldRenderOptimizationTest {
         assertTrue(WorldRenderOptimization.shouldCastShadows(mixedPrim, hud = false, distanceMeters = 8f, boundingRadiusMeters = 2.0f, drawDistanceMeters = 160f))
         assertTrue(WorldRenderOptimization.shouldCastShadows(avatar, hud = false, distanceMeters = 40f, boundingRadiusMeters = 1.0f, drawDistanceMeters = 160f))
         assertFalse(WorldRenderOptimization.shouldCastShadows(avatar, hud = false, distanceMeters = 120f, boundingRadiusMeters = 1.0f, drawDistanceMeters = 160f))
+    }
+
+    @Test
+    fun `shouldCastShadows handles PBR AlphaMode BLEND, MASK, OPAQUE, mixed faces, and uncached fallback`() {
+        val opaqueFace = FaceAppearance(FaceAppearance.NULL_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f)
+        val glassFace = FaceAppearance(FaceAppearance.NULL_ID, floatArrayOf(1f, 1f, 1f, 0.15f), 1f, 1f, 0f)
+        val matA = java.util.UUID(0L, 1L)
+        val matB = java.util.UUID(0L, 2L)
+
+        // Fully AlphaMode.BLEND PBR object (even with opaque legacy TextureEntry default) skips shadows
+        val pbrGlassMultiFace = SimObject(
+            localId = 10L,
+            pcode = PCode.PRIM,
+            textures = TextureEntry(opaqueFace, emptyMap()),
+            materialIds = listOf(matA, matB),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldCastShadows(
+                pbrGlassMultiFace,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { AlphaMode.BLEND },
+            ),
+        )
+
+        // Fully AlphaMode.BLEND via override with no materialIds also skips shadows
+        val pbrOverrideGlass = SimObject(
+            localId = 11L,
+            pcode = PCode.PRIM,
+            textures = TextureEntry(opaqueFace, emptyMap()),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldCastShadows(
+                pbrOverrideGlass,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { AlphaMode.BLEND },
+            ),
+        )
+
+        // Mixed opaque + AlphaMode.BLEND PBR object still casts shadows for its opaque face
+        assertTrue(
+            WorldRenderOptimization.shouldCastShadows(
+                pbrGlassMultiFace,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { idx -> if (idx == 0) AlphaMode.BLEND else AlphaMode.OPAQUE },
+            ),
+        )
+
+        // AlphaMode.MASK (foliage) and AlphaMode.OPAQUE cast shadows even when legacy alpha < 0.35
+        val legacyGlassWithPbr = SimObject(
+            localId = 12L,
+            pcode = PCode.PRIM,
+            textures = TextureEntry(glassFace, emptyMap()),
+            materialIds = listOf(matA),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldCastShadows(
+                legacyGlassWithPbr,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { AlphaMode.MASK },
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldCastShadows(
+                legacyGlassWithPbr,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { AlphaMode.OPAQUE },
+            ),
+        )
+
+        // Mixed AlphaMode.BLEND + AlphaMode.MASK casts shadows for the masked face
+        assertTrue(
+            WorldRenderOptimization.shouldCastShadows(
+                pbrGlassMultiFace,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { idx -> if (idx == 0) AlphaMode.BLEND else AlphaMode.MASK },
+            ),
+        )
+
+        // Uncached PBR asset (pbrAlphaModeForFace returns null) falls back to legacy TextureEntry alpha
+        assertTrue(
+            WorldRenderOptimization.shouldCastShadows(
+                pbrGlassMultiFace,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { null },
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldCastShadows(
+                legacyGlassWithPbr,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { null },
+            ),
+        )
+
+        // Mixed legacy glass + PBR blend on the only opaque legacy face skips shadows
+        val legacyMixedOverriddenToBlend = SimObject(
+            localId = 13L,
+            pcode = PCode.PRIM,
+            textures = TextureEntry(glassFace, mapOf(0 to opaqueFace)),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldCastShadows(
+                legacyMixedOverriddenToBlend,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { idx -> if (idx == 0) AlphaMode.BLEND else null },
+            ),
+        )
+
+        // Single-face PBR blend override on an otherwise legacy-opaque multi-face prim still casts shadows
+        val legacyOpaqueWithOneBlendFace = SimObject(
+            localId = 14L,
+            pcode = PCode.PRIM,
+            textures = TextureEntry(opaqueFace, mapOf(0 to opaqueFace)),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldCastShadows(
+                legacyOpaqueWithOneBlendFace,
+                hud = false,
+                distanceMeters = 8f,
+                boundingRadiusMeters = 2.0f,
+                drawDistanceMeters = 160f,
+                pbrAlphaModeForFace = { idx -> if (idx == 0) AlphaMode.BLEND else null },
+            ),
+        )
+    }
+
+    @Test
+    fun `SplitRenderableLifecycle disables castShadows on companion blendEntity and all-blend primary transitions`() {
+        assertTrue(
+            WorldRenderOptimization.SplitRenderableLifecycle.resolveEntityCastShadows(
+                isCompanionBlendEntity = false,
+                objectCastShadows = true,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.SplitRenderableLifecycle.resolveEntityCastShadows(
+                isCompanionBlendEntity = true,
+                objectCastShadows = true,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.SplitRenderableLifecycle.resolveEntityCastShadows(
+                isCompanionBlendEntity = false,
+                objectCastShadows = false,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.SplitRenderableLifecycle.resolveEntityCastShadows(
+                isCompanionBlendEntity = false,
+                objectCastShadows = true,
+                allFacesPbrBlend = true,
+            ),
+        )
+
+        val primaryEntity = 1
+        var blendEntity = 0
+        var primaryFaces = intArrayOf(0, 1)
+        var blendFaces = IntArray(0)
+        val castShadowByEntity = mutableMapOf<Int, Boolean>()
+
+        val mixedPlan = WorldRenderOptimization.resolveSplitRenderablePlan(arrayOf("prim_lit", "prim_lit_blend"))
+        val mixedResult = WorldRenderOptimization.SplitRenderableLifecycle.syncDrawnSplit(
+            primaryEntity = primaryEntity,
+            currentBlendEntity = blendEntity,
+            currentPrimaryFaceIndices = primaryFaces,
+            currentBlendFaceIndices = blendFaces,
+            plan = mixedPlan,
+            hiddenInScene = false,
+            createCompanionEntity = { 2 },
+            destroyCompanionEntity = { castShadowByEntity.remove(it) },
+            rebuildRenderable = { entity, _, _, _, _ ->
+                castShadowByEntity[entity] = WorldRenderOptimization.SplitRenderableLifecycle.resolveEntityCastShadows(
+                    isCompanionBlendEntity = entity != primaryEntity,
+                    objectCastShadows = true,
+                )
+            },
+            updatePriorityAndLayer = { _, _, _ -> },
+            applyCompanionTransform = {},
+            syncSkinningBones = {},
+        )
+        blendEntity = mixedResult.blendEntity
+        primaryFaces = mixedResult.primaryFaceIndices
+        blendFaces = mixedResult.blendFaceIndices
+
+        assertEquals(true, castShadowByEntity[primaryEntity])
+        assertEquals(false, castShadowByEntity[blendEntity])
+
+        // Transitioning all faces to AlphaMode.BLEND collapses back to primaryEntity with castShadows = false
+        val allBlendPlan = WorldRenderOptimization.resolveSplitRenderablePlan(arrayOf("prim_lit_blend", "prim_lit_blend"))
+        val allBlendResult = WorldRenderOptimization.SplitRenderableLifecycle.syncDrawnSplit(
+            primaryEntity = primaryEntity,
+            currentBlendEntity = blendEntity,
+            currentPrimaryFaceIndices = primaryFaces,
+            currentBlendFaceIndices = blendFaces,
+            plan = allBlendPlan,
+            hiddenInScene = false,
+            createCompanionEntity = { 3 },
+            destroyCompanionEntity = { castShadowByEntity.remove(it) },
+            rebuildRenderable = { entity, _, _, _, _ ->
+                castShadowByEntity[entity] = WorldRenderOptimization.SplitRenderableLifecycle.resolveEntityCastShadows(
+                    isCompanionBlendEntity = entity != primaryEntity,
+                    objectCastShadows = true,
+                    allFacesPbrBlend = true,
+                )
+            },
+            updatePriorityAndLayer = { _, _, _ -> },
+            applyCompanionTransform = {},
+            syncSkinningBones = {},
+        )
+        assertEquals(0, allBlendResult.blendEntity)
+        assertEquals(false, castShadowByEntity[primaryEntity])
     }
 
     @Test
@@ -279,6 +534,156 @@ class WorldRenderOptimizationTest {
         assertEquals(64f, WorldRenderOptimization.resolveEffectiveDrawDistanceMeters(64f, 0.60f), 0.001f)
         // Does not inflate draw distance if user explicitly chose < 64m
         assertEquals(48f, WorldRenderOptimization.resolveEffectiveDrawDistanceMeters(48f, 0.60f), 0.001f)
+    }
+
+    @Test
+    fun `resolveEffectiveMaxDrawnObjects scales object cap with safety floor and handles invalid scales`() {
+        // Standard default (1000) across FULL (1.0f), BALANCED (0.75f), CONSERVE (0.50f)
+        assertEquals(1000, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, 1.0f))
+        assertEquals(750, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, 0.75f))
+        assertEquals(500, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, 0.50f))
+
+        // DeviceTier.CONSTRAINED default (350) scales down without collapsing
+        assertEquals(350, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(350, 1.0f))
+        assertEquals(263, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(350, 0.75f))
+        assertEquals(175, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(350, 0.50f))
+
+        // MIN_DRAWN_OBJECTS (300) hits MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR (150) at CONSERVE and lower scales
+        assertEquals(225, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(300, 0.75f))
+        assertEquals(
+            WorldRenderOptimization.MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(300, 0.50f),
+        )
+        assertEquals(
+            WorldRenderOptimization.MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(300, 0.10f),
+        )
+
+        // Clamps out-of-range user cap before scaling
+        assertEquals(
+            WorldRenderOptimization.MIN_DRAWN_OBJECTS,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(50, 1.0f),
+        )
+        assertEquals(
+            WorldRenderOptimization.MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(50, 0.50f),
+        )
+        assertEquals(1250, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(9999, 0.50f))
+
+        // Invalid and extreme scale values are safely coerced
+        assertEquals(
+            WorldRenderOptimization.MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, 0.0f),
+        )
+        assertEquals(
+            WorldRenderOptimization.MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, -0.5f),
+        )
+        assertEquals(
+            WorldRenderOptimization.MIN_EFFECTIVE_DRAWN_OBJECTS_FLOOR,
+            WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, Float.NEGATIVE_INFINITY),
+        )
+        assertEquals(1000, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, 1.5f))
+        assertEquals(1000, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, Float.POSITIVE_INFINITY))
+        assertEquals(1000, WorldRenderOptimization.resolveEffectiveMaxDrawnObjects(1000, Float.NaN))
+    }
+
+    @Test
+    fun `resolveEffectiveMaxAvatarComplexity clamps constrained tier floors minimum and preserves unlimited`() {
+        // STANDARD tier scales across FULL (1.0f), BALANCED (0.75f), CONSERVE (0.50f)
+        assertEquals(120_000, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 1.0f, DeviceTier.STANDARD))
+        assertEquals(90_000, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 0.75f, DeviceTier.STANDARD))
+        assertEquals(60_000, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 0.50f, DeviceTier.STANDARD))
+
+        // CONSTRAINED tier caps high user ceilings (120k, 350k) at DeviceTierDefaults.CONSTRAINED.maxAvatarComplexity (35k)
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED.maxAvatarComplexity,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 1.0f, DeviceTier.CONSTRAINED),
+        )
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED.maxAvatarComplexity,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(350_000, 1.0f, DeviceTier.CONSTRAINED),
+        )
+        assertEquals(26_250, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 0.75f, DeviceTier.CONSTRAINED))
+        assertEquals(17_500, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(350_000, 0.50f, DeviceTier.CONSTRAINED))
+
+        // Floors any positive scaled ceiling at AvatarComplexity.MIN_COMPLEXITY_LIMIT (15,000)
+        assertEquals(
+            app.linkpoint.core.scene.AvatarComplexity.MIN_COMPLEXITY_LIMIT,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(20_000, 0.50f, DeviceTier.CONSTRAINED),
+        )
+        assertEquals(
+            app.linkpoint.core.scene.AvatarComplexity.MIN_COMPLEXITY_LIMIT,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(15_000, 0.50f, DeviceTier.STANDARD),
+        )
+        assertEquals(
+            app.linkpoint.core.scene.AvatarComplexity.MIN_COMPLEXITY_LIMIT,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(10_000, 1.0f, DeviceTier.STANDARD),
+        )
+
+        // Preserves 0 (unlimited) across all tiers and scales
+        assertEquals(0, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(0, 1.0f, DeviceTier.STANDARD))
+        assertEquals(0, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(0, 0.50f, DeviceTier.CONSTRAINED))
+        assertEquals(0, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(-1, 0.75f, DeviceTier.CONSTRAINED))
+
+        // Handles NaN and out-of-range scales safely
+        assertEquals(120_000, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, Float.NaN, DeviceTier.STANDARD))
+        assertEquals(120_000, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 1.5f, DeviceTier.STANDARD))
+        assertEquals(120_000, WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, Float.POSITIVE_INFINITY, DeviceTier.STANDARD))
+        assertEquals(
+            app.linkpoint.core.scene.AvatarComplexity.MIN_COMPLEXITY_LIMIT,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, 0.0f, DeviceTier.STANDARD),
+        )
+        assertEquals(
+            app.linkpoint.core.scene.AvatarComplexity.MIN_COMPLEXITY_LIMIT,
+            WorldRenderOptimization.resolveEffectiveMaxAvatarComplexity(120_000, Float.NEGATIVE_INFINITY, DeviceTier.STANDARD),
+        )
+    }
+
+    @Test
+    fun `reconcileEffectiveMaxAvatarComplexity notifies only when effective ceiling changes`() {
+        var notifications = 0
+        var lastNotified = -1
+
+        // Initial sentinel does not fire a spurious change notification
+        val initial = WorldRenderOptimization.reconcileEffectiveMaxAvatarComplexity(
+            previousEffectiveCeiling = Int.MIN_VALUE,
+            userMaxAvatarComplexity = 120_000,
+            avatarComplexityScale = 1.0f,
+            deviceTier = DeviceTier.STANDARD,
+        ) {
+            notifications++
+            lastNotified = it
+        }
+        assertEquals(120_000, initial)
+        assertEquals(0, notifications)
+
+        // Same inputs do not notify
+        val unchanged = WorldRenderOptimization.reconcileEffectiveMaxAvatarComplexity(
+            previousEffectiveCeiling = initial,
+            userMaxAvatarComplexity = 120_000,
+            avatarComplexityScale = 1.0f,
+            deviceTier = DeviceTier.STANDARD,
+        ) {
+            notifications++
+            lastNotified = it
+        }
+        assertEquals(120_000, unchanged)
+        assertEquals(0, notifications)
+
+        // Runtime downgrade to CONSTRAINED + BALANCED changes effective ceiling and notifies
+        val constrainedBalanced = WorldRenderOptimization.reconcileEffectiveMaxAvatarComplexity(
+            previousEffectiveCeiling = unchanged,
+            userMaxAvatarComplexity = 120_000,
+            avatarComplexityScale = 0.75f,
+            deviceTier = DeviceTier.CONSTRAINED,
+        ) {
+            notifications++
+            lastNotified = it
+        }
+        assertEquals(26_250, constrainedBalanced)
+        assertEquals(1, notifications)
+        assertEquals(26_250, lastNotified)
     }
 
     @Test
@@ -541,6 +946,63 @@ class WorldRenderOptimizationTest {
                 anyFaceRequiresCpu = false,
             ),
         )
+        // Publish #648: on software OpenGL ES the Filament skinning variant
+        // exceeds the 256-vector vertex uniform budget and aborts, so even a
+        // fully rigged mesh with GPU skinning enabled must fall back to CPU
+        // skinning there; supported renderers keep the GPU path.
+        assertFalse(
+            WorldRenderOptimization.canUseOpaqueGpuSkinning(
+                gpuSkinningEnabled = true,
+                materialReady = true,
+                cpuSkinRequired = false,
+                boneCount = 159,
+                allFacesRigged = true,
+                anyFaceRequiresCpu = false,
+                gpuSkinningSupported = false,
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.canUseOpaqueGpuSkinning(
+                gpuSkinningEnabled = true,
+                materialReady = true,
+                cpuSkinRequired = false,
+                boneCount = 159,
+                allFacesRigged = true,
+                anyFaceRequiresCpu = false,
+                gpuSkinningSupported = true,
+            ),
+        )
+        // Publish #649: on software OpenGL ES shadow mapping hangs the
+        // process under the translator, so every picked shadow detail
+        // resolves to 0 there; supported renderers keep the picked detail.
+        assertEquals(
+            0,
+            WorldRenderOptimization.resolveEffectiveShadowDetail(
+                shadowDetail = 2,
+                shadowsSupported = false,
+            ),
+        )
+        assertEquals(
+            0,
+            WorldRenderOptimization.resolveEffectiveShadowDetail(
+                shadowDetail = 3,
+                shadowsSupported = false,
+            ),
+        )
+        assertEquals(
+            2,
+            WorldRenderOptimization.resolveEffectiveShadowDetail(
+                shadowDetail = 2,
+                shadowsSupported = true,
+            ),
+        )
+        assertEquals(
+            0,
+            WorldRenderOptimization.resolveEffectiveShadowDetail(
+                shadowDetail = 0,
+                shadowsSupported = true,
+            ),
+        )
         // glTF PBR OPAQUE, MASK, and BLEND stay on GPU skinning when masked/unlit skinned shaders exist.
         assertFalse(
             WorldRenderOptimization.faceRequiresCpuSkinning(
@@ -694,7 +1156,8 @@ class WorldRenderOptimizationTest {
 
     @Test
     fun `shouldHideTransparentFace hides invisible and zero-alpha faces while preserving BoM and PBR opaque rules`() {
-        // Built-in invisible textures (IMG_INVISIBLE / TEXTURE_TRANSPARENT) always hide in world view.
+        // Built-in invisible textures (IMG_INVISIBLE / TEXTURE_TRANSPARENT) hide non-opaque faces in world view,
+        // while explicit glTF PBR AlphaMode.OPAQUE takes precedence and never hides.
         assertTrue(
             WorldRenderOptimization.shouldHideTransparentFace(
                 hud = false,
@@ -705,6 +1168,24 @@ class WorldRenderOptimizationTest {
             ),
         )
         assertTrue(
+            WorldRenderOptimization.shouldHideTransparentFace(
+                hud = false,
+                isInvisibleTexture = true,
+                alpha = 1f,
+                isBom = false,
+                pbrAlphaMode = app.linkpoint.core.scene.AlphaMode.BLEND,
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldHideTransparentFace(
+                hud = false,
+                isInvisibleTexture = true,
+                alpha = 1f,
+                isBom = false,
+                pbrAlphaMode = app.linkpoint.core.scene.AlphaMode.MASK,
+            ),
+        )
+        assertFalse(
             WorldRenderOptimization.shouldHideTransparentFace(
                 hud = false,
                 isInvisibleTexture = true,
@@ -908,10 +1389,15 @@ class WorldRenderOptimizationTest {
                                         expectedNeedsUnlit || expectedNeedsBlendOrUnlit,
                                         reqWhenNoBlendOrUnlit,
                                     )
-                                    if (resolved.kind == app.linkpoint.core.scene.ResolvedAlphaKind.MASK && !fullbright) {
+                                    if (resolved.kind == app.linkpoint.core.scene.ResolvedAlphaKind.MASK) {
+                                        val expectedMaskShader = if (fullbright) {
+                                            WorldRenderOptimization.FilamentFaceShader.UNLIT_MASK
+                                        } else {
+                                            WorldRenderOptimization.FilamentFaceShader.MASKED_LIT
+                                        }
                                         assertEquals(
-                                            "Non-fullbright MASK (including glowing) should route to MASKED_LIT for $ctx",
-                                            WorldRenderOptimization.FilamentFaceShader.MASKED_LIT,
+                                            "MASK shader routing mismatch for $ctx",
+                                            expectedMaskShader,
                                             filamentShader,
                                         )
                                     }
@@ -1040,6 +1526,83 @@ class WorldRenderOptimizationTest {
     }
 
     @Test
+    fun `shouldEmitParticles allows held body attachments and blocks head-region attachments in HIDE_HEAD_ONLY mouselook`() {
+        val hideHeadFilter = RenderDebugFilter(mouselookSelfVisibility = MouselookSelfVisibility.HIDE_HEAD_ONLY)
+
+        // Held Right Hand (6) weapon/tool attachment continues emitting particles in Mouselook.
+        assertTrue(
+            WorldRenderOptimization.shouldEmitParticles(
+                localId = 100L,
+                filter = hideHeadFilter,
+                isAttachment = true,
+                isSelfAttachment = true,
+                isMesh = true,
+                isSculpt = false,
+                isPrim = false,
+                isMouselook = true,
+                ownerJellyDolled = false,
+                distSq = 1f,
+                maxDistanceMeters = 64f,
+                attachmentPoint = 6,
+            ),
+        )
+        // Torso Chest (1) attachment continues emitting particles in Mouselook.
+        assertTrue(
+            WorldRenderOptimization.shouldEmitParticles(
+                localId = 101L,
+                filter = hideHeadFilter,
+                isAttachment = true,
+                isSelfAttachment = true,
+                isMesh = false,
+                isSculpt = false,
+                isPrim = true,
+                isMouselook = true,
+                ownerJellyDolled = false,
+                distSq = 1f,
+                maxDistanceMeters = 64f,
+                attachmentPoint = 1,
+            ),
+        )
+        // Head-region Skull (2) and Mouth (11) attachments are suppressed in HIDE_HEAD_ONLY Mouselook.
+        for (headSlot in listOf(2, 11, 17, 47, 52)) {
+            assertFalse(
+                "Expected head-region slot $headSlot particles to be suppressed in HIDE_HEAD_ONLY Mouselook",
+                WorldRenderOptimization.shouldEmitParticles(
+                    localId = 102L,
+                    filter = hideHeadFilter,
+                    isAttachment = true,
+                    isSelfAttachment = true,
+                    isMesh = true,
+                    isSculpt = false,
+                    isPrim = false,
+                    isMouselook = true,
+                    ownerJellyDolled = false,
+                    distSq = 1f,
+                    maxDistanceMeters = 64f,
+                    attachmentPoint = headSlot,
+                ),
+            )
+        }
+        // isolatedLocalId still overrides HIDE_HEAD_ONLY for a head-region emitter.
+        assertTrue(
+            WorldRenderOptimization.shouldEmitParticles(
+                localId = 102L,
+                filter = hideHeadFilter.copy(isolatedLocalId = 102L),
+                isAttachment = true,
+                isSelfAttachment = true,
+                isMesh = true,
+                isSculpt = false,
+                isPrim = false,
+                isMouselook = true,
+                ownerJellyDolled = false,
+                distSq = 1f,
+                maxDistanceMeters = 64f,
+                attachmentPoint = 2,
+            ),
+        )
+    }
+
+    @Test
     fun `unified core Filament materials parse cleanly without skinning variantFilter and pack tangents`() {
         val materialsDir = listOfNotNull(
             System.getProperty("linkpoint.materials.dir")?.let { java.io.File(it) },
@@ -1065,8 +1628,21 @@ class WorldRenderOptimizationTest {
             "uKhrEmissiveXform",
             "uKhrEmissiveRotation",
         )
-        val litCorePrimNames = setOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat")
-        val corePrimNames = listOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat", "prim.mat", "prim_mask.mat", "prim_blend.mat")
+        val litCorePrimNames = setOf(
+            "prim_lit.mat",
+            "prim_lit_mask.mat",
+            "prim_lit_blend.mat",
+            "prim_lit_blend_2pass.mat",
+        )
+        val corePrimNames = listOf(
+            "prim_lit.mat",
+            "prim_lit_mask.mat",
+            "prim_lit_blend.mat",
+            "prim_lit_blend_2pass.mat",
+            "prim.mat",
+            "prim_mask.mat",
+            "prim_blend.mat",
+        )
         for (name in corePrimNames) {
             val expanded = readExpanded(name)
             val parsed = app.linkpoint.core.scene.MatFileParser.parse(expanded)
@@ -1075,10 +1651,20 @@ class WorldRenderOptimizationTest {
                 parsed.variantFilter.any { it.equals("skinning", ignoreCase = true) },
             )
             assertTrue(
-                "$name must strip unused vsm and stereo variants via variantFilter",
-                parsed.variantFilter.any { it.equals("vsm", ignoreCase = true) } &&
-                    parsed.variantFilter.any { it.equals("stereo", ignoreCase = true) },
+                "$name must strip unused stereo variants via variantFilter",
+                parsed.variantFilter.any { it.equals("stereo", ignoreCase = true) },
             )
+            if (name in litCorePrimNames) {
+                assertFalse(
+                    "$name must retain vsm variants so PCSS soft shadows do not fail with missing variants",
+                    parsed.variantFilter.any { it.equals("vsm", ignoreCase = true) },
+                )
+            } else {
+                assertTrue(
+                    "$name must strip unused vsm variants via variantFilter",
+                    parsed.variantFilter.any { it.equals("vsm", ignoreCase = true) },
+                )
+            }
             assertEquals(name.removeSuffix(".mat"), parsed.name)
             assertTrue("$name requires uv0 & tangents", "uv0" in parsed.requires && "tangents" in parsed.requires)
             assertTrue("$name declares uGlow", parsed.parameters.any { it.name == "uGlow" })
@@ -1087,6 +1673,18 @@ class WorldRenderOptimizationTest {
                     assertTrue("$name missing $param", parsed.parameters.any { it.name == param })
                 }
             }
+        }
+        for (litWorldMat in listOf("terrain.mat", "prim_mirror.mat")) {
+            val parsed = app.linkpoint.core.scene.MatFileParser.parse(readExpanded(litWorldMat))
+            assertFalse(
+                "$litWorldMat must retain vsm variants for PCSS soft shadows",
+                parsed.variantFilter.any { it.equals("vsm", ignoreCase = true) },
+            )
+            assertTrue(
+                "$litWorldMat must keep skinning and stereo in variantFilter",
+                parsed.variantFilter.any { it.equals("skinning", ignoreCase = true) } &&
+                    parsed.variantFilter.any { it.equals("stereo", ignoreCase = true) },
+            )
         }
 
         val maskMat = app.linkpoint.core.scene.MatFileParser.parse(readExpanded("prim_lit_mask.mat"))
@@ -1138,9 +1736,9 @@ class WorldRenderOptimizationTest {
             uvs = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f),
             indices = intArrayOf(0, 1, 2),
         )
-        val filamentBuf = java.nio.ByteBuffer.allocateDirect(face.vertexCount * 28).order(java.nio.ByteOrder.nativeOrder())
+        val filamentBuf = java.nio.ByteBuffer.allocateDirect(face.vertexCount * Geometry.STRIDE).order(java.nio.ByteOrder.nativeOrder())
         val (center, half) = Geometry.packDynamicVerticesInto(face, filamentBuf)
-        assertEquals(face.vertexCount * 28, filamentBuf.remaining())
+        assertEquals(face.vertexCount * Geometry.STRIDE, filamentBuf.remaining())
         assertEquals(0.5f, center[0], 1e-5f)
         assertEquals(0.5f, half[0], 1e-5f)
 
@@ -1677,13 +2275,64 @@ class WorldRenderOptimizationTest {
     }
 
     @Test
-    fun `WorldRenderer keeps main View post-processing enabled with unified HDR ColorGrading and Generic neutral tone mapper while RefractionPass stays off`() {
+    fun `WorldRenderer gates main View post-processing on software GL with unified HDR ColorGrading and Generic neutral tone mapper while RefractionPass stays off`() {
         val rendererSrc = readWorldSource("WorldRenderer.kt")
+        // Publish #646 (403ffa68) gated the whole Filament post-processing
+        // stage off on software OpenGL ES renderers, whose post-processing
+        // programs abort the process; Publish #648's unit job failed this
+        // test's old unconditional `= true` scrape. Pin the gate in both
+        // directions instead: never hard-coded on (software GL would abort)
+        // and never hard-coded off (real GPUs/Vulkan keep post-processing
+        // and the linear-to-sRGB encode).
         assertFalse(
-            "WorldRenderer must never disable view.isPostProcessingEnabled on the main View",
+            "WorldRenderer must never hard-disable view.isPostProcessingEnabled on the main View",
             rendererSrc.contains("view.isPostProcessingEnabled = false"),
         )
-        assertTrue("WorldRenderer must initialize view.isPostProcessingEnabled = true", rendererSrc.contains("view.isPostProcessingEnabled = true"))
+        assertFalse(
+            "WorldRenderer must never hard-enable view.isPostProcessingEnabled on the main View, bypassing the software-GL gate",
+            rendererSrc.contains("view.isPostProcessingEnabled = true"),
+        )
+        assertTrue(
+            "WorldRenderer must resolve postProcessingSupported from the software-GL probe, with Vulkan always supported",
+            "activeFilamentApi != FilamentBackendApi.OPENGL_ES" in rendererSrc &&
+                "RenderBackendProbe.isPostProcessingSupportedOnOpenGlEs(context)" in rendererSrc,
+        )
+        assertTrue(
+            "WorldRenderer must initialize view.isPostProcessingEnabled = postProcessingSupported",
+            rendererSrc.contains("view.isPostProcessingEnabled = postProcessingSupported"),
+        )
+        assertTrue(
+            "WorldRenderer must gate view.isScreenSpaceRefractionEnabled on postProcessingSupported with the post stage",
+            rendererSrc.contains("view.isScreenSpaceRefractionEnabled = postProcessingSupported"),
+        )
+        assertTrue(
+            "WorldRenderer sync must thread postProcessingSupported into resolveMainViewPostProcessingEnabled and apply its result to the main View",
+            "postProcessingSupported = postProcessingSupported," in rendererSrc &&
+                "view.isPostProcessingEnabled = targetPostProcessingEnabled" in rendererSrc,
+        )
+        assertTrue(
+            "resolveMainViewPostProcessingEnabled must stay true on a supported renderer with all optional passes off so Filament encodes linear world output to sRGB",
+            WorldRenderOptimization.resolveMainViewPostProcessingEnabled(
+                bloomEnabled = false,
+                colorGradingActive = false,
+                dofEnabled = false,
+                taaOrSsrRequired = false,
+                filamentViewRequiresPostProcessing = false,
+                postProcessingSupported = true,
+            ),
+        )
+        assertFalse(
+            "resolveMainViewPostProcessingEnabled must stay false on software GL even with every optional pass requesting post-processing",
+            WorldRenderOptimization.resolveMainViewPostProcessingEnabled(
+                bloomEnabled = true,
+                colorGradingActive = true,
+                dofEnabled = true,
+                taaOrSsrRequired = true,
+                filamentViewRequiresPostProcessing = true,
+                linearOutputRequiresSrgbEncode = true,
+                postProcessingSupported = false,
+            ),
+        )
         assertFalse(
             "WorldRenderer must not fall back to linearPassThroughColorGrading",
             rendererSrc.contains("linearPassThroughColorGrading"),
@@ -1711,13 +2360,12 @@ class WorldRenderOptimizationTest {
                 "WorldRenderOptimization.shouldMarkQualityPostDirtyAfterGlowSync(" in rendererSrc,
         )
         assertTrue(
-            "WorldRenderer must apply sRGB gamut mapping from ColorGradingOutputProfile regardless of grade.active",
-            rendererSrc.contains(".gamutMapping(!colorGradingProfile.wideColorGamutEnabled)"),
+            "WorldRenderer must always enable sRGB gamut mapping regardless of grade.active or display gamut",
+            rendererSrc.contains(".gamutMapping(true)"),
         )
         assertTrue(
-            "WorldRenderer must sync planarMirrorPass exposure, invalidate cached mirror targets when exposure changes, and keep localProbeCapturePass at fixed baseline exposure",
-            "planarMirrorPass.setExposure(plan.aperture, plan.shutterSpeed, plan.sensitivity)" in rendererSrc &&
-                "planarMirrorTargetValid = false" in rendererSrc &&
+            "WorldRenderer must keep planarMirrorPass and localProbeCapturePass at fixed baseline exposure",
+            "planarMirrorPass.setExposure(" !in rendererSrc &&
                 "localProbeCapturePass.setExposure(" !in rendererSrc,
         )
 
@@ -1729,13 +2377,12 @@ class WorldRenderOptimizationTest {
 
         val planarMirrorSrc = readWorldSource("PlanarMirrorPass.kt")
         assertTrue(
-            "PlanarMirrorPass must initialize camera.setExposure with FilamentRenderPolicy 1.0 baseline constants, expose setExposure, apply oblique clipping via setCustomProjection with setProjection fallback, and keep offscreen view flags",
+            "PlanarMirrorPass must keep camera.setExposure fixed at FilamentRenderPolicy 1.0 baseline constants without setExposure, apply oblique clipping via setCustomProjection with setProjection fallback, and keep offscreen view flags",
             "camera.setExposure(" in planarMirrorSrc &&
                 "FilamentRenderPolicy.DEFAULT_CAMERA_APERTURE_FSTOP" in planarMirrorSrc &&
                 "FilamentRenderPolicy.BASELINE_CAMERA_SHUTTER_SPEED_SECONDS" in planarMirrorSrc &&
                 "FilamentRenderPolicy.BASELINE_CAMERA_SENSITIVITY_ISO" in planarMirrorSrc &&
-                "fun setExposure(aperture: Float, shutterSpeed: Float, sensitivity: Float)" in planarMirrorSrc &&
-                "fun setExposure(plan: FilamentCameraExposurePlan)" in planarMirrorSrc &&
+                "fun setExposure(" !in planarMirrorSrc &&
                 "PlanarMirrorMath.buildPerspectiveProjectionMatrix(" in planarMirrorSrc &&
                 "PlanarMirrorMath.buildObliqueProjectionMatrix(" in planarMirrorSrc &&
                 "camera.setCustomProjection(" in planarMirrorSrc &&
@@ -1760,25 +2407,25 @@ class WorldRenderOptimizationTest {
     }
 
     @Test
-    fun `resolveColorGradingOutputProfile upgrades LUT precision and enables Display P3 with safe fallbacks`() {
-        // Wide-gamut OLED display with standard EEP rendering -> HIGH LUT + Display P3 + temporal dithering.
+    fun `resolveColorGradingOutputProfile upgrades LUT precision and enforces sRGB output with safe fallbacks`() {
+        // Wide-gamut OLED display with standard EEP rendering -> HIGH LUT + honest sRGB + temporal dithering.
         val wideDefault = WorldRenderOptimization.resolveColorGradingOutputProfile(
             phototoolsGradingActive = false,
             displayWideColorGamut = true,
         )
         assertEquals(ColorGradingLutQuality.HIGH, wideDefault.lutQuality)
-        assertEquals(DisplayOutputColorSpace.DISPLAY_P3, wideDefault.outputColorSpace)
-        assertTrue(wideDefault.wideColorGamutEnabled)
+        assertEquals(DisplayOutputColorSpace.SRGB, wideDefault.outputColorSpace)
+        assertFalse(wideDefault.wideColorGamutEnabled)
         assertTrue(wideDefault.temporalDitheringEnabled)
 
-        // Wide-gamut OLED display with Phototools grading active -> ULTRA LUT + Display P3.
+        // Wide-gamut OLED display with Phototools grading active -> ULTRA LUT + honest sRGB.
         val widePhototools = WorldRenderOptimization.resolveColorGradingOutputProfile(
             phototoolsGradingActive = true,
             displayWideColorGamut = true,
         )
         assertEquals(ColorGradingLutQuality.ULTRA, widePhototools.lutQuality)
-        assertEquals(DisplayOutputColorSpace.DISPLAY_P3, widePhototools.outputColorSpace)
-        assertTrue(widePhototools.wideColorGamutEnabled)
+        assertEquals(DisplayOutputColorSpace.SRGB, widePhototools.outputColorSpace)
+        assertFalse(widePhototools.wideColorGamutEnabled)
         assertTrue(widePhototools.temporalDitheringEnabled)
 
         // Non-wide-gamut display -> keeps HIGH/ULTRA LUT precision but falls back to sRGB.
@@ -1857,16 +2504,187 @@ class WorldRenderOptimizationTest {
         assertFalse(constrainedDevice.wideColorGamutEnabled)
         assertFalse(constrainedDevice.temporalDitheringEnabled)
 
-        // HIGH_END hardware tier -> keeps ULTRA/HIGH LUT and Display P3 unchanged.
+        // HIGH_END hardware tier -> keeps HIGH LUT and temporal dithering while staying on sRGB output.
         val highEndDevice = WorldRenderOptimization.resolveColorGradingOutputProfile(
             phototoolsGradingActive = false,
             displayWideColorGamut = true,
             deviceTier = DeviceTier.HIGH_END,
         )
         assertEquals(ColorGradingLutQuality.HIGH, highEndDevice.lutQuality)
-        assertEquals(DisplayOutputColorSpace.DISPLAY_P3, highEndDevice.outputColorSpace)
-        assertTrue(highEndDevice.wideColorGamutEnabled)
+        assertEquals(DisplayOutputColorSpace.SRGB, highEndDevice.outputColorSpace)
+        assertFalse(highEndDevice.wideColorGamutEnabled)
         assertTrue(highEndDevice.temporalDitheringEnabled)
+    }
+
+    @Test
+    fun `dof-only look selects HIGH LUT and bloom or dof edits leave ColorGradingBuildKey unchanged`() {
+        val neutralGrade = app.linkpoint.core.scene.CinematicLook.resolve(
+            app.linkpoint.core.scene.CinematicLookSettings.DEFAULT,
+        )
+        val dofOnlyGrade = app.linkpoint.core.scene.CinematicLook.resolve(
+            app.linkpoint.core.scene.CinematicLookSettings(
+                dofEnabled = true,
+                dofFocusDistanceMeters = 12.0f,
+                dofApertureFStop = 1.8f,
+            ),
+        )
+        assertTrue(dofOnlyGrade.active)
+        assertFalse(dofOnlyGrade.colorGradingActive)
+
+        val neutralProfile = WorldRenderOptimization.resolveColorGradingOutputProfile(
+            phototoolsGradingActive = neutralGrade.colorGradingActive,
+            displayWideColorGamut = true,
+        )
+        val dofProfile = WorldRenderOptimization.resolveColorGradingOutputProfile(
+            phototoolsGradingActive = dofOnlyGrade.colorGradingActive,
+            displayWideColorGamut = true,
+        )
+        assertEquals(ColorGradingLutQuality.HIGH, neutralProfile.lutQuality)
+        assertEquals(ColorGradingLutQuality.HIGH, dofProfile.lutQuality)
+
+        val neutralKey = WorldRenderOptimization.buildColorGradingKey(
+            grade = neutralGrade,
+            lutQuality = neutralProfile.lutQuality,
+            wideColorGamutEnabled = neutralProfile.wideColorGamutEnabled,
+        )
+        val dofKey = WorldRenderOptimization.buildColorGradingKey(
+            grade = dofOnlyGrade,
+            lutQuality = dofProfile.lutQuality,
+            wideColorGamutEnabled = dofProfile.wideColorGamutEnabled,
+        )
+        assertEquals(
+            "Enabling DoF and changing focus distance/aperture must not change ColorGradingBuildKey",
+            neutralKey,
+            dofKey,
+        )
+
+        for (focusMode in app.linkpoint.core.scene.DofFocusMode.entries) {
+            val modeGrade = app.linkpoint.core.scene.CinematicLook.resolve(
+                app.linkpoint.core.scene.CinematicLookSettings(
+                    dofEnabled = true,
+                    dofFocusMode = focusMode,
+                    dofFocusDistanceMeters = 3.4f,
+                    dofApertureFStop = 2.8f,
+                ),
+            )
+            val modeKey = WorldRenderOptimization.buildColorGradingKey(
+                grade = modeGrade,
+                lutQuality = dofProfile.lutQuality,
+                wideColorGamutEnabled = dofProfile.wideColorGamutEnabled,
+            )
+            assertEquals(
+                "Switching DoF focus mode to $focusMode must not trigger ColorGrading LUT rebuild",
+                neutralKey,
+                modeKey,
+            )
+        }
+
+        // Bloom slider edits change FilamentPostProcessPlan without altering ColorGradingBuildKey.
+        val bloomLow = app.linkpoint.core.scene.FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = app.linkpoint.core.env.AuroraRenderSettings(bloomStrength = 0.2f),
+            auroraFrame = null,
+            toneMapper = dofOnlyGrade.toneMapper,
+        )
+        val bloomHigh = app.linkpoint.core.scene.FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = app.linkpoint.core.env.AuroraRenderSettings(bloomStrength = 0.85f),
+            auroraFrame = null,
+            toneMapper = dofOnlyGrade.toneMapper,
+        )
+        assertTrue("Bloom strength edit must change post-process plan", bloomLow != bloomHigh)
+        val afterBloomKey = WorldRenderOptimization.buildColorGradingKey(
+            grade = dofOnlyGrade,
+            lutQuality = dofProfile.lutQuality,
+            wideColorGamutEnabled = dofProfile.wideColorGamutEnabled,
+        )
+        assertEquals(neutralKey, afterBloomKey)
+    }
+
+    @Test
+    fun `resolveInteractiveColorGradingLutQuality defers ULTRA during rapid drags and never promotes MEDIUM`() {
+        val settleWindowNs = WorldRenderOptimization.COLOR_GRADING_ULTRA_SETTLE_WINDOW_NANOS
+
+        // First-frame initialization builds immediately at ULTRA without waiting for the settle window.
+        assertEquals(
+            ColorGradingLutQuality.ULTRA,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = ColorGradingLutQuality.ULTRA,
+                hasAppliedColorGrading = false,
+                nowNanos = 1_000_000_000L,
+                lastGradingInputChangeNanos = null,
+            ),
+        )
+
+        // Rapid slider drags stay capped at HIGH while edits occur inside the settle window.
+        var lastChangeNs = 1_000_000_000L
+        assertEquals(
+            ColorGradingLutQuality.HIGH,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = ColorGradingLutQuality.ULTRA,
+                hasAppliedColorGrading = true,
+                nowNanos = lastChangeNs,
+                lastGradingInputChangeNanos = lastChangeNs,
+            ),
+        )
+        assertEquals(
+            ColorGradingLutQuality.HIGH,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = ColorGradingLutQuality.ULTRA,
+                hasAppliedColorGrading = true,
+                nowNanos = lastChangeNs + settleWindowNs - 1L,
+                lastGradingInputChangeNanos = lastChangeNs,
+            ),
+        )
+
+        // Another drag tick resets the settle window.
+        lastChangeNs += 100_000_000L
+        assertEquals(
+            ColorGradingLutQuality.HIGH,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = ColorGradingLutQuality.ULTRA,
+                hasAppliedColorGrading = true,
+                nowNanos = lastChangeNs + 150_000_000L,
+                lastGradingInputChangeNanos = lastChangeNs,
+            ),
+        )
+
+        // Once inputs stay stable past the settle window, promote to ULTRA.
+        assertEquals(
+            ColorGradingLutQuality.ULTRA,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = ColorGradingLutQuality.ULTRA,
+                hasAppliedColorGrading = true,
+                nowNanos = lastChangeNs + settleWindowNs,
+                lastGradingInputChangeNanos = lastChangeNs,
+            ),
+        )
+
+        // Battery saver / constrained tier / thermal throttling MEDIUM must never promote to HIGH or ULTRA.
+        val mediumProfile = WorldRenderOptimization.resolveColorGradingOutputProfile(
+            phototoolsGradingActive = true,
+            displayWideColorGamut = true,
+            batterySaverEnabled = true,
+        )
+        assertEquals(ColorGradingLutQuality.MEDIUM, mediumProfile.lutQuality)
+        assertEquals(
+            ColorGradingLutQuality.MEDIUM,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = mediumProfile.lutQuality,
+                hasAppliedColorGrading = true,
+                nowNanos = lastChangeNs + settleWindowNs * 5L,
+                lastGradingInputChangeNanos = lastChangeNs,
+            ),
+        )
+        assertEquals(
+            ColorGradingLutQuality.MEDIUM,
+            WorldRenderOptimization.resolveInteractiveColorGradingLutQuality(
+                requestedLutQuality = mediumProfile.lutQuality,
+                hasAppliedColorGrading = false,
+                nowNanos = lastChangeNs,
+                lastGradingInputChangeNanos = null,
+            ),
+        )
     }
 
     @Test
@@ -2143,8 +2961,9 @@ class WorldRenderOptimizationTest {
         assertTrue("Legacy preset should default predictiveTexturePreloading to true", legacySnap.predictiveTexturePreloading)
         assertTrue("Legacy preset should default auroraGodRaysEnabled to true", legacySnap.auroraGodRaysEnabled)
         assertTrue("Legacy preset should default auroraSkyEnabled to true", legacySnap.auroraSkyEnabled)
+        assertTrue("Legacy preset should default pbrMaterialsEnabled to true", legacySnap.pbrMaterialsEnabled)
 
-        // Round-trip a LOW preset where all four new toggles are false
+        // Round-trip a LOW preset where all five new toggles are false
         val encodedLow = SavedGraphicsPresetCodec.encode(
             listOf(SavedGraphicsPreset(name = "Ultra Low", snapshot = GraphicsPreset.LOW.toSnapshot())),
         )
@@ -2155,6 +2974,23 @@ class WorldRenderOptimizationTest {
         assertFalse(decodedLow[0].snapshot.predictiveTexturePreloading)
         assertFalse(decodedLow[0].snapshot.auroraGodRaysEnabled)
         assertFalse(decodedLow[0].snapshot.auroraSkyEnabled)
+        assertFalse(decodedLow[0].snapshot.pbrMaterialsEnabled)
+        assertFalse(
+            GraphicsPreset.LOW.toSnapshot().approxEquals(
+                GraphicsPreset.LOW.toSnapshot().copy(pbrMaterialsEnabled = true),
+            ),
+        )
+        assertFalse(GraphicsPreset.LOW.pbrMaterialsEnabled)
+        for (preset in listOf(
+            GraphicsPreset.LOW_MID,
+            GraphicsPreset.MID,
+            GraphicsPreset.MID_HIGH,
+            GraphicsPreset.HIGH,
+            GraphicsPreset.HIGH_ULTRA,
+            GraphicsPreset.ULTRA,
+        )) {
+            assertTrue("Expected ${preset.name} to enable PBR materials", preset.pbrMaterialsEnabled)
+        }
     }
 
     @Test
@@ -2182,6 +3018,7 @@ class WorldRenderOptimizationTest {
         assertEquals(low.predictiveTexturePreloading, constrained.predictiveTexturePreloading)
         assertEquals(low.auroraGodRaysEnabled, constrained.auroraGodRaysEnabled)
         assertEquals(low.auroraSkyEnabled, constrained.auroraSkyEnabled)
+        assertEquals(low.pbrMaterialsEnabled, constrained.pbrMaterialsEnabled)
     }
 
     @Test
@@ -2816,20 +3653,62 @@ class WorldRenderOptimizationTest {
                 assertEquals("${preset.name} on $tier profile bentNormals", expectBentNormals, profile.ssaoBentNormals)
                 assertEquals("${preset.name} on $tier view bentNormals", expectBentNormals, resolvedSsao.bentNormals)
 
-                val expectSsct = preset.level >= GraphicsPreset.HIGH_ULTRA.level
-                assertEquals("${preset.name} on $tier profile ssct", expectSsct, profile.ssaoSsctEnabled)
-                assertEquals("${preset.name} on $tier view ssct", expectSsct, resolvedSsao.ssctEnabled)
+                val expectTriplanar = preset.level >= GraphicsPreset.HIGH.level
+                assertEquals("${preset.name} on $tier profile terrainTriplanarEnabled", expectTriplanar, profile.terrainTriplanarEnabled)
 
-                if (expectSsct) {
-                    // Verify conservative mobile SSCT defaults prevent GPU stalls and shadow acne.
-                    assertEquals(1, resolvedSsao.ssctRayCount)
-                    assertEquals(4, resolvedSsao.ssctSampleCount)
-                    assertTrue(resolvedSsao.ssctLightConeRad in 0.25f..0.75f)
-                    assertTrue(resolvedSsao.ssctShadowDistance in 0.1f..0.3f)
-                    assertTrue(resolvedSsao.ssctContactDistanceMax in 0.25f..1.0f)
-                    assertTrue(resolvedSsao.ssctIntensity in 0.3f..0.8f)
-                    assertTrue(resolvedSsao.ssctDepthBias >= 0.01f)
-                    assertTrue(resolvedSsao.ssctDepthSlopeBias >= 0.01f)
+                val directionalContactShadows = FilamentRenderPolicy.resolveSunContactShadowsEnabled(
+                    shadowDetail = preset.shadowDetail,
+                    sunShadowsActive = preset.shadowDetail >= 1,
+                    deviceTier = tier,
+                )
+                assertFalse(
+                    "${preset.name} on $tier must never enable both directional contact shadows and SSAO SSCT",
+                    directionalContactShadows && resolvedSsao.ssctEnabled,
+                )
+                assertFalse("${preset.name} on $tier profile ssct must stay disabled when directional contact shadows own the pass", profile.ssaoSsctEnabled)
+                assertFalse("${preset.name} on $tier view ssct must stay disabled when directional contact shadows own the pass", resolvedSsao.ssctEnabled)
+                if (preset.level >= GraphicsPreset.HIGH.level) {
+                    assertTrue("${preset.name} on $tier must keep directional contact shadows active", directionalContactShadows)
+                } else {
+                    assertFalse("${preset.name} on $tier must disable directional contact shadows", directionalContactShadows)
+                }
+
+                if (preset.level >= GraphicsPreset.HIGH_ULTRA.level) {
+                    // When directional contact shadows are inactive (e.g. shadowDetail < 2), SSCT fallback stays mutually exclusive
+                    // and retains conservative mobile defaults to prevent GPU stalls and shadow acne.
+                    val fallbackViewQuality = FilamentRenderPolicy.resolveViewQuality(
+                        presetLevel = preset.level,
+                        dynamicSkyIbl = true,
+                        deviceTier = tier,
+                        powerPolicy = unthrottled,
+                        directionalContactShadowsActive = false,
+                    )
+                    val fallbackProfile = WorldRenderOptimization.resolveQualityPostOptions(
+                        antiAliasingMode = preset.antiAliasingMode,
+                        ssaoQuality = preset.ssaoQuality,
+                        ssrEnabled = preset.ssrEnabled,
+                        dynamicSkyIbl = true,
+                        postProcessingActive = true,
+                        deviceTier = tier,
+                        presetLevel = preset.level,
+                        directionalContactShadowsActive = false,
+                    )
+                    val fallbackSsao = resolveWorldViewSsaoOptions(
+                        viewQuality = fallbackViewQuality,
+                        profile = fallbackProfile,
+                        powerPolicy = unthrottled,
+                        deviceTier = tier,
+                        directionalContactShadowsActive = false,
+                    )
+                    assertTrue("${preset.name} on $tier fallback SSCT enabled when directional contact shadows off", fallbackSsao.ssctEnabled)
+                    assertEquals(1, fallbackSsao.ssctRayCount)
+                    assertEquals(4, fallbackSsao.ssctSampleCount)
+                    assertTrue(fallbackSsao.ssctLightConeRad in 0.25f..0.75f)
+                    assertTrue(fallbackSsao.ssctShadowDistance in 0.1f..0.3f)
+                    assertTrue(fallbackSsao.ssctContactDistanceMax in 0.25f..1.0f)
+                    assertTrue(fallbackSsao.ssctIntensity in 0.3f..0.8f)
+                    assertTrue(fallbackSsao.ssctDepthBias >= 0.01f)
+                    assertTrue(fallbackSsao.ssctDepthSlopeBias >= 0.01f)
                 }
             }
         }
@@ -2885,6 +3764,7 @@ class WorldRenderOptimizationTest {
             assertFalse("$label view bentNormals must be disabled", resolvedSsao.bentNormals)
             assertFalse("$label profile ssct must be disabled", profile.ssaoSsctEnabled)
             assertFalse("$label view ssct must be disabled", resolvedSsao.ssctEnabled)
+            assertFalse("$label profile terrainTriplanarEnabled must be disabled", profile.terrainTriplanarEnabled)
         }
 
         // Dirty-tracking equality: identical inputs produce equal profiles/plans, while HDR/SSCT transitions differ.
@@ -2914,6 +3794,487 @@ class WorldRenderOptimizationTest {
         )
         assertEquals("Steady-state profiles must compare equal to avoid redundant JNI writes", highProfileA, highProfileB)
         assertTrue("HIGH -> HIGH_ULTRA SSCT transition must break equality so dirty tracking re-syncs", highProfileA != highUltraProfile)
+    }
+
+    @Test
+    fun `resolveQualityPostOptions enables motion vectors with 0_08f feedback for TAA and falls back to 0_12f when unavailable`() {
+        val taaSupported = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            postProcessingActive = true,
+            motionVectorsSupported = true,
+            stereoActive = false,
+        )
+        assertTrue("TAA with feature level >= 1 and mono view should enable motion vectors", taaSupported.taaMotionVectorsEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITH_MOTION_VECTORS,
+            taaSupported.taaFeedback,
+            1e-4f,
+        )
+
+        val taaUnsupportedFeatureLevel = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            postProcessingActive = true,
+            motionVectorsSupported = false,
+            stereoActive = false,
+        )
+        assertTrue("TAA itself remains enabled when motion vectors are unsupported", taaUnsupportedFeatureLevel.taaEnabled)
+        assertFalse("Feature level < 1 must disable motion vectors", taaUnsupportedFeatureLevel.taaMotionVectorsEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+            taaUnsupportedFeatureLevel.taaFeedback,
+            1e-4f,
+        )
+        assertTrue(
+            "Changing motionVectorsSupported must break profile equality for dirty tracking",
+            taaSupported != taaUnsupportedFeatureLevel,
+        )
+
+        val taaStereo = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            postProcessingActive = true,
+            motionVectorsSupported = true,
+            stereoActive = true,
+        )
+        assertTrue("TAA remains enabled in stereo preview", taaStereo.taaEnabled)
+        assertFalse("Stereo mode must disable motion vectors", taaStereo.taaMotionVectorsEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+            taaStereo.taaFeedback,
+            1e-4f,
+        )
+        assertTrue(
+            "Toggling stereoActive must break profile equality for dirty tracking",
+            taaSupported != taaStereo,
+        )
+
+        val taaNoPost = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = false,
+            dynamicSkyIbl = true,
+            postProcessingActive = false,
+            motionVectorsSupported = true,
+            stereoActive = false,
+        )
+        assertFalse(taaNoPost.taaEnabled)
+        assertFalse(taaNoPost.taaMotionVectorsEnabled)
+        assertEquals(4, taaNoPost.msaaSampleCount)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+            taaNoPost.taaFeedback,
+            1e-4f,
+        )
+
+        for (mode in listOf(AntiAliasingMode.NONE, AntiAliasingMode.FXAA, AntiAliasingMode.MSAA_4X)) {
+            val nonTaa = WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = mode,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                postProcessingActive = true,
+                motionVectorsSupported = true,
+                stereoActive = false,
+            )
+            assertFalse("$mode must keep motion vectors disabled", nonTaa.taaMotionVectorsEnabled)
+            assertEquals(
+                WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+                nonTaa.taaFeedback,
+                1e-4f,
+            )
+        }
+
+        val throttledProfiles = listOf(
+            "batterySaver" to WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                batterySaverEnabled = true,
+                motionVectorsSupported = true,
+            ),
+            "thermalThrottling" to WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                thermalThrottling = true,
+                motionVectorsSupported = true,
+            ),
+            "gpuOverloaded" to WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                gpuOverloaded = true,
+                motionVectorsSupported = true,
+            ),
+            "CONSTRAINED" to WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.CONSTRAINED,
+                motionVectorsSupported = true,
+            ),
+        )
+        for ((label, profile) in throttledProfiles) {
+            assertFalse("$label must disable TAA", profile.taaEnabled)
+            assertFalse("$label must disable motion vectors", profile.taaMotionVectorsEnabled)
+            assertEquals(
+                WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+                profile.taaFeedback,
+                1e-4f,
+            )
+        }
+    }
+
+    @Test
+    fun `resolveSsctLightDirection negates and normalizes active sun and moon vectors`() {
+        val overhead = resolveSsctLightDirection(floatArrayOf(0f, 0f, 1f))
+        assertEquals(0f, overhead[0], 1e-6f)
+        assertEquals(0f, overhead[1], 1e-6f)
+        assertEquals(-1f, overhead[2], 1e-6f)
+
+        val scaledSun = resolveSsctLightDirection(floatArrayOf(3f, 4f, 0f))
+        assertEquals(-0.6f, scaledSun[0], 1e-5f)
+        assertEquals(-0.8f, scaledSun[1], 1e-5f)
+        assertEquals(0f, scaledSun[2], 1e-5f)
+        val scaledLen = kotlin.math.sqrt(
+            scaledSun[0] * scaledSun[0] + scaledSun[1] * scaledSun[1] + scaledSun[2] * scaledSun[2],
+        )
+        assertEquals(1f, scaledLen, 1e-5f)
+
+        val angledMoon = resolveSsctLightDirection(floatArrayOf(-0.4f, 0.3f, 0.85f))
+        val expectedLen = kotlin.math.sqrt(0.4 * 0.4 + 0.3 * 0.3 + 0.85 * 0.85).toFloat()
+        assertEquals(0.4f / expectedLen, angledMoon[0], 1e-5f)
+        assertEquals(-0.3f / expectedLen, angledMoon[1], 1e-5f)
+        assertEquals(-0.85f / expectedLen, angledMoon[2], 1e-5f)
+    }
+
+    @Test
+    fun `resolveSsctLightDirection falls back to downward Z for degenerate vectors`() {
+        val degenerateInputs = listOf(
+            "empty" to floatArrayOf(),
+            "short" to floatArrayOf(1f, 0f),
+            "zero" to floatArrayOf(0f, 0f, 0f),
+            "near-zero" to floatArrayOf(1e-8f, -1e-8f, 1e-8f),
+            "NaN" to floatArrayOf(Float.NaN, 0f, 1f),
+            "positive-infinity" to floatArrayOf(Float.POSITIVE_INFINITY, 0f, 1f),
+            "negative-infinity" to floatArrayOf(0f, Float.NEGATIVE_INFINITY, 1f),
+        )
+        for ((label, input) in degenerateInputs) {
+            val resolved = resolveSsctLightDirection(input)
+            assertEquals("$label fallback X", 0f, resolved[0], 1e-6f)
+            assertEquals("$label fallback Y", 0f, resolved[1], 1e-6f)
+            assertEquals("$label fallback Z", -1f, resolved[2], 1e-6f)
+        }
+    }
+
+    @Test
+    fun `shouldUpdateSsctLightDirection applies hysteresis around 0_999 dot threshold`() {
+        val base = floatArrayOf(0f, 0f, -1f)
+
+        assertTrue("Null applied vector must trigger update", shouldUpdateSsctLightDirection(null, base))
+        assertTrue("Short applied vector must trigger update", shouldUpdateSsctLightDirection(floatArrayOf(0f, 0f), base))
+        assertTrue("Short candidate vector must trigger update", shouldUpdateSsctLightDirection(base, floatArrayOf(0f, 0f)))
+        assertTrue("Non-finite vector must trigger update", shouldUpdateSsctLightDirection(base, floatArrayOf(Float.NaN, 0f, -1f)))
+
+        assertFalse("Identical unit vector must not trigger update", shouldUpdateSsctLightDirection(base, floatArrayOf(0f, 0f, -1f)))
+
+        // ~1 degree tilt: cos(1 deg) ~= 0.99985 >= 0.999 -> skip update.
+        val smallAngleRad = Math.toRadians(1.0)
+        val smallDrift = floatArrayOf(
+            kotlin.math.sin(smallAngleRad).toFloat(),
+            0f,
+            -kotlin.math.cos(smallAngleRad).toFloat(),
+        )
+        assertFalse(
+            "Small 1-degree drift above 0.999 dot threshold must not trigger update",
+            shouldUpdateSsctLightDirection(base, smallDrift),
+        )
+
+        // ~3 degree tilt: cos(3 deg) ~= 0.99863 < 0.999 -> trigger update.
+        val largeAngleRad = Math.toRadians(3.0)
+        val largeDrift = floatArrayOf(
+            kotlin.math.sin(largeAngleRad).toFloat(),
+            0f,
+            -kotlin.math.cos(largeAngleRad).toFloat(),
+        )
+        assertTrue(
+            "3-degree movement below 0.999 dot threshold must trigger update",
+            shouldUpdateSsctLightDirection(base, largeDrift),
+        )
+
+        // Opposite hemisphere flip (e.g. sun setting and moon rising) must trigger update.
+        val opposite = floatArrayOf(0f, 0f, 1f)
+        assertTrue(
+            "Sun-to-moon direction flip must trigger update",
+            shouldUpdateSsctLightDirection(base, opposite),
+        )
+    }
+
+    @Test
+    fun `isBlendShaderPath recognizes prim_blend_highlight alongside standard blend shaders`() {
+        assertTrue(WorldRenderOptimization.isBlendShaderPath("prim_blend"))
+        assertTrue(WorldRenderOptimization.isBlendShaderPath("prim_lit_blend"))
+        assertTrue(WorldRenderOptimization.isBlendShaderPath("prim_blend_highlight"))
+
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("prim_lit"))
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("prim_lit_mask"))
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("prim_mask"))
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("prim"))
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("prim_mirror"))
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("hidden"))
+        assertFalse(WorldRenderOptimization.isBlendShaderPath("hidden_water_prim"))
+    }
+
+    @Test
+    fun `shouldRebindForBlendTierChange skips prim_blend_highlight on allowLitBlend transitions`() {
+        assertFalse(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = true,
+                allowLitBlend = false,
+                appliedShaderPath = "prim_blend_highlight",
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = false,
+                allowLitBlend = true,
+                appliedShaderPath = "prim_blend_highlight",
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = true,
+                allowLitBlend = false,
+                appliedShaderPath = "prim_lit_blend",
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = false,
+                allowLitBlend = true,
+                appliedShaderPath = "prim_blend",
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = true,
+                allowLitBlend = true,
+                appliedShaderPath = "prim_lit_blend",
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = true,
+                allowLitBlend = false,
+                appliedShaderPath = "prim_lit",
+            ),
+        )
+    }
+
+    @Test
+    fun `shouldHighlightTransparentFace unifies eligibility across opaque, masked, NONE, PBR blend, and hidden faces`() {
+        // Highlight disabled, HUD, and mirror probes never highlight.
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = false,
+                faceAlpha = 0.5f,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                hud = true,
+                faceAlpha = 0.5f,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                isMirror = true,
+                faceAlpha = 0.5f,
+            ),
+        )
+
+        // Plain opaque prim does not highlight.
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = false,
+            ),
+        )
+
+        // Alpha-masked foliage (glTF PBR MASK and legacy MASK) with alpha-channel texture does not highlight when lit.
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                pbrAlphaMode = AlphaMode.MASK,
+                fullbright = false,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                legacyAlphaMode = LegacyAlphaMode.MASK,
+                fullbright = false,
+            ),
+        )
+        // Fullbright MASK routes to UNLIT_MASK (prim_mask) in Filament, so it does not highlight.
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                pbrAlphaMode = AlphaMode.MASK,
+                fullbright = true,
+            ),
+        )
+
+        // AlphaMode.OPAQUE and LegacyAlphaMode.NONE / EMISSIVE ignore texture alpha and do not highlight.
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                pbrAlphaMode = AlphaMode.OPAQUE,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                legacyAlphaMode = LegacyAlphaMode.NONE,
+            ),
+        )
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                legacyAlphaMode = LegacyAlphaMode.EMISSIVE,
+            ),
+        )
+
+        // Clear-alpha BoM skin stays opaque and does not highlight.
+        assertFalse(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                isBom = true,
+                textureHasAlpha = true,
+                textureFullyTransparent = true,
+            ),
+        )
+
+        // Blended PBR glass with faceAlpha == 1f and no texture alpha still highlights consistently.
+        assertTrue(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = false,
+                pbrAlphaMode = AlphaMode.BLEND,
+            ),
+        )
+
+        // Translucent faceAlpha < 0.99f, alpha-bearing prim texture, and hidden faces all highlight.
+        assertTrue(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 0.5f,
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                isInvisibleTexture = true,
+                faceAlpha = 1.0f,
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldHighlightTransparentFace(
+                highlightTransparent = true,
+                faceAlpha = 1.0f,
+                textureHasAlpha = true,
+                textureFullyTransparent = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `resolveEntityBlendRenderState assigns transparent priority and water caster masks across highlight toggles`() {
+        // Hidden-only or translucent-only entity with Highlight Transparent enabled.
+        val highlightedAll = WorldRenderOptimization.resolveEntityBlendRenderState(
+            shaderPaths = arrayOf("prim_blend_highlight", "prim_blend_highlight"),
+            isMirror = false,
+        )
+        assertTrue(highlightedAll.hasBlend)
+        assertTrue(highlightedAll.allBlend)
+        assertEquals(FilamentRenderPolicy.PRIORITY_TRANSPARENT_AND_PARTICLES, highlightedAll.priority)
+        assertEquals(WaterRenderLayers.NON_CASTER_LAYER_VALUES, highlightedAll.waterLayerMaskValues)
+
+        // Disabling Highlight Transparent on a hidden-only entity restores opaque priority and caster mask.
+        val hiddenDisabled = WorldRenderOptimization.resolveEntityBlendRenderState(
+            shaderPaths = arrayOf("hidden", "hidden"),
+            isMirror = false,
+        )
+        assertFalse(hiddenDisabled.hasBlend)
+        assertFalse(hiddenDisabled.allBlend)
+        assertEquals(FilamentRenderPolicy.PRIORITY_OPAQUE_WORLD, hiddenDisabled.priority)
+        assertEquals(WaterRenderLayers.CASTER_LAYER_VALUES, hiddenDisabled.waterLayerMaskValues)
+
+        // Mixed opaque + highlighted entity uses transparent priority but remains a water caster.
+        val mixed = WorldRenderOptimization.resolveEntityBlendRenderState(
+            shaderPaths = arrayOf("prim_lit", "prim_blend_highlight"),
+            isMirror = false,
+        )
+        assertTrue(mixed.hasBlend)
+        assertFalse(mixed.allBlend)
+        assertEquals(FilamentRenderPolicy.PRIORITY_TRANSPARENT_AND_PARTICLES, mixed.priority)
+        assertEquals(WaterRenderLayers.CASTER_LAYER_VALUES, mixed.waterLayerMaskValues)
+
+        // Mirror reflection probes preserve their dedicated mirror layer ownership.
+        val mirror = WorldRenderOptimization.resolveEntityBlendRenderState(
+            shaderPaths = arrayOf("prim_blend_highlight"),
+            isMirror = true,
+        )
+        assertTrue(mirror.hasBlend)
+        assertTrue(mirror.allBlend)
+        assertEquals(FilamentRenderPolicy.PRIORITY_TRANSPARENT_AND_PARTICLES, mirror.priority)
+        assertNull(mirror.waterLayerMaskValues)
+
+        // Empty shader paths default to opaque world priority and caster layer.
+        val empty = WorldRenderOptimization.resolveEntityBlendRenderState(
+            shaderPaths = emptyArray(),
+            isMirror = false,
+        )
+        assertFalse(empty.hasBlend)
+        assertFalse(empty.allBlend)
+        assertEquals(FilamentRenderPolicy.PRIORITY_OPAQUE_WORLD, empty.priority)
+        assertEquals(WaterRenderLayers.CASTER_LAYER_VALUES, empty.waterLayerMaskValues)
     }
 
     @Test
@@ -2958,6 +4319,81 @@ class WorldRenderOptimizationTest {
                 ),
             )
         }
+    }
+
+    @Test
+    fun `resolveWorldViewAntiAliasing propagates motion vectors and feedback and clamps them when throttled`() {
+        val unthrottledTaa = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            postProcessingActive = true,
+            motionVectorsSupported = true,
+            stereoActive = false,
+        )
+        val resolvedSupported = resolveWorldViewAntiAliasing(
+            profile = unthrottledTaa,
+            powerPolicy = FilamentPowerLoadPolicy(),
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertTrue(resolvedSupported.taaEnabled)
+        assertTrue(resolvedSupported.taaMotionVectorsEnabled)
+        assertFalse(resolvedSupported.fxaaEnabled)
+        assertFalse(resolvedSupported.msaaEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITH_MOTION_VECTORS,
+            resolvedSupported.taaFeedback,
+            1e-4f,
+        )
+
+        val fallbackProfile = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            postProcessingActive = true,
+            motionVectorsSupported = false,
+            stereoActive = false,
+        )
+        val resolvedFallback = resolveWorldViewAntiAliasing(
+            profile = fallbackProfile,
+            powerPolicy = FilamentPowerLoadPolicy(),
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertTrue(resolvedFallback.taaEnabled)
+        assertFalse(resolvedFallback.taaMotionVectorsEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+            resolvedFallback.taaFeedback,
+            1e-4f,
+        )
+
+        val clampedByPower = resolveWorldViewAntiAliasing(
+            profile = unthrottledTaa,
+            powerPolicy = FilamentPowerLoadPolicy(thermalThrottling = true),
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertFalse(clampedByPower.taaEnabled)
+        assertFalse(clampedByPower.taaMotionVectorsEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+            clampedByPower.taaFeedback,
+            1e-4f,
+        )
+
+        val clampedByTier = resolveWorldViewAntiAliasing(
+            profile = unthrottledTaa,
+            powerPolicy = FilamentPowerLoadPolicy(),
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertFalse(clampedByTier.taaEnabled)
+        assertFalse(clampedByTier.taaMotionVectorsEnabled)
+        assertEquals(
+            WorldRenderOptimization.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS,
+            clampedByTier.taaFeedback,
+            1e-4f,
+        )
     }
 
     @Test
@@ -3019,11 +4455,986 @@ class WorldRenderOptimizationTest {
             )
             assertTrue("${preset.name} should enable SSR", viewQuality.ssrEnabled)
             assertTrue("${preset.name} should enable SSAO bent normals", viewQuality.ssaoBentNormals)
-            assertEquals(
-                "${preset.name} SSCT flag should match preset tier",
-                preset.level >= GraphicsPreset.HIGH_ULTRA.level,
+            assertFalse(
+                "${preset.name} should disable redundant SSAO SSCT when directional contact shadows own the sun pass",
                 viewQuality.ssaoSsctEnabled,
             )
         }
+    }
+
+    @Test
+    fun `evaluateEarlyRefreshFaceGuard handles Highlight Transparent toggles across face types`() {
+        // 1. staticHidden face: toggling Highlight Transparent on and off breaks early-exit equality.
+        val staticHiddenOn = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = true,
+            staticHidden = true,
+            faceAlpha = 0f,
+            appliedShaderPath = "hidden",
+            appliedHighlightTransparent = false,
+            appliedLitBlendAllowed = true,
+            allowLitBlend = true,
+        )
+        assertTrue(staticHiddenOn.wantEarlyHighlight)
+        assertFalse(staticHiddenOn.blendTierChanged)
+
+        val staticHiddenOff = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = false,
+            staticHidden = true,
+            faceAlpha = 0f,
+            appliedShaderPath = "prim_blend_highlight",
+            appliedHighlightTransparent = true,
+            appliedLitBlendAllowed = true,
+            allowLitBlend = true,
+        )
+        assertFalse(staticHiddenOff.wantEarlyHighlight)
+        assertFalse(staticHiddenOff.blendTierChanged)
+
+        // 2. Semi-transparent non-staticHidden face (0.01 < alpha < 0.99): toggling on forces rebind.
+        val semiTransparentOn = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = true,
+            staticHidden = false,
+            faceAlpha = 0.5f,
+            appliedShaderPath = "prim_lit_blend",
+            appliedHighlightTransparent = false,
+            appliedLitBlendAllowed = true,
+            allowLitBlend = true,
+        )
+        assertTrue(semiTransparentOn.wantEarlyHighlight)
+        assertFalse(semiTransparentOn.blendTierChanged)
+
+        val semiTransparentOff = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = false,
+            staticHidden = false,
+            faceAlpha = 0.5f,
+            appliedShaderPath = "prim_blend_highlight",
+            appliedHighlightTransparent = true,
+            appliedLitBlendAllowed = true,
+            allowLitBlend = true,
+        )
+        assertFalse(semiTransparentOff.wantEarlyHighlight)
+        assertFalse(semiTransparentOff.blendTierChanged)
+
+        // 3. Blended face with full face alpha (e.g. alpha-textured BoM hair / eyelashes / PBR BLEND).
+        for (blendPath in listOf("prim_blend", "prim_lit_blend")) {
+            val blendedOn = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = true,
+                staticHidden = false,
+                faceAlpha = 1f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = true,
+                allowLitBlend = true,
+            )
+            assertTrue("Expected highlight for $blendPath", blendedOn.wantEarlyHighlight)
+            assertFalse(blendedOn.blendTierChanged)
+        }
+
+        // 4. Already-highlighted face (shader path is "prim_blend_highlight", faceAlpha == 1f):
+        //    stays on the fast path while Highlight Transparent stays on, and rebinds when turned off.
+        val highlightedSteady = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = true,
+            staticHidden = false,
+            faceAlpha = 1f,
+            appliedShaderPath = "prim_blend_highlight",
+            appliedHighlightTransparent = true,
+            appliedLitBlendAllowed = true,
+            allowLitBlend = true,
+        )
+        assertTrue(highlightedSteady.wantEarlyHighlight)
+        assertFalse(highlightedSteady.blendTierChanged)
+
+        val highlightedTurnedOff = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = false,
+            staticHidden = false,
+            faceAlpha = 1f,
+            appliedShaderPath = "prim_blend_highlight",
+            appliedHighlightTransparent = true,
+            appliedLitBlendAllowed = true,
+            allowLitBlend = true,
+        )
+        assertFalse(highlightedTurnedOff.wantEarlyHighlight)
+        assertFalse(highlightedTurnedOff.blendTierChanged)
+
+        // 5. Opaque face stays on the fast path whether Highlight Transparent is on or off.
+        for (opaquePath in listOf("prim_lit", "prim", "prim_lit_mask")) {
+            for (highlight in listOf(false, true)) {
+                val opaqueGuard = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                    highlightTransparent = highlight,
+                    staticHidden = false,
+                    faceAlpha = 1f,
+                    appliedShaderPath = opaquePath,
+                    appliedHighlightTransparent = false,
+                    appliedLitBlendAllowed = true,
+                    allowLitBlend = true,
+                )
+                assertFalse("Opaque $opaquePath should not highlight when highlight=$highlight", opaqueGuard.wantEarlyHighlight)
+                assertFalse(opaqueGuard.blendTierChanged)
+            }
+        }
+    }
+
+    @Test
+    fun `evaluateEarlyRefreshFaceGuard detects allowLitBlend tier changes on blended faces only`() {
+        // Blended faces must bypass the early exit when allowLitBlend flips in either direction.
+        for (blendPath in listOf("prim_lit_blend", "prim_blend")) {
+            val downTier = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = true,
+                allowLitBlend = false,
+            )
+            assertFalse(downTier.wantEarlyHighlight)
+            assertTrue("Expected blendTierChanged on $blendPath when allowLitBlend true -> false", downTier.blendTierChanged)
+
+            val upTier = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = false,
+                allowLitBlend = true,
+            )
+            assertFalse(upTier.wantEarlyHighlight)
+            assertTrue("Expected blendTierChanged on $blendPath when allowLitBlend false -> true", upTier.blendTierChanged)
+
+            val steadyTier = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = false,
+                allowLitBlend = false,
+            )
+            assertFalse(steadyTier.wantEarlyHighlight)
+            assertFalse("Expected no blendTierChanged on $blendPath when allowLitBlend unchanged", steadyTier.blendTierChanged)
+        }
+
+        // Opaque and already-highlighted faces do not report blendTierChanged when allowLitBlend flips.
+        for (nonBlendPath in listOf("prim_lit", "prim", "prim_lit_mask", "prim_blend_highlight", "hidden")) {
+            val guard = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = nonBlendPath == "prim_blend_highlight",
+                staticHidden = nonBlendPath == "hidden",
+                faceAlpha = 1f,
+                appliedShaderPath = nonBlendPath,
+                appliedHighlightTransparent = nonBlendPath == "prim_blend_highlight",
+                appliedLitBlendAllowed = true,
+                allowLitBlend = false,
+            )
+            assertFalse("Non-blend $nonBlendPath should not trigger blendTierChanged", guard.blendTierChanged)
+        }
+    }
+
+    @Test
+    fun `evaluateEarlyRefreshFaceGuard detects allowTwoPassBlend-only transitions on non-highlight blend faces`() {
+        for (blendPath in listOf("prim_lit_blend_2pass", "prim_blend_2pass", "prim_lit_blend", "prim_blend")) {
+            val downTwoPass = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = true,
+                allowLitBlend = true,
+                appliedTwoPassBlendAllowed = true,
+                allowTwoPassBlend = false,
+            )
+            assertFalse(downTwoPass.wantEarlyHighlight)
+            assertTrue("Expected blendTierChanged on $blendPath when allowTwoPassBlend true -> false", downTwoPass.blendTierChanged)
+
+            val upTwoPass = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = true,
+                allowLitBlend = true,
+                appliedTwoPassBlendAllowed = false,
+                allowTwoPassBlend = true,
+            )
+            assertFalse(upTwoPass.wantEarlyHighlight)
+            assertTrue("Expected blendTierChanged on $blendPath when allowTwoPassBlend false -> true", upTwoPass.blendTierChanged)
+
+            val steadyTwoPass = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = blendPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = true,
+                allowLitBlend = true,
+                appliedTwoPassBlendAllowed = false,
+                allowTwoPassBlend = false,
+            )
+            assertFalse(steadyTwoPass.wantEarlyHighlight)
+            assertFalse("Expected no blendTierChanged on $blendPath when allowTwoPassBlend unchanged", steadyTwoPass.blendTierChanged)
+        }
+
+        for (skippedPath in listOf("prim_lit", "prim", "prim_lit_mask", "prim_blend_highlight", "hidden")) {
+            val guard = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = skippedPath == "prim_blend_highlight",
+                staticHidden = skippedPath == "hidden",
+                faceAlpha = 1f,
+                appliedShaderPath = skippedPath,
+                appliedHighlightTransparent = skippedPath == "prim_blend_highlight",
+                appliedLitBlendAllowed = true,
+                allowLitBlend = true,
+                appliedTwoPassBlendAllowed = true,
+                allowTwoPassBlend = false,
+            )
+            assertFalse("Skipped path $skippedPath should not trigger blendTierChanged on allowTwoPassBlend change", guard.blendTierChanged)
+        }
+    }
+
+    @Test
+    fun `resolveQualityPostOptions and resolveWorldViewAntiAliasing propagate shared TAA quality policy with FSR mutual exclusion and equality guard`() {
+        // HIGH (4): preventFlickering + AABB_VARIANCE + calibrated varianceGamma, depthDisocclusion off.
+        val highProfile = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            presetLevel = GraphicsPreset.HIGH.level,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        val highAa = resolveWorldViewAntiAliasing(highProfile, deviceTier = DeviceTier.STANDARD)
+        assertTrue(highAa.taaEnabled)
+        assertTrue(highAa.taaPreventFlickering)
+        assertEquals(FilamentTaaBoxType.AABB_VARIANCE, highAa.taaBoxType)
+        assertEquals(FilamentRenderPolicy.HIGH_TAA_VARIANCE_GAMMA, highAa.taaVarianceGamma, 1e-4f)
+        assertFalse(highAa.taaDepthDisocclusion)
+        assertEquals(FilamentRenderPolicy.TAA_NATIVE_SHARPNESS, highAa.taaSharpness, 1e-4f)
+
+        // HIGH_ULTRA (5) and ULTRA (6): depthDisocclusion enabled on non-constrained tiers.
+        for (preset in listOf(GraphicsPreset.HIGH_ULTRA, GraphicsPreset.ULTRA)) {
+            val profile = WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                presetLevel = preset.level,
+                deviceTier = DeviceTier.HIGH_END,
+            )
+            val resolved = resolveWorldViewAntiAliasing(profile, deviceTier = DeviceTier.HIGH_END)
+            assertTrue("${preset.name} must enable preventFlickering", resolved.taaPreventFlickering)
+            assertEquals(FilamentTaaBoxType.AABB_VARIANCE, resolved.taaBoxType)
+            assertTrue("${preset.name} must enable depthDisocclusion", resolved.taaDepthDisocclusion)
+            assertTrue(
+                "${preset.name} varianceGamma must stay in [0.6, 1.25]",
+                resolved.taaVarianceGamma in FilamentRenderPolicy.MIN_TAA_VARIANCE_GAMMA..FilamentRenderPolicy.MAX_TAA_VARIANCE_GAMMA,
+            )
+            assertEquals(FilamentRenderPolicy.TAA_NATIVE_SHARPNESS, resolved.taaSharpness, 1e-4f)
+        }
+
+        // Dynamic resolution without FSR 1.0 enables 1.25f TAA upscaling and upscaling sharpness.
+        val taaUpscaleProfile = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            dynamicResolutionActive = true,
+            fsrUpscalingActive = false,
+            presetLevel = GraphicsPreset.ULTRA.level,
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        val taaUpscaleAa = resolveWorldViewAntiAliasing(taaUpscaleProfile, deviceTier = DeviceTier.HIGH_END)
+        assertEquals(WorldRenderOptimization.DEFAULT_TAA_UPSCALING_FACTOR, taaUpscaleAa.taaUpscalingFactor, 1e-4f)
+        assertEquals(FilamentRenderPolicy.TAA_UPSCALING_SHARPNESS, taaUpscaleAa.taaSharpness, 1e-4f)
+
+        // FSR 1.0 active: TAA sharpness MUST be 0.0f so it never double-sharpens with DynamicResolutionOptions.sharpness.
+        val fsrProfile = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            dynamicResolutionActive = true,
+            fsrUpscalingActive = true,
+            presetLevel = GraphicsPreset.ULTRA.level,
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        val fsrAa = resolveWorldViewAntiAliasing(fsrProfile, deviceTier = DeviceTier.HIGH_END)
+        assertEquals(WorldRenderOptimization.DISABLED_TAA_UPSCALING_FACTOR, fsrAa.taaUpscalingFactor, 1e-4f)
+        assertEquals(0.0f, fsrAa.taaSharpness, 1e-4f)
+        assertTrue(fsrAa.taaPreventFlickering)
+        assertTrue(fsrAa.taaDepthDisocclusion)
+
+        // Unrelated SSAO, SSR, or bloom changes keep the resolved TAA plan identical (zero redundant TAA writes).
+        val bloomOrSsaoChangedProfile = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.LOW,
+            ssrEnabled = false,
+            dynamicSkyIbl = false,
+            bloomEnabled = true,
+            presetLevel = GraphicsPreset.HIGH.level,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        val bloomOrSsaoChangedAa = resolveWorldViewAntiAliasing(bloomOrSsaoChangedProfile, deviceTier = DeviceTier.STANDARD)
+        assertFalse(
+            "SSAO/SSR/bloom changes must not trigger view.temporalAntiAliasingOptions re-application",
+            FilamentRenderPolicy.shouldUpdateTaaOptions(highAa.taaPlan, bloomOrSsaoChangedAa.taaPlan),
+        )
+
+        // Throttling or CONSTRAINED tier clamps resolved TAA plan back to DISABLED.
+        val throttledAa = resolveWorldViewAntiAliasing(
+            profile = taaUpscaleProfile,
+            powerPolicy = FilamentPowerLoadPolicy(thermalThrottling = true),
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertEquals(FilamentTaaQualityPlan.DISABLED, throttledAa.taaPlan)
+
+        val constrainedAa = resolveWorldViewAntiAliasing(
+            profile = taaUpscaleProfile,
+            powerPolicy = FilamentPowerLoadPolicy(),
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertEquals(FilamentTaaQualityPlan.DISABLED, constrainedAa.taaPlan)
+    }
+
+    @Test
+    fun `fxaaSupported false disables FXAA without affecting TAA or MSAA resolution`() {
+        // Publish #645: software OpenGL ES renderers must resolve FXAA off so the
+        // view falls back to AntiAliasing.NONE instead of aborting in Filament.
+        val unsupported = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.FXAA,
+            ssaoQuality = SsaoQuality.OFF,
+            ssrEnabled = false,
+            dynamicSkyIbl = false,
+            fxaaSupported = false,
+        )
+        assertFalse(unsupported.fxaaEnabled)
+        assertFalse(unsupported.taaEnabled)
+        assertEquals(1, unsupported.msaaSampleCount)
+
+        val supported = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.FXAA,
+            ssaoQuality = SsaoQuality.OFF,
+            ssrEnabled = false,
+            dynamicSkyIbl = false,
+        )
+        assertTrue(supported.fxaaEnabled)
+
+        val taaUnsupportedFxaa = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = false,
+            dynamicSkyIbl = false,
+            fxaaSupported = false,
+        )
+        assertFalse(taaUnsupportedFxaa.fxaaEnabled)
+        assertTrue(taaUnsupportedFxaa.taaEnabled)
+    }
+
+    @Test
+    fun `postProcessingSupported false disables post stage dynamic resolution and final-blit triggers`() {
+        // Publish #646: Filament's blitLow post-processing program aborts on
+        // software OpenGL ES renderers exactly like FXAA did in Publish #645, so
+        // the whole post stage must resolve off there: no FXAA/TAA/MSAA/SSAO/SSR,
+        // no guard band, no dynamic-resolution upscaling, and the main view must
+        // not enable post-processing even for the linear-to-sRGB encode.
+        val unsupported = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.TAA,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            bloomEnabled = true,
+            postProcessingSupported = false,
+        )
+        assertFalse(unsupported.fxaaEnabled)
+        assertFalse(unsupported.taaEnabled)
+        assertEquals(1, unsupported.msaaSampleCount)
+        assertFalse(unsupported.ssaoEnabled)
+        assertFalse(unsupported.ssrEnabled)
+        assertFalse(unsupported.guardBandEnabled)
+        assertFalse(unsupported.requiresPostProcessing)
+
+        val msaaUnsupported = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.MSAA_4X,
+            ssaoQuality = SsaoQuality.HIGH,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            postProcessingSupported = false,
+        )
+        assertEquals(1, msaaUnsupported.msaaSampleCount)
+
+        assertFalse(
+            WorldRenderOptimization.resolveMainViewPostProcessingEnabled(
+                bloomEnabled = true,
+                colorGradingActive = true,
+                dofEnabled = true,
+                taaOrSsrRequired = true,
+                filamentViewRequiresPostProcessing = true,
+                linearOutputRequiresSrgbEncode = true,
+                postProcessingSupported = false,
+            ),
+        )
+        assertTrue(
+            WorldRenderOptimization.resolveMainViewPostProcessingEnabled(
+                bloomEnabled = false,
+                colorGradingActive = false,
+                dofEnabled = false,
+                taaOrSsrRequired = false,
+                filamentViewRequiresPostProcessing = false,
+                linearOutputRequiresSrgbEncode = true,
+            ),
+        )
+
+        // Dynamic resolution stays off at native scale even when PiP, thermal,
+        // battery, tier-forced, and governor scaling would otherwise engage it.
+        val resolution = WorldRenderOptimization.resolveRenderResolutionProfile(
+            dynamicResolutionEnabled = true,
+            drawDistanceMeters = 128f,
+            maxDrawnObjects = 1000,
+            batterySaverEnabled = true,
+            pictureInPictureMode = true,
+            thermalTier = ThermalHeadroomTier.THROTTLED,
+            governorMaxScale = 0.72f,
+            governorMinScale = 0.50f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            dynamicResolutionSupported = false,
+        )
+        assertFalse(resolution.enabled)
+        assertEquals(1.0f, resolution.minScale, 0.001f)
+        assertEquals(1.0f, resolution.maxScale, 0.001f)
+        assertFalse(resolution.highQualityUpscaling)
+    }
+
+    @Test
+    fun `unsupported software OpenGL ES gates off static instancing`() {
+        val opaqueFace = FaceAppearance(FaceAppearance.NULL_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f)
+        val opaquePrim = SimObject(localId = 101L, pcode = PCode.PRIM, textures = TextureEntry(opaqueFace, emptyMap()))
+
+        // Real hardware GPUs / Vulkan keep static instancing enabled.
+        assertTrue(
+            StaticInstancingPolicy.isEligibleForStaticInstancing(
+                o = opaquePrim,
+                hasOwnerAvatar = false,
+                hasAttachRoot = false,
+                isWaterHidden = false,
+                staticInstancingSupported = true,
+            ),
+        )
+
+        // Software OpenGL ES (e.g. SwiftShader 4.0.0.1 with GL_MAX_VERTEX_UNIFORM_VECTORS = 256)
+        // disables static instancing so CONFIG_MAX_INSTANCES uniform arrays are never linked.
+        assertFalse(
+            StaticInstancingPolicy.isEligibleForStaticInstancing(
+                o = opaquePrim,
+                hasOwnerAvatar = false,
+                hasAttachRoot = false,
+                isWaterHidden = false,
+                staticInstancingSupported = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `resolveQualityPostOptions scales SSR ray parameters by preset and device tier in parity with FilamentRenderPolicy`() {
+        // Exact parity with FilamentRenderPolicy.resolveViewQuality across all presets and active tiers.
+        for (deviceTier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for (preset in GraphicsPreset.entries) {
+                val viewQuality = FilamentRenderPolicy.resolveViewQuality(
+                    presetLevel = preset.level,
+                    dynamicSkyIbl = preset.dynamicSkyIbl,
+                    deviceTier = deviceTier,
+                )
+                val postProfile = WorldRenderOptimization.resolveQualityPostOptions(
+                    antiAliasingMode = preset.antiAliasingMode,
+                    ssaoQuality = preset.ssaoQuality,
+                    ssrEnabled = preset.ssrEnabled,
+                    dynamicSkyIbl = preset.dynamicSkyIbl,
+                    deviceTier = deviceTier,
+                    presetLevel = preset.level,
+                )
+                assertEquals("${preset.name} on $deviceTier ssrEnabled", viewQuality.ssrEnabled, postProfile.ssrEnabled)
+                assertEquals("${preset.name} on $deviceTier ssrThickness", viewQuality.ssrThickness, postProfile.ssrThickness, 1e-4f)
+                assertEquals("${preset.name} on $deviceTier ssrBias", viewQuality.ssrBias, postProfile.ssrBias, 1e-4f)
+                assertEquals("${preset.name} on $deviceTier ssrMaxDistance", viewQuality.ssrMaxDistance, postProfile.ssrMaxDistance, 1e-4f)
+                assertEquals("${preset.name} on $deviceTier ssrStride", viewQuality.ssrStride, postProfile.ssrStride, 1e-4f)
+            }
+        }
+
+        // Monotonic maxDistance growth across HIGH -> HIGH_ULTRA -> ULTRA and DeviceTier caps.
+        val highStd = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = GraphicsPreset.HIGH.antiAliasingMode,
+            ssaoQuality = GraphicsPreset.HIGH.ssaoQuality,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.STANDARD,
+            presetLevel = GraphicsPreset.HIGH.level,
+        )
+        val highUltraStd = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = GraphicsPreset.HIGH_ULTRA.antiAliasingMode,
+            ssaoQuality = GraphicsPreset.HIGH_ULTRA.ssaoQuality,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.STANDARD,
+            presetLevel = GraphicsPreset.HIGH_ULTRA.level,
+        )
+        val ultraStd = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = GraphicsPreset.ULTRA.antiAliasingMode,
+            ssaoQuality = GraphicsPreset.ULTRA.ssaoQuality,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.STANDARD,
+            presetLevel = GraphicsPreset.ULTRA.level,
+        )
+        val highUltraHi = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = GraphicsPreset.HIGH_ULTRA.antiAliasingMode,
+            ssaoQuality = GraphicsPreset.HIGH_ULTRA.ssaoQuality,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.HIGH_END,
+            presetLevel = GraphicsPreset.HIGH_ULTRA.level,
+        )
+        val ultraHi = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = GraphicsPreset.ULTRA.antiAliasingMode,
+            ssaoQuality = GraphicsPreset.ULTRA.ssaoQuality,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.HIGH_END,
+            presetLevel = GraphicsPreset.ULTRA.level,
+        )
+
+        assertTrue(highStd.ssrMaxDistance < highUltraStd.ssrMaxDistance)
+        assertTrue(highUltraStd.ssrMaxDistance < ultraStd.ssrMaxDistance)
+        assertTrue(highUltraStd.ssrMaxDistance < highUltraHi.ssrMaxDistance)
+        assertTrue(ultraStd.ssrMaxDistance < ultraHi.ssrMaxDistance)
+        assertTrue(highUltraStd.ssrStride > highUltraHi.ssrStride)
+        assertTrue(ultraStd.ssrStride > ultraHi.ssrStride)
+
+        // Custom preset below HIGH with manual SSR toggle falls back to HIGH baseline.
+        val customMidWithSsr = WorldRenderOptimization.resolveQualityPostOptions(
+            antiAliasingMode = AntiAliasingMode.FXAA,
+            ssaoQuality = SsaoQuality.MEDIUM,
+            ssrEnabled = true,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.STANDARD,
+            presetLevel = GraphicsPreset.MID.level,
+        )
+        assertTrue(customMidWithSsr.ssrEnabled)
+        assertEquals(FilamentRenderPolicy.HIGH_SSR_MAX_DISTANCE, customMidWithSsr.ssrMaxDistance, 1e-4f)
+        assertEquals(FilamentRenderPolicy.HIGH_SSR_THICKNESS, customMidWithSsr.ssrThickness, 1e-4f)
+        assertEquals(FilamentRenderPolicy.HIGH_SSR_BIAS, customMidWithSsr.ssrBias, 1e-4f)
+        assertEquals(FilamentRenderPolicy.HIGH_SSR_STRIDE, customMidWithSsr.ssrStride, 1e-4f)
+
+        // All throttle guards, CONSTRAINED tier, missing dynamicSkyIbl, and unsupported post-processing
+        // return FilamentSsrQualityPlan.DISABLED parameters.
+        val disabledProfiles = listOf(
+            WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                batterySaverEnabled = true,
+                deviceTier = DeviceTier.HIGH_END,
+                presetLevel = GraphicsPreset.ULTRA.level,
+            ),
+            WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                gpuOverloaded = true,
+                deviceTier = DeviceTier.HIGH_END,
+                presetLevel = GraphicsPreset.ULTRA.level,
+            ),
+            WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                thermalThrottling = true,
+                deviceTier = DeviceTier.HIGH_END,
+                presetLevel = GraphicsPreset.ULTRA.level,
+            ),
+            WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.CONSTRAINED,
+                presetLevel = GraphicsPreset.ULTRA.level,
+            ),
+            WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = false,
+                deviceTier = DeviceTier.HIGH_END,
+                presetLevel = GraphicsPreset.ULTRA.level,
+            ),
+            WorldRenderOptimization.resolveQualityPostOptions(
+                antiAliasingMode = AntiAliasingMode.TAA,
+                ssaoQuality = SsaoQuality.HIGH,
+                ssrEnabled = true,
+                dynamicSkyIbl = true,
+                postProcessingSupported = false,
+                deviceTier = DeviceTier.HIGH_END,
+                presetLevel = GraphicsPreset.ULTRA.level,
+            ),
+        )
+        for (profile in disabledProfiles) {
+            assertFalse(profile.ssrEnabled)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.thickness, profile.ssrThickness, 1e-4f)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.bias, profile.ssrBias, 1e-4f)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.maxDistance, profile.ssrMaxDistance, 1e-4f)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.stride, profile.ssrStride, 1e-4f)
+        }
+    }
+
+    @Test
+    fun `isLitBlendAllowed and isTwoPassBlendAllowed gate on loaded deferred blend materials`() {
+        val standard = RenderTierPolicy.STANDARD
+
+        // Before async tier staging completes, all three deferred blend materials are null.
+        val litBeforeStage = WorldRenderOptimization.isLitBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = standard,
+            primLitBlendReady = false,
+        )
+        assertFalse("Lit blend must stay disabled while prim_lit_blend is null", litBeforeStage)
+        assertFalse(
+            "Two-pass blend must stay disabled while prim_blend_2pass is null",
+            WorldRenderOptimization.isTwoPassBlendAllowed(
+                batterySaverActive = false,
+                budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+                tierPolicy = standard,
+                primBlend2PassReady = false,
+                primLitBlend2PassReady = false,
+                litBlendAllowed = litBeforeStage,
+            ),
+        )
+
+        // Once prim_blend_2pass attaches while prim_lit_blend is still unloaded, unlit faces can
+        // use two-pass blending while lit blend remains gated off.
+        assertTrue(
+            "Unlit two-pass blend should activate as soon as prim_blend_2pass attaches",
+            WorldRenderOptimization.isTwoPassBlendAllowed(
+                batterySaverActive = false,
+                budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+                tierPolicy = standard,
+                primBlend2PassReady = true,
+                primLitBlend2PassReady = false,
+                litBlendAllowed = false,
+            ),
+        )
+
+        // Once prim_lit_blend attaches while prim_lit_blend_2pass is still null (or failed to compile),
+        // lit single-pass blend activates while two-pass stays false so lit faces never claim 2pass.
+        val litAfterPrimLit = WorldRenderOptimization.isLitBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = standard,
+            primLitBlendReady = true,
+        )
+        assertTrue(litAfterPrimLit)
+        assertFalse(
+            "Two-pass blend must stay disabled when lit blend is allowed but prim_lit_blend_2pass is null",
+            WorldRenderOptimization.isTwoPassBlendAllowed(
+                batterySaverActive = false,
+                budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+                tierPolicy = standard,
+                primBlend2PassReady = true,
+                primLitBlend2PassReady = false,
+                litBlendAllowed = litAfterPrimLit,
+            ),
+        )
+
+        // If prim_blend_2pass failed to compile while lit materials succeeded, two-pass stays false
+        // so unlit double-sided faces do not falsely report prim_blend_2pass.
+        assertFalse(
+            "Two-pass blend must stay disabled when prim_blend_2pass failed to compile",
+            WorldRenderOptimization.isTwoPassBlendAllowed(
+                batterySaverActive = false,
+                budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+                tierPolicy = standard,
+                primBlend2PassReady = false,
+                primLitBlend2PassReady = true,
+                litBlendAllowed = litAfterPrimLit,
+            ),
+        )
+
+        // Once all three deferred blend materials are ready, both lit and two-pass blend are allowed.
+        assertTrue(
+            WorldRenderOptimization.isTwoPassBlendAllowed(
+                batterySaverActive = false,
+                budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+                tierPolicy = standard,
+                primBlend2PassReady = true,
+                primLitBlend2PassReady = true,
+                litBlendAllowed = litAfterPrimLit,
+            ),
+        )
+    }
+
+    @Test
+    fun `runtime tier upgrade guards keep faces on prim_blend until deferred shaders attach then rebind`() {
+        val upgradedPolicy = RenderTierPolicy.STANDARD
+
+        // Initial CONSTRAINED state: face bound on unlit single-pass prim_blend with both flags false.
+        var appliedShaderPath = WorldRenderOptimization.SHADER_PATH_PRIM_BLEND
+        var appliedLitBlendAllowed = false
+        var appliedTwoPassBlendAllowed = false
+
+        // Step 0: drainPendingDeviceTier upgrades deviceTier to STANDARD before async staging finishes.
+        val preStageLit = WorldRenderOptimization.isLitBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primLitBlendReady = false,
+        )
+        val preStageTwoPass = WorldRenderOptimization.isTwoPassBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primBlend2PassReady = false,
+            primLitBlend2PassReady = false,
+            litBlendAllowed = preStageLit,
+        )
+        assertFalse(preStageLit)
+        assertFalse(preStageTwoPass)
+        val preStageGuard = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+            highlightTransparent = false,
+            staticHidden = false,
+            faceAlpha = 0.5f,
+            appliedShaderPath = appliedShaderPath,
+            appliedHighlightTransparent = false,
+            appliedLitBlendAllowed = appliedLitBlendAllowed,
+            allowLitBlend = preStageLit,
+            appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+            allowTwoPassBlend = preStageTwoPass,
+        )
+        assertFalse(preStageGuard.blendTierChanged)
+        assertFalse(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = preStageLit,
+                appliedShaderPath = appliedShaderPath,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = preStageTwoPass,
+            ),
+        )
+        // Cached flags stay false so the face is never locked onto prim_blend.
+        appliedLitBlendAllowed = preStageLit
+        appliedTwoPassBlendAllowed = preStageTwoPass
+        assertFalse(appliedLitBlendAllowed)
+        assertFalse(appliedTwoPassBlendAllowed)
+
+        // Step 1: prim_blend_2pass attaches -> unlit double-sided faces upgrade to prim_blend_2pass.
+        val step1Lit = WorldRenderOptimization.isLitBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primLitBlendReady = false,
+        )
+        val step1TwoPass = WorldRenderOptimization.isTwoPassBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primBlend2PassReady = true,
+            primLitBlend2PassReady = false,
+            litBlendAllowed = step1Lit,
+        )
+        assertFalse(step1Lit)
+        assertTrue(step1TwoPass)
+        assertTrue(
+            WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = appliedShaderPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = step1Lit,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = step1TwoPass,
+            ).blendTierChanged,
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = step1Lit,
+                appliedShaderPath = appliedShaderPath,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = step1TwoPass,
+            ),
+        )
+        appliedShaderPath = Materials.selectUnlitMaterialName(
+            blend = true,
+            masked = false,
+            doubleSided = true,
+            allowTwoPassBlend = step1TwoPass,
+            hud = false,
+        )
+        assertEquals(WorldRenderOptimization.SHADER_PATH_PRIM_BLEND_2PASS, appliedShaderPath)
+        appliedLitBlendAllowed = step1Lit
+        appliedTwoPassBlendAllowed = step1TwoPass
+
+        // Step 2: prim_lit_blend attaches -> lit faces upgrade to prim_lit_blend.
+        val step2Lit = WorldRenderOptimization.isLitBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primLitBlendReady = true,
+        )
+        val step2TwoPass = WorldRenderOptimization.isTwoPassBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primBlend2PassReady = true,
+            primLitBlend2PassReady = false,
+            litBlendAllowed = step2Lit,
+        )
+        assertTrue(step2Lit)
+        assertFalse(step2TwoPass)
+        assertTrue(
+            WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = appliedShaderPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = step2Lit,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = step2TwoPass,
+            ).blendTierChanged,
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = step2Lit,
+                appliedShaderPath = appliedShaderPath,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = step2TwoPass,
+            ),
+        )
+        appliedShaderPath = Materials.selectLitBlendMaterialName(
+            doubleSided = true,
+            allowTwoPassBlend = step2TwoPass,
+        )
+        assertEquals(WorldRenderOptimization.SHADER_PATH_PRIM_LIT_BLEND, appliedShaderPath)
+        appliedLitBlendAllowed = step2Lit
+        appliedTwoPassBlendAllowed = step2TwoPass
+
+        // Step 3: prim_lit_blend_2pass attaches -> double-sided lit faces upgrade to prim_lit_blend_2pass.
+        val step3Lit = WorldRenderOptimization.isLitBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primLitBlendReady = true,
+        )
+        val step3TwoPass = WorldRenderOptimization.isTwoPassBlendAllowed(
+            batterySaverActive = false,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            tierPolicy = upgradedPolicy,
+            primBlend2PassReady = true,
+            primLitBlend2PassReady = true,
+            litBlendAllowed = step3Lit,
+        )
+        assertTrue(step3Lit)
+        assertTrue(step3TwoPass)
+        assertTrue(
+            WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = false,
+                staticHidden = false,
+                faceAlpha = 0.5f,
+                appliedShaderPath = appliedShaderPath,
+                appliedHighlightTransparent = false,
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = step3Lit,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = step3TwoPass,
+            ).blendTierChanged,
+        )
+        assertTrue(
+            WorldRenderOptimization.shouldRebindForBlendTierChange(
+                appliedLitBlendAllowed = appliedLitBlendAllowed,
+                allowLitBlend = step3Lit,
+                appliedShaderPath = appliedShaderPath,
+                appliedTwoPassBlendAllowed = appliedTwoPassBlendAllowed,
+                allowTwoPassBlend = step3TwoPass,
+            ),
+        )
+        appliedShaderPath = Materials.selectLitBlendMaterialName(
+            doubleSided = true,
+            allowTwoPassBlend = step3TwoPass,
+        )
+        assertEquals(WorldRenderOptimization.SHADER_PATH_PRIM_LIT_BLEND_2PASS, appliedShaderPath)
+
+        // Opaque, masked, hidden, and highlight faces must never rebind on deferred blend attachment.
+        for (skippedPath in listOf("prim", "prim_lit", "prim_mask", "prim_lit_mask", "hidden", WorldRenderOptimization.SHADER_PATH_PRIM_BLEND_HIGHLIGHT)) {
+            val guard = WorldRenderOptimization.evaluateEarlyRefreshFaceGuard(
+                highlightTransparent = skippedPath == WorldRenderOptimization.SHADER_PATH_PRIM_BLEND_HIGHLIGHT,
+                staticHidden = skippedPath == "hidden",
+                faceAlpha = 1f,
+                appliedShaderPath = skippedPath,
+                appliedHighlightTransparent = skippedPath == WorldRenderOptimization.SHADER_PATH_PRIM_BLEND_HIGHLIGHT,
+                appliedLitBlendAllowed = false,
+                allowLitBlend = true,
+                appliedTwoPassBlendAllowed = false,
+                allowTwoPassBlend = true,
+            )
+            assertFalse("Path $skippedPath must not rebind on blend shader attach", guard.blendTierChanged)
+            assertFalse(
+                "Path $skippedPath must not rebind in post-texture guard",
+                WorldRenderOptimization.shouldRebindForBlendTierChange(
+                    appliedLitBlendAllowed = false,
+                    allowLitBlend = true,
+                    appliedShaderPath = skippedPath,
+                    appliedTwoPassBlendAllowed = false,
+                    allowTwoPassBlend = true,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `color grading build key distinguishes AgX and PBR Neutral curves and ignores bloom and DoF edits`() {
+        val keys = ToneMapperCurve.entries.map { curve ->
+            WorldRenderOptimization.buildColorGradingKey(
+                grade = CinematicLook.resolve(CinematicLookSettings(toneMapper = curve)),
+                lutQuality = ColorGradingLutQuality.HIGH,
+                wideColorGamutEnabled = false,
+            )
+        }
+        assertEquals(ToneMapperCurve.entries.size, keys.toSet().size)
+
+        val baseGrade = CinematicLook.resolve(
+            CinematicLookSettings(
+                toneMapper = ToneMapperCurve.AGX_PUNCHY,
+                dofEnabled = true,
+                dofApertureFStop = 2.8f,
+                bloomAnamorphism = 1.0f,
+                bloomLensFlare = false,
+            ),
+        )
+        val tweakedBloomAndDof = CinematicLook.resolve(
+            CinematicLookSettings(
+                toneMapper = ToneMapperCurve.AGX_PUNCHY,
+                dofEnabled = true,
+                dofApertureFStop = 1.4f,
+                bloomAnamorphism = 2.5f,
+                bloomLensFlare = true,
+            ),
+        )
+        val baseKey = WorldRenderOptimization.buildColorGradingKey(
+            grade = baseGrade,
+            lutQuality = ColorGradingLutQuality.ULTRA,
+            wideColorGamutEnabled = true,
+        )
+        val tweakedKey = WorldRenderOptimization.buildColorGradingKey(
+            grade = tweakedBloomAndDof,
+            lutQuality = ColorGradingLutQuality.ULTRA,
+            wideColorGamutEnabled = true,
+        )
+        assertEquals(baseKey, tweakedKey)
+        assertTrue(baseKey.hasSameGradingInputs(tweakedKey))
     }
 }

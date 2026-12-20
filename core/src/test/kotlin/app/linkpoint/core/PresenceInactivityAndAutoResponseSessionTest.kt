@@ -12,12 +12,16 @@ import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.tools.PresenceAutoReplyDecision
 import app.linkpoint.core.tools.PresenceConfig
+import app.linkpoint.core.tools.PresenceNoticeFormatter
 import app.linkpoint.core.tools.PresenceStatus
+import app.linkpoint.core.tools.PresenceTransitionReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -290,6 +294,84 @@ class PresenceInactivityAndAutoResponseSessionTest {
     }
 
     @Test
+    fun `presence transition notices and auto-reply local echo delegate to PresenceNoticeFormatter`() = runBlocking {
+        FakeSim().use { sim ->
+            val monoMs = AtomicLong(10_000L)
+            val wallMs = AtomicLong(1_700_000_000_000L)
+            val sc = testScope()
+            val customFormatter = object : PresenceNoticeFormatter {
+                override fun formatStatusTransition(
+                    status: PresenceStatus,
+                    reason: PresenceTransitionReason,
+                ): String = "L10N:${reason.name}:${status.name}"
+
+                override fun formatAutoReplyEcho(decision: PresenceAutoReplyDecision): String = "L10N:ECHO:${decision.mode.name}:${decision.message}"
+
+                override fun fallbackSelfSenderName(): String = "L10N:SELF"
+            }
+            val session = createTestViewerSession(
+                http = noHttp,
+                scope = sc,
+                clock = { wallMs.get() },
+                monotonicClock = { monoMs.get() },
+                presenceNoticeFormatter = customFormatter,
+            )
+            try {
+                session.connect(loginResult(sim))
+                val _ = session.state.awaitState(what = "CONNECTED") { it == ConnectionState.CONNECTED }
+
+                session.updatePresenceConfig(
+                    session.presenceConfig.value.copy(
+                        autoAwayTimeoutSeconds = 60,
+                        autoAwayOnBackground = true,
+                        awayMessage = "Abwesend",
+                    ),
+                )
+
+                // 1. Inactivity auto-away
+                monoMs.addAndGet(61_000L)
+                assertTrue(session.checkPresenceInactivityNow())
+                assertTrue(
+                    "Expected formatted inactivity auto-away notice",
+                    session.chat.value.any { it.text == "L10N:AUTO_AWAY_INACTIVITY:AWAY" },
+                )
+
+                // 2. Auto-reply local echo uses custom formatter
+                val senderId = UUID.randomUUID()
+                injectAgentIm(sim, senderId, "Alice Resident", "Hallo?")
+                val _ = session.chat.awaitState(what = "formatted auto-reply echo") {
+                    it.any { c -> c.fromId == senderId && c.text == "L10N:ECHO:AWAY:Abwesend" }
+                }
+
+                // 3. Auto-restore Online on activity
+                session.recordUserActivity()
+                assertTrue(
+                    "Expected formatted auto-restore notice",
+                    session.chat.value.any { it.text == "L10N:AUTO_RESTORE_ONLINE:ONLINE" },
+                )
+
+                // 4. Background auto-away
+                session.setForeground(false)
+                assertTrue(
+                    "Expected formatted background auto-away notice",
+                    session.chat.value.any { it.text == "L10N:AUTO_AWAY_BACKGROUND:AWAY" },
+                )
+
+                // 5. Manual status transition
+                session.setPresence(PresenceStatus.BUSY)
+                assertTrue(
+                    "Expected formatted manual status notice",
+                    session.chat.value.any { it.text == "L10N:MANUAL:BUSY" },
+                )
+
+                session.logout()
+            } finally {
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
     fun `background reconnect re-applies auto-away, sends away auto-replies, and restores Online on foreground`() = runBlocking {
         FakeSim().use { sim ->
             val monoMs = AtomicLong(10_000L)
@@ -467,6 +549,180 @@ class PresenceInactivityAndAutoResponseSessionTest {
                 session.setForeground(true)
                 assertEquals(PresenceStatus.BUSY, session.presenceConfig.value.status)
                 assertFalse(session.autoAwayActive.value)
+
+                session.logout()
+            } finally {
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `presence inactivity monitor suspends without 1Hz polling and wakes immediately when timeout is shortened`() = runBlocking {
+        FakeSim().use { sim ->
+            val monoMs = AtomicLong(10_000L)
+            val wallMs = AtomicLong(1_700_000_000_000L)
+            val sc = testScope()
+            val session = createTestViewerSession(
+                http = noHttp,
+                scope = sc,
+                clock = { wallMs.get() },
+                monotonicClock = { monoMs.get() },
+            )
+            try {
+                session.connect(loginResult(sim))
+                val _ = session.state.awaitState(what = "CONNECTED") { it == ConnectionState.CONNECTED }
+
+                session.updatePresenceConfig(
+                    session.presenceConfig.value.copy(
+                        autoAwayOnBackground = false,
+                        autoAwayTimeoutSeconds = 60,
+                    ),
+                )
+                // Backgrounding while Online with autoAwayOnBackground=false triggers a single sync wake,
+                // then the monitor must suspend for the full remaining timeout rather than polling at 1 Hz.
+                session.setForeground(false)
+                val wakesAfterBackground = session.presenceInactivityMonitorWakeCount.awaitState(
+                    what = "presence monitor initial background sync wake",
+                    timeoutMs = 2_000L,
+                ) { it >= 1L }
+
+                // Recording activity while ONLINE must not spuriously wake the monitor.
+                session.recordUserActivity()
+
+                // Wait longer than the former 1,000 ms delay clamp; zero extra wakeups should occur.
+                delay(1_500L)
+                assertEquals(
+                    "Monitor must not wake periodically during a 1.5s idle window when timeout is 60s",
+                    wakesAfterBackground,
+                    session.presenceInactivityMonitorWakeCount.value,
+                )
+                assertEquals(PresenceStatus.ONLINE, session.presenceConfig.value.status)
+
+                // Shortening the timeout via updatePresenceConfig must wake the monitor immediately.
+                session.updatePresenceConfig(
+                    session.presenceConfig.value.copy(autoAwayTimeoutSeconds = 45),
+                )
+                val wakesAfterFirstShorten = session.presenceInactivityMonitorWakeCount.awaitState(
+                    what = "presence monitor wake after shortening timeout to 45s",
+                    timeoutMs = 2_000L,
+                ) { it > wakesAfterBackground }
+                assertEquals(PresenceStatus.ONLINE, session.presenceConfig.value.status)
+
+                // Advance fake monotonic clock past 30s and shorten timeout to 30s -> wakes immediately and enters Away.
+                monoMs.addAndGet(35_000L)
+                session.updatePresenceConfig(
+                    session.presenceConfig.value.copy(autoAwayTimeoutSeconds = 30),
+                )
+                val _ = session.presenceInactivityMonitorWakeCount.awaitState(
+                    what = "presence monitor wake after shortening timeout to 30s",
+                    timeoutMs = 2_000L,
+                ) { it > wakesAfterFirstShorten }
+                val _ = session.presenceConfig.awaitState(
+                    what = "auto-away after shortening timeout",
+                    timeoutMs = 2_000L,
+                ) { it.status == PresenceStatus.AWAY }
+                assertTrue(session.autoAwayActive.value)
+
+                session.logout()
+            } finally {
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `friend teleport lure policy handles auto-accept, Busy exemption, offline exclusion, non-friend queueing, and RLVa fallback`() = runBlocking {
+        FakeSim().use { sim ->
+            val friendId = UUID.randomUUID()
+            val strangerId = UUID.randomUUID()
+            val collarId = UUID.randomUUID()
+            val sc = testScope()
+            val session = createTestViewerSession(
+                http = noHttp,
+                scope = sc,
+            )
+            try {
+                session.connect(
+                    loginResult(
+                        sim = sim,
+                        buddies = listOf(Buddy(id = friendId.toString(), rightsGiven = 1, rightsHas = 1)),
+                    ),
+                )
+                val _ = session.state.awaitState(what = "CONNECTED") { it == ConnectionState.CONNECTED }
+
+                // 1. Live friend lure with autoAcceptFriendTp=true auto-accepts and sends TeleportLureRequest
+                session.updatePresenceConfig(
+                    PresenceConfig(
+                        status = PresenceStatus.ONLINE,
+                        autoAcceptFriendTp = true,
+                    ),
+                )
+                injectAgentIm(sim, friendId, "Best Friend", "Join me at the gallery", dialog = ImDialog.LURE_USER)
+                val _ = sim.awaitState(what = "auto-accepted friend TeleportLureRequest") {
+                    sim.packets.any { it.first == Msg.TeleportLureRequest }
+                }
+                assertTrue(
+                    "Auto-accepted friend lure must not remain queued in offers",
+                    session.offers.value.none { it is app.linkpoint.core.model.PendingOffer.Lure && it.fromAgentId == friendId },
+                )
+
+                // 2. Offline friend lure must never auto-accept; it must be queued instead
+                val lureCountAfterFirst = sim.packets.count { it.first == Msg.TeleportLureRequest }
+                injectAgentIm(sim, friendId, "Best Friend", "Stale offline lure", dialog = ImDialog.LURE_USER, offline = 1)
+                val _ = session.offers.awaitState(what = "offline friend lure queued") { list ->
+                    list.any { it is app.linkpoint.core.model.PendingOffer.Lure && it.text == "Stale offline lure" }
+                }
+                assertEquals(lureCountAfterFirst, sim.packets.count { it.first == Msg.TeleportLureRequest })
+
+                // 3. Non-friend lure is queued even when autoAcceptFriendTp=true
+                injectAgentIm(sim, strangerId, "Random Stranger", "Come visit", dialog = ImDialog.LURE_USER)
+                val _ = session.offers.awaitState(what = "non-friend lure queued") { list ->
+                    list.any { it is app.linkpoint.core.model.PendingOffer.Lure && it.fromAgentId == strangerId }
+                }
+                assertEquals(lureCountAfterFirst, sim.packets.count { it.first == Msg.TeleportLureRequest })
+
+                // 4. Busy mode with busyExemptFriendsFromTpDecline=true exempts friends (queues when autoAccept=false)
+                //    while still auto-declining non-friends with DENY_LURE
+                session.updatePresenceConfig(
+                    PresenceConfig(
+                        status = PresenceStatus.BUSY,
+                        busyMessage = "In a build session",
+                        busyAutoDeclineTp = true,
+                        autoAcceptFriendTp = false,
+                        busyExemptFriendsFromTpDecline = true,
+                    ),
+                )
+                injectAgentIm(sim, strangerId, "Random Stranger", "Busy test stranger", dialog = ImDialog.LURE_USER)
+                val denyReply = sim.awaitState(what = "non-friend Busy DENY_LURE") {
+                    sim.imsSent.firstOrNull { it.first == ImDialog.DENY_LURE && it.second == strangerId }
+                }
+                assertEquals("In a build session", denyReply.third)
+
+                injectAgentIm(sim, friendId, "Best Friend", "Busy exempt friend lure", dialog = ImDialog.LURE_USER)
+                val _ = session.offers.awaitState(what = "Busy exempt friend lure queued") { list ->
+                    list.any { it is app.linkpoint.core.model.PendingOffer.Lure && it.text == "Busy exempt friend lure" }
+                }
+                assertTrue(
+                    "Exempt friend must not receive DENY_LURE while Busy",
+                    sim.imsSent.none { it.first == ImDialog.DENY_LURE && it.second == friendId },
+                )
+
+                // 5. RLVa @tplure=n falls back to queueing the friend lure instead of dropping or sending TeleportLureRequest
+                session.setRlvaEnabled(true)
+                val _ = session.rlva.processCommand(collarId, "Collar", "@tplure=n")
+                session.updatePresenceConfig(
+                    PresenceConfig(
+                        status = PresenceStatus.ONLINE,
+                        autoAcceptFriendTp = true,
+                    ),
+                )
+                val lureCountBeforeRlva = sim.packets.count { it.first == Msg.TeleportLureRequest }
+                injectAgentIm(sim, friendId, "Best Friend", "Blocked by RLVa", dialog = ImDialog.LURE_USER)
+                val _ = session.offers.awaitState(what = "RLVa-blocked friend lure queued") { list ->
+                    list.any { it is app.linkpoint.core.model.PendingOffer.Lure && it.text == "Blocked by RLVa" }
+                }
+                assertEquals(lureCountBeforeRlva, sim.packets.count { it.first == Msg.TeleportLureRequest })
 
                 session.logout()
             } finally {

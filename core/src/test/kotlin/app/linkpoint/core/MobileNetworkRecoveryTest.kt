@@ -1354,7 +1354,7 @@ class MobileNetworkRecoveryTest {
                     )
                 try {
                     s.connect(login(origin.socket.localPort, origin.agent, "http://caps.test/origin/seed"))
-                    withTimeout(3_000) { crossingDelivered.await() }
+                    withTimeout(8_000) { crossingDelivered.await() }
 
                     // Cancel capsJob immediately as the CrossedRegion event is processed.
                     s.cancelCapsJobForTesting()

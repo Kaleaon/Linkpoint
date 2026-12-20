@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.chat
 
+import app.linkpoint.core.MemoryTrimTier
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.chat.ChatTranslationEngine
 import app.linkpoint.core.chat.LanguagePackDownloadState
@@ -30,6 +31,8 @@ private class FakeChatTranslationEngine : ChatTranslationEngine {
     var detectedLanguage: String = "es"
     var translateCalls = 0
     var clearCacheCalls = 0
+    var releaseTranslatorsCalls = 0
+    val trimMemoryCalls = mutableListOf<Boolean>()
     var lastAllowDownload: Boolean? = null
     var lastRequireWifi: Boolean? = null
     var onTranslate: (suspend (text: String, targetLanguage: String, allowDownload: Boolean) -> TranslationResult?)? = null
@@ -92,6 +95,14 @@ private class FakeChatTranslationEngine : ChatTranslationEngine {
         clearCacheCalls++
     }
 
+    override fun trimMemory(aggressive: Boolean) {
+        trimMemoryCalls += aggressive
+    }
+
+    override fun releaseTranslators() {
+        releaseTranslatorsCalls++
+    }
+
     override fun close() = Unit
 }
 
@@ -105,6 +116,8 @@ class ChatTranslationControllerTest {
         wifiOnly: () -> Boolean = { true },
         isMetered: () -> Boolean = { false },
         governance: TranslationModelGovernance? = null,
+        maxMessageStates: Int = ChatTranslationController.DEFAULT_MAX_MESSAGE_STATES,
+        maxConversationDetectedLanguages: Int = ChatTranslationController.DEFAULT_MAX_CONVERSATION_DETECTED_LANGUAGES,
     ): ChatTranslationController = ChatTranslationController(
         engine = engine,
         scope = scope,
@@ -112,6 +125,8 @@ class ChatTranslationControllerTest {
         wifiOnlyProvider = wifiOnly,
         isMeteredNetworkProvider = isMetered,
         governance = governance,
+        maxMessageStates = maxMessageStates,
+        maxConversationDetectedLanguages = maxConversationDetectedLanguages,
     )
 
     @Test
@@ -431,6 +446,7 @@ class ChatTranslationControllerTest {
         assertTrue(controller.conversationDetectedLanguages.value.isEmpty())
         assertNull(controller.pendingDownloadPrompt.value)
         assertEquals(1, engine.clearCacheCalls)
+        assertEquals(1, engine.releaseTranslatorsCalls)
         assertTrue("ja" in controller.downloadedModels.value)
         assertEquals(
             LanguagePackDownloadState.Downloaded("ja"),
@@ -649,5 +665,76 @@ class ChatTranslationControllerTest {
             "[fresh->es] Hello world",
             (retryResult as TranslationResult.Translated).translatedText,
         )
+    }
+
+    @Test
+    fun messageStatesAutoTranslatedIdsAndDetectedLanguagesStayWithinConfiguredCaps() = runTest {
+        val engine = FakeChatTranslationEngine()
+        val controller = createController(
+            engine = engine,
+            scope = this,
+            maxMessageStates = 3,
+            maxConversationDetectedLanguages = 2,
+        )
+
+        for (i in 1L..6L) {
+            controller.autoTranslateIncoming(
+                conversationId = ChatTranslationController.imConversationId("peer-$i"),
+                messageId = i,
+                rawText = "Hola $i",
+                isOutgoing = false,
+            )
+            advanceUntilIdle()
+        }
+
+        assertEquals(3, controller.messageStates.value.size)
+        assertEquals(setOf(4L, 5L, 6L), controller.messageStates.value.keys)
+        assertEquals(3, controller.autoTranslatedIdCount())
+
+        assertEquals(2, controller.conversationDetectedLanguages.value.size)
+        assertEquals(
+            setOf(
+                ChatTranslationController.imConversationId("peer-5"),
+                ChatTranslationController.imConversationId("peer-6"),
+            ),
+            controller.conversationDetectedLanguages.value.keys,
+        )
+
+        // Evicted oldest messageId (1L) is no longer blocked by autoTranslatedIds if seen again.
+        val callsBefore = engine.translateCalls
+        controller.autoTranslateIncoming(
+            conversationId = ChatTranslationController.LOCAL_CONVERSATION_ID,
+            messageId = 1L,
+            rawText = "Hola de nuevo",
+            isOutgoing = false,
+        )
+        advanceUntilIdle()
+        assertEquals(callsBefore + 1, engine.translateCalls)
+        assertEquals(setOf(5L, 6L, 1L), controller.messageStates.value.keys)
+        assertEquals(3, controller.autoTranslatedIdCount())
+    }
+
+    @Test
+    fun trimMemoryForwardsTierToEngineAndPrunesCachedStatesOnAggressivePressure() = runTest {
+        val engine = FakeChatTranslationEngine()
+        val controller = createController(engine, this)
+
+        controller.autoTranslateIncoming(
+            conversationId = ChatTranslationController.LOCAL_CONVERSATION_ID,
+            messageId = 10L,
+            rawText = "Hola mundo",
+            isOutgoing = false,
+        )
+        advanceUntilIdle()
+        assertEquals(1, controller.messageStates.value.size)
+
+        controller.trimMemory(MemoryTrimTier.NORMAL)
+        assertEquals(listOf(false), engine.trimMemoryCalls)
+        assertEquals(1, controller.messageStates.value.size)
+
+        controller.trimMemory(MemoryTrimTier.AGGRESSIVE)
+        assertEquals(listOf(false, true), engine.trimMemoryCalls)
+        assertTrue(controller.messageStates.value.isEmpty())
+        assertEquals(0, controller.autoTranslatedIdCount())
     }
 }

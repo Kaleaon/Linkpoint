@@ -54,6 +54,8 @@ import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Unit tests for the OpenGL ES -> Filament improvements and unified rendering core:
@@ -371,6 +373,58 @@ class FilamentSharedCoreTest {
     }
 
     @Test
+    fun localLightBudgeterSelectTopLightsIntoMatchesSelectTopLightsAcrossTiesAndReuse() {
+        data class TestLight(val id: Long, val pos: Vec3, val radius: Float, val intensity: Float)
+
+        val cam = Vec3(100f, 100f, 25f)
+        // 60 lights with deliberate score ties (pairs sharing identical distance/radius/intensity)
+        // plus filtered zero-radius, zero-intensity, and out-of-range lights to exercise mergesort
+        // and deterministic tie-breaking by idOf.
+        val lights = (1..60).map { i ->
+            val ring = (i - 1) / 3
+            TestLight(
+                id = (61 - i).toLong(), // reverse IDs so tie-breaker must sort ascending by id
+                pos = Vec3(100f + ring * 2.5f, 100f, 25f),
+                radius = 10f,
+                intensity = if (ring % 2 == 0) 1f else 0.75f,
+            )
+        } + listOf(
+            TestLight(id = 200L, pos = Vec3(101f, 100f, 25f), radius = 0.05f, intensity = 1f),
+            TestLight(id = 201L, pos = Vec3(101f, 100f, 25f), radius = 10f, intensity = 0.001f),
+            TestLight(id = 202L, pos = Vec3(400f, 100f, 25f), radius = 5f, intensity = 2f),
+        )
+
+        val scratch = LocalLightBudgeter.Scratch(initialCapacity = 8)
+        val out = ArrayList<TestLight>()
+
+        for (cap in listOf(24, 8, 60, 1, 0)) {
+            val expected = LocalLightBudgeter.selectTopLights(
+                candidates = lights,
+                cameraPos = cam,
+                maxLights = cap,
+                maxRangeMeters = 96f,
+                idOf = { it.id },
+                posOf = { it.pos },
+                radiusOf = { it.radius },
+                intensityOf = { it.intensity },
+            )
+            LocalLightBudgeter.selectTopLightsInto(
+                candidates = lights,
+                cameraPos = cam,
+                maxLights = cap,
+                maxRangeMeters = 96f,
+                out = out,
+                scratch = scratch,
+                idOf = { it.id },
+                posOf = { it.pos },
+                radiusOf = { it.radius },
+                intensityOf = { it.intensity },
+            )
+            assertEquals("selectTopLightsInto must match selectTopLights for cap=$cap", expected, out)
+        }
+    }
+
+    @Test
     fun sharedSceneCullerAppliesDrawDistanceFrustumWaterHiddenAndPriorityOrder() {
         val scene = SceneStore()
         val camPose = CameraPose(
@@ -496,6 +550,9 @@ class FilamentSharedCoreTest {
         val baselineSelfHead = coordinator.poseFor(50L)!!.jointRotation("mHead")
         val baselineOtherHead = coordinator.poseFor(51L)!!.jointRotation("mHead")
         assertEquals(baselineSelfHead, baselineOtherHead)
+        assertEquals(0L, coordinator.selfPoserOverridesVersion)
+        assertEquals(0L, coordinator.stateFor(50L)!!.cachedPoserOverridesVersion)
+        assertEquals(1L, coordinator.stateFor(51L)!!.poseRevision)
 
         val poseState = AvatarPoseState(
             enabled = true,
@@ -504,7 +561,19 @@ class FilamentSharedCoreTest {
         val overrides = AvatarPoser.toQuaternionMap(poseState)
         assertTrue("Enabled pose state must produce quaternion overrides", overrides.containsKey("mHead"))
         coordinator.selfPoserOverrides = overrides
-        assertTrue("Setting new poser overrides must mark avatar states dirty", coordinator.stateFor(50L)!!.overridesDirty)
+        assertEquals(
+            "Setting new poser overrides must increment selfPoserOverridesVersion",
+            1L,
+            coordinator.selfPoserOverridesVersion,
+        )
+        assertFalse(
+            "Setting selfPoserOverrides must not mutate render-thread overridesDirty on self",
+            coordinator.stateFor(50L)!!.overridesDirty,
+        )
+        assertFalse(
+            "Setting selfPoserOverrides must not mutate render-thread overridesDirty on remote avatar",
+            coordinator.stateFor(51L)!!.overridesDirty,
+        )
 
         // Advance by only 1ms (well below idle cadence) with dt = 0f so procedural idle phase stays constant.
         coordinator.updatePoses(
@@ -514,27 +583,147 @@ class FilamentSharedCoreTest {
             ownAvatarId = selfId,
         )
         assertEquals(2L, coordinator.stateFor(50L)!!.poseRevision)
+        assertEquals(1L, coordinator.stateFor(50L)!!.cachedPoserOverridesVersion)
+        assertEquals(
+            "Remote avatar must keep existing poseRevision when local poser overrides change",
+            1L,
+            coordinator.stateFor(51L)!!.poseRevision,
+        )
         assertFalse(coordinator.stateFor(50L)!!.overridesDirty)
         val posedSelfHead = coordinator.poseFor(50L)!!.jointRotation("mHead")
         val posedOtherHead = coordinator.poseFor(51L)!!.jointRotation("mHead")
         assertNotEquals("Self avatar head rotation must reflect Avatar Poser override", baselineSelfHead, posedSelfHead)
         assertEquals("Remote avatar must not receive local Avatar Poser override", baselineOtherHead, posedOtherHead)
 
-        // Re-assigning the same map must not re-dirty tracked states.
-        coordinator.selfPoserOverrides = overrides
+        // Re-assigning an equal map must not bump selfPoserOverridesVersion or force a pose recompute.
+        coordinator.selfPoserOverrides = overrides.toMap()
+        assertEquals(1L, coordinator.selfPoserOverridesVersion)
         assertFalse(coordinator.stateFor(50L)!!.overridesDirty)
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0f,
+            nowNanos = 1_002_000_000L,
+            ownAvatarId = selfId,
+        )
+        assertEquals(2L, coordinator.stateFor(50L)!!.poseRevision)
+        assertEquals(1L, coordinator.stateFor(51L)!!.poseRevision)
 
         // Frame-0 creation with poser overrides already active must pose self immediately.
         val freshCoordinator = SharedAvatarPoseCoordinator(animFetcher = null)
         freshCoordinator.selfPoserOverrides = overrides
+        assertEquals(1L, freshCoordinator.selfPoserOverridesVersion)
         freshCoordinator.updatePoses(
             scene = scene,
             dt = 0.016f,
             nowNanos = 1_000_000_000L,
             ownAvatarId = selfId,
         )
+        assertEquals(1L, freshCoordinator.stateFor(50L)!!.cachedPoserOverridesVersion)
         assertNotEquals(baselineSelfHead, freshCoordinator.poseFor(50L)!!.jointRotation("mHead"))
         assertEquals(baselineOtherHead, freshCoordinator.poseFor(51L)!!.jointRotation("mHead"))
+    }
+
+    @Test
+    fun sharedAvatarPoseCoordinatorHandlesConcurrentPoserUpdatesResetsAndAvatarChurn() {
+        val coordinator = SharedAvatarPoseCoordinator(animFetcher = null)
+        val scene = SceneStore()
+        val selfId = UUID.fromString("22222222-2222-2222-2222-222222222222")
+        val selfAvatar = SimObject(
+            localId = 50L,
+            fullId = selfId,
+            pcode = PCode.AVATAR,
+            position = Vec3(100f, 100f, 25f),
+            scale = Vec3(0.45f, 0.6f, 1.8f),
+        )
+        scene.putForTest(selfAvatar)
+
+        val iterations = 600
+        val startGate = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>(null)
+
+        val renderThread = Thread {
+            try {
+                startGate.await()
+                var nowNanos = 1_000_000_000L
+                val remotePool = (1..12).map { idx ->
+                    SimObject(
+                        localId = 100L + idx,
+                        fullId = UUID(0L, idx.toLong()),
+                        pcode = PCode.AVATAR,
+                        position = Vec3(100f + idx, 100f, 25f),
+                        scale = Vec3(0.45f, 0.6f, 1.8f),
+                    )
+                }
+                for (frame in 0 until iterations) {
+                    val activeRemotes = if (frame % 2 == 0) remotePool.subList(0, 6) else remotePool.subList(6, 12)
+                    scene.clear()
+                    scene.putForTest(selfAvatar)
+                    for (r in activeRemotes) {
+                        scene.putForTest(r)
+                    }
+                    nowNanos += 1_000_000L
+                    coordinator.updatePoses(
+                        scene = scene,
+                        dt = 0.001f,
+                        nowNanos = nowNanos,
+                        ownAvatarId = selfId,
+                    )
+                    if (frame % 97 == 96) {
+                        coordinator.clear()
+                    }
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+
+        val uiThread = Thread {
+            try {
+                startGate.await()
+                for (i in 0 until iterations) {
+                    if (i % 15 == 14) {
+                        coordinator.requestSelfSkeletonReset(selfId)
+                    } else {
+                        val poseState = AvatarPoseState(
+                            enabled = true,
+                            rotations = mapOf("mHead" to BoneRotationDeg(pitchDeg = (i % 45).toFloat(), yawDeg = -10f)),
+                        )
+                        coordinator.selfPoserOverrides = AvatarPoser.toQuaternionMap(poseState)
+                    }
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+
+        renderThread.start()
+        uiThread.start()
+        startGate.countDown()
+        renderThread.join(15_000L)
+        uiThread.join(15_000L)
+
+        assertFalse("Render thread must finish within timeout", renderThread.isAlive)
+        assertFalse("UI thread must finish within timeout", uiThread.isAlive)
+        val caught = failure.get()
+        assertNull("Concurrent poser updates and avatar churn must not throw: ${caught?.stackTraceToString()}", caught)
+
+        // Verify final state converges cleanly after concurrent churn.
+        val finalOverrides = AvatarPoser.toQuaternionMap(
+            AvatarPoseState(
+                enabled = true,
+                rotations = mapOf("mHead" to BoneRotationDeg(pitchDeg = 30f, yawDeg = 15f)),
+            ),
+        )
+        coordinator.selfPoserOverrides = finalOverrides
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.001f,
+            nowNanos = 5_000_000_000L,
+            ownAvatarId = selfId,
+        )
+        val selfState = coordinator.stateFor(50L)
+        assertNotNull(selfState)
+        assertEquals(coordinator.selfPoserOverridesVersion, selfState!!.cachedPoserOverridesVersion)
     }
 
     @Test
@@ -626,7 +815,7 @@ class FilamentSharedCoreTest {
         val graphics = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/GraphicsSettingsSection.kt")
 
         assertTrue("WorldRenderer must use SharedSceneCuller", worldRenderer.contains("SharedSceneCuller.collectCandidates("))
-        assertTrue("WorldRenderer must use LocalLightBudgeter", worldRenderer.contains("LocalLightBudgeter.selectTopLights("))
+        assertTrue("WorldRenderer must use LocalLightBudgeter", worldRenderer.contains("LocalLightBudgeter.selectTopLightsInto("))
         assertTrue("WorldRenderer must use SharedSceneDiagnostics", worldRenderer.contains("SharedSceneDiagnostics.buildSnapshot("))
         assertTrue("WorldRenderer must allocate 1x1 headlessSwapChain for warmup", worldRenderer.contains("headlessSwapChain"))
         assertTrue("WorldRenderer must reclaim retired MaterialInstances", worldRenderer.contains("reclaimUnusedRetiredMaterials"))
@@ -750,6 +939,102 @@ class FilamentSharedCoreTest {
         assertEquals("Avatar scale.z change must re-pose immediately", 3L, coordinator.stateFor(70L)!!.poseRevision)
         val scaledPelvisZ = coordinator.poseFor(70L)!!.jointPosition("mPelvis").z
         assertNotEquals("Pelvis Z must update when scale.z changes", hoveredPelvisZ, scaledPelvisZ)
+    }
+
+    @Test
+    fun sharedAvatarPoseCoordinatorCombinesGridHoverAndShapeHoverForRemoteAvatarPoseAndEyeOffset() {
+        val coordinator = SharedAvatarPoseCoordinator(animFetcher = null)
+        val scene = SceneStore()
+        val remoteId = UUID.fromString("34343434-5656-7878-9090-121212121212")
+        val hoverSpec = VisualParams.EDITABLE_SLIDERS.first { it.id == VisualParams.PARAM_ID_HOVER }
+        val remoteAvatar = SimObject(
+            localId = 71L,
+            fullId = remoteId,
+            pcode = PCode.AVATAR,
+            position = Vec3(105f, 100f, 25f),
+            scale = Vec3(0.45f, 0.6f, 1.80f),
+        )
+        scene.putForTest(remoteAvatar)
+
+        val neutralParams = VisualParams.defaultParams()
+        val _ = scene.applyAvatarAppearance(
+            avatarId = remoteId,
+            textureEntryBytes = ByteArray(0),
+            visualParams = neutralParams,
+            appearanceVersion = 1,
+            cofVersion = 1,
+            hoverHeight = Vec3.ZERO,
+        )
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = null,
+        )
+        val basePelvisZ = coordinator.poseFor(71L)!!.jointPosition("mPelvis").z
+        val baseEyeZ = coordinator.eyeOffsetZ(remoteAvatar, scene)
+
+        // Update only Shape Hover (visualParams[IDX_HOVER]) while Grid Hover remains 0 -> must re-pose immediately.
+        val shapeHoverParams = VisualParams.writeSlider(neutralParams, hoverSpec, 0.75f)
+        val shapeHoverZ = VisualParams.hoverHeightZ(shapeHoverParams)
+        val _ = scene.applyAvatarAppearance(
+            avatarId = remoteId,
+            textureEntryBytes = ByteArray(0),
+            visualParams = shapeHoverParams,
+            appearanceVersion = 2,
+            cofVersion = 2,
+            hoverHeight = Vec3.ZERO,
+        )
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0f,
+            nowNanos = 1_001_000_000L,
+            ownAvatarId = null,
+        )
+        assertEquals(2L, coordinator.stateFor(71L)!!.poseRevision)
+        assertEquals(basePelvisZ + shapeHoverZ, coordinator.poseFor(71L)!!.jointPosition("mPelvis").z, 1e-4f)
+        assertEquals(baseEyeZ + shapeHoverZ, coordinator.eyeOffsetZ(remoteAvatar, scene), 1e-4f)
+
+        // Combine Grid Hover (+0.30m) + Shape Hover additively on subsequent update.
+        val _ = scene.applyAvatarAppearance(
+            avatarId = remoteId,
+            textureEntryBytes = ByteArray(0),
+            visualParams = shapeHoverParams,
+            appearanceVersion = 3,
+            cofVersion = 3,
+            hoverHeight = Vec3(0f, 0f, 0.30f),
+        )
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0f,
+            nowNanos = 1_002_000_000L,
+            ownAvatarId = null,
+        )
+        val combinedHover = VisualParams.effectiveHoverHeightZ(0.30f, shapeHoverZ)
+        assertEquals(basePelvisZ + combinedHover, coordinator.poseFor(71L)!!.jointPosition("mPelvis").z, 1e-4f)
+        assertEquals(baseEyeZ + combinedHover, coordinator.eyeOffsetZ(remoteAvatar, scene), 1e-4f)
+
+        // Verify clamping to +2.0f on initial pose creation for a second remote avatar with large Grid + Shape Hover.
+        val clampedId = UUID.fromString("45454545-6767-8989-0101-232323232323")
+        val clampedAvatar = remoteAvatar.copy(localId = 72L, fullId = clampedId)
+        scene.putForTest(clampedAvatar)
+        val maxShapeParams = VisualParams.writeSlider(neutralParams, hoverSpec, 1.0f)
+        val _ = scene.applyAvatarAppearance(
+            avatarId = clampedId,
+            textureEntryBytes = ByteArray(0),
+            visualParams = maxShapeParams,
+            appearanceVersion = 1,
+            cofVersion = 1,
+            hoverHeight = Vec3(0f, 0f, 1.50f),
+        )
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0f,
+            nowNanos = 1_003_000_000L,
+            ownAvatarId = null,
+        )
+        assertEquals(basePelvisZ + 2.0f, coordinator.poseFor(72L)!!.jointPosition("mPelvis").z, 1e-4f)
+        assertEquals(baseEyeZ + 2.0f, coordinator.eyeOffsetZ(clampedAvatar, scene), 1e-4f)
     }
 
     @Test

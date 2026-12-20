@@ -45,16 +45,21 @@ class UnlitPbrMaterialTest {
         }
     }
 
-    private val unlitMatNames = listOf("prim.mat", "prim_mask.mat", "prim_blend.mat")
+    private val unlitMatNames = listOf("prim.mat", "prim_mask.mat", "prim_blend.mat", "prim_blend_2pass.mat")
 
     @Test
-    fun unlitShadersDeclarePbrBaseColorAndKhrUniforms() {
+    fun unlitShadersDeclarePbrBaseColorKhrAndEmissiveUniforms() {
         for (name in unlitMatNames) {
             val parsed = MatFileParser.parse(expandedMat(name))
             val byName = parsed.parameters.associateBy { it.name }
             assertEquals("$name: uBaseColorFactor must be float4", "float4", byName["uBaseColorFactor"]?.type)
             assertEquals("$name: uKhrXform must be float4", "float4", byName["uKhrXform"]?.type)
             assertEquals("$name: uKhrRotation must be float", "float", byName["uKhrRotation"]?.type)
+            assertEquals("$name: uEmissive must be float3", "float3", byName["uEmissive"]?.type)
+            assertEquals("$name: uUseEmissiveMap must be float", "float", byName["uUseEmissiveMap"]?.type)
+            assertEquals("$name: uKhrEmissiveXform must be float4", "float4", byName["uKhrEmissiveXform"]?.type)
+            assertEquals("$name: uKhrEmissiveRotation must be float", "float", byName["uKhrEmissiveRotation"]?.type)
+            assertEquals("$name: uEmissiveMap must be sampler2d", "sampler2d", byName["uEmissiveMap"]?.type)
         }
     }
 
@@ -147,5 +152,54 @@ class UnlitPbrMaterialTest {
             defaultKey,
             UnlitMaterialKey.of(face, textureNative = 7L, blend = false, masked = false, cutoff = 0.75f),
         )
+
+        // Emissive defaults match legacy zero-cost values and differentiate on factor, texture, KHR transform, and sRGB decode.
+        assertEquals(0f, defaultKey.emissiveR)
+        assertEquals(0f, defaultKey.emissiveG)
+        assertEquals(0f, defaultKey.emissiveB)
+        assertEquals(0L, defaultKey.emissiveNative)
+        assertEquals(TextureTransform(), defaultKey.khrEmissive)
+        assertFalse(defaultKey.emissiveTextureRequiresShaderSrgbDecode)
+
+        val emissivePbr = ResolvedPbr.resolve(null, null).copy(emissive = floatArrayOf(0.9f, 0.3f, 0.1f))
+        val emissiveFactorKey = UnlitMaterialKey.of(face, textureNative = 7L, blend = false, pbr = emissivePbr)
+        assertEquals(0.9f, emissiveFactorKey.emissiveR)
+        assertEquals(0.3f, emissiveFactorKey.emissiveG)
+        assertEquals(0.1f, emissiveFactorKey.emissiveB)
+        assertNotEquals(defaultKey, emissiveFactorKey)
+
+        val emissiveTexKey = UnlitMaterialKey.of(
+            face,
+            textureNative = 7L,
+            blend = false,
+            pbr = emissivePbr,
+            emissiveTextureNative = 99L,
+        )
+        assertEquals(99L, emissiveTexKey.emissiveNative)
+        assertNotEquals(emissiveFactorKey, emissiveTexKey)
+
+        val emissiveKhr = TextureTransform(offsetU = 0.25f, offsetV = 0.5f, scaleU = 0.5f, scaleV = 0.25f, rotation = 0.75f)
+        val emissiveKhrKey = UnlitMaterialKey.of(
+            face,
+            textureNative = 7L,
+            blend = false,
+            pbr = emissivePbr,
+            emissiveTextureNative = 99L,
+            khrEmissive = emissiveKhr,
+        )
+        assertEquals(emissiveKhr, emissiveKhrKey.khrEmissive)
+        assertNotEquals(emissiveTexKey, emissiveKhrKey)
+
+        val emissiveSrgbKey = UnlitMaterialKey.of(
+            face,
+            textureNative = 7L,
+            blend = false,
+            pbr = emissivePbr,
+            emissiveTextureNative = 99L,
+            khrEmissive = emissiveKhr,
+            emissiveTextureRequiresShaderSrgbDecode = true,
+        )
+        assertTrue(emissiveSrgbKey.emissiveTextureRequiresShaderSrgbDecode)
+        assertNotEquals(emissiveKhrKey, emissiveSrgbKey)
     }
 }

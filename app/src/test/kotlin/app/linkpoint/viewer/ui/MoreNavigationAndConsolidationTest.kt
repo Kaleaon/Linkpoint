@@ -158,14 +158,14 @@ class MoreNavigationAndConsolidationTest {
         assertFalse("WorldActionSheet must remove global Quick-Touch chip", worldSheetSrc.contains("world_action_quick_touch"))
         assertTrue(
             "WorldActionSheet must group object chips into Primary, Build & Inventory, and Danger & Moderation",
-            worldSheetSrc.contains("ThemedSectionTitle(\"Primary\")") &&
-                worldSheetSrc.contains("ThemedSectionTitle(\"Build & Inventory\")") &&
-                worldSheetSrc.contains("ThemedSectionTitle(\"Danger & Moderation\")"),
+            worldSheetSrc.contains("ThemedSectionTitle(stringResource(R.string.theme_studio_token_pri))") &&
+                worldSheetSrc.contains("title = stringResource(R.string.world_action_section_build_inventory)") &&
+                worldSheetSrc.contains("title = stringResource(R.string.world_action_section_danger_moderation)"),
         )
         assertTrue(
             "WorldActionSheet must group avatar chips into Interact and Moderation",
-            worldSheetSrc.contains("ThemedSectionTitle(\"Interact\")") &&
-                worldSheetSrc.contains("ThemedSectionTitle(\"Moderation\")"),
+            worldSheetSrc.contains("ThemedSectionTitle(stringResource(R.string.world_action_section_interact))") &&
+                worldSheetSrc.contains("title = stringResource(R.string.world_action_section_moderation)"),
         )
 
         assertFalse("MoreScreens must remove MoreScreen.OBJECTS", moreSrc.contains("MoreScreen.OBJECTS"))

@@ -12,6 +12,8 @@ import app.linkpoint.core.tools.AoProfile
 import app.linkpoint.core.tools.AoSet
 import app.linkpoint.core.tools.AoSlot
 import app.linkpoint.core.tools.Contact
+import app.linkpoint.viewer.world.HudStableKey
+import app.linkpoint.viewer.world.PersistedHudEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -187,6 +189,33 @@ class SettingsBackupAndResetTest {
             "mute_raw_agni_123",
             "mute_crc_agni_123",
             "notifications_agni_123",
+            "rlva_enabled",
+            "rlva_owner_verification_mode",
+            "rlva_trusted_owners",
+            "${Prefs.KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX}agni",
+            "lovense_enabled",
+            "lovense_host",
+            "lovense_http_port",
+            "lovense_https_port",
+            "lovense_use_https",
+            "lovense_intensity_cap",
+            "lovense_trusted_owners",
+            "${Prefs.KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX}agni",
+            Prefs.KEY_BIOMETRIC_PAYMENT_CONFIRM,
+            Prefs.KEY_BIOMETRIC_PAYMENT_THRESHOLD,
+            Prefs.KEY_BIOMETRIC_SAVED_ACCOUNT_UNLOCK,
+            "${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}agni_alice",
+            "mcp_enabled",
+            "mcp_app_functions_enabled",
+            "mcp_lan_enabled",
+            "mcp_access_scope",
+            "mcp_public_endpoint_url",
+            "mcp_relay_url",
+            "mcp_port",
+            "mcp_tool_permissions",
+            "mcp_approval_timeout_ms",
+            "bug_auto_upload",
+            "bug_upload_endpoint",
         )
         for (forbidden in forbiddenSamples) {
             assertTrue("Expected '$forbidden' to be excluded", PrefsKeyRegistry.isExcludedKey(forbidden))
@@ -297,7 +326,8 @@ class SettingsBackupAndResetTest {
         assertEquals("mycustomgrid", targetPrefs.loadCustomGrids().single().key)
         assertFalse(targetPrefs.autoReconnect)
         assertTrue(targetPrefs.loadAoProfile("agni_jane").enabled)
-        assertTrue(targetPrefs.rlvaEnabled)
+        // Security-critical RLVa toggle stays device-local and is never exported or restored
+        assertFalse(targetPrefs.rlvaEnabled)
         assertEquals(2048, targetPrefs.cacheTotalLimitMb)
         assertFalse(targetPrefs.isCacheBucketEnabled(CacheBucket.TEXTURES))
         assertTrue(targetPrefs.developerModeEnabled)
@@ -384,7 +414,8 @@ class SettingsBackupAndResetTest {
         assertEquals(defaultDrawDistance, prefs.drawDistanceMeters, 0.001f)
         assertEquals(1.0f, prefs.masterVolume, 0.001f)
         assertEquals(HudOverlayLayoutSettings.DEFAULT, prefs.hudOverlayLayoutSettings)
-        assertFalse(prefs.rlvaEnabled)
+        // Security-critical RLVa toggle is excluded and preserved across global reset
+        assertTrue(prefs.rlvaEnabled)
         assertFalse(prefs.developerModeEnabled)
 
         // All secrets, device ID, ToS flags, and crash/update bookkeeping remain untouched
@@ -488,6 +519,60 @@ class SettingsBackupAndResetTest {
             SettingsBackupError.TYPE_MISMATCH,
             (typeMismatch as SettingsBackupParseResult.Failure).error,
         )
+    }
+
+    @Test
+    fun bugUploadEndpointInSettingsBackupIsExcludedForAllValues() {
+        val candidateUrls = listOf(
+            "https://192.168.0.1/probe",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:8443/probe",
+            "https://localhost:8443/probe",
+            "http://127.0.0.1:8080/ingest",
+            "http://bugs.example.com/ingest",
+            "",
+            "https://bugs.example.com/ingest",
+        )
+        for (endpoint in candidateUrls) {
+            val json = """
+                {
+                  "schemaVersion": 1,
+                  "exportedAtUtc": "2026-12-13T00:00:00Z",
+                  "appVersion": "2.5.0",
+                  "categories": {
+                    "advanced_storage": {
+                      "bug_upload_endpoint": { "type": "string", "value": "$endpoint" }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = SettingsBackupCodec.decode(json)
+            assertTrue("Expected decode failure for '$endpoint', got $parsed", parsed is SettingsBackupParseResult.Failure)
+            assertEquals(
+                SettingsBackupError.UNKNOWN_OR_FORBIDDEN_KEY,
+                (parsed as SettingsBackupParseResult.Failure).error,
+            )
+
+            // Direct importSettingsBackup must also fail closed without mutating prefs
+            val prefs = Prefs(BackupTestSharedPreferences()).apply {
+                bugUploadEndpoint = "https://bugs.example.com/original"
+            }
+            val craftedDoc = SettingsBackupDocument(
+                schemaVersion = SettingsBackupCodec.CURRENT_SCHEMA_VERSION,
+                exportedAtUtc = "2026-12-13T00:00:00Z",
+                appVersion = "2.5.0",
+                categories = mapOf(
+                    SettingsCategory.ADVANCED_STORAGE to mapOf(
+                        Prefs.KEY_BUG_UPLOAD_ENDPOINT to TypedPrefValue.StringVal(endpoint),
+                    ),
+                ),
+            )
+            val failed = runCatching {
+                prefs.importSettingsBackup(craftedDoc, setOf(SettingsCategory.ADVANCED_STORAGE))
+            }.isFailure
+            assertTrue("Expected importSettingsBackup to reject '$endpoint'", failed)
+            assertEquals("https://bugs.example.com/original", prefs.bugUploadEndpoint)
+        }
     }
 
     @Test
@@ -611,12 +696,16 @@ class SettingsBackupAndResetTest {
 
     @Test
     fun automationCustomRoutinesAndRulesAreBackedUpRestoredResetAndRolledBackUnderSocialAo() {
-        val routinesResolved = PrefsKeyRegistry.resolve(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES)
+        val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
+        val expectedRoutinesKey = "${Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX}$agniScope"
+        val expectedRulesKey = "${Prefs.KEY_AUTOMATION_RULES_V2_PREFIX}$agniScope"
+
+        val routinesResolved = PrefsKeyRegistry.resolve(expectedRoutinesKey)
         assertNotNull(routinesResolved)
         assertEquals(SettingsCategory.SOCIAL_AO, routinesResolved!!.category)
         assertEquals(PrefValueType.STRING, routinesResolved.valueType)
 
-        val rulesResolved = PrefsKeyRegistry.resolve(Prefs.KEY_AUTOMATION_RULES)
+        val rulesResolved = PrefsKeyRegistry.resolve(expectedRulesKey)
         assertNotNull(rulesResolved)
         assertEquals(SettingsCategory.SOCIAL_AO, rulesResolved!!.category)
         assertEquals(PrefValueType.STRING, rulesResolved.valueType)
@@ -645,6 +734,7 @@ class SettingsBackupAndResetTest {
             enabled = true,
             debounceMs = 2_000L,
             cooldownMs = 30_000L,
+            gridScope = agniScope,
         )
         sourcePrefs.saveCustomRoutines(listOf(customRoutine))
         sourcePrefs.saveAutomationRules(listOf(customRule))
@@ -657,8 +747,8 @@ class SettingsBackupAndResetTest {
         val json = SettingsBackupCodec.encode(exported)
         val decoded = (SettingsBackupCodec.decode(json) as SettingsBackupParseResult.Success).document
         val socialEntries = decoded.categories[SettingsCategory.SOCIAL_AO].orEmpty()
-        assertTrue(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES in socialEntries)
-        assertTrue(Prefs.KEY_AUTOMATION_RULES in socialEntries)
+        assertTrue(expectedRoutinesKey in socialEntries)
+        assertTrue(expectedRulesKey in socialEntries)
         val allExportedKeys = decoded.categories.values.flatMap { it.keys }.toSet()
         for (secretKey in protectedEntries.keys) {
             assertFalse("Backup must not leak excluded key $secretKey", secretKey in allExportedKeys)
@@ -694,14 +784,19 @@ class SettingsBackupAndResetTest {
 
         for (prefix in listOf(
             Prefs.KEY_CONTACTS_V2_PREFIX,
-            Prefs.KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX,
-            Prefs.KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX,
             Prefs.KEY_CHAT_TRANSLATION_AUTO_THREADS_V2_PREFIX,
         )) {
             val resolved = PrefsKeyRegistry.resolve("$prefix$agniScope")
             assertNotNull("Expected $prefix$agniScope to resolve", resolved)
             assertEquals(SettingsCategory.SOCIAL_AO, resolved!!.category)
             assertEquals(PrefValueType.STRING, resolved.valueType)
+        }
+        for (excludedPrefix in listOf(
+            Prefs.KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX,
+            Prefs.KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX,
+        )) {
+            assertTrue("Expected $excludedPrefix$agniScope to be excluded", PrefsKeyRegistry.isExcludedKey("$excludedPrefix$agniScope"))
+            assertNull("Expected $excludedPrefix$agniScope to resolve to null", PrefsKeyRegistry.resolve("$excludedPrefix$agniScope"))
         }
 
         val sourceSp = BackupTestSharedPreferences()
@@ -729,6 +824,9 @@ class SettingsBackupAndResetTest {
             now = Instant.parse("2026-12-15T12:00:00Z"),
         )
         val json = SettingsBackupCodec.encode(exported)
+        val exportedSocialKeys = exported.categories[SettingsCategory.SOCIAL_AO].orEmpty().keys
+        assertFalse("RLVa trusted owners must not be exported", exportedSocialKeys.any { it.startsWith(Prefs.KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX) })
+        assertFalse("Lovense trusted owners must not be exported", exportedSocialKeys.any { it.startsWith(Prefs.KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX) })
         val parsed = SettingsBackupCodec.decode(json)
         assertTrue("Expected valid backup parse, got $parsed", parsed is SettingsBackupParseResult.Success)
         val decoded = (parsed as SettingsBackupParseResult.Success).document
@@ -741,18 +839,18 @@ class SettingsBackupAndResetTest {
         )
 
         assertEquals(listOf(agniContact), targetPrefs.loadContacts(agniScope))
-        assertEquals(setOf(agniOwner), targetPrefs.loadRlvaTrustedOwners(agniScope))
-        assertEquals(setOf(agniOwner), targetPrefs.loadLovenseTrustedOwners(agniScope))
+        assertTrue(targetPrefs.loadRlvaTrustedOwners(agniScope).isEmpty())
+        assertTrue(targetPrefs.loadLovenseTrustedOwners(agniScope).isEmpty())
         assertEquals(setOf("im:$agniOwner"), targetPrefs.loadChatTranslationAutoThreadIds(agniScope))
         assertEquals("M", targetPrefs.loadLastSyncedMaturityRating(agniScope))
 
         assertEquals(listOf(osgridContact), targetPrefs.loadContacts(osgridScope))
-        assertEquals(setOf(osgridOwner), targetPrefs.loadRlvaTrustedOwners(osgridScope))
-        assertEquals(setOf(osgridOwner), targetPrefs.loadLovenseTrustedOwners(osgridScope))
+        assertTrue(targetPrefs.loadRlvaTrustedOwners(osgridScope).isEmpty())
+        assertTrue(targetPrefs.loadLovenseTrustedOwners(osgridScope).isEmpty())
         assertEquals(setOf("im:$osgridOwner"), targetPrefs.loadChatTranslationAutoThreadIds(osgridScope))
         assertEquals("A", targetPrefs.loadLastSyncedMaturityRating(osgridScope))
 
-        // Legacy backup files with unscoped exact keys must still decode cleanly.
+        // Legacy backup files with non-security unscoped exact keys must still decode cleanly.
         val legacyJson = """
             {
               "schemaVersion": 1,
@@ -764,8 +862,6 @@ class SettingsBackupAndResetTest {
                 },
                 "social_ao": {
                   "contacts": { "type": "string", "value": "[]" },
-                  "rlva_trusted_owners": { "type": "string", "value": "$agniOwner" },
-                  "lovense_trusted_owners": { "type": "string", "value": "$osgridOwner" },
                   "chat_translation_auto_threads": { "type": "string", "value": "im:$agniOwner" }
                 }
               }
@@ -773,6 +869,111 @@ class SettingsBackupAndResetTest {
         """.trimIndent()
         val legacyParsed = SettingsBackupCodec.decode(legacyJson)
         assertTrue("Legacy backup with unscoped keys must decode cleanly, got $legacyParsed", legacyParsed is SettingsBackupParseResult.Success)
+    }
+
+    @Test
+    fun securityCriticalControlsAreExcludedFromBackupDecodeExportAndReset() {
+        val backupJson = """
+            {
+              "schemaVersion": 1,
+              "categories": {
+                "social_ao": {
+                  "rlva_enabled": { "type": "boolean", "value": true },
+                  "rlva_owner_verification_mode": { "type": "string", "value": "ALLOW_ALL" }
+                },
+                "advanced_storage": {
+                  "biometric_payment_confirm_enabled": { "type": "boolean", "value": false },
+                  "biometric_saved_account_unlock_enabled": { "type": "boolean", "value": false },
+                  "bug_auto_upload": { "type": "boolean", "value": true },
+                  "bug_upload_endpoint": { "type": "string", "value": "https://example.invalid/bug-ingest" },
+                  "mcp_app_functions_enabled": { "type": "boolean", "value": true }
+                }
+              }
+            }
+        """.trimIndent()
+
+        assertNull(PrefsKeyRegistry.resolve("biometric_payment_confirm_enabled"))
+        assertNull(PrefsKeyRegistry.resolve("rlva_enabled"))
+        assertNull(PrefsKeyRegistry.resolve("bug_upload_endpoint"))
+        assertNull(PrefsKeyRegistry.resolve("mcp_app_functions_enabled"))
+        assertTrue(PrefsKeyRegistry.isExcludedKey("external_routine_intent_enabled"))
+        assertNull(PrefsKeyRegistry.resolve("external_routine_intent_enabled"))
+        val decodeResult = SettingsBackupCodec.decode(backupJson)
+        assertTrue("Expected failure when decoding security-critical keys, got $decodeResult", decodeResult is SettingsBackupParseResult.Failure)
+        assertEquals(
+            SettingsBackupError.UNKNOWN_OR_FORBIDDEN_KEY,
+            (decodeResult as SettingsBackupParseResult.Failure).error,
+        )
+
+        val singleKeyPayloads = listOf(
+            "social_ao" to """"rlva_trusted_owners": { "type": "string", "value": "aaaaaaaa-0000-0000-0000-000000000001" }""",
+            "social_ao" to """"${Prefs.KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX}agni": { "type": "string", "value": "aaaaaaaa-0000-0000-0000-000000000001" }""",
+            "social_ao" to """"lovense_enabled": { "type": "boolean", "value": true }""",
+            "social_ao" to """"lovense_host": { "type": "string", "value": "192.0.2.10" }""",
+            "social_ao" to """"lovense_trusted_owners": { "type": "string", "value": "aaaaaaaa-0000-0000-0000-000000000001" }""",
+            "social_ao" to """"${Prefs.KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX}agni": { "type": "string", "value": "aaaaaaaa-0000-0000-0000-000000000001" }""",
+            "advanced_storage" to """"biometric_payment_threshold_linden": { "type": "int", "value": 999999 }""",
+            "advanced_storage" to """"${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}agni_alice": { "type": "string", "value": "{}" }""",
+            "advanced_storage" to """"mcp_enabled": { "type": "boolean", "value": true }""",
+            "advanced_storage" to """"external_routine_intent_enabled": { "type": "boolean", "value": true }""",
+            "advanced_storage" to """"mcp_lan_enabled": { "type": "boolean", "value": true }""",
+            "advanced_storage" to """"mcp_access_scope": { "type": "string", "value": "REMOTE_PUBLIC" }""",
+            "advanced_storage" to """"mcp_public_endpoint_url": { "type": "string", "value": "https://example.invalid/mcp" }""",
+            "advanced_storage" to """"mcp_relay_url": { "type": "string", "value": "https://example.invalid/relay" }""",
+            "advanced_storage" to """"mcp_tool_permissions": { "type": "string", "value": "{}" }""",
+            "advanced_storage" to """"bug_auto_upload": { "type": "boolean", "value": true }""",
+            "advanced_storage" to """"bug_upload_endpoint": { "type": "string", "value": "https://example.invalid/bug-ingest" }""",
+        )
+        for ((categoryWireKey, entryJson) in singleKeyPayloads) {
+            val payload = """
+                {
+                  "schemaVersion": 1,
+                  "categories": {
+                    "$categoryWireKey": {
+                      $entryJson
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = SettingsBackupCodec.decode(payload)
+            assertTrue("Expected decode failure for $entryJson, got $parsed", parsed is SettingsBackupParseResult.Failure)
+            assertEquals(
+                "Expected UNKNOWN_OR_FORBIDDEN_KEY for $entryJson",
+                SettingsBackupError.UNKNOWN_OR_FORBIDDEN_KEY,
+                (parsed as SettingsBackupParseResult.Failure).error,
+            )
+        }
+
+        // Verify export omits and global reset preserves all device-local security controls
+        val sp = BackupTestSharedPreferences()
+        val securityEntries = linkedMapOf<String, Any>(
+            "rlva_enabled" to true,
+            "rlva_owner_verification_mode" to "TRUSTED_ONLY",
+            "lovense_enabled" to true,
+            "lovense_host" to "127.0.0.1",
+            Prefs.KEY_BIOMETRIC_PAYMENT_CONFIRM to true,
+            Prefs.KEY_BIOMETRIC_PAYMENT_THRESHOLD to 250,
+            Prefs.KEY_BIOMETRIC_SAVED_ACCOUNT_UNLOCK to true,
+            "${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}agni_alice" to """{"dailyLimit":500}""",
+            "mcp_enabled" to true,
+            "mcp_app_functions_enabled" to true,
+            "mcp_lan_enabled" to false,
+            "bug_auto_upload" to false,
+            "bug_upload_endpoint" to "https://bugs.example.invalid/ingest",
+        )
+        sp.data.putAll(securityEntries)
+        val prefs = Prefs(sp)
+
+        val exportedDoc = prefs.exportSettingsBackup(appVersion = "2.5.0")
+        val exportedKeys = exportedDoc.categories.values.flatMap { it.keys }.toSet()
+        for (key in securityEntries.keys) {
+            assertFalse("Security key '$key' must never be exported", key in exportedKeys)
+        }
+
+        val _ = prefs.resetSettingsCategories(SettingsCategory.entries.toSet())
+        for ((key, value) in securityEntries) {
+            assertEquals("Security key '$key' must survive global settings reset", value, sp.data[key])
+        }
     }
 
     @Test
@@ -818,5 +1019,184 @@ class SettingsBackupAndResetTest {
         assertEquals("Custom non-friend reply", targetPrefs.autoResponseNonFriendsMessage)
         assertTrue(targetPrefs.autoResponseMutedEnabled)
         assertEquals("Custom muted reply", targetPrefs.autoResponseMutedMessage)
+    }
+
+    @Test
+    fun gridsNavigationImportResetAndRollbackSynchronizeActiveGridCacheKey() {
+        val customGrid = Grid(
+            key = "custom:nebula.example.test",
+            label = "Nebula Test Grid",
+            loginUrl = "https://login.nebula.example.test/",
+            destinationsUrl = "https://nebula.example.test/destinations",
+        )
+        val sourceSp = BackupTestSharedPreferences()
+        val sourcePrefs = Prefs(sourceSp)
+        val _ = sourcePrefs.addCustomGrid(customGrid)
+        sourcePrefs.gridKey = customGrid.key
+        val expectedCustomCacheKey = GridCacheKey.fromGrid(customGrid)
+
+        val exported = sourcePrefs.exportSettingsBackup(
+            appVersion = "2.5.0",
+            categories = setOf(SettingsCategory.GRIDS_NAVIGATION),
+            now = Instant.parse("2026-12-17T00:00:00Z"),
+        )
+        val json = SettingsBackupCodec.encode(exported)
+        val parsed = SettingsBackupCodec.decode(json)
+        assertTrue("Expected valid backup parse, got $parsed", parsed is SettingsBackupParseResult.Success)
+        val decoded = (parsed as SettingsBackupParseResult.Success).document
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        assertEquals(GridCacheKey.fromGrid(Grid.AGNI), targetPrefs.activeGridCacheKey)
+
+        // Connected-session guard: syncActiveGridCacheKey = false keeps activeGridCacheKey unchanged.
+        val connectedImport = targetPrefs.importSettingsBackup(
+            document = decoded,
+            selectedCategories = setOf(SettingsCategory.GRIDS_NAVIGATION),
+            syncActiveGridCacheKey = false,
+        )
+        assertEquals(customGrid.key, targetPrefs.gridKey)
+        assertEquals(
+            "Connected-session import must preserve existing activeGridCacheKey",
+            GridCacheKey.fromGrid(Grid.AGNI),
+            targetPrefs.activeGridCacheKey,
+        )
+
+        // Roll back to AGNI and re-import with syncActiveGridCacheKey = true (disconnected path).
+        targetPrefs.restoreSettingsRollback(connectedImport.rollbackSnapshot)
+        assertEquals(Grid.AGNI.key, targetPrefs.gridKey)
+        assertEquals(GridCacheKey.fromGrid(Grid.AGNI), targetPrefs.activeGridCacheKey)
+
+        val _ = targetPrefs.importSettingsBackup(
+            document = decoded,
+            selectedCategories = setOf(SettingsCategory.GRIDS_NAVIGATION),
+        )
+        assertEquals(customGrid.key, targetPrefs.gridKey)
+        assertEquals(expectedCustomCacheKey, targetPrefs.activeGridCacheKey)
+
+        // Resetting GRIDS_NAVIGATION returns gridKey and activeGridCacheKey to AGNI.
+        val resetRollback = targetPrefs.resetSettingsCategories(setOf(SettingsCategory.GRIDS_NAVIGATION))
+        assertEquals(Grid.AGNI.key, targetPrefs.gridKey)
+        assertEquals(GridCacheKey.fromGrid(Grid.AGNI), targetPrefs.activeGridCacheKey)
+
+        // Rolling back the reset restores the custom grid and its canonical activeGridCacheKey.
+        targetPrefs.restoreSettingsRollback(resetRollback)
+        assertEquals(customGrid.key, targetPrefs.gridKey)
+        assertEquals(expectedCustomCacheKey, targetPrefs.activeGridCacheKey)
+    }
+
+    @Test
+    fun gridsNavigationRestoreResetAndRollbackSwitchStoredGridAndPreservePerGridBuckets() {
+        val sourceSp = BackupTestSharedPreferences()
+        val sourcePrefs = Prefs(sourceSp)
+        val osgridScope = GridCacheKey.fromGrid(Grid.OSGRID)
+        val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
+        val customGrid = Grid(
+            key = "custom:grid.example.test",
+            label = "Example Custom Grid",
+            loginUrl = "https://login.grid.example.test/",
+            destinationsUrl = "",
+        )
+        val _ = sourcePrefs.addCustomGrid(customGrid)
+        sourcePrefs.gridKey = Grid.OSGRID.key
+        sourcePrefs.saveLastSyncedMaturityRating("A", osgridScope)
+        sourcePrefs.saveLastSyncedMaturityRating("G", agniScope)
+
+        val exported = sourcePrefs.exportSettingsBackup(
+            appVersion = "2.5.0",
+            categories = setOf(SettingsCategory.GRIDS_NAVIGATION),
+            now = Instant.parse("2026-12-17T12:00:00Z"),
+        )
+        val decoded = (SettingsBackupCodec.decode(SettingsBackupCodec.encode(exported)) as SettingsBackupParseResult.Success).document
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        assertEquals(Grid.AGNI.key, targetPrefs.gridKey)
+        assertEquals(agniScope, targetPrefs.activeGridCacheKey)
+
+        val importResult = targetPrefs.importSettingsBackup(decoded, setOf(SettingsCategory.GRIDS_NAVIGATION))
+        assertEquals(Grid.OSGRID.key, targetPrefs.gridKey)
+        assertEquals(listOf(customGrid), targetPrefs.loadCustomGrids())
+        assertEquals("A", targetPrefs.loadLastSyncedMaturityRating(osgridScope))
+        assertEquals("G", targetPrefs.loadLastSyncedMaturityRating(agniScope))
+
+        val resetRollback = targetPrefs.resetSettingsCategories(setOf(SettingsCategory.GRIDS_NAVIGATION))
+        assertEquals(Grid.AGNI.key, targetPrefs.gridKey)
+        assertTrue(targetPrefs.loadCustomGrids().isEmpty())
+
+        targetPrefs.restoreSettingsRollback(resetRollback)
+        assertEquals(Grid.OSGRID.key, targetPrefs.gridKey)
+        assertEquals(listOf(customGrid), targetPrefs.loadCustomGrids())
+
+        targetPrefs.restoreSettingsRollback(importResult.rollbackSnapshot)
+        assertEquals(Grid.AGNI.key, targetPrefs.gridKey)
+        assertTrue(targetPrefs.loadCustomGrids().isEmpty())
+    }
+
+    @Test
+    fun multiHudStateIsBackedUpRestoredResetAndRolledBackUnderControlsAudio() {
+        val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridScope = GridCacheKey.fromGrid(Grid.OSGRID)
+        val avatarId = UUID.fromString("33333333-3333-3333-3333-333333333333")
+        val hudItemA = UUID.fromString("aaaaaaaa-1111-1111-1111-111111111111")
+        val hudItemB = UUID.fromString("bbbbbbbb-2222-2222-2222-222222222222")
+
+        val expectedAgniKey = "${Prefs.KEY_MULTI_HUD_STATE_PREFIX}${agniScope}_$avatarId"
+        val expectedOsgridKey = "${Prefs.KEY_MULTI_HUD_STATE_PREFIX}${osgridScope}_$avatarId"
+
+        val multiHudResolved = PrefsKeyRegistry.resolve(expectedAgniKey)
+        assertNotNull(multiHudResolved)
+        assertEquals(SettingsCategory.CONTROLS_AUDIO, multiHudResolved!!.category)
+        assertEquals(PrefValueType.STRING, multiHudResolved.valueType)
+
+        val chatAiResolved = PrefsKeyRegistry.resolve("${Prefs.KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$agniScope")
+        assertNotNull(chatAiResolved)
+        assertEquals(SettingsCategory.SOCIAL_AO, chatAiResolved!!.category)
+        assertEquals(PrefValueType.STRING, chatAiResolved.valueType)
+
+        val agniEntries = listOf(
+            PersistedHudEntry(HudStableKey.AttachItem(hudItemA), scaleFactor = 1.35f, offsetX = 0.15f, offsetY = -0.05f),
+        )
+        val osgridEntries = listOf(
+            PersistedHudEntry(HudStableKey.ObjectUuid(hudItemB), scaleFactor = 0.75f, hidden = true),
+        )
+        val agniOptOuts = setOf("im_$avatarId")
+
+        val sourceSp = BackupTestSharedPreferences()
+        val sourcePrefs = Prefs(sourceSp)
+        sourcePrefs.saveMultiHudState(avatarId, agniEntries, agniScope)
+        sourcePrefs.saveMultiHudState(avatarId, osgridEntries, osgridScope)
+        sourcePrefs.saveChatAiOptOutThreadIds(agniOptOuts, agniScope)
+
+        val exported = sourcePrefs.exportSettingsBackup(
+            appVersion = "2.5.0",
+            categories = setOf(SettingsCategory.CONTROLS_AUDIO),
+            now = Instant.parse("2026-12-18T12:00:00Z"),
+        )
+        val json = SettingsBackupCodec.encode(exported)
+        val decoded = (SettingsBackupCodec.decode(json) as SettingsBackupParseResult.Success).document
+        val controlsEntries = decoded.categories[SettingsCategory.CONTROLS_AUDIO].orEmpty()
+        assertTrue(expectedAgniKey in controlsEntries)
+        assertTrue(expectedOsgridKey in controlsEntries)
+        assertFalse("${Prefs.KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$agniScope" in controlsEntries)
+
+        val targetSp = BackupTestSharedPreferences()
+        val targetPrefs = Prefs(targetSp)
+        targetPrefs.saveChatAiOptOutThreadIds(agniOptOuts, agniScope)
+        val _ = targetPrefs.importSettingsBackup(decoded, setOf(SettingsCategory.CONTROLS_AUDIO))
+
+        assertEquals(agniEntries, targetPrefs.loadMultiHudState(avatarId, agniScope))
+        assertEquals(osgridEntries, targetPrefs.loadMultiHudState(avatarId, osgridScope))
+
+        // Scoped reset of CONTROLS_AUDIO clears multi-HUD overrides while preserving SOCIAL_AO opt-outs.
+        val rollback = targetPrefs.resetSettingsCategories(setOf(SettingsCategory.CONTROLS_AUDIO))
+        assertTrue(targetPrefs.loadMultiHudState(avatarId, agniScope).isEmpty())
+        assertTrue(targetPrefs.loadMultiHudState(avatarId, osgridScope).isEmpty())
+        assertEquals(agniOptOuts, targetPrefs.loadChatAiOptOutThreadIds(agniScope))
+
+        // Rollback restores multi-HUD overrides across grids.
+        targetPrefs.restoreSettingsRollback(rollback)
+        assertEquals(agniEntries, targetPrefs.loadMultiHudState(avatarId, agniScope))
+        assertEquals(osgridEntries, targetPrefs.loadMultiHudState(avatarId, osgridScope))
     }
 }

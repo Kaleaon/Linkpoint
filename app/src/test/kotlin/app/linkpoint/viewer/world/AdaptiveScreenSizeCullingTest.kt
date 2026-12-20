@@ -20,6 +20,7 @@ import app.linkpoint.core.scene.SoundFlags
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.world.shared.BackgroundFramePrepWorker
 import app.linkpoint.viewer.world.shared.SceneCullingResult
+import app.linkpoint.viewer.world.shared.SharedFramePacingCoordinator
 import app.linkpoint.viewer.world.shared.SharedSceneCuller
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -178,6 +179,98 @@ class AdaptiveScreenSizeCullingTest {
                 0.001f,
             )
         }
+    }
+
+    @Test
+    fun `OS Power Save Mode activates 4px screen-size culling via effectiveBatterySaver even when in-app toggle is off`() {
+        val pacing = SharedFramePacingCoordinator(deviceTier = DeviceTier.STANDARD)
+        val normalSync = pacing.syncDisplayTelemetry(
+            telemetry = DisplayPowerTelemetry(powerState = DevicePowerState(osPowerSaveMode = false)),
+            vsyncMode = VSyncMode.DEFAULT,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+            forceSync = true,
+        )
+        assertFalse(pacing.effectiveBatterySaver)
+        assertEquals(ThermalHeadroomTier.NORMAL, pacing.appliedThermalTier)
+        assertEquals(DeviceTier.STANDARD, pacing.currentDeviceTier)
+        assertTrue(normalSync.telemetryChanged || normalSync.vsyncDirty)
+
+        val normalMinPx = WorldRenderOptimization.resolveScreenSizeCullMinPx(
+            deviceTier = pacing.currentDeviceTier,
+            thermalTier = pacing.appliedThermalTier,
+            batterySaverEnabled = pacing.effectiveBatterySaver,
+        )
+        assertEquals(2.0f, normalMinPx, 0.001f)
+
+        // Enable Android OS Power Save Mode while keeping the in-app Battery Saver toggle off.
+        val powerSaveSync = pacing.syncDisplayTelemetry(
+            telemetry = DisplayPowerTelemetry(powerState = DevicePowerState(osPowerSaveMode = true)),
+            vsyncMode = VSyncMode.DEFAULT,
+            frameRateCap = FrameRateCap.AUTO,
+            batterySaverEnabled = false,
+        )
+        assertTrue(powerSaveSync.telemetryChanged)
+        assertTrue(pacing.effectiveBatterySaver)
+
+        val osPowerSaveMinPx = WorldRenderOptimization.resolveScreenSizeCullMinPx(
+            deviceTier = pacing.currentDeviceTier,
+            thermalTier = pacing.appliedThermalTier,
+            batterySaverEnabled = pacing.effectiveBatterySaver,
+        )
+        assertEquals(4.0f, osPowerSaveMinPx, 0.001f)
+
+        // Verify a 3.0 px distant prim stays visible under normal mode (2.0 px) and culls under OS Power Save Mode (4.0 px).
+        val viewportHeight = 1080
+        val fovY = 60f
+        val distance = 50f
+        val focalPx = viewportHeight / (2f * tan(Math.toRadians(fovY.toDouble()) * 0.5).toFloat())
+        val radiusFor3Px = (3.0f * distance) / (2f * focalPx)
+        val mediumSmallPrim = prim(
+            localId = 500L,
+            pos = Vec3(128f, 128f + distance, 25f),
+            scale = scaleForRadius(radiusFor3Px),
+        )
+        val scene = SceneStore().apply { putForTest(mediumSmallPrim) }
+        val filter = RenderDebugFilter()
+
+        val normalResult = SharedSceneCuller.collectCandidates(
+            scene = scene,
+            camX = 128f,
+            camY = 128f,
+            camZ = 25f,
+            drawDistanceMeters = 128f,
+            culler = null,
+            filter = filter,
+            selfLocalId = null,
+            isMouselook = false,
+            waterHiddenLocalIds = emptySet(),
+            isJellyDolled = { false },
+            minScreenSizePx = normalMinPx,
+            viewportHeightPx = viewportHeight,
+            fovYDegrees = fovY,
+        )
+        assertEquals(listOf(500L), normalResult.candidates.map { it.obj.localId })
+        assertEquals(0, normalResult.culledCount)
+
+        val powerSaveResult = SharedSceneCuller.collectCandidates(
+            scene = scene,
+            camX = 128f,
+            camY = 128f,
+            camZ = 25f,
+            drawDistanceMeters = 128f,
+            culler = null,
+            filter = filter,
+            selfLocalId = null,
+            isMouselook = false,
+            waterHiddenLocalIds = emptySet(),
+            isJellyDolled = { false },
+            minScreenSizePx = osPowerSaveMinPx,
+            viewportHeightPx = viewportHeight,
+            fovYDegrees = fovY,
+        )
+        assertTrue(powerSaveResult.candidates.isEmpty())
+        assertEquals(1, powerSaveResult.culledCount)
     }
 
     @Test

@@ -207,6 +207,16 @@ class GridWebViewStorageRobolectricTest {
             }
             assertFalse(customProfile in backend.profiles)
             assertTrue("grid_agni" in backend.profiles)
+            // The profile is deleted mid-operation; the coordinator stays
+            // Running through the remaining store/overview cleanup, and the
+            // next guarded operation (clearGridCache below) is silently
+            // dropped by tryBegin if issued before it settles. Await the
+            // terminal state, as after every other operation in this test.
+            val _ = runBlocking {
+                withTimeout(10_000L) {
+                    host.cacheOperationState.first { it !is CacheOperationState.Running }
+                }
+            }
 
             // clearGridCache on an inactive grid -> deletes both its asset directory and WebView profile.
             val inactiveGridDir = host.caches.gridDirectory(Grid.ADITI.key).apply { mkdirs() }
@@ -452,6 +462,12 @@ class GridWebViewStorageRobolectricTest {
 
     @Test
     fun refreshStorageSnapshotAttributesPerGridProfilesAndCountsEachByteOnce() {
+        val fixtureJson = requireNotNull(
+            javaClass.classLoader?.getResourceAsStream("webview/chromium_android_webview_pref_store.json"),
+        ) {
+            "Missing Chromium Android WebView pref_store test fixture"
+        }.bufferedReader().use { it.readText() }
+
         val tempDir = File.createTempFile("wv-breakdown-", "").apply {
             val _ = delete()
             val _ = mkdirs()
@@ -463,15 +479,24 @@ class GridWebViewStorageRobolectricTest {
             File(osgridDir, "data").writeBytes(ByteArray(2048) { 2 })
             val aditiDir = File(tempDir, "Profile 1").apply { val _ = mkdirs() }
             File(aditiDir, "LocalStorage").writeBytes(ByteArray(512) { 3 })
+            val betaDir = File(tempDir, "Profile 2/IndexedDB").apply { val _ = mkdirs() }
+            File(betaDir, "db.ldb").writeBytes(ByteArray(768) { 6 })
+            // Profile 3 belongs to non-Linkpoint "third_party_sdk" in the fixture and must stay shared.
+            val nonGridProfileDir = File(tempDir, "Profile 3").apply { val _ = mkdirs() }
+            File(nonGridProfileDir, "Cookies").writeBytes(ByteArray(384) { 7 })
+            val kitelyDir = File(tempDir, "Profile 4/Cache").apply { val _ = mkdirs() }
+            File(kitelyDir, "entry").writeBytes(ByteArray(256) { 8 })
             val prefStore = File(tempDir, "pref_store").apply {
-                writeText("""{"profile":{"list":[{"name":"grid_aditi","path":"Profile 1"}]}}""")
+                writeText(fixtureJson)
             }
             val defaultDir = File(tempDir, "Default").apply { val _ = mkdirs() }
             File(defaultDir, "Cache").writeBytes(ByteArray(4096) { 4 })
             File(tempDir, "webview_data.lock").writeBytes(ByteArray(128) { 5 })
 
             val backend = FakeWebViewProfileBackend(multiProfileSupported = true)
-            backend.profiles.addAll(listOf("grid_agni", "grid_osgrid", "grid_aditi", "grid_kitely"))
+            backend.profiles.addAll(
+                listOf("grid_agni", "grid_osgrid", "grid_aditi", "grid_secondlife_beta", "grid_kitely", "grid_empty"),
+            )
             val manager = GridWebViewStorageManager(
                 initialGridKey = Grid.AGNI.key,
                 backend = backend,
@@ -481,14 +506,75 @@ class GridWebViewStorageRobolectricTest {
 
             val total = manager.refreshStorageSnapshot()
             val snapshot = manager.cachedStorageSnapshot()
-            val expectedShared = 4096L + 128L + prefStore.length()
+            val expectedShared = 4096L + 128L + 384L + prefStore.length()
             assertEquals(1024L, snapshot.perGridBytes[Grid.AGNI.key])
             assertEquals(2048L, snapshot.perGridBytes[Grid.OSGRID.key])
             assertEquals(512L, snapshot.perGridBytes[Grid.ADITI.key])
-            assertEquals(0L, snapshot.perGridBytes[Grid.KITELY.key])
+            assertEquals(768L, snapshot.perGridBytes["secondlife_beta"])
+            assertEquals(256L, snapshot.perGridBytes[Grid.KITELY.key])
+            assertEquals(0L, snapshot.perGridBytes["empty"])
             assertEquals(expectedShared, snapshot.sharedBytes)
-            assertEquals(expectedShared + 1024L + 2048L + 512L, total)
+            assertEquals(expectedShared + 1024L + 2048L + 512L + 768L + 256L, total)
             assertEquals(total, snapshot.sharedBytes + snapshot.perGridBytes.values.sum())
+        } finally {
+            val _ = tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun refreshStorageSnapshotRejectsPathTraversalAndOversizedPrefStore() {
+        val tempDir = File.createTempFile("wv-pref-guards-", "").apply {
+            val _ = delete()
+            val _ = mkdirs()
+        }
+        try {
+            val profile1 = File(tempDir, "Profile 1").apply { val _ = mkdirs() }
+            File(profile1, "Cookies").writeBytes(ByteArray(640) { 1 })
+            val nested = File(tempDir, "sub/Profile 2").apply { val _ = mkdirs() }
+            File(nested, "Cookies").writeBytes(ByteArray(320) { 2 })
+            val prefStore = File(tempDir, "pref_store").apply {
+                writeText(
+                    """
+                    {
+                      "profile": {
+                        "counter": 4,
+                        "list": [
+                          {"name": "grid_aditi", "path": "../outside"},
+                          {"name": "grid_osgrid", "path": "sub/Profile 2"},
+                          {"name": "grid_kitely", "path": "."},
+                          {"name": "grid_agni", "path": ".."},
+                          {"name": "grid_valid", "path": "Profile 1"}
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                )
+            }
+
+            val backend = FakeWebViewProfileBackend(multiProfileSupported = true)
+            val manager = GridWebViewStorageManager(
+                initialGridKey = Grid.AGNI.key,
+                backend = backend,
+                mainThreadExecutor = { it.run() },
+                webViewDataDirProvider = { tempDir },
+            )
+            val totalWithTraversal = manager.refreshStorageSnapshot()
+            val snapshotWithTraversal = manager.cachedStorageSnapshot()
+            assertEquals(640L, snapshotWithTraversal.perGridBytes["valid"])
+            assertEquals(1, snapshotWithTraversal.perGridBytes.size)
+            assertEquals(320L + prefStore.length(), snapshotWithTraversal.sharedBytes)
+            assertEquals(totalWithTraversal, snapshotWithTraversal.sharedBytes + 640L)
+
+            // Oversized pref_store (> 1 MiB) fails closed and attributes Profile 1 to shared storage.
+            val oversizedPadding = "a".repeat(1024 * 1024 + 64)
+            prefStore.writeText(
+                """{"profile":{"list":[{"name":"grid_valid","path":"Profile 1"}]},"pad":"$oversizedPadding"}""",
+            )
+            val totalOversized = manager.refreshStorageSnapshot()
+            val snapshotOversized = manager.cachedStorageSnapshot()
+            assertTrue(snapshotOversized.perGridBytes.isEmpty())
+            assertEquals(640L + 320L + prefStore.length(), snapshotOversized.sharedBytes)
+            assertEquals(totalOversized, snapshotOversized.sharedBytes)
         } finally {
             val _ = tempDir.deleteRecursively()
         }
@@ -611,13 +697,13 @@ class GridWebViewStorageRobolectricTest {
 
     @Test
     fun webViewCallSitesBindPerGridProfileBeforeLoadUrl() {
-        val sharedMediaSrc = readRepoFile("app/src/main/kotlin/app/linkpoint/viewer/ui/SharedMediaSheet.kt")
-        val splashSrc = readRepoFile("app/src/main/kotlin/app/linkpoint/viewer/ui/GridSplashPanel.kt")
-        val placesSrc = readRepoFile("app/src/main/kotlin/app/linkpoint/viewer/ui/PlacesDrawer.kt")
-        val moreSrc = readRepoFile("app/src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt")
+        val uiRootRelPath = "app/src/main/kotlin/app/linkpoint/viewer/ui"
+        val sharedMediaSrc = readRepoFile("$uiRootRelPath/SharedMediaSheet.kt")
+        val splashSrc = readRepoFile("$uiRootRelPath/GridSplashPanel.kt")
+        val placesSrc = readRepoFile("$uiRootRelPath/PlacesDrawer.kt")
 
         val smAttachIdx = sharedMediaSrc.indexOf("webViewStorage?.attachWebView(this, gridCacheKey)")
-        val smLoadIdx = sharedMediaSrc.indexOf("loadUrl(url)", startIndex = smAttachIdx.coerceAtLeast(0))
+        val smLoadIdx = sharedMediaSrc.indexOf("loadUrl(url, headers)", startIndex = smAttachIdx.coerceAtLeast(0))
         assertTrue("SharedMediaWebViewCanvas must call attachWebView", smAttachIdx > 0)
         assertTrue("SharedMediaWebViewCanvas must call attachWebView before loadUrl", smLoadIdx > smAttachIdx)
         assertTrue(sharedMediaSrc.contains("webViewStorage?.detachWebView(wv, gridCacheKey)"))
@@ -625,7 +711,7 @@ class GridWebViewStorageRobolectricTest {
         assertTrue(sharedMediaSrc.contains("webViewStorage = host.webViewStorage"))
 
         val slurlAttachIdx = splashSrc.indexOf("webViewStorage?.attachWebView(this, gridCacheKey)")
-        val slurlLoadIdx = splashSrc.indexOf("webView.loadUrl(url)")
+        val slurlLoadIdx = splashSrc.indexOf("webView.loadUrl(url, headers)")
         assertTrue("SlurlWebView must call attachWebView", slurlAttachIdx > 0)
         assertTrue("SlurlWebView must call attachWebView before loadUrl", slurlLoadIdx > slurlAttachIdx)
         assertTrue(splashSrc.contains("gridCacheKey = GridCacheKey.fromGrid(grid)"))
@@ -634,8 +720,37 @@ class GridWebViewStorageRobolectricTest {
         assertTrue(placesSrc.contains("gridCacheKey = GridCacheKey.fromGrid(activeGrid)"))
         assertTrue(placesSrc.contains("webViewStorage = host.webViewStorage"))
 
-        assertTrue(moreSrc.contains("gridCacheKey = GridCacheKey.fromGrid(activeGrid)"))
-        assertTrue(moreSrc.contains("webViewStorage = host.webViewStorage"))
+        val expectedWebViewCallSiteFiles = setOf(
+            "GridSplashPanel.kt",
+            "PlacesDrawer.kt",
+            "SharedMediaSheet.kt",
+        )
+        val uiDir = locateRepoDir(uiRootRelPath)
+        val tripleQuote = "\"\"\""
+        val commentOrStringRegex =
+            Regex("""$tripleQuote[\s\S]*?$tripleQuote|"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/""")
+        val webViewCallRegex = Regex("""\b(?:WebView|SlurlWebView|createWebView)\s*\(""")
+        val actualWebViewCallSiteFiles = uiDir.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .filter { file ->
+                val relPath = "$uiRootRelPath/${file.relativeTo(uiDir).invariantSeparatorsPath}"
+                val strippedSource = commentOrStringRegex.replace(readRepoFile(relPath), "")
+                webViewCallRegex.find(strippedSource) != null
+            }
+            .map { it.relativeTo(uiDir).invariantSeparatorsPath }
+            .toSet()
+
+        assertEquals(
+            "UI files calling WebView(, SlurlWebView(, or createWebView( must match the tested per-grid profile binding allowlist",
+            expectedWebViewCallSiteFiles,
+            actualWebViewCallSiteFiles,
+        )
+    }
+
+    private fun locateRepoDir(relPath: String): File {
+        val candidates = listOf(File(relPath), File("..", relPath))
+        return candidates.firstOrNull { it.isDirectory }
+            ?: error("Could not locate directory $relPath from ${File(".").absolutePath}")
     }
 
     private fun readRepoFile(relPath: String): String {

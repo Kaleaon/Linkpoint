@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.scene.AvatarBodyMesh
 import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarRig
@@ -22,6 +23,7 @@ import app.linkpoint.viewer.world.gles.computeGlesObjectSignature
 import app.linkpoint.viewer.world.gles.shouldInvalidateDrawCacheForTextures
 import app.linkpoint.viewer.world.gles.updateGlesObjectTransform
 import app.linkpoint.viewer.world.gles.updateGlesRiggedPoseInPlace
+import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -305,10 +307,10 @@ class GlesDynamicPoseCacheTest {
             ) { buildDrawItemsFor(drawn) }
         assertEquals(1L, drawCache.rebuildCount)
 
-        // 1. Pending textures with zero newly uploaded textures and unchanged material version -> NO rebuild.
+        // 1. Pending textures with no structural texture rebuild and unchanged material version -> NO rebuild.
         assertFalse(
             shouldInvalidateDrawCacheForTextures(
-                preUploadedCount = 0,
+                textureUpdateRequiresRebuild = false,
                 hasPendingDrawTextures = true,
                 materialVersion = 3L,
                 lastMaterialVersion = 3L,
@@ -359,10 +361,10 @@ class GlesDynamicPoseCacheTest {
         assertNotSame(b0, bAfterJelly)
         assertEquals(2L, drawCache.rebuildCount)
 
-        // 3. Newly completed texture upload (preUploadedCount > 0) -> MUST invalidate and rebuild.
+        // 3. Structural texture transition (e.g. silhouette reveal / fully transparent hide) -> MUST invalidate and rebuild.
         assertTrue(
             shouldInvalidateDrawCacheForTextures(
-                preUploadedCount = 1,
+                textureUpdateRequiresRebuild = true,
                 hasPendingDrawTextures = true,
                 materialVersion = 3L,
                 lastMaterialVersion = 3L,
@@ -384,7 +386,7 @@ class GlesDynamicPoseCacheTest {
         // 4. Newly completed PBR material while pending -> MUST invalidate.
         assertTrue(
             shouldInvalidateDrawCacheForTextures(
-                preUploadedCount = 0,
+                textureUpdateRequiresRebuild = false,
                 hasPendingDrawTextures = true,
                 materialVersion = 4L,
                 lastMaterialVersion = 3L,
@@ -394,7 +396,7 @@ class GlesDynamicPoseCacheTest {
         // 5. Newly completed legacy material while pending -> MUST invalidate.
         assertTrue(
             shouldInvalidateDrawCacheForTextures(
-                preUploadedCount = 0,
+                textureUpdateRequiresRebuild = false,
                 hasPendingDrawTextures = true,
                 materialVersion = 4L,
                 lastMaterialVersion = 4L,
@@ -406,7 +408,7 @@ class GlesDynamicPoseCacheTest {
         // 6. Newly completed legacy material even when hasPendingDrawTextures is false (peek/isPending race) -> MUST invalidate.
         assertTrue(
             shouldInvalidateDrawCacheForTextures(
-                preUploadedCount = 0,
+                textureUpdateRequiresRebuild = false,
                 hasPendingDrawTextures = false,
                 materialVersion = 4L,
                 lastMaterialVersion = 4L,
@@ -418,7 +420,7 @@ class GlesDynamicPoseCacheTest {
         // 7. Unchanged legacy material version (including null fetcher 0L == 0L) -> NO invalidation.
         assertFalse(
             shouldInvalidateDrawCacheForTextures(
-                preUploadedCount = 0,
+                textureUpdateRequiresRebuild = false,
                 hasPendingDrawTextures = true,
                 materialVersion = 4L,
                 lastMaterialVersion = 4L,
@@ -467,7 +469,7 @@ class GlesDynamicPoseCacheTest {
     }
 
     @Test
-    fun `benchmark 60 frames with 1500 static objects and 10 animated avatars confirms over 95 percent cache hit rate`() {
+    fun `60 frames with 1500 static objects and 10 animated avatars confirms over 95 percent cache hit rate`() {
         val scene = SceneStore()
         val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
         val index = GlesDynamicDrawnIndex()
@@ -511,14 +513,14 @@ class GlesDynamicPoseCacheTest {
         assertEquals(0, index.flexDrawnIds.size)
 
         val totalFrames = 60
-        // Precompute poses outside the timed loops so the benchmark measures stepDynamicGeometry
-        // and RetainedGlesDrawCache overhead directly without AvatarRig.computePose noise.
+        // Precompute poses outside the loops so they exercise stepDynamicGeometry
+        // and RetainedGlesDrawCache directly without AvatarRig.computePose noise.
         val framePoses =
             Array(totalFrames) { frame ->
                 AvatarRig.computePose(1.8f, motion = AvatarMotionPose.WALK, phaseSeconds = frame * 0.016f)
             }
 
-        // Brief JIT warmup before measuring.
+        // Brief JIT warmup before the counted loops.
         val warmupCache = RetainedGlesDrawCache<GlesMeshBuffer>(cameraCellMeters = 1.0f)
         repeat(5) { w ->
             for (avId in avatarIds) {
@@ -554,7 +556,6 @@ class GlesDynamicPoseCacheTest {
 
         // Baseline: full-scene scan + invalidate RetainedGlesDrawCache every frame on poseRevision change.
         val baselineCache = RetainedGlesDrawCache<GlesMeshBuffer>(cameraCellMeters = 1.0f)
-        val baselineStart = System.nanoTime()
         for (frame in 0 until totalFrames) {
             val pose = framePoses[frame]
             for (avId in avatarIds) {
@@ -591,11 +592,9 @@ class GlesDynamicPoseCacheTest {
                 hasPendingTextures = false,
             ) { buildDrawItemsFor(drawn) }
         }
-        val baselineNanos = System.nanoTime() - baselineStart
 
         // Optimized: iterate only animatedDrawnIds & skip in-place pose invalidation.
         val optimizedCache = RetainedGlesDrawCache<GlesMeshBuffer>(cameraCellMeters = 1.0f)
-        val optimizedStart = System.nanoTime()
         for (frame in 0 until totalFrames) {
             val pose = framePoses[frame]
             for (avId in avatarIds) {
@@ -629,16 +628,16 @@ class GlesDynamicPoseCacheTest {
                 hasPendingTextures = false,
             ) { buildDrawItemsFor(drawn) }
         }
-        val optimizedNanos = System.nanoTime() - optimizedStart
 
         val baselineHitRate = baselineCache.reuseHits.toDouble() / totalFrames.toDouble()
         val optimizedHitRate = optimizedCache.reuseHits.toDouble() / totalFrames.toDouble()
 
         println(
-            "GLES 60-frame benchmark (1500 static + 10 avatars): " +
-                "baseline hitRate=${"%.1f".format(baselineHitRate * 100.0)}% (${baselineNanos / 1_000_000.0} ms), " +
-                "optimized hitRate=${"%.1f".format(optimizedHitRate * 100.0)}% (${optimizedNanos / 1_000_000.0} ms), " +
-                "speedup=${"%.2f".format(baselineNanos.toDouble() / optimizedNanos.coerceAtLeast(1L).toDouble())}x",
+            "GLES 60-frame cache work (1500 static + 10 avatars): " +
+                "baseline hitRate=${"%.1f".format(baselineHitRate * 100.0)}% " +
+                "(rebuilds=${baselineCache.rebuildCount}), " +
+                "optimized hitRate=${"%.1f".format(optimizedHitRate * 100.0)}% " +
+                "(rebuilds=${optimizedCache.rebuildCount})",
         )
 
         assertEquals("Baseline must suffer 0% hit rate when invalidating on every pose", 0L, baselineCache.reuseHits)
@@ -649,9 +648,13 @@ class GlesDynamicPoseCacheTest {
             "Optimized RetainedGlesDrawCache hit rate ($optimizedHitRate) must exceed 95%",
             optimizedHitRate > 0.95,
         )
+        // Deterministic work proof replacing the wall-clock speedup sample: the optimized
+        // path performs exactly one draw-cache rebuild where the baseline performs one per
+        // frame, so avoided rebuild work is totalFrames:1 on every runner, loaded or not.
         assertTrue(
-            "Optimized per-frame CPU time (${optimizedNanos}ns) must be faster than baseline (${baselineNanos}ns)",
-            optimizedNanos < baselineNanos,
+            "Optimized rebuild work (${optimizedCache.rebuildCount}) must be at least 10x " +
+                "less than baseline (${baselineCache.rebuildCount})",
+            baselineCache.rebuildCount >= 10L * optimizedCache.rebuildCount,
         )
     }
 
@@ -1085,5 +1088,797 @@ class GlesDynamicPoseCacheTest {
         assertEquals(glesChest, glesChestSame)
         assertNotEquals(glesChest, glesLeftHand)
         assertNotEquals(glesChest, glesDetached)
+    }
+
+    @Test
+    fun attachmentWorldTransformIntoMatchesAllocationPathWithinTolerance() {
+        val scene = SceneStore()
+        val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+        val avatar = makeAvatarObject(localId = 10L, pos = Vec3(128.5f, 132.25f, 26.75f)).copy(
+            rotation = Quat.fromEulerDegrees(12f, -18f, 73f),
+        )
+        val attachRoot = SimObject(
+            localId = 20L,
+            fullId = UUID(0x5000L, 20L),
+            parentId = avatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 5, // Left Hand
+            position = Vec3(0.12f, -0.08f, 0.21f),
+            rotation = Quat.fromEulerDegrees(15f, 30f, -45f),
+            scale = Vec3(0.35f, 0.4f, 0.5f),
+        )
+        val midChild = SimObject(
+            localId = 21L,
+            fullId = UUID(0x5000L, 21L),
+            parentId = attachRoot.localId,
+            pcode = PCode.PRIM,
+            position = Vec3(-0.07f, 0.14f, 0.05f),
+            rotation = Quat.fromEulerDegrees(-22f, 11f, 64f),
+            scale = Vec3(0.25f, 0.3f, 0.2f),
+        )
+        val leafChild = SimObject(
+            localId = 22L,
+            fullId = UUID(0x5000L, 22L),
+            parentId = midChild.localId,
+            pcode = PCode.PRIM,
+            position = Vec3(0.09f, -0.06f, 0.18f),
+            rotation = Quat.fromEulerDegrees(40f, -25f, 19f),
+            scale = Vec3(0.15f, 0.22f, 0.33f),
+        )
+        val orphanChild = SimObject(
+            localId = 23L,
+            fullId = UUID(0x5000L, 23L),
+            parentId = 99999L,
+            pcode = PCode.PRIM,
+            position = Vec3(0.1f, 0.2f, 0.3f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.5f, 0.5f, 0.5f),
+        )
+        listOf(avatar, attachRoot, midChild, leafChild, orphanChild).forEach { scene.putForTest(it) }
+        tracker.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = null,
+            cameraPos = Vec3(128f, 125f, 26f),
+        )
+        tracker.stateFor(avatar.localId)!!.pose = AvatarRig.computePose(
+            avatar.scale.z,
+            motion = AvatarMotionPose.WALK,
+            phaseSeconds = 0.42f,
+        )
+
+        val scratch = SharedAvatarPoseCoordinator.AttachmentWorldTransformScratch()
+
+        fun assertParity(member: SimObject, isRigged: Boolean, isAnimesh: Boolean) {
+            val expected = tracker.attachmentWorldTransform(
+                avatar = avatar,
+                avatarWorldPos = avatar.position,
+                avatarWorldRot = avatar.rotation,
+                attachRoot = attachRoot,
+                member = member,
+                scene = scene,
+                isRigged = isRigged,
+                isAnimesh = isAnimesh,
+            )!!
+            val ok = tracker.attachmentWorldTransformInto(
+                avatar = avatar,
+                avatarWorldPos = avatar.position,
+                avatarWorldRot = avatar.rotation,
+                attachRoot = attachRoot,
+                member = member,
+                scene = scene,
+                isRigged = isRigged,
+                out = scratch,
+                isAnimesh = isAnimesh,
+            )
+            assertTrue("Expected attachmentWorldTransformInto to succeed", ok)
+            assertEquals(expected.first.x, scratch.px, 1e-5f)
+            assertEquals(expected.first.y, scratch.py, 1e-5f)
+            assertEquals(expected.first.z, scratch.pz, 1e-5f)
+            assertEquals(expected.second.x, scratch.qx, 1e-5f)
+            assertEquals(expected.second.y, scratch.qy, 1e-5f)
+            assertEquals(expected.second.z, scratch.qz, 1e-5f)
+            assertEquals(expected.second.w, scratch.qw, 1e-5f)
+            assertEquals(expected.third.x, scratch.sx, 1e-5f)
+            assertEquals(expected.third.y, scratch.sy, 1e-5f)
+            assertEquals(expected.third.z, scratch.sz, 1e-5f)
+        }
+
+        // 1. Rigged attachment
+        assertParity(attachRoot, isRigged = true, isAnimesh = false)
+        // 2. Rigid root attachment
+        assertParity(attachRoot, isRigged = false, isAnimesh = false)
+        // 3. Rigid multi-hop linkset child attachment
+        assertParity(leafChild, isRigged = false, isAnimesh = false)
+        // 4. Attached Animesh prim
+        assertParity(leafChild, isRigged = false, isAnimesh = true)
+
+        // 5. Orphan child returns false without mutating scratch outputs
+        val savedPx = scratch.px
+        val savedPy = scratch.py
+        val savedPz = scratch.pz
+        val savedQw = scratch.qw
+        assertFalse(
+            tracker.attachmentWorldTransformInto(
+                avatar = avatar,
+                avatarWorldPos = avatar.position,
+                avatarWorldRot = avatar.rotation,
+                attachRoot = attachRoot,
+                member = orphanChild,
+                scene = scene,
+                isRigged = false,
+                out = scratch,
+                isAnimesh = false,
+            ),
+        )
+        assertEquals(savedPx, scratch.px, 0f)
+        assertEquals(savedPy, scratch.py, 0f)
+        assertEquals(savedPz, scratch.pz, 0f)
+        assertEquals(savedQw, scratch.qw, 0f)
+    }
+
+    @Test
+    fun glesDynamicGeometryStepperCachesOwnerAndGatesUnchangedAttachments() {
+        var nowNanos = 1_000_000_000L
+        val scene = SceneStore(clockNanos = { nowNanos })
+        val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+        val ownerCache = SharedAvatarPoseCoordinator.OwnerTransformCache()
+        val attachmentScratch = SharedAvatarPoseCoordinator.AttachmentWorldTransformScratch()
+        val txScratch = FloatArray(16)
+
+        val avatar = makeAvatarObject(localId = 10L, pos = Vec3(128f, 128f, 25f))
+        val rigidRoot = SimObject(
+            localId = 20L,
+            fullId = UUID(0x6000L, 20L),
+            parentId = avatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 1, // Chest
+            position = Vec3(0.1f, 0.2f, 0.05f),
+            rotation = Quat.fromEulerDegrees(5f, 10f, 15f),
+            scale = Vec3(0.4f, 0.4f, 0.4f),
+        )
+        val rigidChild = SimObject(
+            localId = 21L,
+            fullId = UUID(0x6000L, 21L),
+            parentId = rigidRoot.localId,
+            pcode = PCode.PRIM,
+            position = Vec3(0.05f, -0.03f, 0.1f),
+            rotation = Quat.fromEulerDegrees(0f, 20f, 0f),
+            scale = Vec3(0.2f, 0.2f, 0.2f),
+        )
+        val riggedAttach = SimObject(
+            localId = 22L,
+            fullId = UUID(0x6000L, 22L),
+            parentId = avatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 10, // Pelvis
+            position = Vec3.ZERO,
+            rotation = Quat.IDENTITY,
+            scale = Vec3(1f, 1f, 1f),
+        )
+        val animeshAttach = SimObject(
+            localId = 23L,
+            fullId = UUID(0x6000L, 23L),
+            parentId = avatar.localId,
+            pcode = PCode.PRIM,
+            attachmentPoint = 2, // Skull
+            position = Vec3(0f, 0.15f, 0.25f),
+            rotation = Quat.IDENTITY,
+            scale = Vec3(0.6f, 0.6f, 0.6f),
+            isAnimesh = true,
+        )
+        listOf(avatar, rigidRoot, rigidChild, riggedAttach, animeshAttach).forEach { scene.putForTest(it) }
+        tracker.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = null,
+            cameraPos = Vec3(128f, 120f, 25f),
+        )
+
+        val dAvatar = makeGpuSkinnedAvatarDrawn(avatar.localId)
+        val dRigidRoot = GlesDrawnObject(
+            localId = rigidRoot.localId,
+            signature = 1,
+            faces = listOf(makeBuffer()),
+            apps = listOf(null),
+            ownerAvatarLocalId = avatar.localId,
+            isBodyAttachment = true,
+            isRiggedAttachment = false,
+        )
+        val dRigidChild = GlesDrawnObject(
+            localId = rigidChild.localId,
+            signature = 1,
+            faces = listOf(makeBuffer()),
+            apps = listOf(null),
+            ownerAvatarLocalId = avatar.localId,
+            isBodyAttachment = true,
+            isRiggedAttachment = false,
+        )
+        val dRigged = GlesDrawnObject(
+            localId = riggedAttach.localId,
+            signature = 1,
+            faces = listOf(makeBuffer(isRigged = true)),
+            apps = listOf(null),
+            ownerAvatarLocalId = avatar.localId,
+            isBodyAttachment = true,
+            isRiggedAttachment = true,
+            isGpuSkinned = true,
+            riggedSkin = AvatarBodyMesh.SKIN,
+        )
+        val dAnimesh = GlesDrawnObject(
+            localId = animeshAttach.localId,
+            signature = 1,
+            faces = listOf(makeBuffer(isRigged = true)),
+            apps = listOf(null),
+            ownerAvatarLocalId = avatar.localId,
+            animeshRootLocalId = animeshAttach.localId,
+            isBodyAttachment = true,
+            isAnimesh = true,
+            isGpuSkinned = true,
+            riggedSkin = AvatarBodyMesh.SKIN,
+        )
+        val drawn = linkedMapOf(
+            avatar.localId to dAvatar,
+            rigidRoot.localId to dRigidRoot,
+            rigidChild.localId to dRigidChild,
+            riggedAttach.localId to dRigged,
+            animeshAttach.localId to dAnimesh,
+        )
+        val transformCounts = HashMap<Long, Int>()
+        val reskinCounts = HashMap<Long, Int>()
+
+        fun runStep(frame: Long) {
+            nowNanos = 1_000_000_000L + frame * 16_000_000L
+            val _ = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+                drawn = drawn,
+                animatedDrawnIds = drawn.keys,
+                flexDrawnIds = emptySet(),
+                scene = scene,
+                avatarTracker = tracker,
+                dt = 0.016f,
+                nowNanos = nowNanos,
+                elapsedSeconds = frame * 0.016f,
+                updateObjectTransform = { d, o, pos, rot, ownerAv, attachRoot ->
+                    transformCounts[d.localId] = (transformCounts[d.localId] ?: 0) + 1
+                    updateGlesObjectTransform(
+                        d = d,
+                        o = o,
+                        pos = pos,
+                        rot = rot,
+                        ownerAv = ownerAv,
+                        attachRoot = attachRoot,
+                        avatarTracker = tracker,
+                        scene = scene,
+                        attachmentScratch = attachmentScratch,
+                        txScratch = txScratch,
+                    )
+                },
+                updateRiggedPose = { d, _, _, _ ->
+                    reskinCounts[d.localId] = (reskinCounts[d.localId] ?: 0) + 1
+                    false
+                },
+                updateStaticVertices = { _, _ -> },
+                camPos = floatArrayOf(128f, 120f, 25f),
+                ownerTransformCache = ownerCache,
+            )
+        }
+
+        // Frame 1: initial transform application for all attachments.
+        runStep(1L)
+        assertEquals(1, transformCounts[rigidRoot.localId])
+        assertEquals(1, transformCounts[rigidChild.localId])
+        assertEquals(1, transformCounts[riggedAttach.localId])
+        assertEquals(1, transformCounts[animeshAttach.localId])
+
+        // Frames 2..5: stationary & pose-throttled avatar must skip all attachment transform updates.
+        val posRefBefore = dRigidRoot.worldCenterPos
+        for (f in 2L..5L) {
+            runStep(f)
+        }
+        assertEquals(1, transformCounts[rigidRoot.localId])
+        assertEquals(1, transformCounts[rigidChild.localId])
+        assertEquals(1, transformCounts[riggedAttach.localId])
+        assertEquals(1, transformCounts[animeshAttach.localId])
+        assertSame(posRefBefore, dRigidRoot.worldCenterPos)
+
+        // Advance poseRevision: rigid attachments + attached Animesh must recompute;
+        // rigged attachment skips transform rebuild (uses avatar root) but still reskins!
+        val riggedReskinsBefore = reskinCounts[riggedAttach.localId] ?: 0
+        val avState = tracker.stateFor(avatar.localId)!!
+        avState.pose = AvatarRig.computePose(avatar.scale.z, motion = AvatarMotionPose.WALK, phaseSeconds = 0.5f)
+        avState.poseRevision += 1L
+        runStep(6L)
+        assertEquals(2, transformCounts[rigidRoot.localId])
+        assertEquals(2, transformCounts[rigidChild.localId])
+        assertEquals(1, transformCounts[riggedAttach.localId])
+        assertEquals(2, transformCounts[animeshAttach.localId])
+        assertEquals(riggedReskinsBefore + 1, reskinCounts[riggedAttach.localId])
+
+        // Move owner avatar: ALL attachments (including rigged) must invalidate and recompute.
+        scene.putForTest(avatar.copy(position = Vec3(138f, 128f, 25f)))
+        runStep(7L)
+        assertEquals(3, transformCounts[rigidRoot.localId])
+        assertEquals(3, transformCounts[rigidChild.localId])
+        assertEquals(2, transformCounts[riggedAttach.localId])
+        assertEquals(3, transformCounts[animeshAttach.localId])
+
+        // Change attachmentPoint on rigidRoot: rigidRoot and its child must invalidate; others skip.
+        val movedSlotRoot = rigidRoot.copy(attachmentPoint = 5)
+        scene.putForTest(movedSlotRoot)
+        runStep(8L)
+        assertEquals(4, transformCounts[rigidRoot.localId])
+        assertEquals(4, transformCounts[rigidChild.localId])
+        assertEquals(2, transformCounts[riggedAttach.localId])
+        assertEquals(3, transformCounts[animeshAttach.localId])
+
+        // Edit linkset parent local position: rigidRoot and its child must invalidate; others skip.
+        scene.putForTest(movedSlotRoot.copy(position = Vec3(0.35f, 0.2f, 0.05f)))
+        runStep(9L)
+        assertEquals(5, transformCounts[rigidRoot.localId])
+        assertEquals(5, transformCounts[rigidChild.localId])
+        assertEquals(2, transformCounts[riggedAttach.localId])
+        assertEquals(3, transformCounts[animeshAttach.localId])
+
+        // Direct updateGlesObjectTransform call with unchanged matrix skips Vec3 reallocation.
+        val unchangedPosRef = dAvatar.worldCenterPos
+        updateGlesObjectTransform(
+            d = dAvatar,
+            o = scene.get(avatar.localId)!!,
+            pos = Vec3(138f, 128f, 25f),
+            rot = avatar.rotation,
+            ownerAv = null,
+            attachRoot = null,
+            avatarTracker = tracker,
+            scene = scene,
+            attachmentScratch = attachmentScratch,
+            txScratch = txScratch,
+        )
+        assertSame(unchangedPosRef, dAvatar.worldCenterPos)
+
+        // External transform overwrite (e.g., syncSceneObjects / patchMovedDrawnTransforms) must
+        // invalidate appliedAttachmentTransformSignature so the next stepper frame restores it.
+        val sigBeforeExternalWrite = dRigidRoot.appliedAttachmentTransformSignature
+        assertTrue(sigBeforeExternalWrite != SharedAvatarPoseCoordinator.INVALID_ATTACHMENT_TRANSFORM_SIGNATURE)
+        val savedTx = dRigidRoot.tx.copyOf()
+        updateGlesObjectTransform(
+            d = dRigidRoot,
+            o = scene.get(rigidRoot.localId)!!,
+            pos = Vec3(50f, 60f, 70f),
+            rot = Quat.IDENTITY,
+            ownerAv = null,
+            attachRoot = null,
+            avatarTracker = tracker,
+            scene = scene,
+            attachmentScratch = attachmentScratch,
+            txScratch = txScratch,
+        )
+        assertEquals(
+            SharedAvatarPoseCoordinator.INVALID_ATTACHMENT_TRANSFORM_SIGNATURE,
+            dRigidRoot.appliedAttachmentTransformSignature,
+        )
+        assertTrue(!savedTx.contentEquals(dRigidRoot.tx))
+
+        // Next stepper frame with unchanged avatar/attachment inputs must recompute and restore d.tx.
+        runStep(10L)
+        assertEquals(6, transformCounts[rigidRoot.localId])
+        assertEquals(sigBeforeExternalWrite, dRigidRoot.appliedAttachmentTransformSignature)
+        assertTrue(savedTx.contentEquals(dRigidRoot.tx))
+
+        // Unchanged transform write must not invalidate appliedAttachmentTransformSignature.
+        updateGlesObjectTransform(
+            d = dRigidRoot,
+            o = scene.get(rigidRoot.localId)!!,
+            pos = dRigidRoot.worldCenterPos,
+            rot = dRigidRoot.worldCenterRot,
+            ownerAv = null,
+            attachRoot = null,
+            avatarTracker = tracker,
+            scene = scene,
+            attachmentScratch = attachmentScratch,
+            txScratch = txScratch,
+        )
+        assertEquals(sigBeforeExternalWrite, dRigidRoot.appliedAttachmentTransformSignature)
+    }
+
+    @Test
+    fun `updateGlesRiggedPoseInPlace invokes flattenBonePalette at most once on CPU-only and mixed rigged objects`() {
+        val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+        val skin = AvatarBodyMesh.SKIN
+        val rawFaces = AvatarBodyMesh.FACES
+        val pose1 = AvatarRig.computePose(1.8f, motion = AvatarMotionPose.WALK, phaseSeconds = 0.2f)
+        val pose2 = AvatarRig.computePose(1.8f, motion = AvatarMotionPose.WALK, phaseSeconds = 0.6f)
+        val cpuScratch = MeshSkinner.CpuSkinScratch()
+        val boundsScratch = FloatArray(MeshSkinner.POSED_BOUNDS_SCRATCH_SIZE)
+
+        // 1. CPU-only rigged object with jointBounds and rawFaces: flattenBonePalette called once per pose update.
+        val cpuBufs = rawFaces.map { makeBuffer(faceIndex = it.faceIndex, isRigged = false) }
+        val cpuOnly = GlesDrawnObject(
+            localId = 700L,
+            signature = 1,
+            faces = cpuBufs,
+            apps = List(cpuBufs.size) { null },
+            isGpuSkinned = false,
+            riggedSkin = skin,
+            jointBounds = AvatarBodyMesh.JOINT_BOUNDS,
+            geometryKind = "Mesh",
+        )
+
+        var flattenCalls = 0
+        var rawUploads = 0
+        var legacyUploads = 0
+        val countingFlatten: (app.linkpoint.core.scene.LlMesh.MeshSkin, app.linkpoint.core.scene.AvatarPose, FloatArray?) -> FloatArray =
+            { s, p, prev ->
+                flattenCalls++
+                tracker.flattenBonePalette(s, p, prev)
+            }
+        val rawUploader = GlesWorldRenderer.GlesDynamicGeometryStepper.FlexiVertexUploader { _, vertexCount, _, _, _, _ ->
+            assertTrue(vertexCount > 0)
+            rawUploads++
+        }
+
+        assertFalse(
+            updateGlesRiggedPoseInPlace(
+                d = cpuOnly,
+                skin = skin,
+                pose = pose1,
+                rawFaces = rawFaces,
+                flattenBonePalette = countingFlatten,
+                boundsScratch = boundsScratch,
+                updateStaticVertices = { _, _ -> legacyUploads++ },
+                cpuSkinScratch = cpuScratch,
+                updateStaticVerticesRaw = rawUploader,
+            ),
+        )
+        assertEquals("CPU-only pose update must call flattenBonePalette exactly once", 1, flattenCalls)
+        assertEquals(rawFaces.size, rawUploads)
+        assertEquals(0, legacyUploads)
+
+        val boneScratchRef = cpuOnly.boneScratch!!
+        val posScratchRef = cpuScratch.positions
+        val nrmScratchRef = cpuScratch.normals
+        val nrmMatScratchRef = cpuScratch.normalMatrices
+
+        flattenCalls = 0
+        rawUploads = 0
+        assertFalse(
+            updateGlesRiggedPoseInPlace(
+                d = cpuOnly,
+                skin = skin,
+                pose = pose2,
+                rawFaces = rawFaces,
+                flattenBonePalette = countingFlatten,
+                boundsScratch = boundsScratch,
+                updateStaticVertices = { _, _ -> legacyUploads++ },
+                cpuSkinScratch = cpuScratch,
+                updateStaticVerticesRaw = rawUploader,
+            ),
+        )
+        assertEquals("Second CPU-only pose update must call flattenBonePalette once", 1, flattenCalls)
+        assertEquals(rawFaces.size, rawUploads)
+        assertSame("boneScratch must be reused across CPU-only frames", boneScratchRef, cpuOnly.boneScratch)
+        assertSame("cpuSkinScratch.positions must be reused", posScratchRef, cpuScratch.positions)
+        assertSame("cpuSkinScratch.normals must be reused", nrmScratchRef, cpuScratch.normals)
+        assertSame("cpuSkinScratch.normalMatrices must be reused", nrmMatScratchRef, cpuScratch.normalMatrices)
+
+        // 2. CPU-only object with neither jointBounds nor rawFaces: 0 flattenBonePalette calls.
+        val cpuEmpty = GlesDrawnObject(
+            localId = 701L,
+            signature = 1,
+            faces = cpuBufs,
+            apps = List(cpuBufs.size) { null },
+            isGpuSkinned = false,
+            jointBounds = null,
+        )
+        flattenCalls = 0
+        assertFalse(
+            updateGlesRiggedPoseInPlace(
+                d = cpuEmpty,
+                skin = skin,
+                pose = pose1,
+                rawFaces = null,
+                flattenBonePalette = countingFlatten,
+                boundsScratch = boundsScratch,
+                updateStaticVertices = { _, _ -> legacyUploads++ },
+                cpuSkinScratch = cpuScratch,
+                updateStaticVerticesRaw = rawUploader,
+            ),
+        )
+        assertEquals(0, flattenCalls)
+
+        // 3. Mixed GPU + CPU rigged object (face 0 GPU-compacted, face 1 CPU fallback):
+        // flattenBonePalette called once per pose update, zero copyOfRange or legacy allocations.
+        val compacted0 = MeshSkinner.compactFaceJoints(rawFaces[0], skin.jointNames.size, 56)!!
+        val mixedBufs = listOf(
+            makeBuffer(faceIndex = rawFaces[0].faceIndex, isRigged = true),
+            makeBuffer(faceIndex = rawFaces[1].faceIndex, isRigged = false),
+        )
+        val mixedObj = GlesDrawnObject(
+            localId = 702L,
+            signature = 1,
+            faces = mixedBufs,
+            apps = listOf(null, null),
+            isGpuSkinned = true,
+            boneCount = compacted0.boneCount,
+            faceActiveJoints = listOf(compacted0.activeJointIndices, null),
+            faceBoneCounts = intArrayOf(compacted0.boneCount, 0),
+            jointBounds = AvatarBodyMesh.JOINT_BOUNDS,
+            geometryKind = "Mesh",
+        )
+        val mixedRawFaces: List<app.linkpoint.core.scene.MeshFace?> = listOf(null, rawFaces[1])
+
+        flattenCalls = 0
+        rawUploads = 0
+        assertTrue(
+            "Initial mixed pose update allocates boneScratch/faceBoneScratch",
+            updateGlesRiggedPoseInPlace(
+                d = mixedObj,
+                skin = skin,
+                pose = pose1,
+                rawFaces = mixedRawFaces,
+                flattenBonePalette = countingFlatten,
+                boundsScratch = boundsScratch,
+                updateStaticVertices = { _, _ -> legacyUploads++ },
+                cpuSkinScratch = cpuScratch,
+                updateStaticVerticesRaw = rawUploader,
+            ),
+        )
+        assertEquals("Mixed pose update must call flattenBonePalette exactly once", 1, flattenCalls)
+        assertEquals("Only the CPU fallback face should upload static vertices", 1, rawUploads)
+        assertEquals(0, legacyUploads)
+
+        val mixedBoneRef = mixedObj.boneScratch!!
+        val mixedFaceBoneRef = mixedObj.faceBoneScratch!![0]!!
+        flattenCalls = 0
+        rawUploads = 0
+        assertFalse(
+            "Steady-state mixed pose update must not reallocate scratch arrays",
+            updateGlesRiggedPoseInPlace(
+                d = mixedObj,
+                skin = skin,
+                pose = pose2,
+                rawFaces = mixedRawFaces,
+                flattenBonePalette = countingFlatten,
+                boundsScratch = boundsScratch,
+                updateStaticVertices = { _, _ -> legacyUploads++ },
+                cpuSkinScratch = cpuScratch,
+                updateStaticVerticesRaw = rawUploader,
+            ),
+        )
+        assertEquals("Steady-state mixed pose update must call flattenBonePalette once", 1, flattenCalls)
+        assertEquals(1, rawUploads)
+        assertSame(mixedBoneRef, mixedObj.boneScratch)
+        assertSame(mixedFaceBoneRef, mixedObj.faceBoneScratch!![0])
+    }
+
+    @Test
+    fun glesResolveAvatarSkinDistancesRespectsTierBudgetBatterySaverDrawDistanceAndFloors() {
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for (budget in listOf(AdaptiveFrameGovernor.BudgetTier.FULL, AdaptiveFrameGovernor.BudgetTier.BALANCED)) {
+                val normal = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+                    deviceTier = tier,
+                    budgetTier = budget,
+                    batterySaverEnabled = false,
+                    drawDistanceMeters = 128f,
+                )
+                assertEquals(GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_SKIN_DISTANCE, normal.cpuDistanceMeters, 0.001f)
+                assertEquals(GlesWorldRenderer.GlesDynamicGeometryStepper.AVATAR_GPU_SKIN_DISTANCE, normal.gpuDistanceMeters, 0.001f)
+                assertEquals(48f, normal.activeDistanceMeters(gpuSkinningEnabled = false), 0.001f)
+                assertEquals(96f, normal.activeDistanceMeters(gpuSkinningEnabled = true), 0.001f)
+            }
+        }
+
+        val constrained = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaverEnabled = false,
+            drawDistanceMeters = 128f,
+        )
+        assertEquals(36f, constrained.cpuDistanceMeters, 0.001f)
+        assertEquals(72f, constrained.gpuDistanceMeters, 0.001f)
+
+        val conserve = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.STANDARD,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaverEnabled = false,
+            drawDistanceMeters = 128f,
+        )
+        assertEquals(36f, conserve.cpuDistanceMeters, 0.001f)
+        assertEquals(72f, conserve.gpuDistanceMeters, 0.001f)
+
+        val batterySaver = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.STANDARD,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaverEnabled = true,
+            drawDistanceMeters = 128f,
+        )
+        assertEquals(31.2f, batterySaver.cpuDistanceMeters, 0.001f)
+        assertEquals(62.4f, batterySaver.gpuDistanceMeters, 0.001f)
+
+        // Stacked pressure respects 16m CPU / 24m GPU minimum floors when draw distance allows.
+        val stacked = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaverEnabled = true,
+            drawDistanceMeters = 128f,
+        )
+        assertEquals(48f * 0.75f * 0.75f * 0.65f, stacked.cpuDistanceMeters, 0.001f)
+        assertEquals(96f * 0.75f * 0.75f * 0.65f, stacked.gpuDistanceMeters, 0.001f)
+        assertTrue(stacked.cpuDistanceMeters >= WorldRenderOptimization.AVATAR_SKIN_MIN_CPU_DISTANCE_METERS)
+        assertTrue(stacked.gpuDistanceMeters >= WorldRenderOptimization.AVATAR_SKIN_MIN_GPU_DISTANCE_METERS)
+
+        // Short draw distance clamps GPU-only (64m), both (32m), and below-floor (12m).
+        val draw64 = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.STANDARD,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaverEnabled = false,
+            drawDistanceMeters = 64f,
+        )
+        assertEquals(48f, draw64.cpuDistanceMeters, 0.001f)
+        assertEquals(64f, draw64.gpuDistanceMeters, 0.001f)
+
+        val draw32 = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.STANDARD,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            batterySaverEnabled = false,
+            drawDistanceMeters = 32f,
+        )
+        assertEquals(32f, draw32.cpuDistanceMeters, 0.001f)
+        assertEquals(32f, draw32.gpuDistanceMeters, 0.001f)
+
+        val draw12 = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaverEnabled = true,
+            drawDistanceMeters = 12f,
+        )
+        assertEquals(12f, draw12.cpuDistanceMeters, 0.001f)
+        assertEquals(12f, draw12.gpuDistanceMeters, 0.001f)
+    }
+
+    @Test
+    fun glesDynamicGeometryStepperRespectsAdaptiveSkinDistancesForConstrainedConserveBatterySaverAndShortDraw() {
+        data class Case(
+            val label: String,
+            val deviceTier: DeviceTier,
+            val budgetTier: AdaptiveFrameGovernor.BudgetTier,
+            val batterySaver: Boolean,
+            val drawDistance: Float,
+            val cpuInsideDist: Float,
+            val cpuOutsideDist: Float,
+            val gpuInsideDist: Float,
+            val gpuOutsideDist: Float,
+        )
+
+        val cases = listOf(
+            // CONSTRAINED: 36m CPU / 72m GPU
+            Case("CONSTRAINED", DeviceTier.CONSTRAINED, AdaptiveFrameGovernor.BudgetTier.FULL, false, 128f, 34f, 40f, 70f, 80f),
+            // CONSERVE: 36m CPU / 72m GPU
+            Case("CONSERVE", DeviceTier.STANDARD, AdaptiveFrameGovernor.BudgetTier.CONSERVE, false, 128f, 34f, 40f, 70f, 80f),
+            // Battery Saver: 31.2m CPU / 62.4m GPU
+            Case("Battery Saver", DeviceTier.STANDARD, AdaptiveFrameGovernor.BudgetTier.FULL, true, 128f, 30f, 35f, 60f, 68f),
+            // Short draw distance: 28m CPU / 28m GPU
+            Case("Short draw 28m", DeviceTier.STANDARD, AdaptiveFrameGovernor.BudgetTier.FULL, false, 28f, 26f, 32f, 26f, 32f),
+            // Stacked CONSTRAINED + CONSERVE + Battery Saver: 17.55m CPU / 35.1m GPU (above 16m / 24m floors)
+            Case("Stacked floors", DeviceTier.CONSTRAINED, AdaptiveFrameGovernor.BudgetTier.CONSERVE, true, 128f, 16f, 20f, 24f, 40f),
+        )
+
+        for (c in cases) {
+            val skinDistances = GlesWorldRenderer.GlesDynamicGeometryStepper.resolveAvatarSkinDistances(
+                deviceTier = c.deviceTier,
+                budgetTier = c.budgetTier,
+                batterySaverEnabled = c.batterySaver,
+                drawDistanceMeters = c.drawDistance,
+            )
+
+            val scene = SceneStore()
+            val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+            val cpuInsideAv = makeAvatarObject(localId = 1L, pos = Vec3(c.cpuInsideDist, 0f, 25f))
+            val cpuOutsideAv = makeAvatarObject(localId = 2L, pos = Vec3(c.cpuOutsideDist, 0f, 25f))
+            val gpuInsideAv = makeAvatarObject(localId = 3L, pos = Vec3(c.gpuInsideDist, 0f, 25f))
+            val gpuOutsideAv = makeAvatarObject(localId = 4L, pos = Vec3(c.gpuOutsideDist, 0f, 25f))
+            val selfFarAv = makeAvatarObject(localId = 5L, pos = Vec3(120f, 0f, 25f))
+            val gpuOutsideAttach = SimObject(
+                localId = 104L,
+                fullId = UUID(0x7000L, 104L),
+                parentId = gpuOutsideAv.localId,
+                pcode = PCode.PRIM,
+                attachmentPoint = 5,
+            )
+            listOf(cpuInsideAv, cpuOutsideAv, gpuInsideAv, gpuOutsideAv, selfFarAv, gpuOutsideAttach).forEach {
+                scene.putForTest(it)
+            }
+
+            // Initial pose update so every avatar has an initial pose state.
+            tracker.updatePoses(
+                scene = scene,
+                dt = 0.016f,
+                nowNanos = 1_000_000_000L,
+                ownAvatarId = selfFarAv.fullId,
+                cameraPos = Vec3(0f, 0f, 25f),
+                batterySaverEnabled = c.batterySaver,
+                governorTier = c.budgetTier,
+                maxSkinDistanceMeters = skinDistances.activeDistanceMeters(gpuSkinningEnabled = true),
+            )
+
+            val dCpuInside = makeCpuSkinnedAvatarDrawn(cpuInsideAv.localId).apply { appliedPoseRevision = 1L }
+            val dCpuOutside = makeCpuSkinnedAvatarDrawn(cpuOutsideAv.localId).apply { appliedPoseRevision = 1L }
+            val dGpuInside = makeGpuSkinnedAvatarDrawn(gpuInsideAv.localId).apply { appliedPoseRevision = 1L }
+            val dGpuOutside = makeGpuSkinnedAvatarDrawn(gpuOutsideAv.localId).apply { appliedPoseRevision = 1L }
+            val dSelfFar = GlesDrawnObject(
+                localId = selfFarAv.localId,
+                signature = 1,
+                faces = AvatarBodyMesh.FACES.map { makeBuffer(faceIndex = it.faceIndex, isRigged = false) },
+                apps = List(AvatarBodyMesh.FACES.size) { null },
+                ownsFaces = false,
+                ownerAvatarLocalId = selfFarAv.localId,
+                isGpuSkinned = false,
+                isSelfAvatar = true,
+                geometryKind = "AvatarBody",
+            ).apply { appliedPoseRevision = 1L }
+            val dGpuOutsideAttach = GlesDrawnObject(
+                localId = gpuOutsideAttach.localId,
+                signature = 1,
+                faces = listOf(makeBuffer(isRigged = true)),
+                apps = listOf(null),
+                ownsFaces = false,
+                ownerAvatarLocalId = gpuOutsideAv.localId,
+                isBodyAttachment = true,
+                isRiggedAttachment = true,
+                isGpuSkinned = true,
+                riggedSkin = AvatarBodyMesh.SKIN,
+            ).apply { appliedPoseRevision = 1L }
+
+            val drawn = mapOf(
+                cpuInsideAv.localId to dCpuInside,
+                cpuOutsideAv.localId to dCpuOutside,
+                gpuInsideAv.localId to dGpuInside,
+                gpuOutsideAv.localId to dGpuOutside,
+                selfFarAv.localId to dSelfFar,
+                gpuOutsideAttach.localId to dGpuOutsideAttach,
+            )
+
+            listOf(cpuInsideAv, cpuOutsideAv, gpuInsideAv, gpuOutsideAv, selfFarAv).forEach { av ->
+                tracker.stateFor(av.localId)!!.poseRevision = 2L
+            }
+
+            val gpuReskinned = mutableSetOf<Long>()
+            val cpuReskinned = mutableSetOf<Long>()
+            val cpuFaceToLocalId = mapOf(
+                dCpuInside.faces[0] to cpuInsideAv.localId,
+                dCpuOutside.faces[0] to cpuOutsideAv.localId,
+                dSelfFar.faces[0] to selfFarAv.localId,
+            )
+
+            val _ = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+                drawn = drawn,
+                animatedDrawnIds = drawn.keys,
+                flexDrawnIds = emptySet(),
+                scene = scene,
+                avatarTracker = tracker,
+                dt = 0.016f,
+                nowNanos = 1_016_000_000L,
+                elapsedSeconds = 0.016f,
+                updateObjectTransform = { _, _, _, _, _, _ -> },
+                updateRiggedPose = { d, _, _, _ ->
+                    gpuReskinned += d.localId
+                    false
+                },
+                updateStaticVertices = { buf, _ ->
+                    cpuFaceToLocalId[buf]?.let { cpuReskinned += it }
+                },
+                camPos = floatArrayOf(0f, 0f, 25f),
+                maxSkinDistance = skinDistances.cpuDistanceMeters,
+                maxGpuSkinDistance = skinDistances.gpuDistanceMeters,
+            )
+
+            assertTrue("${c.label}: CPU avatar inside cutoff (${c.cpuInsideDist}m) must reskin", cpuInsideAv.localId in cpuReskinned)
+            assertFalse("${c.label}: CPU avatar outside cutoff (${c.cpuOutsideDist}m) must skip reskin", cpuOutsideAv.localId in cpuReskinned)
+            assertTrue("${c.label}: GPU avatar inside cutoff (${c.gpuInsideDist}m) must reskin", gpuInsideAv.localId in gpuReskinned)
+            assertFalse("${c.label}: GPU avatar outside cutoff (${c.gpuOutsideDist}m) must skip reskin", gpuOutsideAv.localId in gpuReskinned)
+            assertFalse("${c.label}: GPU rigged attachment outside cutoff (${c.gpuOutsideDist}m) must skip reskin", gpuOutsideAttach.localId in gpuReskinned)
+            assertTrue("${c.label}: Self avatar beyond cutoff must remain exempt and reskin", selfFarAv.localId in cpuReskinned)
+        }
     }
 }

@@ -6,6 +6,7 @@ import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.state.ToggleableState
 import app.linkpoint.core.worlds.MoveInput
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.input.InputConfig
 import app.linkpoint.viewer.input.KeyChord
 import app.linkpoint.viewer.input.WorldAction
@@ -65,6 +66,14 @@ class PlanetScreenAccessibilityTest {
         assertEquals(
             "3D planet viewport",
             PlanetScreenAccessibility.viewportContentDescription("   "),
+        )
+        assertEquals(
+            R.string.planet_viewport_content_description_named,
+            PlanetScreenAccessibility.viewportContentDescriptionRes("My World"),
+        )
+        assertEquals(
+            R.string.planet_viewport_content_description,
+            PlanetScreenAccessibility.viewportContentDescriptionRes("   "),
         )
     }
 

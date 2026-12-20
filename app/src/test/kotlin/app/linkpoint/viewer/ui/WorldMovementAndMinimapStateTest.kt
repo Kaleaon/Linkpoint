@@ -192,8 +192,8 @@ class WorldMovementAndMinimapStateTest {
 
         val worldScreen = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
         assertTrue(
-            "WorldScreen minimap onTapWalk must pass z = null",
-            worldScreen.contains("host.startWalkToWaypoint(x, y, z = null, label = \"Mini-Map\")"),
+            "WorldScreen minimap onTapWalk must pass z = null with localized label",
+            worldScreen.contains("host.startWalkToWaypoint(x, y, z = null, label = miniMapWaypointLabel)"),
         )
     }
 
@@ -241,12 +241,12 @@ class WorldMovementAndMinimapStateTest {
 
         assertTrue(
             "WorldScreen must track isLifecycleResumed from Lifecycle.State.RESUMED",
-            worldScreen.contains("var isLifecycleResumed by remember(owner)") &&
+            worldScreen.contains("var isLifecycleResumed by mutableStateOf(initialLifecycleResumed)") &&
                 worldScreen.contains("owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)"),
         )
         assertTrue(
             "WorldScreen must derive isWorldResumed from isActive && isLifecycleResumed",
-            worldScreen.contains("val isWorldResumed = isActive && isLifecycleResumed"),
+            worldScreen.contains("val isWorldResumed: Boolean get() = isActive && isLifecycleResumed"),
         )
         assertTrue(
             "syncWorldRenderState must update isLifecycleResumed and stop renderer when hidden",
@@ -276,14 +276,14 @@ class WorldMovementAndMinimapStateTest {
             assertTrue("haltWorldInputs must contain '$expected'", haltBody.contains(expected))
         }
 
-        val disposableEnd = worldScreen.indexOf("var wornHuds by remember", ownerLine)
+        val disposableEnd = worldScreen.indexOf("// Destroy Filament engine", ownerLine)
         assertTrue(disposableEnd > ownerLine)
         val lifecycleBlock = worldScreen.substring(ownerLine, disposableEnd)
         assertTrue("syncActiveState/onDispose must invoke haltWorldInputs()", lifecycleBlock.contains("haltWorldInputs()"))
 
         assertTrue(
-            "60 Hz movement loop must be keyed on (isWorldResumed, renderer)",
-            worldScreen.contains("LaunchedEffect(isWorldResumed, renderer)"),
+            "60 Hz movement loop must be keyed on (isWorldInputActive, renderer)",
+            worldScreen.contains("LaunchedEffect(isWorldInputActive, renderer)"),
         )
         assertFalse(
             "60 Hz movement loop must not be keyed only on (isActive, renderer)",
@@ -297,5 +297,63 @@ class WorldMovementAndMinimapStateTest {
             "movementPulses and actions collectors must not be keyed on (host.worldInput, isActive, renderer)",
             worldScreen.contains("LaunchedEffect(host.worldInput, isActive, renderer)"),
         )
+    }
+
+    @Test
+    fun syncCameraRigForCreatedEngineSeedsInitialYawAndPreventsFirstTickSnapBack() {
+        val arrivalYaw = (PI / 2.0).toFloat() // North
+
+        for (mode in listOf(CameraMode.ORBIT, CameraMode.MOUSELOOK)) {
+            for (offset in listOf(0f, 0.25f)) {
+                val rig = CameraRig()
+                rig.selectMode(mode)
+                rig.lockedYawOffset = offset
+
+                syncCameraRigForCreatedEngine(
+                    cameraRig = rig,
+                    previousCameraRig = null,
+                    sessionBodyYawRadians = arrivalYaw,
+                )
+
+                val step = CameraRig.resolveMovementStep(
+                    mode = rig.mode,
+                    cameraYaw = rig.yaw,
+                    lockedYawOffset = rig.lockedYawOffset,
+                    currentAvatarYaw = arrivalYaw,
+                    lastDispatchedAvatarYaw = arrivalYaw,
+                    hasMovementInput = false,
+                    explicitTurn = 0,
+                    stateChanged = false,
+                    moveRefreshDue = true,
+                    autoPilotIdle = true,
+                    cameraTurnPulseActive = false,
+                )
+                assertFalse("Initial creation in $mode offset $offset must not dispatch snap-back", step.shouldDispatch)
+                assertEquals(arrivalYaw, step.avatarYaw, 1e-4f)
+            }
+        }
+    }
+
+    @Test
+    fun syncCameraRigForCreatedEnginePreservesPreviousCameraStateOnRecreation() {
+        val previous = CameraRig()
+        previous.selectMode(CameraMode.FREE_PAN)
+        previous.yaw = -1.2f
+        previous.pitch = 0.45f
+        previous.distance = 8.5f
+        previous.lockedYawOffset = 0.3f
+
+        val recreated = CameraRig()
+        syncCameraRigForCreatedEngine(
+            cameraRig = recreated,
+            previousCameraRig = previous,
+            sessionBodyYawRadians = (PI / 2.0).toFloat(),
+        )
+
+        assertEquals(CameraMode.FREE_PAN, recreated.mode)
+        assertEquals(-1.2f, recreated.yaw, 1e-5f)
+        assertEquals(0.45f, recreated.pitch, 1e-5f)
+        assertEquals(8.5f, recreated.distance, 1e-5f)
+        assertEquals(0.3f, recreated.lockedYawOffset, 1e-5f)
     }
 }

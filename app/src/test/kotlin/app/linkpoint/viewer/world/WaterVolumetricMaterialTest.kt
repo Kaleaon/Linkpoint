@@ -86,7 +86,7 @@ class WaterVolumetricMaterialTest {
             "fog modulated by uVolumetric",
             src.contains("color = color * fogD + fogLinear * fogL * (1.0 + materialParams.uVolumetric * volumetric);"),
         )
-        val fogAt = src.indexOf("float fogL = pow(clamp(t1 / t2 * t3, 0.0, 1.0), 1.0 / 1.7);")
+        val fogAt = src.indexOf("float fogL = pow(clamp(inscatter, 0.0, 1.0), 1.0 / 1.7);")
         val gateAt = src.indexOf("if (materialParams.uVolumetric > 0.5) {")
         val termAt = src.indexOf("volumetric = pow(max(dot(view, normalize(materialParams.uLightDir)), 0.0), 2.0);")
         val modulateAt = src.indexOf("color = color * fogD + fogLinear * fogL * (1.0 + materialParams.uVolumetric * volumetric);")

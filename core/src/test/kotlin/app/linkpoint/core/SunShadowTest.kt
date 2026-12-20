@@ -3,10 +3,16 @@ package app.linkpoint.core
 import app.linkpoint.core.scene.SHADOW_RESOLUTION_SCALE_DEFAULT
 import app.linkpoint.core.scene.SHADOW_SPLIT_EXPONENT_DEFAULT
 import app.linkpoint.core.scene.SUN_CASCADES
+import app.linkpoint.core.scene.SUN_SHADOW_CASTER_DISTANCE_DEFAULT
+import app.linkpoint.core.scene.SUN_SHADOW_FAR_APPLY_EPSILON
+import app.linkpoint.core.scene.SUN_SHADOW_FAR_MAX
+import app.linkpoint.core.scene.SUN_SHADOW_FAR_MIN
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.blurHappySize
+import app.linkpoint.core.scene.resolveSunShadowFar
 import app.linkpoint.core.scene.resolveSunShadowOptions
 import app.linkpoint.core.scene.resolveSunShadowSplits
+import app.linkpoint.core.scene.shouldUpdateSunShadowFar
 import app.linkpoint.core.scene.sunShadowsEnabled
 import app.linkpoint.core.scene.sunSplitCount
 import org.junit.Assert.*
@@ -141,5 +147,66 @@ class SunShadowTest {
         assertEquals(1, sunSplitCount(0))
         assertEquals(4, sunSplitCount(10))
         assertEquals(1, sunSplitCount(-1))
+    }
+
+    // ---- shadowFar alignment & hysteresis ----
+
+    @Test fun resolveSunShadowFarAlignsToCasterCeilingAtDefaultDrawDistances() {
+        assertEquals(96f, resolveSunShadowFar(drawDistanceMeters = 96f, cameraFar = 1100f), 1e-4f)
+        assertEquals(96f, resolveSunShadowFar(drawDistanceMeters = 128f, cameraFar = 1100f), 1e-4f)
+        assertEquals(96f, resolveSunShadowFar(drawDistanceMeters = 224f, cameraFar = 1100f), 1e-4f)
+        assertEquals(96f, resolveSunShadowFar(drawDistanceMeters = 512f, cameraFar = 1100f), 1e-4f)
+
+        val shadowFar = resolveSunShadowFar(drawDistanceMeters = 224f, cameraFar = 1100f)
+        val splits96 = resolveSunShadowSplits(0.1f, shadowFar, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+        val splits256 = resolveSunShadowSplits(0.1f, 256f, 1100f, SHADOW_SPLIT_EXPONENT_DEFAULT, down, up, left)
+
+        assertEquals(96f, splits96.far, 1e-4f)
+        assertPlaneEquals(1.9980469f, splits96.clipPlanes[0])
+        assertPlaneEquals(12.0875f, splits96.clipPlanes[1])
+        assertPlaneEquals(40.557812f, splits96.clipPlanes[2])
+        assertPlaneEquals(96.0f, splits96.clipPlanes[3])
+
+        // Every active cascade stays inside the 96m caster ceiling (no empty outer cascade).
+        for (plane in splits96.clipPlanes) {
+            assertTrue("Split plane $plane must not exceed 96m caster cutoff", plane <= SUN_SHADOW_CASTER_DISTANCE_DEFAULT)
+        }
+
+        // Linear texel density improves by at least 2.5x per axis on every cascade vs 256m.
+        for (i in splits96.clipPlanes.indices) {
+            val prev96 = if (i == 0) splits96.near else splits96.clipPlanes[i - 1]
+            val prev256 = if (i == 0) splits256.near else splits256.clipPlanes[i - 1]
+            val span96 = splits96.clipPlanes[i] - prev96
+            val span256 = splits256.clipPlanes[i] - prev256
+            val linearGain = span256 / span96
+            assertTrue("Cascade $i linear density gain ($linearGain) must be >= 2.5x", linearGain >= 2.5f)
+        }
+    }
+
+    @Test fun resolveSunShadowFarClampsBelowCasterCeilingAndToBounds() {
+        assertEquals(64f, resolveSunShadowFar(drawDistanceMeters = 64f, cameraFar = 1100f), 1e-4f)
+        assertEquals(32f, resolveSunShadowFar(drawDistanceMeters = 32f, cameraFar = 1100f), 1e-4f)
+        assertEquals(SUN_SHADOW_FAR_MIN, resolveSunShadowFar(drawDistanceMeters = 8f, cameraFar = 1100f), 1e-4f)
+        assertEquals(SUN_SHADOW_FAR_MIN, resolveSunShadowFar(drawDistanceMeters = 0f, cameraFar = 1100f), 1e-4f)
+        assertEquals(48f, resolveSunShadowFar(drawDistanceMeters = 128f, cameraFar = 48f), 1e-4f)
+        assertEquals(
+            SUN_SHADOW_FAR_MAX,
+            resolveSunShadowFar(drawDistanceMeters = 1000f, casterCeilingMeters = 1000f, cameraFar = 1100f),
+            1e-4f,
+        )
+        assertEquals(
+            SUN_SHADOW_CASTER_DISTANCE_DEFAULT,
+            resolveSunShadowFar(drawDistanceMeters = Float.NaN, cameraFar = 1100f),
+            1e-4f,
+        )
+    }
+
+    @Test fun shouldUpdateSunShadowFarAppliesHysteresis() {
+        assertTrue(shouldUpdateSunShadowFar(Float.NaN, 96f))
+        assertFalse(shouldUpdateSunShadowFar(96f, 96f))
+        assertFalse(shouldUpdateSunShadowFar(96f, 96f - SUN_SHADOW_FAR_APPLY_EPSILON * 0.5f))
+        assertFalse(shouldUpdateSunShadowFar(96f, 96f - SUN_SHADOW_FAR_APPLY_EPSILON))
+        assertTrue(shouldUpdateSunShadowFar(96f, 96f - SUN_SHADOW_FAR_APPLY_EPSILON - 0.1f))
+        assertTrue(shouldUpdateSunShadowFar(96f, 64f))
     }
 }

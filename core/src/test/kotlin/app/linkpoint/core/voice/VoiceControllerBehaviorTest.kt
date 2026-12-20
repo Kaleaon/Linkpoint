@@ -59,12 +59,15 @@ class VoiceControllerBehaviorTest {
 
         @Volatile var micEnabled: Boolean? = null
 
+        @Volatile var micCaptureAttached: Boolean = true
+
         @Volatile var focusSuspended: Boolean = false
 
         @Volatile var reacquireSucceeds: Boolean = true
+        var resumeFocusCalls: Int = 0
         var closed = false
         override fun createDataChannel(label: String): VoiceDataChannel = channel
-        override fun addMicrophoneTrack(): Boolean = true
+        override fun addMicrophoneTrack(): Boolean = micCaptureAttached
         override suspend fun createOffer(iceRestart: Boolean): String = OFFER_SDP
         override suspend fun setLocalDescription(sdp: String) = Unit
         override fun updateIceServers(iceServers: List<IceServerConfig>) = Unit
@@ -83,6 +86,18 @@ class VoiceControllerBehaviorTest {
             }
             micEnabled = enabled
         }
+        override fun resumeAudioFocus(): Boolean {
+            resumeFocusCalls++
+            if (closed) return false
+            if (reacquireSucceeds) {
+                focusSuspended = false
+                listener?.onAudioFocusSuspendedChanged(false)
+                return true
+            }
+            focusSuspended = true
+            listener?.onAudioFocusSuspendedChanged(true)
+            return false
+        }
         fun simulateFocusSuspended(suspended: Boolean) {
             focusSuspended = suspended
             if (suspended) {
@@ -97,8 +112,10 @@ class VoiceControllerBehaviorTest {
 
     private class FakeEngine : VoiceEngine {
         val peers = CopyOnWriteArrayList<FakePeer>()
+        var configure: (FakePeer) -> Unit = {}
         override fun createPeerConnection(iceServers: List<IceServerConfig>): VoicePeerConnection {
             val peer = FakePeer()
+            configure(peer)
             peers += peer
             return peer
         }
@@ -433,6 +450,97 @@ class VoiceControllerBehaviorTest {
             val _ = controller.audioFocusSuspended.awaitState(timeoutMs = 1_500L, what = "focus restored") { !it }
             assertTrue(controller.moderatorMuted.value)
             assertTrue(controller.microphoneMuted.value)
+        } finally {
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun resumeAudioFocusRestoresAudioForListenOnlyModeratorMutedMutedAndPttUsersWithoutUnmutingMic() = runBlocking {
+        val sc = newScope()
+        try {
+            // 1. Listen-only / permissionless user (no microphone capture track)
+            val listenOnlyEngine = FakeEngine().apply {
+                configure = { it.micCaptureAttached = false }
+            }
+            val listenOnlyController = VoiceController(fakeHttp(), sc) { caps }.also {
+                it.engine = listenOnlyEngine
+            }
+            // Returns false when idle.
+            assertFalse(listenOnlyController.resumeAudioFocus())
+
+            listenOnlyController.joinLocal()
+            val listenOnlyPeer = listenOnlyEngine.peers.single()
+            assertTrue(listenOnlyController.listenOnly.value)
+            assertFalse(listenOnlyController.hasMicrophoneCapture.value)
+            assertTrue(listenOnlyController.microphoneMuted.value)
+
+            listenOnlyPeer.simulateFocusSuspended(true)
+            val _ = listenOnlyController.audioFocusSuspended.awaitState(timeoutMs = 1_500L, what = "listen-only focus suspended") { it }
+
+            // Denied focus keeps suspended status visible and safe to retry.
+            listenOnlyPeer.reacquireSucceeds = false
+            assertFalse(listenOnlyController.resumeAudioFocus())
+            assertTrue(listenOnlyController.audioFocusSuspended.value)
+            assertTrue(listenOnlyController.listenOnly.value)
+            assertTrue(listenOnlyController.microphoneMuted.value)
+
+            // Granted focus restores audio without rejoining or enabling mic.
+            listenOnlyPeer.reacquireSucceeds = true
+            assertTrue(listenOnlyController.resumeAudioFocus())
+            assertFalse(listenOnlyController.audioFocusSuspended.value)
+            assertTrue(listenOnlyController.listenOnly.value)
+            assertTrue(listenOnlyController.microphoneMuted.value)
+            assertEquals(false, listenOnlyPeer.micEnabled)
+            assertEquals(1, listenOnlyEngine.peers.size)
+
+            // 2. Manually muted, PTT, and moderator-muted user
+            val selfId = UUID.fromString("55555555-5555-5555-5555-555555555555")
+            val engine = FakeEngine()
+            val controller = VoiceController(fakeHttp(), sc) { caps }.also {
+                it.engine = engine
+                it.localAgentId = selfId
+            }
+            controller.joinLocal()
+            val peer = engine.peers.single()
+            peer.channel.open()
+            peer.channel.incoming("""{"$selfId":{"j":{"p":true}}}""")
+            val _ = controller.participants.awaitState(timeoutMs = 1_500L, what = "self joined") { selfId in it }
+
+            // Manually muted open-mic user
+            controller.setMicrophoneMuted(true)
+            peer.simulateFocusSuspended(true)
+            val _ = controller.audioFocusSuspended.awaitState(timeoutMs = 1_500L, what = "muted focus suspended") { it }
+            assertTrue(controller.resumeAudioFocus())
+            assertFalse(controller.audioFocusSuspended.value)
+            assertTrue(controller.microphoneMuted.value)
+            assertEquals(false, peer.micEnabled)
+
+            // Push-to-Talk user (even if focus was lost while transmitting)
+            controller.setPttEnabled(true)
+            controller.setUserPttState(true)
+            assertTrue(controller.pttActive.value)
+            peer.simulateFocusSuspended(true)
+            val _ = controller.audioFocusSuspended.awaitState(timeoutMs = 1_500L, what = "ptt focus suspended") { it }
+            assertTrue(controller.resumeAudioFocus())
+            assertFalse(controller.audioFocusSuspended.value)
+            assertFalse(controller.pttActive.value)
+            assertTrue(controller.microphoneMuted.value)
+            assertEquals(false, peer.micEnabled)
+
+            // Moderator-muted user
+            controller.setPttEnabled(false)
+            controller.setMicrophoneMuted(false)
+            peer.channel.incoming("""{"m":{"$selfId":true}}""")
+            val _ = controller.moderatorMuted.awaitState(timeoutMs = 1_500L, what = "mod muted") { it }
+            peer.simulateFocusSuspended(true)
+            val _ = controller.audioFocusSuspended.awaitState(timeoutMs = 1_500L, what = "mod muted focus suspended") { it }
+            assertTrue(controller.resumeAudioFocus())
+            assertFalse(controller.audioFocusSuspended.value)
+            assertTrue(controller.moderatorMuted.value)
+            assertTrue(controller.microphoneMuted.value)
+            assertEquals(false, peer.micEnabled)
+            assertEquals(1, engine.peers.size)
         } finally {
             sc.cancel()
         }

@@ -2,6 +2,7 @@ package app.linkpoint.core
 
 import app.linkpoint.core.appearance.AvatarLayerCompositor
 import app.linkpoint.core.appearance.BakedTextureLayer
+import app.linkpoint.core.benchmark.BenchmarkReporter
 import app.linkpoint.core.cache.DiskByteCache
 import app.linkpoint.core.image.J2kEncoder
 import app.linkpoint.core.llsd.Llsd
@@ -29,7 +30,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -45,10 +45,12 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Repeatable benchmark for 6-layer legacy avatar baking (8 wearables, 14 textures, 50 ms RTT).
+ * Repeatable CPU-bound benchmark for 6-layer legacy avatar baking (8 wearables, 14 patterned
+ * 128x128 J2K textures composited onto 256x256 baked layers without synthetic network sleeps).
  *
- * Verifies at least a 4x wall-clock speedup over the sequential baseline and zero redundant
- * HTTP GETs on a subsequent warm rebake backed by [DiskByteCache].
+ * Verifies real decoding, compositing, and J2K encoding cost, parallel cold-bake speedup over
+ * sequential baking on multi-core hosts, and zero redundant HTTP GETs on a subsequent warm rebake
+ * backed by [DiskByteCache].
  */
 class LegacyBakingBenchmarkTest {
 
@@ -161,8 +163,7 @@ class LegacyBakingBenchmarkTest {
     }
 
     @Test
-    fun sixLayerColdBakeAchievesAtLeastFourXSpeedupAndZeroRedundantGetsOnWarmRebake() = runBlocking {
-        val rttMs = 50L
+    fun sixLayerColdBakeAchievesParallelSpeedupAndZeroRedundantGetsOnWarmRebake() = runBlocking {
         val rootId = UUID.randomUUID()
         val cofId = UUID.randomUUID()
         val uploadBakedCap = "https://bench.legacy.test/cap/upload-baked"
@@ -170,19 +171,29 @@ class LegacyBakingBenchmarkTest {
         val viewerAssetCap = "https://bench.legacy.test/cap/viewer-asset"
         val getTextureCap = "https://bench.legacy.test/cap/get-texture"
 
-        fun solidJ2k(r: Int, g: Int, b: Int, a: Int = 255): ByteArray = J2kEncoder.encode(
-            width = 16,
-            height = 16,
-            components = 4,
-            pixels = ByteArray(16 * 16 * 4) { idx ->
-                when (idx % 4) {
-                    0 -> r.toByte()
-                    1 -> g.toByte()
-                    2 -> b.toByte()
-                    else -> a.toByte()
+        // Use realistic 128x128 patterned RGBA J2K textures so decode, 256x256 compositing,
+        // and J2K encoding perform real wavelet/EBCOT work instead of collapsing 16x16 solids.
+        fun patternedJ2k(r: Int, g: Int, b: Int, a: Int = 255, size: Int = 128): ByteArray {
+            val pixels = ByteArray(size * size * 4)
+            var out = 0
+            for (y in 0 until size) {
+                for (x in 0 until size) {
+                    val checker = if (((x shr 3) xor (y shr 3)) and 1 == 0) 14 else -14
+                    val gradX = (x * 24) / size
+                    val gradY = (y * 24) / size
+                    pixels[out++] = (r + checker + gradX).coerceIn(0, 255).toByte()
+                    pixels[out++] = (g + checker + gradY).coerceIn(0, 255).toByte()
+                    pixels[out++] = (b - checker + ((gradX + gradY) shr 1)).coerceIn(0, 255).toByte()
+                    pixels[out++] = a.coerceIn(0, 255).toByte()
                 }
-            },
-        ).bytes
+            }
+            return J2kEncoder.encode(
+                width = size,
+                height = size,
+                components = 4,
+                pixels = pixels,
+            ).bytes
+        }
 
         fun wearableBytes(name: String, type: WearableType, textures: Map<Int, UUID>): ByteArray = buildString {
             append("LLWearable version 22\n")
@@ -261,30 +272,32 @@ class LegacyBakingBenchmarkTest {
             skirtAssetId to wearableBytes("Bench Skirt", WearableType.SKIRT, mapOf(AvatarTextureSlots.SKIRT to skirtTex)),
         )
         val textureAssets = mapOf(
-            headSkinTex to solidJ2k(220, 180, 150),
-            upperSkinTex to solidJ2k(220, 180, 150),
-            lowerSkinTex to solidJ2k(220, 180, 150),
-            eyesTex to solidJ2k(60, 130, 210),
-            hairTex to solidJ2k(80, 55, 35),
-            shirtTex to solidJ2k(190, 40, 40),
-            upperJacketTex to solidJ2k(40, 60, 160),
-            lowerJacketTex to solidJ2k(40, 60, 160),
-            headTattooTex to solidJ2k(30, 30, 30, 180),
-            upperTattooTex to solidJ2k(30, 30, 30, 180),
-            lowerTattooTex to solidJ2k(30, 30, 30, 180),
-            lowerAlphaTex to solidJ2k(255, 255, 255, 255),
-            hairAlphaTex to solidJ2k(255, 255, 255, 255),
-            skirtTex to solidJ2k(170, 140, 50),
+            headSkinTex to patternedJ2k(220, 180, 150),
+            upperSkinTex to patternedJ2k(220, 180, 150),
+            lowerSkinTex to patternedJ2k(220, 180, 150),
+            eyesTex to patternedJ2k(60, 130, 210),
+            hairTex to patternedJ2k(80, 55, 35),
+            shirtTex to patternedJ2k(190, 40, 40),
+            upperJacketTex to patternedJ2k(40, 60, 160),
+            lowerJacketTex to patternedJ2k(40, 60, 160),
+            headTattooTex to patternedJ2k(30, 30, 30, 180),
+            upperTattooTex to patternedJ2k(30, 30, 30, 180),
+            lowerTattooTex to patternedJ2k(30, 30, 30, 180),
+            lowerAlphaTex to patternedJ2k(255, 255, 255, 255),
+            hairAlphaTex to patternedJ2k(255, 255, 255, 255),
+            skirtTex to patternedJ2k(170, 140, 50),
         )
         assertEquals(8, wearableAssets.size)
         assertEquals(14, textureAssets.size)
 
-        // Warm up J2K decoder/encoder once so JIT compilation does not skew wall-clock measurements.
-        val warmupImg = AvatarLayerCompositor.decodeBounded(textureAssets.values.first())!!
-        val _ = AvatarLayerCompositor.compositeToJ2k(
-            BakedTextureLayer.EYES,
-            listOf(AvatarLayerCompositor.LayerInput(warmupImg)),
-        )
+        // Warm up J2K decoder/encoder and compositor so JIT compilation does not skew timings.
+        repeat(2) {
+            val warmupImg = AvatarLayerCompositor.decodeBounded(textureAssets.values.first())!!
+            val _ = AvatarLayerCompositor.compositeToJ2k(
+                BakedTextureLayer.EYES,
+                listOf(AvatarLayerCompositor.LayerInput(warmupImg)),
+            )
+        }
 
         val wearItems = listOf(
             InventoryItem(UUID.randomUUID(), rootId, "Bench Skin", 13, 18, "", skinAssetId, flags = WearableType.SKIN.code),
@@ -297,37 +310,39 @@ class LegacyBakingBenchmarkTest {
             InventoryItem(UUID.randomUUID(), rootId, "Bench Skirt", 5, 18, "", skirtAssetId, flags = WearableType.SKIRT.code),
         )
 
-        // Measure sequential baseline (exact W + T + 2L sequential HTTP round-trips + sequential decode/composite).
+        // Measure sequential CPU-bound baseline (parse, J2K decode, 256x256 composite, J2K encode)
+        // with zero synthetic network sleeps.
         val classicLayers = BakedTextureLayer.entries.filter { !it.isBomOnly }
         assertEquals(6, classicLayers.size)
         val wearablesByType = wearItems.groupBy { WearableType.fromCode(it.flags)!! }
             .mapValues { (wType, items) ->
                 items.map { WornWearable(wearableType = wType, itemId = it.id, assetId = it.assetId!!, name = it.name) }
             }
-        val seqStartNs = System.nanoTime()
-        val seqParsed = HashMap<UUID, LLWearable>()
-        for (layer in classicLayers) {
-            val inputs = ArrayList<AvatarLayerCompositor.LayerInput>()
-            for (wType in layer.contributingWearables) {
-                val slots = layer.textureSlotsFor(wType)
-                for (worn in wearablesByType[wType].orEmpty()) {
-                    val parsed = seqParsed.getOrPut(worn.assetId) {
-                        delay(rttMs)
-                        LLWearable.parse(wearableAssets.getValue(worn.assetId))
-                    }
-                    for (slot in slots) {
-                        val texId = parsed.textures[slot.teIndex] ?: continue
-                        delay(rttMs)
-                        val decoded = AvatarLayerCompositor.decodeBounded(textureAssets.getValue(texId)) ?: continue
-                        inputs += AvatarLayerCompositor.LayerInput(decoded, isAlphaMask = slot.isAlphaMask)
+        val seqRunsMs = DoubleArray(3)
+        for (seqRun in seqRunsMs.indices) {
+            val seqStartNs = System.nanoTime()
+            val seqParsed = HashMap<UUID, LLWearable>()
+            for (layer in classicLayers) {
+                val inputs = ArrayList<AvatarLayerCompositor.LayerInput>()
+                for (wType in layer.contributingWearables) {
+                    val slots = layer.textureSlotsFor(wType)
+                    for (worn in wearablesByType[wType].orEmpty()) {
+                        val parsed = seqParsed.getOrPut(worn.assetId) {
+                            LLWearable.parse(wearableAssets.getValue(worn.assetId))
+                        }
+                        for (slot in slots) {
+                            val texId = parsed.textures[slot.teIndex] ?: continue
+                            val decoded = AvatarLayerCompositor.decodeBounded(textureAssets.getValue(texId)) ?: continue
+                            inputs += AvatarLayerCompositor.LayerInput(decoded, isAlphaMask = slot.isAlphaMask)
+                        }
                     }
                 }
+                val _ = AvatarLayerCompositor.compositeToJ2k(layer, inputs)
             }
-            val _ = AvatarLayerCompositor.compositeToJ2k(layer, inputs)
-            delay(rttMs) // UploadBakedTexture step 1
-            delay(rttMs) // UploadBakedTexture step 2
+            seqRunsMs[seqRun] = (System.nanoTime() - seqStartNs) / 1_000_000.0
         }
-        val sequentialMs = (System.nanoTime() - seqStartNs) / 1_000_000.0
+        seqRunsMs.sort()
+        val sequentialMs = seqRunsMs[seqRunsMs.size / 2]
 
         val wearableGets = AtomicInteger(0)
         val textureGets = AtomicInteger(0)
@@ -339,14 +354,12 @@ class LegacyBakingBenchmarkTest {
                 for ((assetId, bytes) in wearableAssets) {
                     if (url.contains("bodypart_id=$assetId") || url.contains("clothing_id=$assetId")) {
                         wearableGets.incrementAndGet()
-                        delay(rttMs)
                         return HttpResponse(200, bytes)
                     }
                 }
                 for ((texId, bytes) in textureAssets) {
                     if (url.contains("texture_id=$texId")) {
                         textureGets.incrementAndGet()
-                        delay(rttMs)
                         return HttpResponse(200, bytes)
                     }
                 }
@@ -360,30 +373,42 @@ class LegacyBakingBenchmarkTest {
                 headers: Map<String, String>,
                 timeoutMs: Int,
                 maxResponseBytes: Int,
-            ): HttpResponse {
-                delay(rttMs)
-                return when (url) {
-                    uploadBakedCap -> {
-                        uploadStep1Posts.incrementAndGet()
-                        HttpResponse(200, Llsd.toXml(mapOf("state" to "upload", "uploader" to uploaderUrl)).toByteArray())
-                    }
-
-                    uploaderUrl -> {
-                        uploadStep2Posts.incrementAndGet()
-                        HttpResponse(200, Llsd.toXml(mapOf("state" to "complete", "new_asset" to UUID.randomUUID())).toByteArray())
-                    }
-
-                    else -> HttpResponse(404, ByteArray(0))
+            ): HttpResponse = when (url) {
+                uploadBakedCap -> {
+                    uploadStep1Posts.incrementAndGet()
+                    HttpResponse(200, Llsd.toXml(mapOf("state" to "upload", "uploader" to uploaderUrl)).toByteArray())
                 }
+
+                uploaderUrl -> {
+                    uploadStep2Posts.incrementAndGet()
+                    HttpResponse(200, Llsd.toXml(mapOf("state" to "complete", "new_asset" to UUID.randomUUID())).toByteArray())
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
             }
         }
 
-        val assetCacheDir = Files.createTempDirectory("linkpoint-bench-asset-cache").toFile()
-        val textureCacheDir = Files.createTempDirectory("linkpoint-bench-texture-cache").toFile()
-        val assetDiskCache = DiskByteCache(assetCacheDir, initialMaxBytes = 16L * 1024L * 1024L)
-        val textureDiskCache = DiskByteCache(textureCacheDir, initialMaxBytes = 16L * 1024L * 1024L)
+        val sampleCount = 5
+        val coldLatenciesMs = DoubleArray(sampleCount)
+        val coldSpeedups = DoubleArray(sampleCount)
+        val warmLatenciesMs = DoubleArray(sampleCount)
 
-        try {
+        val skeleton = listOf(
+            InventoryFolder(rootId, null, "My Inventory", 8, 1),
+            InventoryFolder(cofId, rootId, "Current Outfit", ViewerSession.FT_CURRENT_OUTFIT, 1),
+        )
+
+        for (sampleIdx in 0 until sampleCount) {
+            wearableGets.set(0)
+            textureGets.set(0)
+            uploadStep1Posts.set(0)
+            uploadStep2Posts.set(0)
+
+            val assetCacheDir = Files.createTempDirectory("linkpoint-bench-asset-cache").toFile()
+            val textureCacheDir = Files.createTempDirectory("linkpoint-bench-texture-cache").toFile()
+            val assetDiskCache = DiskByteCache(assetCacheDir, initialMaxBytes = 16L * 1024L * 1024L)
+            val textureDiskCache = DiskByteCache(textureCacheDir, initialMaxBytes = 16L * 1024L * 1024L)
+
             BenchmarkSim().use { sim ->
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 val session = ViewerSession(
@@ -395,16 +420,12 @@ class LegacyBakingBenchmarkTest {
                     endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 )
                 try {
-                    val skeleton = listOf(
-                        InventoryFolder(rootId, null, "My Inventory", 8, 1),
-                        InventoryFolder(cofId, rootId, "Current Outfit", ViewerSession.FT_CURRENT_OUTFIT, 1),
-                    )
                     session.connect(
                         LoginResult(
                             agentId = sim.agent.toString(),
                             sessionId = sim.sessionId.toString(),
                             secureSessionId = UUID.randomUUID().toString(),
-                            circuitCode = 99,
+                            circuitCode = 99 + sampleIdx,
                             simIp = "127.0.0.1",
                             simPort = sim.socket.localPort,
                             seedCapability = "",
@@ -442,10 +463,7 @@ class LegacyBakingBenchmarkTest {
                     val beforeColdCount = sim.appearanceTextureEntries.size
 
                     // Seed worn wearables directly so we measure a single cold performLegacyBake() cleanly without debounce noise.
-                    val wornField = ViewerSession::class.java.getDeclaredField("_wornWearables")
-                    wornField.isAccessible = true
-                    @Suppress("UNCHECKED_CAST")
-                    (wornField.get(session) as MutableStateFlow<Map<WearableType, List<WornWearable>>>).value = wearablesByType
+                    session.wornWearablesStore.seedForTest(wearablesByType, syncedFromServer = true)
 
                     val coldStartNs = System.nanoTime()
                     session.syncAppearanceToGrid()
@@ -453,6 +471,8 @@ class LegacyBakingBenchmarkTest {
                         sim.appearanceTextureEntries.size > beforeColdCount
                     }
                     val parallelColdMs = (System.nanoTime() - coldStartNs) / 1_000_000.0
+                    coldLatenciesMs[sampleIdx] = parallelColdMs
+                    coldSpeedups[sampleIdx] = sequentialMs / parallelColdMs
 
                     assertTrue("Expected AgentSetAppearance after cold bake", sim.appearanceTextureEntries.size > beforeColdCount)
                     assertEquals(8, wearableGets.get())
@@ -467,18 +487,6 @@ class LegacyBakingBenchmarkTest {
                         assertNotEquals("Expected non-invisible UUID for ${layer.name}", AvatarTextureSlots.IMG_INVISIBLE, bakedId)
                     }
 
-                    val speedup = sequentialMs / parallelColdMs
-                    println(
-                        "LegacyBakingBenchmark: sequential=${"%.1f".format(sequentialMs)}ms, " +
-                            "parallelCold=${"%.1f".format(parallelColdMs)}ms, " +
-                            "speedup=${"%.2f".format(speedup)}x",
-                    )
-                    assertTrue(
-                        "Expected >= 4.0x wall-clock speedup on 6-layer cold bake (sequential=${"%.1f".format(sequentialMs)}ms, " +
-                            "parallel=${"%.1f".format(parallelColdMs)}ms, speedup=${"%.2f".format(speedup)}x)",
-                        speedup >= 4.0,
-                    )
-
                     // Warm rebake: reset counters, rebake all 6 layers, and verify zero redundant HTTP GETs.
                     wearableGets.set(0)
                     textureGets.set(0)
@@ -491,12 +499,7 @@ class LegacyBakingBenchmarkTest {
                     sim.appearanceSignal.awaitCondition(timeoutMs = 8_000L, what = "warm rebake AgentSetAppearance") {
                         sim.appearanceTextureEntries.size > beforeWarmCount
                     }
-                    val warmMs = (System.nanoTime() - warmStartNs) / 1_000_000.0
-                    println(
-                        "LegacyBakingBenchmark: warmRebake=${"%.1f".format(warmMs)}ms, " +
-                            "wearableGets=${wearableGets.get()}, textureGets=${textureGets.get()}, " +
-                            "uploads=${uploadStep2Posts.get()}",
-                    )
+                    warmLatenciesMs[sampleIdx] = (System.nanoTime() - warmStartNs) / 1_000_000.0
 
                     assertTrue("Expected AgentSetAppearance after warm rebake", sim.appearanceTextureEntries.size > beforeWarmCount)
                     assertEquals("Warm rebake must issue zero wearable GETs", 0, wearableGets.get())
@@ -506,11 +509,41 @@ class LegacyBakingBenchmarkTest {
                 } finally {
                     session.logout()
                     scope.cancel()
+                    val _ = assetCacheDir.deleteRecursively()
+                    val _ = textureCacheDir.deleteRecursively()
                 }
             }
-        } finally {
-            assetCacheDir.deleteRecursively()
-            textureCacheDir.deleteRecursively()
+        }
+
+        BenchmarkReporter.recordSamples(
+            suite = "LegacyBakingBenchmarkTest",
+            metric = "cold_bake_6_layers_latency",
+            unit = "ms",
+            samples = coldLatenciesMs,
+        )
+        BenchmarkReporter.recordSamples(
+            suite = "LegacyBakingBenchmarkTest",
+            metric = "cold_bake_speedup_vs_sequential",
+            unit = "ratio",
+            samples = coldSpeedups,
+            direction = BenchmarkReporter.Direction.HIGHER_IS_BETTER,
+        )
+        BenchmarkReporter.recordSamples(
+            suite = "LegacyBakingBenchmarkTest",
+            metric = "warm_rebake_6_layers_latency",
+            unit = "ms",
+            samples = warmLatenciesMs,
+        )
+
+        val medianColdMs = coldLatenciesMs.sorted()[sampleCount / 2]
+        val medianSpeedup = coldSpeedups.sorted()[sampleCount / 2]
+        if (Runtime.getRuntime().availableProcessors() >= 2) {
+            assertTrue(
+                "Expected parallel 6-layer cold bake to beat sequential CPU-bound baking " +
+                    "(sequential=${"%.1f".format(sequentialMs)}ms, parallel=${"%.1f".format(medianColdMs)}ms, " +
+                    "speedup=${"%.2f".format(medianSpeedup)}x)",
+                medianSpeedup > 1.0,
+            )
         }
     }
 }

@@ -220,7 +220,7 @@ class ScriptControlHudTest {
         )
         assertTrue(
             "ContextualFireButton must place modifier: Modifier = Modifier as its first optional parameter",
-            world.contains("private fun ContextualFireButton(\n    pressed: Boolean,\n    onPressedChanged: (Boolean) -> Unit,\n    modifier: Modifier = Modifier,\n)"),
+            world.contains("internal fun ContextualFireButton(\n    pressed: Boolean,\n    onPressedChanged: (Boolean) -> Unit,\n    modifier: Modifier = Modifier,\n)"),
         )
         assertTrue(
             "Movement loop must pass primaryFire into host.session.setMovement",
@@ -230,7 +230,7 @@ class ScriptControlHudTest {
             "Movement loop must resolve zoom rate through resolveActiveZoomRate",
             world.contains("val activeZoomRate = resolveActiveZoomRate("),
         )
-        val fireButtonBody = world.substringAfter("private fun ContextualFireButton(")
+        val fireButtonBody = world.substringAfter("internal fun ContextualFireButton(")
             .substringBefore("internal fun resolveSitTargetId(")
         assertTrue(
             "ContextualFireButton must delegate to ThemedHoldActionButton",
@@ -339,13 +339,13 @@ class ScriptControlHudTest {
         val continuousTurnBody = world.substringAfter("val activeTurnRate = when {")
             .substringBefore("val activeZoomRate = resolveActiveZoomRate(")
         assertTrue(
-            "Continuous turn loop must resolve localTurnRate via resolveLocalTurnRate before cameraRig.orbit and decoupledYawState.step",
+            "Continuous turn loop must resolve localTurnRate via resolveLocalTurnRate before cameraRig.applyLocomotionTurn and decoupledYawState.step",
             continuousTurnBody.contains("val currentScriptControls = host.session.scriptControls.value") &&
                 continuousTurnBody.contains("val localTurnRate = resolveLocalTurnRate(activeTurnRate, currentScriptControls)") &&
                 continuousTurnBody.contains("if (abs(localTurnRate) > ANALOG_TURN_THRESHOLD && activeCamMode.couplesAvatarHeading)") &&
-                continuousTurnBody.contains("renderer.cameraRig.orbit(deltaYaw = localTurnRate * cfg.turnSpeedRadPerSec * dt, deltaPitch = 0f)") &&
+                continuousTurnBody.contains("renderer.cameraRig.applyLocomotionTurn(deltaYaw = localTurnRate * cfg.turnSpeedRadPerSec * dt)") &&
                 continuousTurnBody.contains("activeTurnRate = localTurnRate,") &&
-                continuousTurnBody.contains("!isLocalTurnBlocked(stepTurn, currentScriptControls)"),
+                continuousTurnBody.contains("!isLocalTurnBlocked(touchHorizontal.stepTurn, currentScriptControls)"),
         )
     }
 }

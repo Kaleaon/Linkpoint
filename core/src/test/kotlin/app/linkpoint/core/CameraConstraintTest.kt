@@ -109,42 +109,49 @@ class CameraConstraintTest {
     @Test
     fun sessionResetsCameraConstraintOnRegionHandoffAndDisconnect() = runBlocking {
         FakeSim().use { sim ->
-            val sc = scope()
-            try {
-                val session = createTestViewerSession(noHttp, sc)
-                val loginResult = login(sim)
-                session.connect(loginResult)
-                assertEquals(ConnectionState.CONNECTED, session.state.value)
+            FakeSim(regionName = "Destville", gridX = 1002, gridY = 1003).use { destSim ->
+                val sc = scope()
+                try {
+                    val session = createTestViewerSession(noHttp, sc)
+                    val loginResult = login(sim)
+                    session.connect(loginResult)
+                    assertEquals(ConnectionState.CONNECTED, session.state.value)
 
-                // Set active plane and trigger region handoff via TeleportFinish
-                session.dispatchMessageForTest(constraintPacket(1f, 0f, 0f, -120f))
-                assertEquals(Vec4(1f, 0f, 0f, -120f), session.cameraConstraintPlane.value)
+                    // Set active plane and trigger region handoff to a distinct simulator via TeleportFinish
+                    session.dispatchMessageForTest(constraintPacket(1f, 0f, 0f, -120f))
+                    assertEquals(Vec4(1f, 0f, 0f, -120f), session.cameraConstraintPlane.value)
 
-                val region = session.region.value!!
-                val ipOctets = loginResult.simIp.split('.').map { it.toInt() }
-                val tpBody = WireWriter()
-                    .uuid(UUID.fromString(loginResult.agentId))
-                    .u32(0L)
-                    .u8(ipOctets[0]).u8(ipOctets[1]).u8(ipOctets[2]).u8(ipOctets[3])
-                    .u16(loginResult.simPort)
-                    .u64(region.handle)
-                    .str2("")
-                    .u8(region.access ?: 13)
-                    .u32(0L)
-                    .toByteArray()
-                session.dispatchMessageForTest(Received(Msg.TeleportFinish, tpBody))
-                val clearedOnHandoff = session.cameraConstraintPlane.awaitStateValue(
-                    what = "cameraConstraintPlane cleared on region handoff",
-                ) { if (it == null) true else null }
-                assertTrue(clearedOnHandoff)
+                    val region = session.region.value!!
+                    val ipOctets = loginResult.simIp.split('.').map { it.toInt() }
+                    val destPort = destSim.socket.localPort
+                    val tpBody = WireWriter()
+                        .uuid(UUID.fromString(loginResult.agentId))
+                        .u32(0L)
+                        .u8(ipOctets[0]).u8(ipOctets[1]).u8(ipOctets[2]).u8(ipOctets[3])
+                        .u8((destPort ushr 8) and 0xFF).u8(destPort and 0xFF)
+                        .u64((1002L * 256L shl 32) or (1003L * 256L))
+                        .str2("")
+                        .u8(region.access ?: 13)
+                        .u32(0L)
+                        .toByteArray()
+                    session.dispatchMessageForTest(Received(Msg.TeleportFinish, tpBody))
+                    val clearedOnHandoff = session.cameraConstraintPlane.awaitStateValue(
+                        what = "cameraConstraintPlane cleared on region handoff",
+                    ) { if (it == null) true else null }
+                    assertTrue(clearedOnHandoff)
+                    val arrivedAtDest = session.region.awaitStateValue(
+                        what = "arrived at destination region",
+                    ) { if (it?.name == "Destville") true else null }
+                    assertTrue(arrivedAtDest)
 
-                // Re-apply plane and verify disconnect clears it
-                session.dispatchMessageForTest(constraintPacket(0f, -1f, 0f, 150f))
-                assertEquals(Vec4(0f, -1f, 0f, 150f), session.cameraConstraintPlane.value)
-                session.logout()
-                assertNull(session.cameraConstraintPlane.value)
-            } finally {
-                sc.cancel()
+                    // Re-apply plane and verify disconnect clears it
+                    session.dispatchMessageForTest(constraintPacket(0f, -1f, 0f, 150f))
+                    assertEquals(Vec4(0f, -1f, 0f, 150f), session.cameraConstraintPlane.value)
+                    session.logout()
+                    assertNull(session.cameraConstraintPlane.value)
+                } finally {
+                    sc.cancel()
+                }
             }
         }
     }

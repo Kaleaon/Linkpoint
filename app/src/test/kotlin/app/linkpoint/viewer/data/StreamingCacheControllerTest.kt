@@ -159,6 +159,96 @@ class StreamingCacheControllerTest {
     }
 
     @Test
+    fun willResetStreamingCacheMatchesReconfigureAcrossRootLimitEnabledAndNoOpChanges() {
+        val rootA = File(tempRoot, "will-reset-a").apply { mkdirs() }
+        val rootB = File(tempRoot, "will-reset-b").apply { mkdirs() }
+        val controller = StreamingCacheController(
+            context = ContextWrapper(null),
+            initialRootDir = rootA,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = true,
+        )
+        try {
+            val releaseCallbacks = AtomicInteger(0)
+            controller.onBeforeSimpleCacheReleaseForTesting = {
+                val _ = releaseCallbacks.incrementAndGet()
+            }
+
+            // Identical streaming settings must not trigger a reset.
+            assertFalse(
+                controller.willResetStreamingCache(
+                    newRootDir = rootA,
+                    newStreamingLimitBytes = 16L * 1024L * 1024L,
+                    newStreamingEnabled = true,
+                ),
+            )
+            controller.reconfigure(
+                newRootDir = rootA,
+                newStreamingLimitBytes = 16L * 1024L * 1024L,
+                newDownloadsLimitBytes = 24L * 1024L * 1024L, // downloads-only change
+                newStreamingEnabled = true,
+                newDownloadsEnabled = false,
+            )
+            assertEquals("Downloads-only reconfigure must not release SimpleCache", 0, releaseCallbacks.get())
+
+            // Limit change must predict and trigger reset.
+            assertTrue(
+                controller.willResetStreamingCache(
+                    newRootDir = rootA,
+                    newStreamingLimitBytes = 32L * 1024L * 1024L,
+                    newStreamingEnabled = true,
+                ),
+            )
+            controller.reconfigure(
+                newRootDir = rootA,
+                newStreamingLimitBytes = 32L * 1024L * 1024L,
+                newDownloadsLimitBytes = 24L * 1024L * 1024L,
+                newStreamingEnabled = true,
+                newDownloadsEnabled = false,
+            )
+            assertEquals(1, releaseCallbacks.get())
+
+            // Enabled flag change must predict and trigger reset.
+            assertTrue(
+                controller.willResetStreamingCache(
+                    newRootDir = rootA,
+                    newStreamingLimitBytes = 32L * 1024L * 1024L,
+                    newStreamingEnabled = false,
+                ),
+            )
+            controller.reconfigure(
+                newRootDir = rootA,
+                newStreamingLimitBytes = 32L * 1024L * 1024L,
+                newDownloadsLimitBytes = 24L * 1024L * 1024L,
+                newStreamingEnabled = false,
+                newDownloadsEnabled = false,
+            )
+            assertEquals(2, releaseCallbacks.get())
+
+            // Root directory change must predict and trigger reset.
+            assertTrue(
+                controller.willResetStreamingCache(
+                    newRootDir = rootB,
+                    newStreamingLimitBytes = 32L * 1024L * 1024L,
+                    newStreamingEnabled = false,
+                ),
+            )
+            controller.reconfigure(
+                newRootDir = rootB,
+                newStreamingLimitBytes = 32L * 1024L * 1024L,
+                newDownloadsLimitBytes = 24L * 1024L * 1024L,
+                newStreamingEnabled = false,
+                newDownloadsEnabled = false,
+            )
+            assertEquals(3, releaseCallbacks.get())
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun combinedDownloadsCapsDoNotExceedDownloadsBucketLimit() {
         val cacheRoot = File(tempRoot, "downloads-budget").apply { mkdirs() }
         val manager = AssetCacheManager(
@@ -559,6 +649,63 @@ class StreamingCacheControllerTest {
             assertEquals(activeStreamingDir.canonicalFile, recorded[2].first)
             assertTrue(recorded[2].second)
             assertEquals(0L, controller.streamingBytesUsed())
+        } finally {
+            controller.release()
+        }
+    }
+
+    @OptIn(DelicateCoilApi::class)
+    @Test
+    fun reconfigureToNewRootOpensFreshCachesStrictlyUnderNewRoot() {
+        SingletonImageLoader.reset()
+        val appCacheDir = File(tempRoot, "app-cache-relocate").apply { mkdirs() }
+        val oldRoot = File(tempRoot, "old-grid-root").apply { mkdirs() }
+        val newRoot = File(tempRoot, "new-grid-root").apply { mkdirs() }
+        val ctx = testCacheContext(appCacheDir)
+
+        val controller = StreamingCacheController(
+            context = ctx,
+            initialRootDir = oldRoot,
+            initialStreamingLimitBytes = 16L * 1024L * 1024L,
+            initialDownloadsLimitBytes = 12L * 1024L * 1024L,
+            initialStreamingEnabled = true,
+            initialDownloadsEnabled = true,
+        )
+        try {
+            controller.installCoilImageLoader()
+            val oldLoader = SingletonImageLoader.get(ctx)
+            assertEquals(
+                File(oldRoot, "downloads_coil").canonicalFile,
+                oldLoader.diskCache!!.directory.toFile().canonicalFile,
+            )
+
+            // Remove old extra dirs before reconfiguring so we verify reconfigure never recreates them in oldRoot.
+            val oldHttpDir = File(oldRoot, "downloads_http")
+            val oldCoilDir = File(oldRoot, "downloads_coil")
+            val _ = oldHttpDir.deleteRecursively()
+            val _ = oldCoilDir.deleteRecursively()
+
+            controller.reconfigure(
+                newRootDir = newRoot,
+                newStreamingLimitBytes = 16L * 1024L * 1024L,
+                newDownloadsLimitBytes = 12L * 1024L * 1024L,
+                newStreamingEnabled = true,
+                newDownloadsEnabled = true,
+            )
+
+            assertEquals(newRoot.canonicalFile, controller.currentRootDir().canonicalFile)
+            assertFalse("reconfigure must not recreate downloads_http in oldRoot", oldHttpDir.exists())
+            assertFalse("reconfigure must not recreate downloads_coil in oldRoot", oldCoilDir.exists())
+            assertTrue("reconfigure must create downloads_http in newRoot", File(newRoot, "downloads_http").isDirectory)
+            assertTrue("reconfigure must create downloads_coil in newRoot", File(newRoot, "downloads_coil").isDirectory)
+
+            val newLoader = SingletonImageLoader.get(ctx)
+            assertNotSame(oldLoader, newLoader)
+            assertEquals(
+                File(newRoot, "downloads_coil").canonicalFile,
+                newLoader.diskCache!!.directory.toFile().canonicalFile,
+            )
+            assertTrue("oldRoot should delete cleanly after reconfigure", oldRoot.deleteRecursively())
         } finally {
             controller.release()
         }

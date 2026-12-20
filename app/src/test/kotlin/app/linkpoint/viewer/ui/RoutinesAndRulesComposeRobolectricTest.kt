@@ -360,10 +360,10 @@ class RoutinesAndRulesComposeRobolectricTest {
         // Blank outfit disables Add step and shows inline hint; Save also shows inline hint.
         val _ = composeRule.onNodeWithTag("routine_builder_add_step_button").performScrollTo()
         val _ = composeRule.onNodeWithTag("routine_builder_add_step_button").assertIsNotEnabled()
-        val _ = composeRule.onNodeWithTag("routine_step_validation_hint").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("routine_step_validation_hint").performScrollTo().assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("routine_builder_save_button").performScrollTo()
         val _ = composeRule.onNodeWithTag("routine_builder_save_button").assertIsNotEnabled()
-        val _ = composeRule.onNodeWithTag("routine_builder_save_hint").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("routine_builder_save_hint").performScrollTo().assertIsDisplayed()
 
         // Enter routine name
         val nameField = composeRule.onNodeWithTag("routine_builder_name_input")
@@ -391,7 +391,7 @@ class RoutinesAndRulesComposeRobolectricTest {
 
         val _ = composeRule.onNodeWithTag("routine_builder_add_step_button").performScrollTo()
         val _ = composeRule.onNodeWithTag("routine_builder_add_step_button").assertIsNotEnabled()
-        val _ = composeRule.onNodeWithTag("routine_step_validation_hint").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("routine_step_validation_hint").performScrollTo().assertIsDisplayed()
 
         val landmarkChip = composeRule.onNodeWithTag("routine_landmark_pick_0")
         val _ = landmarkChip.performScrollTo()

@@ -5,9 +5,21 @@ import app.linkpoint.core.diagnostics.BugReport
 import app.linkpoint.core.diagnostics.BugReportFormatter
 import app.linkpoint.core.diagnostics.BugReportSanitizer
 import app.linkpoint.core.diagnostics.BugReportSeverity
+import app.linkpoint.core.diagnostics.DrawnFaceDiagnostics
+import app.linkpoint.core.diagnostics.FramePerformanceTelemetry
 import app.linkpoint.core.diagnostics.GitHubBugReportBuilder
 import app.linkpoint.core.diagnostics.MaterialCompileRecord
+import app.linkpoint.core.diagnostics.PersistedSessionContext
+import app.linkpoint.core.diagnostics.RenderDebugFilter
+import app.linkpoint.core.diagnostics.RenderPipelineTelemetry
+import app.linkpoint.core.diagnostics.SceneDiagnosticLabel
+import app.linkpoint.core.diagnostics.SceneDiagnosticsFormatter
+import app.linkpoint.core.diagnostics.SceneDiagnosticsSnapshot
+import app.linkpoint.core.diagnostics.SceneObjectCategory
+import app.linkpoint.core.diagnostics.SceneObjectDiagnostics
 import app.linkpoint.core.scene.MatFileParser
+import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.Vec3
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -303,6 +315,86 @@ class BugReportAndMatParserTest {
     }
 
     @Test
+    fun nativeCrashFingerprintUsesTombstoneHeadNotTitleAlone() {
+        fun tombstone(pc: String, fault: String, topSymbol: String) = """
+            signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr $fault
+            backtrace:
+                #00 pc $pc  /data/app/app.linkpoint.viewer/lib/arm64/libfilament-jni.so ($topSymbol+128)
+                #01 pc 00000000004a2b3c  /data/app/app.linkpoint.viewer/lib/arm64/libfilament-jni.so (Engine::render+64)
+                #02 pc 00000000001c4d5e  /apex/com.android.runtime/lib64/bionic/libc.so (__pthread_start(void*)+264)
+        """.trimIndent()
+        val title = "Native Crash (SIG11) in app.linkpoint.viewer"
+        val a = BugReportSanitizer.fingerprint(
+            BugReportSeverity.NATIVE_OR_ANR,
+            "Native Crash (SIG11)",
+            title,
+            tombstone("00000000003f1a2b", "0x0000000000000010", "FTexture::destroy"),
+        )
+        // Same crash, different device: different pc/fault pointer, same symbols.
+        val b = BugReportSanitizer.fingerprint(
+            BugReportSeverity.NATIVE_OR_ANR,
+            "Native Crash (SIG11)",
+            title,
+            tombstone("00000000009e77c0", "0x0000000000000028", "FTexture::destroy"),
+        )
+        assertEquals("same native crash must group across devices", a, b)
+        // Different top frame: different crash, different fingerprint.
+        val c = BugReportSanitizer.fingerprint(
+            BugReportSeverity.NATIVE_OR_ANR,
+            "Native Crash (SIG11)",
+            title,
+            tombstone("00000000003f1a2b", "0x0000000000000010", "MaterialCompiler::compile"),
+        )
+        assertFalse("different top frame must not group", a == c)
+        // Synthetic seed shape (title only, no trace) must not collide with a real tombstone.
+        val synthetic = BugReportSanitizer.fingerprint(
+            BugReportSeverity.NATIVE_OR_ANR,
+            "Native Crash (SIG11)",
+            title,
+            "",
+        )
+        assertFalse("real tombstone must differ from synthetic seed", a == synthetic)
+        // Naked exit-info report (no trace stream) still seeds on the signal.
+        val naked = BugReportSanitizer.fingerprint(
+            BugReportSeverity.NATIVE_OR_ANR,
+            "Native Crash (SIG11)",
+            title,
+            "ApplicationExitInfo (traceInputStream: unavailable):\n  status: 11 (SIGSEGV)",
+        )
+        assertFalse("naked exit report must differ from synthetic seed", naked == synthetic)
+    }
+
+    @Test
+    fun persistedSessionContextRoundTripsRedactsAndGatesByExitTime() {
+        val exitTs = 1_797_600_000_000L
+        val context = PersistedSessionContext(
+            savedAtMs = exitTs - 5_000L,
+            currentScreen = "WORLD",
+            regionName = "Ahern",
+            connectionState = "CONNECTED",
+            breadcrumbs = listOf(
+                BugBreadcrumb(exitTs - 60_000L, "nav", "Screen: WORLD"),
+                BugBreadcrumb(exitTs - 30_000L, "net", "token=should_redact_123"),
+            ),
+            telemetryLines = listOf("password=hunter2secret"),
+        )
+        val parsed = BugReportFormatter.persistedContextFromJson(
+            BugReportFormatter.persistedContextToJson(context),
+        )
+        assertNotNull(parsed)
+        assertEquals("WORLD", parsed!!.currentScreen)
+        assertEquals("Ahern", parsed.regionName)
+        assertEquals(2, parsed.breadcrumbs.size)
+        assertFalse(parsed.breadcrumbs[1].message.contains("should_redact_123"))
+        assertFalse(parsed.telemetryLines[0].contains("hunter2secret"))
+        // Attaches to the exit it preceded; not to a later unrelated exit,
+        // and a context saved after relaunch never attaches backwards.
+        assertNotNull(parsed.forExit(exitTs))
+        assertNull(parsed.forExit(exitTs + 48 * 60 * 60 * 1000L))
+        assertNull(context.copy(savedAtMs = exitTs + 10 * 60_000L).forExit(exitTs))
+    }
+
+    @Test
     fun schemaV1EndpointSerializationRedactsSecretsAndCapsPayloadSize() {
         val rawSecret = "ghp_1234567890abcdef1234567890abcdef"
         val bigStack = buildString {
@@ -456,6 +548,14 @@ class BugReportAndMatParserTest {
         assertEquals("1280x720", parsed.context["snapshotDimensions"])
         assertTrue("Endpoint detail must keep intact snapshot data URI", parsed.detail.contains(dataUri))
         assertTrue("Endpoint detail must include 3D scene header", parsed.detail.contains("Full 3D Scene Report"))
+        assertTrue(
+            "3D scene report must precede viewport snapshot in endpoint detail",
+            parsed.detail.indexOf("Full 3D Scene Report") < parsed.detail.indexOf("Viewport Snapshot"),
+        )
+        assertTrue(
+            "Endpoint detail (${parsed.detail.length} chars) must stay <= ${BugReportFormatter.MAX_ENDPOINT_DETAIL_CHARS}",
+            parsed.detail.length <= BugReportFormatter.MAX_ENDPOINT_DETAIL_CHARS,
+        )
         assertFalse(parsed.detail.contains("sceneSecret999"))
 
         // Retry 413 smaller payload must also stay <= 96 KB and keep snapshot intact
@@ -467,6 +567,253 @@ class BugReportAndMatParserTest {
         assertTrue(retryText.toByteArray(StandardCharsets.UTF_8).size <= BugReportFormatter.RETRY_413_PAYLOAD_BYTES)
         val retryParsed = BugReportFormatter.json.decodeFromString<app.linkpoint.core.diagnostics.BugReportEndpointPayload>(retryText)
         assertTrue(retryParsed.detail.contains(dataUri))
+        assertTrue(retryParsed.detail.indexOf("Full 3D Scene Report") < retryParsed.detail.indexOf("Viewport Snapshot"))
+    }
+
+    @Test
+    fun manualBugReportPrioritizes3dSceneDiagnosticsOverLargeSnapshotWithinDetailBudget() {
+        val selfAvatar = SceneObjectDiagnostics(
+            localId = 1L,
+            fullId = null,
+            displayName = "Self Resident",
+            rawSimName = "Self Resident",
+            hoverText = null,
+            category = SceneObjectCategory.SELF_AVATAR,
+            renderState = "DRAWN",
+            ownerAvatarId = 1L,
+            ownerName = "Self Resident",
+            attachmentPointName = "Body",
+            worldPos = Vec3(200.6f, 153.56f, 2002.11f),
+            worldRot = Quat(0f, 0f, 0f, 1f),
+            scale = Vec3(0.45f, 0.6f, 1.8f),
+            boundingRadius = 1.0f,
+            distanceMeters = 7.4f,
+            screenFillPercent = 18.5f,
+            inFrustum = true,
+            cameraInsideBounds = false,
+            geometryKind = "AvatarMesh",
+            assetId = null,
+            lod = "HIGH",
+            skinningMode = "GPU",
+            meshAnomalySummary = null,
+            labels = listOf(
+                SceneDiagnosticLabel.SELF_AVATAR_OR_ATTACHMENT,
+                SceneDiagnosticLabel.GPU_SKINNED,
+                SceneDiagnosticLabel.PENDING_ASSET,
+            ),
+            suspectScore = 0,
+            faces = listOf(
+                DrawnFaceDiagnostics(
+                    faceIndex = 0,
+                    shaderPath = "prim_lit_skinned",
+                    hidden = false,
+                    colorR = 0.05f,
+                    colorG = 0.05f,
+                    colorB = 0.05f,
+                    alpha = 1.0f,
+                    fullbright = false,
+                    glow = 0f,
+                    repeatU = 1f,
+                    repeatV = 1f,
+                    textureId = "11111111-2222-3333-4444-555555555555",
+                    textureState = "pending",
+                    isBom = true,
+                    pbrAlphaMode = null,
+                    isInvisibleTexUuid = false,
+                ),
+            ),
+        )
+        val regionObjects = buildList {
+            add(selfAvatar)
+            repeat(200) { idx ->
+                add(
+                    SceneObjectDiagnostics(
+                        localId = (idx + 10).toLong(),
+                        fullId = null,
+                        displayName = "SandboxPrim_$idx",
+                        rawSimName = "SandboxPrim_$idx",
+                        hoverText = null,
+                        category = SceneObjectCategory.WORLD_PRIM,
+                        renderState = if (idx < 72) "DRAWN" else "CULLED",
+                        ownerAvatarId = null,
+                        ownerName = null,
+                        attachmentPointName = null,
+                        worldPos = Vec3(200f + (idx % 20), 150f + (idx / 20), 2000f),
+                        worldRot = Quat(0f, 0f, 0f, 1f),
+                        scale = Vec3(2f, 2f, 2f),
+                        boundingRadius = 1.7f,
+                        distanceMeters = 5f + (idx % 20).toFloat(),
+                        screenFillPercent = 1.5f,
+                        inFrustum = idx < 72,
+                        cameraInsideBounds = false,
+                        geometryKind = "Prim",
+                        assetId = null,
+                        lod = "MEDIUM",
+                        skinningMode = "Static",
+                        meshAnomalySummary = null,
+                        labels = listOf(SceneDiagnosticLabel.UNLIT_WHITE_UNTEXTURED),
+                        suspectScore = 220,
+                        faces = emptyList(),
+                    ),
+                )
+            }
+        }
+        val snapshot = SceneDiagnosticsSnapshot(
+            timestampMs = 1_797_797_135_461L,
+            regionName = "Vortex Adult Sandbox",
+            cameraEye = Vec3(207.43f, 155.57f, 2004.46f),
+            cameraLookAt = Vec3(200.60f, 153.56f, 2002.11f),
+            cameraMode = "Follow",
+            fovDegrees = 60f,
+            drawDistanceMeters = 224f,
+            waterHeight = 20f,
+            filter = RenderDebugFilter(),
+            drawnCount = 73,
+            inSightTotalCount = regionObjects.size,
+            regionObjectCount = 1041,
+            avatarsCount = 1,
+            attachmentsCount = 4,
+            particlesCount = 0,
+            lightsCount = 2,
+            skyEnabled = true,
+            cloudsActive = true,
+            starsActive = false,
+            terrainActive = true,
+            waterActive = true,
+            materialStatuses = listOf(
+                MaterialCompileRecord(
+                    name = "prim_lit_skinned",
+                    source = "asset",
+                    sizeBytes = 64_000,
+                    compileMs = 12L,
+                ),
+            ),
+            objects = regionObjects,
+            pipelineTelemetry = RenderPipelineTelemetry(
+                backendLabel = "Filament Vulkan (Adreno 830)",
+                postProcessingEnabled = true,
+                toneMapping = "ACES",
+                bloomEnabled = true,
+                bloomStrength = 0.08f,
+                bloomLevels = 4,
+                bloomHighlightClamp = 4.0f,
+                viewFogEnabled = true,
+                viewFogIblColor = true,
+                dynamicResolutionEnabled = false,
+                maxRenderScalePercent = 100,
+                auroraSkyActive = false,
+                godRaysActive = false,
+                godRaysStrength = 0f,
+                refractionPassActive = true,
+                shaderVariantsWarmed = 18,
+                shaderVariantsScheduled = 18,
+            ),
+            frameTelemetry = FramePerformanceTelemetry(
+                fps = 58,
+                targetFps = 60,
+                meanFrameMs = 17.2f,
+                drawCalls = 73,
+                triangleCount = 142_000,
+                textureMemoryMb = 96,
+                geometryMemoryMb = 44,
+                shadowBufferMemoryMb = 16,
+                nativePssMb = 310,
+                graphicsPssMb = 188,
+                totalPssMb = 620,
+            ),
+        )
+        val sceneMd = SceneDiagnosticsFormatter.toFullSceneMarkdown(snapshot)
+        assertTrue("Full scene report should exceed 8 KiB to exercise budgeting", sceneMd.length > 20_000)
+
+        // Simulate the ~7.6 KiB inline JPEG data URI from issue #2352.
+        val largeDataUri = "data:image/jpeg;base64," + "A".repeat(7_600)
+        val report = BugReport(
+            id = "manual-2352-test",
+            fingerprint = "39ea9e188bb1806dae35b877",
+            severity = BugReportSeverity.USER_FEEDBACK,
+            title = "Manual Bug Report (1041 scene objs)",
+            message = "Manual Bug Report (1041 scene objs)",
+            appVersion = "2.0.586 (1688)",
+            deviceModel = "samsung SM-S948U",
+            androidVersion = "16 (API 36)",
+            regionName = "Vortex Adult Sandbox",
+            sceneReportMarkdown = sceneMd,
+            sceneObjectCount = 1041,
+            sceneDrawnCount = 73,
+            snapshotFileName = "manual-2352-snap.jpg",
+            snapshotWidthPx = 898,
+            snapshotHeightPx = 1280,
+            snapshotMimeType = "image/jpeg",
+            snapshotThumbnailDataUri = largeDataUri,
+        )
+
+        val encoded = BugReportFormatter.toEndpointV1Json(report)
+        val parsed = BugReportFormatter.json.decodeFromString<app.linkpoint.core.diagnostics.BugReportEndpointPayload>(encoded)
+
+        assertTrue(
+            "Endpoint detail (${parsed.detail.length} chars) must fit within ${BugReportFormatter.MAX_ENDPOINT_DETAIL_CHARS}",
+            parsed.detail.length <= BugReportFormatter.MAX_ENDPOINT_DETAIL_CHARS,
+        )
+        // Core 3D diagnostic summary (counts, renderer/backend/GPU, memory, shaders, labels, self avatar) must survive intact.
+        assertTrue(parsed.detail.contains("Full 3D Scene Report (73 drawn / 1041 scene objects):"))
+        assertTrue(parsed.detail.contains("Total Region Objects=1041 · Avatars=1, Attachments=4"))
+        assertTrue(parsed.detail.contains("Filament Vulkan (Adreno 830)"))
+        assertTrue(parsed.detail.contains("trackedGpu=`156 MB`"))
+        assertTrue(parsed.detail.contains("`prim_lit_skinned`: asset"))
+        assertTrue(parsed.detail.contains("`UNLIT_WHITE_UNTEXTURED`"))
+        assertTrue(parsed.detail.contains("## Self Avatar & Worn Attachments (1)"))
+        assertTrue(parsed.detail.contains("**Self Resident**"))
+        assertTrue(parsed.detail.contains("PENDING_ASSET"))
+        // Oversized inline base64 snapshot must be omitted cleanly with a marker — never truncated mid-base64.
+        assertFalse("Must not contain partial or corrupted inline data URI", parsed.detail.contains("data:image/"))
+        assertTrue(parsed.detail.contains("Viewport Snapshot (898x1280, image/jpeg): omitted inline thumbnail"))
+        assertTrue(parsed.detail.contains("manual-2352-snap.jpg"))
+        assertTrue(
+            "3D scene report must precede viewport snapshot marker",
+            parsed.detail.indexOf("Full 3D Scene Report") < parsed.detail.indexOf("Viewport Snapshot"),
+        )
+        // Truncation of the 3D scene body must happen cleanly at a line boundary, never mid-line.
+        assertTrue(parsed.detail.contains("\n... [truncated]"))
+
+        // When the inline snapshot is compact enough to leave >= MIN_SCENE_REPORT_DETAIL_CHARS for the 3D report,
+        // both the prioritized 3D diagnostic summary and the intact base64 data URI must be preserved.
+        val compactDataUri = "data:image/jpeg;base64," + "B".repeat(2_000)
+        val compactEncoded = BugReportFormatter.toEndpointV1Json(
+            report.copy(snapshotThumbnailDataUri = compactDataUri),
+        )
+        val compactParsed = BugReportFormatter.json.decodeFromString<app.linkpoint.core.diagnostics.BugReportEndpointPayload>(compactEncoded)
+        assertTrue(compactParsed.detail.length <= BugReportFormatter.MAX_ENDPOINT_DETAIL_CHARS)
+        assertTrue(compactParsed.detail.contains("Filament Vulkan (Adreno 830)"))
+        assertTrue(compactParsed.detail.contains("## Self Avatar & Worn Attachments (1)"))
+        assertTrue("Compact inline snapshot data URI must remain 100% intact", compactParsed.detail.contains(compactDataUri))
+        assertTrue(
+            "3D scene report must precede intact inline viewport snapshot",
+            compactParsed.detail.indexOf("Full 3D Scene Report") < compactParsed.detail.indexOf("Viewport Snapshot"),
+        )
+    }
+
+    @Test
+    fun snapshotOnlyReportOmitsOversizedInlineDataUriWithoutCorruption() {
+        val oversizedDataUri = "data:image/jpeg;base64," + "C".repeat(12_000)
+        val report = BugReport(
+            id = "snap-only-oversized",
+            fingerprint = "snaponly1234",
+            severity = BugReportSeverity.USER_FEEDBACK,
+            title = "Snapshot only report",
+            message = "Attached large viewport snapshot",
+            snapshotWidthPx = 1080,
+            snapshotHeightPx = 1920,
+            snapshotMimeType = "image/jpeg",
+            snapshotThumbnailDataUri = oversizedDataUri,
+        )
+
+        val encoded = BugReportFormatter.toEndpointV1Json(report)
+        val parsed = BugReportFormatter.json.decodeFromString<app.linkpoint.core.diagnostics.BugReportEndpointPayload>(encoded)
+
+        assertTrue(parsed.detail.length <= BugReportFormatter.MAX_ENDPOINT_DETAIL_CHARS)
+        assertTrue(parsed.detail.contains("Attached large viewport snapshot"))
+        assertFalse("Oversized snapshot must not be truncated mid-base64", parsed.detail.contains("data:image/"))
+        assertTrue(parsed.detail.contains("Viewport Snapshot (1080x1920, image/jpeg): omitted inline thumbnail"))
     }
 
     @Test
@@ -685,6 +1032,58 @@ class BugReportAndMatParserTest {
         """.trimIndent()
         val unfiltered = MatFileParser.parse(unfilteredSrc)
         assertEquals(emptyList<String>(), unfiltered.variantFilter)
+    }
+
+    @Test
+    fun matFileParserExtractsReflectionsPropertyAndDefaultsToDefault() {
+        val ssrSrc = """
+            material {
+                name : prim_lit,
+                shadingModel : lit,
+                reflections : screenspace,
+                blending : opaque
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+        val ssrParsed = MatFileParser.parse(ssrSrc)
+        assertEquals("screenspace", ssrParsed.reflections)
+
+        val snakeCaseSrc = """
+            material {
+                name : prim_mirror,
+                shadingModel : lit,
+                reflections : screen_space,
+                blending : opaque
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+        val snakeParsed = MatFileParser.parse(snakeCaseSrc)
+        assertEquals("screen_space", snakeParsed.reflections)
+
+        val defaultSrc = """
+            material {
+                name : sky,
+                shadingModel : unlit
+            }
+            fragment {
+                void material(inout MaterialInputs material) {
+                    prepareMaterial(material);
+                    material.baseColor = vec4(1.0);
+                }
+            }
+        """.trimIndent()
+        val defaultParsed = MatFileParser.parse(defaultSrc)
+        assertEquals("default", defaultParsed.reflections)
     }
 
     @Test

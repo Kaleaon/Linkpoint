@@ -392,4 +392,73 @@ class PrefsGridScopedKeysTest {
         assertEquals(setOf(osgridOwner), prefs.loadLovenseTrustedOwners(osgridScope))
         assertEquals(setOf("im:$osgridOwner"), prefs.loadChatTranslationAutoThreadIds(osgridScope))
     }
+
+    @Test
+    fun automationRoutinesAndRulesMigrateFromV1IsolatePerGridAndPurgeOnCustomGridRemoval() {
+        val sp = GridScopedTestSharedPreferences()
+        val legacyRoutine = app.linkpoint.core.mcp.QuickRoutine(
+            id = "legacy_club",
+            name = "Legacy Club",
+            summary = "Legacy routine",
+            icon = app.linkpoint.core.mcp.QuickRoutineIcon.AUTO_AWESOME,
+            steps = listOf(app.linkpoint.core.mcp.AutomationStepBuilders.aoSetStep("Dance AO")),
+            isBuiltIn = false,
+        )
+        val legacyRule = app.linkpoint.core.mcp.AutomationRule(
+            id = "legacy_rule",
+            name = "Legacy Welcome",
+            routineId = "legacy_club",
+            triggerType = app.linkpoint.core.mcp.AutomationTriggerType.REGION_ENTER,
+            matchValue = "Welcome",
+            enabled = true,
+        )
+        sp.data[Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES] =
+            app.linkpoint.core.mcp.AutomationStorageCodec.encodeCustomRoutines(listOf(legacyRoutine))
+        sp.data[Prefs.KEY_AUTOMATION_RULES] =
+            app.linkpoint.core.mcp.AutomationStorageCodec.encodeRules(listOf(legacyRule))
+
+        val prefs = Prefs(sp)
+        val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
+        val customGrid = Grid(
+            key = "custom-auto-grid",
+            label = "Custom Auto Grid",
+            loginUrl = "http://auto.example:8002/",
+        )
+        val _ = prefs.addCustomGrid(customGrid)
+        val customScope = GridCacheKey.fromGrid(customGrid)
+
+        // First read on Agni migrates v1 legacy keys to v2 Agni keys and stamps gridScope on rules.
+        prefs.activeGridCacheKey = agniScope
+        assertEquals(listOf(legacyRoutine), prefs.loadCustomRoutines())
+        val migratedRules = prefs.loadAutomationRules()
+        assertEquals(1, migratedRules?.size)
+        assertEquals(agniScope, migratedRules?.single()?.gridScope)
+        assertFalse(sp.contains(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES))
+        assertFalse(sp.contains(Prefs.KEY_AUTOMATION_RULES))
+        assertTrue(sp.contains("${Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX}$agniScope"))
+        assertTrue(sp.contains("${Prefs.KEY_AUTOMATION_RULES_V2_PREFIX}$agniScope"))
+
+        // Switching to custom grid does not inherit Agni's routines or rules.
+        prefs.activeGridCacheKey = customScope
+        assertTrue(prefs.loadCustomRoutines().isEmpty())
+        assertEquals(null, prefs.loadAutomationRules())
+
+        // Saving custom-grid automation keeps both grids isolated.
+        val customRoutine = legacyRoutine.copy(id = "custom_grid_routine", name = "OpenSim Routine")
+        val customRule = legacyRule.copy(id = "custom_grid_rule", routineId = "custom_grid_routine", gridScope = customScope)
+        prefs.saveCustomRoutines(listOf(customRoutine), customScope)
+        prefs.saveAutomationRules(listOf(customRule), customScope)
+        assertEquals(listOf(customRoutine), prefs.loadCustomRoutines(customScope))
+        assertEquals(listOf(customRule), prefs.loadAutomationRules(customScope))
+        assertEquals(listOf(legacyRoutine), prefs.loadCustomRoutines(agniScope))
+
+        // Removing custom grid purges its v2 automation keys while preserving Agni's keys.
+        val _ = prefs.removeCustomGrid(customGrid.key)
+        assertFalse(sp.contains("${Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX}$customScope"))
+        assertFalse(sp.contains("${Prefs.KEY_AUTOMATION_RULES_V2_PREFIX}$customScope"))
+        assertTrue(prefs.loadCustomRoutines(customScope).isEmpty())
+        assertEquals(null, prefs.loadAutomationRules(customScope))
+        assertEquals(listOf(legacyRoutine), prefs.loadCustomRoutines(agniScope))
+        assertEquals(1, prefs.loadAutomationRules(agniScope)?.size)
+    }
 }

@@ -21,6 +21,7 @@ import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
@@ -45,7 +46,7 @@ import java.util.UUID
  * part stepper, root-vs-child coordinate labels, touch target sizing, and live delink safety.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class BuildStudioEditLinkedComposeRobolectricTest {
 
     @get:Rule
@@ -263,6 +264,109 @@ class BuildStudioEditLinkedComposeRobolectricTest {
             // Edit linked strip disappears safely and coordinate label flips to Region Pos
             composeRule.onNodeWithTag("build_edit_linked_bar").assertDoesNotExist()
             val _ = composeRule.onNodeWithText("Region Pos 81.0, 80.0, 22.0").assertIsDisplayed()
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun editLinkedSteppingAndTogglePreserveActiveTabAndSyncCallback() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+            configureConnectedSession(app.host.session)
+
+            val root = prim(localId = 400L, parentId = 0L, position = Vec3(100.0f, 50.0f, 25.0f))
+            val childA = prim(localId = 401L, parentId = 400L, position = Vec3(1.0f, 0.0f, 0.0f))
+            val childB = prim(localId = 402L, parentId = 400L, position = Vec3(-1.0f, 0.0f, 0.0f))
+            app.host.session.scene.putForTest(root)
+            app.host.session.scene.putForTest(childA)
+            app.host.session.scene.putForTest(childB)
+
+            var editLinked by mutableStateOf(true)
+            var activeObj by mutableStateOf<SimObject?>(root)
+            var syncedTab by mutableStateOf(BuildStudioTab.OBJECT)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BuildStudioSheet(
+                        host = app.host,
+                        selectedObject = activeObj,
+                        initialTab = BuildStudioTab.OBJECT,
+                        editLinkedEnabled = editLinked,
+                        onToggleEditLinked = { enabled ->
+                            editLinked = enabled
+                            if (!enabled) {
+                                activeObj = activeObj?.let { app.host.session.scene.linksetRoot(it) ?: it }
+                            }
+                        },
+                        onSelectObject = { next -> activeObj = next },
+                        onSelectTab = { nextTab -> syncedTab = nextTab },
+                        onClose = {},
+                    )
+                }
+            }
+
+            val tabsToVerify = listOf(
+                BuildStudioTab.TEXTURE,
+                BuildStudioTab.SHAPE,
+                BuildStudioTab.CONTENTS,
+                BuildStudioTab.PERMISSIONS,
+                BuildStudioTab.FEATURES,
+            )
+
+            for (tab in tabsToVerify) {
+                val tabTag = "build_tab_${tab.name.lowercase()}"
+                val _ = composeRule.onNodeWithTag(tabTag).performScrollTo().performClick()
+                composeRule.waitForIdle()
+                assertEquals(tab, syncedTab)
+                assertEquals(
+                    tab.name.lowercase(),
+                    app.host.subViews.activeSubView(ScreenSubViewRegistry.SCREEN_BUILD),
+                )
+
+                val beforeStepId = activeObj?.localId
+                val _ = composeRule.onNodeWithTag("build_edit_linked_next").performScrollTo().performClick()
+                composeRule.waitForIdle()
+                assertEquals(
+                    tab.name.lowercase(),
+                    app.host.subViews.activeSubView(ScreenSubViewRegistry.SCREEN_BUILD),
+                )
+                assertEquals(tab, syncedTab)
+                assert(activeObj?.localId != beforeStepId)
+
+                val _ = composeRule.onNodeWithTag("build_edit_linked_prev").performScrollTo().performClick()
+                composeRule.waitForIdle()
+                assertEquals(beforeStepId, activeObj?.localId)
+                assertEquals(
+                    tab.name.lowercase(),
+                    app.host.subViews.activeSubView(ScreenSubViewRegistry.SCREEN_BUILD),
+                )
+            }
+
+            // Select Texture on a child prim, then turn Edit Linked off -> snaps to root while preserving Texture tab
+            val _ = composeRule.onNodeWithTag("build_tab_texture").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("build_edit_linked_next").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            assertEquals(401L, activeObj?.localId)
+
+            val _ = composeRule.onNodeWithTag("build_edit_linked_toggle").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            assertEquals(400L, activeObj?.localId)
+            assertEquals(
+                "texture",
+                app.host.subViews.activeSubView(ScreenSubViewRegistry.SCREEN_BUILD),
+            )
+
+            // Clearing selectedObject forces Create tab
+            activeObj = null
+            composeRule.waitForIdle()
+            assertEquals(
+                "create",
+                app.host.subViews.activeSubView(ScreenSubViewRegistry.SCREEN_BUILD),
+            )
         } finally {
             Locale.setDefault(previousLocale)
         }

@@ -285,6 +285,89 @@ class AgentUpdateCoordinatorTest {
         assertNull(AgentUpdateCoordinator.lookAtToYaw(null))
     }
 
+    private fun regionHandle(
+        originX: Long,
+        originY: Long,
+    ): Long = (originX shl 32) or (originY and 0xFFFFFFFFL)
+
+    private fun regionHandleBytes(handle: Long): ByteArray = ByteArray(8) { idx -> ((handle ushr ((7 - idx) * 8)) and 0xFFL).toByte() }
+
+    @Test
+    fun translateCameraForRegionHandlesCardinalDiagonalVarregionLargeGridAndFallbacks() {
+        val base =
+            AgentUpdateCoordinator.buildSnapshot(
+                eye = Vec3(250.125f, 128.25f, 30.5f),
+                target = Vec3(251.125f, 128.25f, 31.5f),
+                farMeters = 256f,
+            )
+        val rootX = 1000L * 256L
+        val rootY = 1001L * 256L
+        val rootHandle = regionHandle(rootX, rootY)
+
+        fun assertPreservesOrientationAndFar(translated: AgentCameraSnapshot) {
+            assertEquals(base.atAxis, translated.atAxis)
+            assertEquals(base.leftAxis, translated.leftAxis)
+            assertEquals(base.upAxis, translated.upAxis)
+            assertEquals(base.headRotation, translated.headRotation)
+            assertEquals(base.farMeters, translated.farMeters, 0f)
+        }
+
+        // East neighbor (+256m X) -> camera shifts by -256f
+        val east = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX + 256L, rootY))
+        assertVec3Equals(Vec3(-5.875f, 128.25f, 30.5f), east.center, 0f)
+        assertPreservesOrientationAndFar(east)
+
+        // West neighbor (-256m X) -> camera shifts by +256f
+        val west = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX - 256L, rootY))
+        assertVec3Equals(Vec3(506.125f, 128.25f, 30.5f), west.center, 0f)
+        assertPreservesOrientationAndFar(west)
+
+        // North neighbor (+256m Y) -> camera shifts by -256f
+        val north = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX, rootY + 256L))
+        assertVec3Equals(Vec3(250.125f, -127.75f, 30.5f), north.center, 0f)
+        assertPreservesOrientationAndFar(north)
+
+        // South neighbor (-256m Y) -> camera shifts by +256f
+        val south = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX, rootY - 256L))
+        assertVec3Equals(Vec3(250.125f, 384.25f, 30.5f), south.center, 0f)
+        assertPreservesOrientationAndFar(south)
+
+        // Diagonal NE neighbor (+256m X, +256m Y) -> camera shifts by (-256f, -256f)
+        val diagNe = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX + 256L, rootY + 256L))
+        assertVec3Equals(Vec3(-5.875f, -127.75f, 30.5f), diagNe.center, 0f)
+        assertPreservesOrientationAndFar(diagNe)
+
+        // Diagonal SW neighbor (-256m X, -256m Y) -> camera shifts by (+256f, +256f)
+        val diagSw = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX - 256L, rootY - 256L))
+        assertVec3Equals(Vec3(506.125f, 384.25f, 30.5f), diagSw.center, 0f)
+        assertPreservesOrientationAndFar(diagSw)
+
+        // 512m OpenSim varregion neighbor (+512m X, -512m Y) -> camera shifts by (-512f, +512f)
+        val varregion = AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, regionHandle(rootX + 512L, rootY - 512L))
+        assertVec3Equals(Vec3(-261.875f, 640.25f, 30.5f), varregion.center, 0f)
+        assertPreservesOrientationAndFar(varregion)
+
+        // Large grid coordinates (> 256,000m, even > 2^24) retain exact sub-meter precision via 64-bit integer delta
+        val hugeRootX = 100_000L * 256L // 25,600,000 m (> 2^24 where Float ULP is 2.0m)
+        val hugeRootY = 200_000L * 256L // 51,200,000 m (> 2^25 where Float ULP is 4.0m)
+        val hugeTranslated =
+            AgentUpdateCoordinator.translateCameraForRegion(
+                base,
+                regionHandle(hugeRootX, hugeRootY),
+                regionHandle(hugeRootX + 256L, hugeRootY - 256L),
+            )
+        assertVec3Equals(Vec3(-5.875f, 384.25f, 30.5f), hugeTranslated.center, 0f)
+        assertPreservesOrientationAndFar(hugeTranslated)
+
+        // Same handle returns snapshot unchanged
+        assertEquals(base, AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, rootHandle))
+
+        // Zero root or target handle returns snapshot unchanged
+        assertEquals(base, AgentUpdateCoordinator.translateCameraForRegion(base, 0L, rootHandle))
+        assertEquals(base, AgentUpdateCoordinator.translateCameraForRegion(base, rootHandle, 0L))
+        assertEquals(base, AgentUpdateCoordinator.translateCameraForRegion(base, 0L, 0L))
+    }
+
     // ---- Session integration tests --------------------------------------------------------------
 
     private class ScriptedCaps {
@@ -644,6 +727,194 @@ class AgentUpdateCoordinatorTest {
 
                 s.logout()
                 scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun eastNeighborReceivesTranslatedCameraCoordinatesAcrossAllFourAgentUpdatePaths() = runBlocking {
+        FakeSim("RootSim", 1000, 1001).use { root ->
+            FakeSim("EastSim", 1001, 1001).use { east ->
+                val caps = ScriptedCaps()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val s = ViewerSession(caps.http(), scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                s.connect(loginResult(root, caps.seed("root")))
+                val _ = s.region.awaitStateValue(what = "RootSim region") { it?.takeIf { r -> r.name == "RootSim" } }
+
+                val eastHandle = regionHandle(1001L * 256L, 1001L * 256L)
+
+                // First enable child without a handle, then announce the same child with its real handle
+                // to verify enableChild populates a null handle in place without opening a duplicate circuit.
+                s.enableChild("127.0.0.1", east.socket.localPort, handle = null)
+                val _ = east.awaitPacket(Msg.UseCircuitCode)
+                assertEquals(1, east.circuitCodeCount)
+
+                val loopback = byteArrayOf(127, 0, 0, 1)
+                caps.queue("root").add(
+                    mapOf(
+                        "message" to "EnableSimulator",
+                        "body" to
+                            mapOf(
+                                "SimulatorInfo" to
+                                    listOf(
+                                        mapOf(
+                                            "Handle" to regionHandleBytes(eastHandle),
+                                            "IP" to loopback,
+                                            "Port" to east.socket.localPort,
+                                        ),
+                                    ),
+                            ),
+                    ),
+                )
+
+                // Move camera to (250, 128, 30) near the eastern border of RootSim;
+                // EastSim (+256m X) must receive CameraCenter = (-6, 128, 30).
+                val expectedNeighborCenter = Vec3(-6f, 128f, 30f)
+
+                // 1. sendAgentUpdate (camera / movement update)
+                east.agentUpdates.clear()
+                s.updateCameraPose(eye = Vec3(250f, 128f, 30f), center = Vec3(251f, 128f, 30f))
+                val eastSendUpdate =
+                    east.awaitState(what = "translated sendAgentUpdate on east child") {
+                        east.agentUpdates.map(::decodeAgentUpdate).lastOrNull {
+                            abs(it.cameraCenter.x - expectedNeighborCenter.x) < 0.05f &&
+                                abs(it.cameraCenter.y - expectedNeighborCenter.y) < 0.05f &&
+                                abs(it.cameraCenter.z - expectedNeighborCenter.z) < 0.05f
+                        }
+                    }
+                assertEquals(0L, eastSendUpdate.controlFlags)
+                assertEquals(1, east.circuitCodeCount)
+
+                // Also verify root receives untranslated (250, 128, 30) with movement flags intact.
+                root.agentUpdates.clear()
+                east.agentUpdates.clear()
+                s.setMovement(forward = 1, strafe = 0)
+                val rootMoveUpdate =
+                    root.awaitState(what = "untranslated root AgentUpdate") {
+                        root.agentUpdates.map(::decodeAgentUpdate).lastOrNull {
+                            (it.controlFlags and AgentControl.AT_POS) != 0L && abs(it.cameraCenter.x - 250f) < 0.05f
+                        }
+                    }
+                assertVec3Equals(Vec3(250f, 128f, 30f), rootMoveUpdate.cameraCenter, 0.05f)
+                val eastMoveUpdate =
+                    east.awaitState(what = "translated child move AgentUpdate") {
+                        east.agentUpdates.map(::decodeAgentUpdate).lastOrNull {
+                            abs(it.cameraCenter.x - expectedNeighborCenter.x) < 0.05f
+                        }
+                    }
+                assertVec3Equals(expectedNeighborCenter, eastMoveUpdate.cameraCenter, 0.05f)
+                assertEquals(0L, eastMoveUpdate.controlFlags)
+
+                // 2. Child RegionHandshake initialization
+                east.agentUpdates.clear()
+                val handshakeBody =
+                    WireWriter()
+                        .u32(0)
+                        .u8(13)
+                        .str1("EastSim")
+                        .uuid(UUID.randomUUID())
+                        .bool(false)
+                        .f32(20f)
+                        .f32(1f)
+                        .uuid(UUID.randomUUID())
+                        .also { w ->
+                            repeat(4) { w.uuid(UUID(0, 0)) }
+                            repeat(4) { w.uuid(UUID(9, it.toLong())) }
+                            repeat(4) { w.f32(10f + it) }
+                            repeat(4) { w.f32(40f) }
+                        }.toByteArray()
+                east.inject(Outgoing(Msg.RegionHandshake, handshakeBody, true))
+                val eastHandshakeUpdate =
+                    east.awaitState(what = "translated child RegionHandshake AgentUpdate") {
+                        east.agentUpdates.map(::decodeAgentUpdate).lastOrNull {
+                            abs(it.cameraCenter.x - expectedNeighborCenter.x) < 0.05f &&
+                                abs(it.cameraCenter.y - expectedNeighborCenter.y) < 0.05f &&
+                                abs(it.cameraCenter.z - expectedNeighborCenter.z) < 0.05f
+                        }
+                    }
+                assertEquals(0L, eastHandshakeUpdate.controlFlags)
+
+                // 3. Socket rebind recovery
+                east.agentUpdates.clear()
+                assertTrue(s.rebindActiveTransport())
+                val eastRebindUpdate =
+                    east.awaitState(what = "translated child rebind AgentUpdate") {
+                        east.agentUpdates.map(::decodeAgentUpdate).lastOrNull {
+                            abs(it.cameraCenter.x - expectedNeighborCenter.x) < 0.05f &&
+                                abs(it.cameraCenter.y - expectedNeighborCenter.y) < 0.05f &&
+                                abs(it.cameraCenter.z - expectedNeighborCenter.z) < 0.05f
+                        }
+                    }
+                assertEquals(0L, eastRebindUpdate.controlFlags)
+
+                // 4. Region entry broadcast in enterSimulator
+                east.agentUpdates.clear()
+                s.enterSimulator(
+                    ip = "127.0.0.1",
+                    port = root.socket.localPort,
+                    seedCapability = caps.seed("root"),
+                    initialPosition = floatArrayOf(250f, 128f, 30f),
+                    startCapabilities = false,
+                )
+                val eastEnterUpdate =
+                    east.awaitState(what = "translated enterSimulator initialChildUpdate") {
+                        east.agentUpdates.map(::decodeAgentUpdate).firstOrNull {
+                            abs(it.cameraCenter.z - 30f) < 0.05f
+                        }
+                    }
+                assertVec3Equals(expectedNeighborCenter, eastEnterUpdate.cameraCenter, 0.05f)
+                assertEquals(0L, eastEnterUpdate.controlFlags)
+
+                s.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun regionCrossingTranslatesInitialChildUpdateUsingPromotedHandleBeforeAgentMovementComplete() = runBlocking {
+        FakeSim("WestSim", 1000, 1001).use { west ->
+            FakeSim("MiddleSim", 1001, 1001).use { middle ->
+                FakeSim("EastSim", 1002, 1001).use { east ->
+                    val caps = ScriptedCaps()
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    val s = ViewerSession(caps.http(), scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                    s.connect(loginResult(west, caps.seed("west")))
+                    val _ = s.region.awaitStateValue(what = "WestSim region") { it?.takeIf { r -> r.name == "WestSim" } }
+
+                    val middleHandle = regionHandle(1001L * 256L, 1001L * 256L)
+                    val eastHandle = regionHandle(1002L * 256L, 1001L * 256L)
+                    s.enableChild("127.0.0.1", middle.socket.localPort, handle = middleHandle)
+                    s.enableChild("127.0.0.1", east.socket.localPort, handle = eastHandle)
+                    val _ = middle.awaitPacket(Msg.UseCircuitCode)
+                    val _ = east.awaitPacket(Msg.UseCircuitCode)
+
+                    // Cross from WestSim into promoted MiddleSim at (250, 128, 30).
+                    // Before MiddleSim's AgentMovementComplete updates _region (which is still WestSim),
+                    // enterSimulator must translate initialChildUpdate for EastSim using MiddleSim's
+                    // promoted.handle (-256m -> x = -6f), NOT WestSim's stale _region.handle (-512m -> x = -262f).
+                    east.agentUpdates.clear()
+                    s.enterSimulator(
+                        ip = "127.0.0.1",
+                        port = middle.socket.localPort,
+                        seedCapability = caps.seed("middle"),
+                        initialPosition = floatArrayOf(250f, 128f, 30f),
+                        startCapabilities = false,
+                    )
+                    val _ = s.region.awaitStateValue(what = "MiddleSim region") { it?.takeIf { r -> r.handle == middleHandle } }
+
+                    val initialCrossUpdate =
+                        east.awaitState(what = "initialChildUpdate translated by promoted.handle") {
+                            east.agentUpdates.map(::decodeAgentUpdate).firstOrNull {
+                                abs(it.cameraCenter.y - 128f) < 0.05f && abs(it.cameraCenter.z - 30f) < 0.05f
+                            }
+                        }
+                    assertVec3Equals(Vec3(-6f, 128f, 30f), initialCrossUpdate.cameraCenter, 0.05f)
+                    assertEquals(0L, initialCrossUpdate.controlFlags)
+
+                    s.logout()
+                    scope.cancel()
+                }
             }
         }
     }

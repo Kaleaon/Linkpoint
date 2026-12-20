@@ -8,6 +8,8 @@ import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.GltfMaterial
+import app.linkpoint.core.scene.MaterialOverride
+import app.linkpoint.core.scene.OverridePayload
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.PredictivePreloadTelemetry
 import app.linkpoint.core.scene.PredictiveTexturePreloader
@@ -18,11 +20,12 @@ import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.Vec3
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -63,6 +66,69 @@ class PredictiveTexturePreloaderTest {
         ),
         faces = emptyMap(),
     )
+
+    // Completion-driven texture waits, same pattern as TextureCompressionTest /
+    // TextureFetcherConcurrencyTest: observeMipAsync/observeFullAsync fire
+    // onReady/onFailed from the cache Deferred's invokeOnCompletion, so the wakeup
+    // is decode completion itself, not a peek/delay poll. Request acceptance (and
+    // the duplicate-preload rejection) is still asserted at each call site before
+    // joining via observe; the withTimeout in awaitObserved is only the same
+    // 5_000ms deadlock guard the polls used, now carrying fetcher.failure(id).
+    private fun observeMipDeferred(
+        fetcher: TextureFetcher,
+        id: UUID,
+        targetMaxDimension: Int,
+        label: String,
+    ): CompletableDeferred<Unit> {
+        val done = CompletableDeferred<Unit>()
+        assertTrue(
+            "$label: observeMipAsync must join the request for $id",
+            fetcher.observeMipAsync(
+                id = id,
+                targetMaxDimension = targetMaxDimension,
+                onReady = { val _ = done.complete(Unit) },
+                onFailed = {
+                    val _ = done.completeExceptionally(
+                        AssertionError("$label failed for $id (failure=${fetcher.failure(id)})", it),
+                    )
+                },
+            ),
+        )
+        return done
+    }
+
+    private fun observeFullDeferred(
+        fetcher: TextureFetcher,
+        id: UUID,
+        label: String,
+    ): CompletableDeferred<Unit> {
+        val done = CompletableDeferred<Unit>()
+        assertTrue(
+            "$label: observeFullAsync must join the request for $id",
+            fetcher.observeFullAsync(
+                id = id,
+                onReady = { val _ = done.complete(Unit) },
+                onFailed = {
+                    val _ = done.completeExceptionally(
+                        AssertionError("$label failed for $id (failure=${fetcher.failure(id)})", it),
+                    )
+                },
+            ),
+        )
+        return done
+    }
+
+    private suspend fun CompletableDeferred<Unit>.awaitObserved(
+        fetcher: TextureFetcher,
+        id: UUID,
+        label: String,
+    ) {
+        try {
+            withTimeout(5_000L) { await() }
+        } catch (e: TimeoutCancellationException) {
+            throw AssertionError("$label did not complete for $id (failure=${fetcher.failure(id)})", e)
+        }
+    }
 
     @Test
     fun textureFetcherPreloadsLowResMipAndUpgradesWithoutSecondHttpDownload() = runBlocking {
@@ -110,9 +176,8 @@ class PredictiveTexturePreloaderTest {
                 fetcher.requestMip(texId, targetMaxDimension = 32),
             )
 
-            withTimeout(5_000) {
-                while (fetcher.peekMip(texId) == null) delay(10)
-            }
+            observeMipDeferred(fetcher, texId, targetMaxDimension = 32, label = "predictive mip preload")
+                .awaitObserved(fetcher, texId, "predictive mip preload")
             val mip = fetcher.peekMip(texId)!!
             assertTrue("Preview mip should be flagged as isPreviewMip", mip.isPreviewMip)
             assertTrue(
@@ -126,9 +191,8 @@ class PredictiveTexturePreloaderTest {
 
             // 2. Object enters viewport: promote to full resolution reusing cached J2K bytes with zero extra HTTP calls.
             assertTrue(fetcher.request(texId))
-            withTimeout(5_000) {
-                while (fetcher.peek(texId) == null) delay(10)
-            }
+            observeFullDeferred(fetcher, texId, "full-resolution promotion")
+                .awaitObserved(fetcher, texId, "full-resolution promotion")
             val full = fetcher.peek(texId)!!
             assertFalse("Full texture must not be flagged as preview mip", full.isPreviewMip)
             assertEquals(128, full.width)
@@ -175,9 +239,10 @@ class PredictiveTexturePreloaderTest {
             val fetcher = TextureFetcher(http, scope, { "https://sim.example/GetTexture" }, maxDimension = 512)
             val texId = UUID.randomUUID()
             assertTrue(fetcher.requestMip(texId, targetMaxDimension = 64))
-            withTimeout(5_000) {
-                while (fetcher.peek(texId) == null) delay(10)
-            }
+            // Small source promotes straight to full inside the mip job; observeMipAsync
+            // joins that job, so completion still means peek() is populated.
+            observeMipDeferred(fetcher, texId, targetMaxDimension = 64, label = "small-image direct promotion")
+                .awaitObserved(fetcher, texId, "small-image direct promotion")
             val direct = fetcher.peek(texId)!!
             assertFalse(
                 "61x37 image already fits 64px target, so it promotes directly to full",
@@ -853,6 +918,7 @@ class PredictiveTexturePreloaderTest {
         val pbrEmissiveTex = UUID.randomUUID()
         val pbrNormalTex = UUID.randomUUID()
         val pbrMrTex = UUID.randomUUID()
+        val pbrOccTex = UUID.randomUUID()
         val matId = UUID.randomUUID()
 
         val avatarId = UUID.randomUUID()
@@ -895,6 +961,7 @@ class PredictiveTexturePreloaderTest {
                     TextureSlot.EMISSIVE to pbrEmissiveTex,
                     TextureSlot.NORMAL to pbrNormalTex,
                     TextureSlot.METALLIC_ROUGHNESS to pbrMrTex,
+                    TextureSlot.OCCLUSION to pbrOccTex,
                 ),
             )
 
@@ -916,22 +983,26 @@ class PredictiveTexturePreloaderTest {
         assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[litDefaultTex])
         assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[pbrBaseTex])
         assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[pbrEmissiveTex])
-        assertEquals(PredictiveTextureUsageHint.LINEAR_COLOR, hintsById[fullbrightFaceTex])
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[fullbrightFaceTex])
         assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[pbrNormalTex])
         assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[pbrMrTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[pbrOccTex])
 
         assertTrue(hintsById[bakedHead]!!.wantsSrgb)
         assertFalse(hintsById[bakedHead]!!.wantsLinear)
         assertTrue(hintsById[bakedHead]!!.allowCompactRgb565)
 
-        assertFalse(hintsById[fullbrightFaceTex]!!.wantsSrgb)
-        assertTrue(hintsById[fullbrightFaceTex]!!.wantsLinear)
+        assertTrue(hintsById[fullbrightFaceTex]!!.wantsSrgb)
+        assertFalse(hintsById[fullbrightFaceTex]!!.wantsLinear)
         assertTrue(hintsById[fullbrightFaceTex]!!.allowCompactRgb565)
 
         assertFalse(hintsById[pbrNormalTex]!!.wantsSrgb)
         assertTrue(hintsById[pbrNormalTex]!!.wantsLinear)
         assertFalse(hintsById[pbrNormalTex]!!.allowCompactRgb565)
         assertFalse(hintsById[pbrMrTex]!!.allowCompactRgb565)
+        assertFalse(hintsById[pbrOccTex]!!.wantsSrgb)
+        assertTrue(hintsById[pbrOccTex]!!.wantsLinear)
+        assertFalse(hintsById[pbrOccTex]!!.allowCompactRgb565)
     }
 
     @Test
@@ -988,7 +1059,7 @@ class PredictiveTexturePreloaderTest {
 
         val cfHint = hintsById[sharedColorAndFullbright]!!
         assertTrue("Merged lit+fullbright must keep SRGB", cfHint.wantsSrgb)
-        assertTrue("Merged lit+fullbright must keep LINEAR", cfHint.wantsLinear)
+        assertFalse("Merged lit+fullbright must not request duplicate LINEAR", cfHint.wantsLinear)
         assertTrue("Merged lit+fullbright keeps RGB565 allowed", cfHint.allowCompactRgb565)
 
         val lnHint = hintsById[sharedLitAndNormal]!!
@@ -998,7 +1069,7 @@ class PredictiveTexturePreloaderTest {
         assertFalse("Merged lit+normal linear slot must keep RGB565 disabled", lnHint.allowCompactRgb565ForLinear)
 
         val fmHint = hintsById[sharedFullbrightAndMr]!!
-        assertFalse("Merged fullbright+metallicRoughness should not add SRGB", fmHint.wantsSrgb)
+        assertTrue("Merged fullbright+metallicRoughness must keep SRGB", fmHint.wantsSrgb)
         assertTrue("Merged fullbright+metallicRoughness must keep LINEAR", fmHint.wantsLinear)
         assertFalse("Merged fullbright+metallicRoughness must not relax disabled RGB565", fmHint.allowCompactRgb565)
     }
@@ -1021,6 +1092,7 @@ class PredictiveTexturePreloaderTest {
         val emissiveTex = UUID.randomUUID()
         val normalTex = UUID.randomUUID()
         val mrTex = UUID.randomUUID()
+        val occTex = UUID.randomUUID()
         val materialId = UUID.randomUUID()
 
         val avatarId = UUID.randomUUID()
@@ -1061,6 +1133,7 @@ class PredictiveTexturePreloaderTest {
                     TextureSlot.EMISSIVE to emissiveTex,
                     TextureSlot.NORMAL to normalTex,
                     TextureSlot.METALLIC_ROUGHNESS to mrTex,
+                    TextureSlot.OCCLUSION to occTex,
                 ),
             )
 
@@ -1083,5 +1156,427 @@ class PredictiveTexturePreloaderTest {
         assertEquals(PredictiveTextureUsage.SRGB_COLOR, usageById[emissiveTex])
         assertEquals(PredictiveTextureUsage.LINEAR_DATA, usageById[normalTex])
         assertEquals(PredictiveTextureUsage.LINEAR_DATA, usageById[mrTex])
+        assertEquals(PredictiveTextureUsage.LINEAR_DATA, usageById[occTex])
+    }
+
+    @Test
+    fun resolveAndEmitAndConsiderTextureDropAllBomSentinelsWithoutAppearanceAndResolveWithAppearance() {
+        val preloader = PredictiveTexturePreloader()
+        val pose =
+            CameraPose(
+                eye = Vec3(0f, 0f, 20f),
+                center = Vec3(1f, 0f, 20f),
+                up = Vec3(0f, 0f, 1f),
+                fovYDegrees = 60f,
+            )
+
+        val allSentinels = AvatarTextureSlots.BOM_UUID_TO_SLOT.keys.toList()
+        assertEquals(11, allSentinels.size)
+
+        val nonSentinelPrimTex = UUID.randomUUID()
+        val nonSentinelPbrTex = UUID.randomUUID()
+        val pbrMaterialId = UUID.randomUUID()
+        val pbrMaterial =
+            GltfMaterial(
+                textures = mapOf(
+                    TextureSlot.BASE_COLOR to AvatarTextureSlots.BOM_UPPER,
+                    TextureSlot.NORMAL to nonSentinelPbrTex,
+                ),
+            )
+
+        // 1. Rezzed BoM prims (null ownerAppearance & null ownerTextures), an avatar without
+        // appearance holding a BoM attachment, and an avatar whose baked slot holds a malformed
+        // sentinel (exercising considerTexture's direct sentinel guard).
+        val storeWithoutAppearance = SceneStore()
+        allSentinels.forEachIndexed { idx, sentinel ->
+            storeWithoutAppearance.putForTest(
+                SimObject(
+                    localId = 100L + idx,
+                    position = Vec3(-8f, (idx - 5) * 0.5f, 20f),
+                    textures = solidTexEntry(sentinel),
+                ),
+            )
+        }
+        storeWithoutAppearance.putForTest(
+            SimObject(
+                localId = 200L,
+                position = Vec3(-8f, 0f, 20f),
+                textures = solidTexEntry(nonSentinelPrimTex),
+                materialIds = listOf(pbrMaterialId),
+            ),
+        )
+        val avatarId = UUID.randomUUID()
+        storeWithoutAppearance.putForTest(
+            SimObject(
+                localId = 300L,
+                fullId = avatarId,
+                pcode = PCode.AVATAR,
+                position = Vec3(-9f, 1f, 20f),
+                textures = TextureEntry(
+                    default = FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    faces = mapOf(
+                        // Malformed baked slot holding a sentinel directly exercises considerTexture.
+                        AvatarTextureSlots.HEAD_BAKED to FaceAppearance(
+                            AvatarTextureSlots.BOM_HEAD,
+                            floatArrayOf(1f, 1f, 1f, 1f),
+                            1f,
+                            1f,
+                            0f,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        storeWithoutAppearance.putForTest(
+            SimObject(
+                localId = 301L,
+                fullId = UUID.randomUUID(),
+                parentId = 300L,
+                attachmentPoint = 1,
+                textures = solidTexEntry(AvatarTextureSlots.BOM_LOWER),
+                materialIds = listOf(pbrMaterialId),
+            ),
+        )
+
+        val (_, planWithoutAppearance) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = storeWithoutAppearance,
+                selfId = null,
+                peekMaterial = { id -> if (id == pbrMaterialId) pbrMaterial else null },
+                maxRequests = 32,
+            )
+        val emittedIdsWithoutAppearance = planWithoutAppearance.map { it.textureId }.toSet()
+        assertTrue(
+            "All 11 BOM_UUID_TO_SLOT sentinels must be dropped when appearance is missing",
+            emittedIdsWithoutAppearance.none { AvatarTextureSlots.isBomSentinel(it) },
+        )
+        assertTrue("Non-sentinel prim texture must still be emitted", nonSentinelPrimTex in emittedIdsWithoutAppearance)
+        assertTrue("Non-sentinel PBR texture must still be emitted", nonSentinelPbrTex in emittedIdsWithoutAppearance)
+
+        // 2. Once owner avatar textures arrive, BoM sentinels on attachments resolve to real baked UUIDs.
+        val bakedUpperTex = UUID.randomUUID()
+        val bakedLowerTex = UUID.randomUUID()
+        val storeWithAppearance = SceneStore()
+        storeWithAppearance.putForTest(
+            SimObject(
+                localId = 300L,
+                fullId = avatarId,
+                pcode = PCode.AVATAR,
+                position = Vec3(-9f, 1f, 20f),
+                textures = TextureEntry(
+                    default = FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    faces = mapOf(
+                        AvatarTextureSlots.UPPER_BAKED to FaceAppearance(
+                            bakedUpperTex,
+                            floatArrayOf(1f, 1f, 1f, 1f),
+                            1f,
+                            1f,
+                            0f,
+                        ),
+                        AvatarTextureSlots.LOWER_BAKED to FaceAppearance(
+                            bakedLowerTex,
+                            floatArrayOf(1f, 1f, 1f, 1f),
+                            1f,
+                            1f,
+                            0f,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        storeWithAppearance.putForTest(
+            SimObject(
+                localId = 301L,
+                fullId = UUID.randomUUID(),
+                parentId = 300L,
+                attachmentPoint = 1,
+                textures = solidTexEntry(AvatarTextureSlots.BOM_LOWER),
+                materialIds = listOf(pbrMaterialId),
+            ),
+        )
+
+        val (_, planWithAppearance) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = storeWithAppearance,
+                selfId = null,
+                peekMaterial = { id -> if (id == pbrMaterialId) pbrMaterial else null },
+                maxRequests = 16,
+            )
+        val emittedIdsWithAppearance = planWithAppearance.map { it.textureId }.toSet()
+        assertTrue("Resolved baked upper texture should be emitted", bakedUpperTex in emittedIdsWithAppearance)
+        assertTrue("Resolved baked lower texture should be emitted", bakedLowerTex in emittedIdsWithAppearance)
+        assertTrue("Non-sentinel PBR texture should be emitted", nonSentinelPbrTex in emittedIdsWithAppearance)
+        assertTrue(
+            "No raw BoM sentinel may be emitted even when appearance is present",
+            emittedIdsWithAppearance.none { AvatarTextureSlots.isBomSentinel(it) },
+        )
+    }
+
+    @Test
+    fun planPreloadsCollectsOverrideOnlyWorldObjectsWithSlotUsageHintsAndPrioritizesBaseColor() {
+        val preloader = PredictiveTexturePreloader()
+        val store = SceneStore()
+        val pose =
+            CameraPose(
+                eye = Vec3(0f, 0f, 20f),
+                center = Vec3(1f, 0f, 20f),
+                up = Vec3(0f, 0f, 1f),
+                fovYDegrees = 60f,
+            )
+
+        val overrideBaseTex = UUID.randomUUID()
+        val overrideNormalTex = UUID.randomUUID()
+        val overrideMrTex = UUID.randomUUID()
+        val overrideEmissiveTex = UUID.randomUUID()
+        val overrideOccTex = UUID.randomUUID()
+        val outOfBoundsTex = UUID.randomUUID()
+
+        // Override-only world object in near halo behind camera (no TextureEntry, no materialIds).
+        store.putForTest(
+            SimObject(
+                localId = 50L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(-8f, 0f, 20f),
+                textures = null,
+                materialIds = emptyList(),
+            ),
+        )
+        store.applyOverride(
+            OverridePayload(
+                localId = 50,
+                faces = listOf(
+                    0 to MaterialOverride(
+                        textures = listOf(
+                            overrideBaseTex, // BASE_COLOR (0)
+                            overrideNormalTex, // NORMAL (1)
+                            null, // METALLIC_ROUGHNESS (2) - null gap
+                            overrideEmissiveTex, // EMISSIVE (3)
+                            overrideOccTex, // OCCLUSION (4)
+                            outOfBoundsTex, // index 5 outside TextureSlot.entries - must be skipped
+                        ),
+                    ),
+                    1 to MaterialOverride(
+                        textures = listOf(
+                            null,
+                            null,
+                            overrideMrTex, // METALLIC_ROUGHNESS (2)
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val (outerCount, plan) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = store,
+                selfId = null,
+                maxRequests = 16,
+            )
+        assertEquals(1, outerCount)
+        val hintsById = plan.associate { it.textureId to it.usageHint }
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[overrideBaseTex])
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, hintsById[overrideEmissiveTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[overrideNormalTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[overrideMrTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, hintsById[overrideOccTex])
+        assertFalse("Out-of-range override index must be skipped", outOfBoundsTex in hintsById)
+
+        // BASE_COLOR is emitted first before secondary override channels.
+        val consideredOrder = mutableListOf<UUID>()
+        val _ =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = store,
+                selfId = null,
+                isTextureAlreadyReadyOrQueued = { id ->
+                    consideredOrder += id
+                    false
+                },
+                maxRequests = 16,
+            )
+        assertEquals(overrideBaseTex, consideredOrder.first())
+
+        // Deduplication + usageHint merge when a UUID is shared between base material and override.
+        val sharedBaseAndNormalTex = UUID.randomUUID()
+        val matId = UUID.randomUUID()
+        store.putForTest(
+            SimObject(
+                localId = 51L,
+                fullId = UUID.randomUUID(),
+                position = Vec3(-9f, 0f, 20f),
+                textures = null,
+                materialIds = listOf(matId),
+            ),
+        )
+        store.applyOverride(
+            OverridePayload(
+                localId = 51,
+                faces = listOf(
+                    0 to MaterialOverride(
+                        textures = listOf(
+                            null,
+                            sharedBaseAndNormalTex, // NORMAL (LINEAR_DATA)
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val baseMat = GltfMaterial(textures = mapOf(TextureSlot.BASE_COLOR to sharedBaseAndNormalTex))
+        val (_, mergedPlan) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = store,
+                selfId = null,
+                peekMaterial = { if (it == matId) baseMat else null },
+                maxRequests = 16,
+            )
+        val sharedRequests = mergedPlan.filter { it.textureId == sharedBaseAndNormalTex }
+        assertEquals("Shared UUID across base material and override must be deduplicated", 1, sharedRequests.size)
+        val mergedHint = sharedRequests.single().usageHint
+        assertTrue("Merged BASE_COLOR+NORMAL must keep SRGB", mergedHint.wantsSrgb)
+        assertTrue("Merged BASE_COLOR+NORMAL must keep LINEAR", mergedHint.wantsLinear)
+        assertFalse("Merged BASE_COLOR+NORMAL must disable RGB565", mergedHint.allowCompactRgb565)
+    }
+
+    @Test
+    fun planPreloadsResolvesAttachmentOverrideBomSentinelsBeforeAndAfterAppearance() {
+        val preloader = PredictiveTexturePreloader()
+        val pose =
+            CameraPose(
+                eye = Vec3(0f, 0f, 20f),
+                center = Vec3(1f, 0f, 20f),
+                up = Vec3(0f, 0f, 1f),
+                fovYDegrees = 60f,
+            )
+
+        val avatarId = UUID.randomUUID()
+        val overrideNormalTex = UUID.randomUUID()
+        val bakedUpperTex = UUID.randomUUID()
+        val bakedHeadTex = UUID.randomUUID()
+        val overridePayload = OverridePayload(
+            localId = 401,
+            faces = listOf(
+                0 to MaterialOverride(
+                    textures = listOf(
+                        AvatarTextureSlots.BOM_UPPER, // BASE_COLOR -> SRGB_COLOR
+                        overrideNormalTex, // NORMAL -> LINEAR_DATA
+                        null, // METALLIC_ROUGHNESS
+                        AvatarTextureSlots.BOM_LOWER, // EMISSIVE -> invisible after appearance
+                        AvatarTextureSlots.BOM_HEAD, // OCCLUSION -> LINEAR_DATA
+                    ),
+                ),
+            ),
+        )
+
+        // 1. Before appearance arrives: only non-sentinel override textures are planned.
+        val storeBefore = SceneStore()
+        storeBefore.putForTest(
+            SimObject(
+                localId = 400L,
+                fullId = avatarId,
+                pcode = PCode.AVATAR,
+                position = Vec3(-9f, 1f, 20f),
+                textures = null,
+            ),
+        )
+        storeBefore.putForTest(
+            SimObject(
+                localId = 401L,
+                fullId = UUID.randomUUID(),
+                parentId = 400L,
+                attachmentPoint = 1, // CHEST
+                textures = null,
+                materialIds = emptyList(),
+            ),
+        )
+        storeBefore.applyOverride(overridePayload)
+
+        val (_, planBefore) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = storeBefore,
+                selfId = null,
+                maxRequests = 16,
+            )
+        val beforeById = planBefore.associate { it.textureId to it.usageHint }
+        assertEquals(mapOf(overrideNormalTex to PredictiveTextureUsageHint.LINEAR_DATA), beforeById)
+        assertTrue(
+            "No BoM sentinel may be emitted before appearance arrives",
+            planBefore.none { AvatarTextureSlots.isBomSentinel(it.textureId) },
+        )
+
+        // 2. After appearance arrives: BoM sentinels resolve to baked UUIDs with proper slot hints.
+        val storeAfter = SceneStore()
+        storeAfter.putForTest(
+            SimObject(
+                localId = 400L,
+                fullId = avatarId,
+                pcode = PCode.AVATAR,
+                position = Vec3(-9f, 1f, 20f),
+                textures = TextureEntry(
+                    default = FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    faces = mapOf(
+                        AvatarTextureSlots.UPPER_BAKED to FaceAppearance(bakedUpperTex, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                        AvatarTextureSlots.LOWER_BAKED to FaceAppearance(AvatarTextureSlots.IMG_INVISIBLE, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                        AvatarTextureSlots.HEAD_BAKED to FaceAppearance(bakedHeadTex, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                    ),
+                ),
+            ),
+        )
+        storeAfter.putForTest(
+            SimObject(
+                localId = 401L,
+                fullId = UUID.randomUUID(),
+                parentId = 400L,
+                attachmentPoint = 1, // CHEST
+                textures = null,
+                materialIds = emptyList(),
+            ),
+        )
+        storeAfter.applyOverride(overridePayload)
+
+        val (_, planAfter) =
+            preloader.planPreloads(
+                pose = pose,
+                aspect = 1.0f,
+                viewportFovDegrees = 60f,
+                drawDistanceMeters = 100f,
+                scene = storeAfter,
+                selfId = null,
+                maxRequests = 16,
+            )
+        val afterById = planAfter.associate { it.textureId to it.usageHint }
+        assertEquals(PredictiveTextureUsageHint.SRGB_COLOR, afterById[bakedUpperTex])
+        assertEquals(PredictiveTextureUsageHint.LINEAR_DATA, afterById[overrideNormalTex])
+        // HEAD_BAKED is emitted both from avatar baked slots (SRGB_COLOR) and attachment OCCLUSION override (LINEAR_DATA).
+        val headHint = afterById[bakedHeadTex]!!
+        assertTrue("Baked head texture used on avatar + occlusion override must keep SRGB", headHint.wantsSrgb)
+        assertTrue("Baked head texture used on occlusion override must keep LINEAR", headHint.wantsLinear)
+        assertFalse("Invisible baked slot must not be planned", AvatarTextureSlots.IMG_INVISIBLE in afterById)
+        assertTrue(
+            "No raw BoM sentinel may be emitted after appearance arrives",
+            planAfter.none { AvatarTextureSlots.isBomSentinel(it.textureId) },
+        )
     }
 }

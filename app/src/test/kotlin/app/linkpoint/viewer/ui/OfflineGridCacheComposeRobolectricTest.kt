@@ -34,7 +34,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class OfflineGridCacheComposeRobolectricTest {
 
     @get:Rule
@@ -179,7 +179,7 @@ class OfflineGridCacheComposeRobolectricTest {
         val originalOverview = host.cacheOverview.value
         host.caches.textures.put("offline-grid-confirm-test", ByteArray(4_096) { 0x3C })
         host.subViews.select(ScreenSubViewRegistry.SCREEN_OFFLINE_GRID, "cache")
-        host.cacheOverview.value = host.caches.overview()
+        host.setCacheOverviewForTest(host.caches.overview())
         host.cacheOperationCoordinator.setStateForTest(CacheOperationState.Idle)
 
         try {
@@ -189,6 +189,18 @@ class OfflineGridCacheComposeRobolectricTest {
                         OfflineGridScreen(host = host)
                     }
                 }
+            }
+            composeRule.waitForIdle()
+            // Entering the cache subview launches an async overview refresh that
+            // overwrites the seeded overview with a real snapshot; let it settle,
+            // then pin the sample overview so bucket enablement is deterministic
+            // regardless of leftover on-disk cache contents.
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                host.lastCacheOverviewRefreshJob?.isCompleted == true
+            }
+            composeRule.runOnUiThread {
+                host.setCacheOverviewForTest(sampleOverview())
+                host.cacheOperationCoordinator.setStateForTest(CacheOperationState.Idle)
             }
             composeRule.waitForIdle()
 
@@ -224,6 +236,7 @@ class OfflineGridCacheComposeRobolectricTest {
 
             // Reset to Idle and restore sample overview so clear-all button is rendered.
             composeRule.runOnUiThread {
+                host.setCacheOverviewForTest(sampleOverview())
                 host.cacheOperationCoordinator.setStateForTest(CacheOperationState.Idle)
             }
             composeRule.waitForIdle()
@@ -260,7 +273,7 @@ class OfflineGridCacheComposeRobolectricTest {
         } finally {
             host.caches.clearBucket(CacheBucket.TEXTURES)
             host.cacheOperationCoordinator.setStateForTest(CacheOperationState.Idle)
-            host.cacheOverview.value = originalOverview
+            host.setCacheOverviewForTest(originalOverview)
             host.subViews.reset()
         }
     }

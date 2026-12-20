@@ -27,6 +27,7 @@ import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.ChatDraftKey
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.chat.ChatIntelligenceController
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -38,7 +39,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ChatImComposeAndCloseRobolectricTest {
 
     @get:Rule
@@ -184,6 +185,10 @@ class ChatImComposeAndCloseRobolectricTest {
         )
         host.chatDrafts.setDraft(ChatDraftKey.Im(peerA), "Unsent draft to Alice")
         host.chatDrafts.setDraft(ChatDraftKey.Im(peerB), "Unsent draft to Bob")
+        host.imTarget.value = null
+        host.groupTarget.value = null
+        host.conferenceTarget.value = null
+        host.chatTabTarget.value = null
         host.subViews.select(ScreenSubViewRegistry.SCREEN_CHAT, "im")
 
         composeRule.setContent {
@@ -278,5 +283,59 @@ class ChatImComposeAndCloseRobolectricTest {
         composeRule.waitForIdle()
         val _ = composeRule.onNodeWithTag("im_thread_row_$peerB").assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("im_thread_chip_$peerB").assertIsDisplayed()
+    }
+
+    @Test
+    fun openingUnreadImThreadTriggersCatchUpDigestBeforeClearingUnreadCount() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val sessionId = Messages.imSessionId(selfId, peerId)
+        val threadKey = ChatIntelligenceController.imThreadKey(peerId.toString())
+
+        setSessionSelfId(host.session, selfId)
+        host.setChatAiDigestEnabled(true)
+        host.setChatAiDigestUnreadThreshold(5)
+        host.chatIntelligenceController.resetSessionState()
+
+        val unreadEntries = (1..6).map { idx ->
+            ChatEntry(
+                id = idx.toLong(),
+                kind = ChatKind.IM,
+                fromId = peerId,
+                fromName = "Alice Resident",
+                text = if (idx == 3) "Meet at secondlife://Moonbay/64/64/25" else "Unread IM $idx?",
+                sessionId = sessionId,
+                outgoing = false,
+                timestampMs = idx * 1_000L,
+            )
+        }
+        setSessionFlow(host.session, "_chat", unreadEntries)
+        setSessionFlow(
+            host.session,
+            "_chatUnreadState",
+            ChatUnreadState(imCounts = mapOf(sessionId to 6)),
+        )
+        host.imTarget.value = null
+        host.groupTarget.value = null
+        host.conferenceTarget.value = null
+        host.chatTabTarget.value = null
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_CHAT, "im")
+
+        composeRule.setContent {
+            ChatScreen(host)
+        }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("im_thread_row_$peerId").performClick()
+        composeRule.waitForIdle()
+        val unreadAfter = host.session.chatUnreadState.value.imCounts[sessionId] ?: 0
+        val digestState = host.chatIntelligenceController.digestStates.value[threadKey]
+        assertEquals("Expected unread count to be cleared after ImUnreadCaptureEffect", 0, unreadAfter)
+        assertTrue(
+            "Expected catch-up digest to be triggered when opening unread IM thread, digestStates=${host.chatIntelligenceController.digestStates.value}, unreadAfter=$unreadAfter",
+            digestState != null,
+        )
     }
 }

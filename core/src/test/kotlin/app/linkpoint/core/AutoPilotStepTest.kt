@@ -20,7 +20,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -34,9 +36,16 @@ class AutoPilotStepTest {
 
     private val noHttp = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
 
-    private suspend fun connectSession(sim: FakeSim): Pair<ViewerSession, CoroutineScope> {
+    private suspend fun connectSession(
+        sim: FakeSim,
+        foregroundIdleUpdateIntervalMs: Long = 1_000L,
+    ): Pair<ViewerSession, CoroutineScope> {
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val s = createTestViewerSession(noHttp, sc)
+        val s = createTestViewerSession(
+            noHttp,
+            sc,
+            foregroundIdleUpdateIntervalMs = foregroundIdleUpdateIntervalMs,
+        )
         s.connect(
             LoginResult(
                 agentId = sim.agent.toString(),
@@ -753,6 +762,183 @@ class AutoPilotStepTest {
                 assertEquals(1, s.locomotion.value.up)
             } finally {
                 eq.close()
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun startAutoPilotToImmediatelyWakesAgentUpdateLoopFromIdle() = runBlocking {
+        FakeSim().use { sim ->
+            val (s, sc) = connectSession(sim, foregroundIdleUpdateIntervalMs = 30_000L)
+            try {
+                s.setAgentPositionForTest(Vec3(100f, 100f, 25f))
+                val wakesBefore = s.agentUpdateLoopWakeCount.value
+
+                assertTrue(s.startAutoPilotTo(160f, 160f, z = null, label = "Plaza"))
+                assertTrue(s.autoPilot.value is AutoPilotState.WalkingTo)
+
+                val _ = s.agentUpdateLoopWakeCount.awaitState(
+                    what = "agentUpdateLoop wake on startAutoPilotTo",
+                    timeoutMs = 2_000L,
+                ) { it > wakesBefore }
+                assertEquals(100L, s.agentUpdateDelayMs())
+            } finally {
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun startFollowAvatarImmediatelyWakesAgentUpdateLoopFromIdle() = runBlocking {
+        FakeSim().use { sim ->
+            val (s, sc) = connectSession(sim, foregroundIdleUpdateIntervalMs = 30_000L)
+            try {
+                val targetId = UUID.randomUUID()
+                sim.inject(
+                    Outgoing(
+                        Msg.CoarseLocationUpdate,
+                        WireWriter().u8(2).u8(128).u8(128).u8(7).u8(148).u8(128).u8(7)
+                            .u16(0).u16(0xFFFF).u8(2).uuid(sim.agent).uuid(targetId).toByteArray(),
+                        false,
+                    ),
+                )
+                val _ = s.nearby.awaitStateValue(what = "follow target in nearby") { list ->
+                    list.firstOrNull { it.id == targetId }
+                }
+
+                s.setAgentPositionForTest(Vec3(128f, 128f, 28f))
+                val wakesBefore = s.agentUpdateLoopWakeCount.value
+
+                assertTrue(s.startFollowAvatar(targetId, "Friend"))
+                assertTrue(s.autoPilot.value is AutoPilotState.Following)
+
+                val _ = s.agentUpdateLoopWakeCount.awaitState(
+                    what = "agentUpdateLoop wake on startFollowAvatar",
+                    timeoutMs = 2_000L,
+                ) { it > wakesBefore }
+                assertEquals(100L, s.agentUpdateDelayMs())
+            } finally {
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun activeSetMovementImmediatelyWakesAgentUpdateLoopFromIdle() = runBlocking {
+        FakeSim().use { sim ->
+            val (s, sc) = connectSession(sim, foregroundIdleUpdateIntervalMs = 30_000L)
+            try {
+                val wakesBefore = s.agentUpdateLoopWakeCount.value
+
+                s.setMovement(forward = 1, strafe = 0)
+
+                val _ = s.agentUpdateLoopWakeCount.awaitState(
+                    what = "agentUpdateLoop wake on active setMovement",
+                    timeoutMs = 2_000L,
+                ) { it > wakesBefore }
+                assertEquals(100L, s.agentUpdateDelayMs())
+            } finally {
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun passiveSetMovementAndAlreadyArrivedAutoPilotDoNotWakeAgentUpdateLoopEarly() = runBlocking {
+        FakeSim().use { sim ->
+            val (s, sc) = connectSession(sim, foregroundIdleUpdateIntervalMs = 30_000L)
+            try {
+                s.setAgentPositionForTest(Vec3(128f, 128f, 25f))
+                val wakesBefore = s.agentUpdateLoopWakeCount.value
+
+                // Passive-only flags (FLY, MOUSELOOK, cameraHeadingOnly) must not wake the idle loop.
+                s.setMovement(forward = 0, strafe = 0, fly = true, mouselook = true)
+                s.setMovement(forward = 0, strafe = 0, yaw = 0.5f, mouselook = true, cameraHeadingOnly = true)
+
+                // Already-arrived target finishes immediately during stepAutoPilot() and resets to Idle.
+                assertTrue(s.startAutoPilotTo(128.5f, 128f, z = null, label = "Here", stopDistanceMeters = 2.0f))
+                assertEquals(AutoPilotState.Idle, s.autoPilot.value)
+
+                val earlyWake = withTimeoutOrNull(250L) {
+                    s.agentUpdateLoopWakeCount.first { it > wakesBefore }
+                }
+                assertNull("Passive flags and already-arrived Auto-Pilot must not wake idle loop early", earlyWake)
+                assertEquals(30_000L, s.agentUpdateDelayMs())
+            } finally {
+                if (s.state.value != ConnectionState.DISCONNECTED) {
+                    s.logout()
+                }
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun pausedSessionDoesNotWakeAgentUpdateLoopOnLocomotionStart() = runBlocking {
+        FakeSim().use { sim ->
+            val fakeMono = FakeMonotonicClock(1_000L)
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = createTestViewerSession(
+                http = noHttp,
+                scope = sc,
+                monotonicClock = fakeMono::get,
+                backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
+                foregroundIdleUpdateIntervalMs = 30_000L,
+                backgroundIdleUpdateIntervalMs = 30_000L,
+            )
+            try {
+                s.connect(
+                    LoginResult(
+                        agentId = sim.agent.toString(),
+                        sessionId = UUID.randomUUID().toString(),
+                        secureSessionId = "",
+                        circuitCode = 99,
+                        simIp = "127.0.0.1",
+                        simPort = sim.socket.localPort,
+                        seedCapability = "",
+                        firstName = "Test",
+                        lastName = "Resident",
+                        regionX = 256000,
+                        regionY = 256256,
+                        message = "",
+                        buddies = emptyList(),
+                        inventoryRootId = null,
+                        mfaHash = null,
+                        raw = emptyMap(),
+                    ),
+                )
+                val _ = s.region.awaitStateValue(what = "region handle") { it?.takeIf { r -> r.handle != 0L } }
+
+                s.setForeground(false)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
+                val _ = s.agentPaused.awaitState(what = "agentPaused true") { it }
+
+                s.setAgentPositionForTest(Vec3(100f, 100f, 25f))
+                val wakesBefore = s.agentUpdateLoopWakeCount.value
+
+                s.setMovement(forward = 1, strafe = 0)
+                assertTrue(s.startAutoPilotTo(160f, 160f, z = null, label = "Paused Target"))
+
+                val earlyWake = withTimeoutOrNull(250L) {
+                    s.agentUpdateLoopWakeCount.first { it > wakesBefore }
+                }
+                assertNull("Paused session must not wake agentUpdateLoop on locomotion start", earlyWake)
+            } finally {
                 if (s.state.value != ConnectionState.DISCONNECTED) {
                     s.logout()
                 }

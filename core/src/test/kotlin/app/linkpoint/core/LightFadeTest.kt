@@ -215,4 +215,52 @@ class LightFadeTest {
         assertEquals(listOf(2L), shown.map { it.localId })
         assertNull(fader.fade(1))
     }
+
+    @Test fun hasActiveFadesTracksFadeInSettledFadeOutAndReversal() {
+        val fader = NearbyLightFader()
+        assertFalse("empty fader must have no active fades", fader.hasActiveFades)
+
+        val inRange = listOf(light(1, 15f))
+        val outOfRange = listOf(light(1, 600f))
+
+        // Frame 1: new light enters at fade 0 -> ticks to dt (< LIGHT_FADE_TIME).
+        fader.update(inRange, cam, 512f, true, dt)
+        assertTrue("fade-in frame 1 must report active fades", fader.hasActiveFades)
+
+        // Still fading in at frame 9 (fade ≈ 0.15 < 0.2).
+        settle(fader, inRange, 8)
+        assertTrue("mid fade-in must report active fades", fader.hasActiveFades)
+
+        // Reverse to fade-out mid-fade: still active.
+        fader.update(outOfRange, cam, 512f, true, dt)
+        assertTrue("reversal to fade-out must report active fades", fader.hasActiveFades)
+
+        // Reverse back in and settle completely.
+        settle(fader, inRange, 14)
+        assertFalse("fully settled lights must not report active fades", fader.hasActiveFades)
+
+        // Leave range: enters fade-out (< 0 < LIGHT_FADE_TIME).
+        fader.update(outOfRange, cam, 512f, true, dt)
+        assertTrue("fade-out must report active fades", fader.hasActiveFades)
+
+        // Settle fade-out until dropped.
+        settle(fader, outOfRange, 14)
+        assertFalse("empty set after fade-out must not report active fades", fader.hasActiveFades)
+    }
+
+    @Test fun updateIntoMatchesUpdateAcrossMultiFrameReuse() {
+        val direct = NearbyLightFader()
+        val buffered = NearbyLightFader()
+        val scratchOut = ArrayList<app.linkpoint.core.scene.FadedNearbyLight>()
+        val candidatesA = (1..8).map { i -> light(i.toLong(), (8 + i * 5).toFloat()) }
+        val candidatesB = candidatesA.drop(2) + light(9, 12f)
+
+        repeat(20) { frame ->
+            val current = if (frame < 10) candidatesA else candidatesB
+            val expected = direct.update(current, cam, 512f, deferred = false, frameIntervalSeconds = dt)
+            buffered.updateInto(scratchOut, current, cam, 512f, deferred = false, frameIntervalSeconds = dt)
+            assertEquals("frame $frame output must match", expected, scratchOut)
+            assertEquals("frame $frame hasActiveFades must match", direct.hasActiveFades, buffered.hasActiveFades)
+        }
+    }
 }

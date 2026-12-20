@@ -29,7 +29,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,8 +53,13 @@ class GroupAdminControllerTest {
         assertTrue("Caps.WANTED should include GroupBanList", "GroupBanList" in Caps.WANTED)
         assertEquals(1L shl 11, GroupPowers.GROUP_CHANGE_IDENTITY)
         assertEquals(1L shl 12, GroupPowers.GP_LAND_DEED)
-        assertEquals(1L shl 47, GroupPowers.GROUP_BAN_ACCESS)
-        assertTrue(GroupPowers.hasPower(GroupPowers.GROUP_BAN_ACCESS, GroupPowers.GROUP_BAN_ACCESS))
+        // Official roles_constants.h: GP_GROUP_BAN_ACCESS = 0x1LL << 51.
+        // Bit 47 is GP_MEMBER_VISIBLE_IN_DIR and must not grant ban access.
+        assertEquals(1L shl 51, GroupPowers.GROUP_BAN_ACCESS)
+        assertTrue(GroupPowers.hasPower(1L shl 51, GroupPowers.GROUP_BAN_ACCESS))
+        assertFalse(GroupPowers.hasPower(1L shl 47, GroupPowers.GROUP_BAN_ACCESS))
+        assertFalse(GroupPowers.hasPower(GroupPowers.NONE, GroupPowers.GROUP_BAN_ACCESS))
+        assertTrue(GroupPowers.hasPower(GroupPowers.ALL_POWERS, GroupPowers.GROUP_BAN_ACCESS))
         assertFalse(GroupPowers.hasPower(GroupPowers.GROUP_CHANGE_IDENTITY, GroupPowers.GP_LAND_DEED))
         assertFalse(GroupPowers.hasPower(GroupPowers.GP_LAND_DEED, GroupPowers.GROUP_CHANGE_IDENTITY))
     }
@@ -569,10 +573,13 @@ class GroupAdminControllerTest {
                     raw = emptyMap(),
                 ),
             )
-            repeat(40) {
-                if (session.state.value == ConnectionState.CONNECTED) return@repeat
-                delay(50)
-            }
+            // session.state is a StateFlow: wake on the CONNECTED emission instead
+            // of polling it. Same 2_000ms ceiling the 40x50ms loop had; the
+            // harness diagnostic carries the last state on timeout.
+            val _ = session.state.awaitState(
+                timeoutMs = 2_000L,
+                what = "viewer session CONNECTED for create-group delegation",
+            ) { it == ConnectionState.CONNECTED }
             assertEquals(ConnectionState.CONNECTED, session.state.value)
 
             val result = session.createGroup(

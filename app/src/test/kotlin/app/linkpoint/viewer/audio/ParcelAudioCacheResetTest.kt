@@ -110,6 +110,7 @@ class ParcelAudioCacheResetTest {
         val player: ParcelAudioPlayer,
         val coordinator: AppAudioFocusCoordinator,
         val bridge: FakeFocusBridge,
+        val settings: MutableStateFlow<AudioSettings>,
         val mainScheduler: TestCoroutineScheduler,
         val scope: CoroutineScope,
     ) {
@@ -163,6 +164,7 @@ class ParcelAudioCacheResetTest {
             player = player,
             coordinator = coordinator,
             bridge = bridge,
+            settings = settings,
             mainScheduler = mainScheduler,
             scope = scope,
         )
@@ -392,8 +394,183 @@ class ParcelAudioCacheResetTest {
             harness.drainMain()
             assertEquals(requestsBeforeReconnect, harness.bridge.mediaRequestCount)
             assertEquals(StreamStatus.IDLE, harness.player.state.value.music)
+            assertFalse(harness.player.state.value.mediaContinuityActive)
         } finally {
             harness.close()
+        }
+    }
+
+    @Test
+    fun parcelAudioMediaContinuitySurvivesTransientPauseAndClearsOnStopOrMute() {
+        val harness = createParcelHarness(musicVolume = 0.8f)
+        try {
+            harness.drainMain()
+            assertTrue(harness.player.state.value.mediaContinuityActive)
+            assertTrue(harness.player.state.value.isAnyStreamActive)
+
+            // Transient user pause via media controls keeps mediaContinuityActive true.
+            harness.player.pauseFromMediaControls()
+            harness.drainMain()
+            assertTrue(
+                "Transient media-control pause must retain mediaContinuityActive",
+                harness.player.state.value.mediaContinuityActive,
+            )
+
+            // Master mute clears mediaContinuityActive immediately so FGS demotes.
+            harness.settings.value = harness.settings.value.copy(masterMuted = true)
+            harness.drainMain()
+            assertFalse(
+                "Master mute must clear mediaContinuityActive",
+                harness.player.state.value.mediaContinuityActive,
+            )
+
+            // Unmuting restores continuity; explicit stop clears it immediately.
+            harness.settings.value = harness.settings.value.copy(masterMuted = false)
+            harness.drainMain()
+            assertTrue(harness.player.state.value.mediaContinuityActive)
+
+            harness.player.stopFromMediaControls()
+            assertFalse(
+                "Explicit stop must clear mediaContinuityActive synchronously",
+                harness.player.state.value.mediaContinuityActive,
+            )
+            harness.drainMain()
+            assertFalse(harness.player.state.value.mediaContinuityActive)
+            assertFalse(harness.player.state.value.isAnyStreamActive)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun parcelAudioRetainsMediaContinuityAcrossFullAutoReconnectAndClearsOnAbortOrSilentParcel() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = Prefs(context)
+        prefs.customMusicUrl = ""
+        val mainScheduler = TestCoroutineScheduler()
+        val mainDispatcher = StandardTestDispatcher(mainScheduler)
+        val ioDispatcher = StandardTestDispatcher(TestCoroutineScheduler())
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        val session = ViewerSession(UrlConnectionHttp(), scope)
+        val bridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(bridge)
+        val settings = MutableStateFlow(
+            AudioSettings(
+                masterMuted = false,
+                masterVolume = 1.0f,
+                musicOn = true,
+                musicVolume = 0.8f,
+                mediaOn = true,
+                mediaVolume = 0.6f,
+            ),
+        )
+        val autoReconnectActive = MutableStateFlow(false)
+        val player = ParcelAudioPlayer(
+            context = context,
+            session = session,
+            prefs = prefs,
+            scope = scope,
+            settings = settings,
+            audioFocusCoordinator = coordinator,
+            mediaPlayerFactory = testMediaPlayerFactory(),
+            ioDispatcher = ioDispatcher,
+            mainDispatcher = mainDispatcher,
+            autoReconnectActive = autoReconnectActive,
+        )
+        try {
+            val sessionStateField = ViewerSession::class.java.getDeclaredField("_state").apply { isAccessible = true }
+            val sessionParcelField = ViewerSession::class.java.getDeclaredField("_parcel").apply { isAccessible = true }
+            val snapshotActiveField = ViewerSession::class.java.getDeclaredField("_reconnectSnapshotActive").apply { isAccessible = true }
+
+            @Suppress("UNCHECKED_CAST")
+            val sessionState = sessionStateField.get(session) as MutableStateFlow<app.linkpoint.core.model.ConnectionState>
+
+            @Suppress("UNCHECKED_CAST")
+            val sessionParcel = sessionParcelField.get(session) as MutableStateFlow<app.linkpoint.core.model.ParcelInfo?>
+
+            @Suppress("UNCHECKED_CAST")
+            val snapshotActive = snapshotActiveField.get(session) as MutableStateFlow<Boolean>
+
+            val parcelWithMusic = app.linkpoint.core.model.ParcelInfo(
+                localId = 1,
+                name = "Jazz Club",
+                description = "",
+                areaSqm = 512,
+                ownerId = java.util.UUID.randomUUID(),
+                maxPrims = 117,
+                totalPrims = 10,
+                musicUrl = "https://parcel.example/jazz.mp3",
+                mediaUrl = "",
+            )
+            val silentParcel = parcelWithMusic.copy(localId = 2, name = "Quiet Park", musicUrl = "")
+
+            // 1. Connected on a parcel with music -> continuity active.
+            sessionState.value = app.linkpoint.core.model.ConnectionState.CONNECTED
+            sessionParcel.value = parcelWithMusic
+            mainScheduler.runCurrent()
+            assertTrue(player.state.value.mediaContinuityActive)
+
+            // 2. Involuntary teardown sets reconnectSnapshotActive BEFORE clearing parcel and setting DISCONNECTED.
+            snapshotActive.value = true
+            sessionParcel.value = null
+            sessionState.value = app.linkpoint.core.model.ConnectionState.DISCONNECTED
+            mainScheduler.runCurrent()
+            assertTrue(
+                "mediaContinuityActive must stay true during DISCONNECTED while reconnectSnapshotActive is true",
+                player.state.value.mediaContinuityActive,
+            )
+
+            // 3. AutoReconnectController starts and enters CONNECTING.
+            autoReconnectActive.value = true
+            sessionState.value = app.linkpoint.core.model.ConnectionState.CONNECTING
+            mainScheduler.runCurrent()
+            assertTrue(
+                "mediaContinuityActive must stay true during CONNECTING auto-reconnect",
+                player.state.value.mediaContinuityActive,
+            )
+
+            // 4. Reconnect reaches CONNECTED and consumes snapshot before first ParcelProperties arrives.
+            sessionState.value = app.linkpoint.core.model.ConnectionState.CONNECTED
+            snapshotActive.value = false
+            autoReconnectActive.value = false
+            mainScheduler.runCurrent()
+            assertTrue(
+                "mediaContinuityActive must stay latched in CONNECTED until first ParcelProperties arrives",
+                player.state.value.mediaContinuityActive,
+            )
+
+            // 5. First ParcelProperties arrives with no music -> continuity cleanly clears.
+            sessionParcel.value = silentParcel
+            mainScheduler.runCurrent()
+            assertFalse(
+                "mediaContinuityActive must clear once reconnected parcel has no active audio",
+                player.state.value.mediaContinuityActive,
+            )
+
+            // 6. Start music again, enter auto-reconnect, then call clearReconnectMediaContinuity() -> drops immediately.
+            sessionParcel.value = parcelWithMusic
+            mainScheduler.runCurrent()
+            assertTrue(player.state.value.mediaContinuityActive)
+
+            snapshotActive.value = true
+            autoReconnectActive.value = true
+            sessionParcel.value = null
+            sessionState.value = app.linkpoint.core.model.ConnectionState.DISCONNECTED
+            mainScheduler.runCurrent()
+            assertTrue(player.state.value.mediaContinuityActive)
+
+            player.clearReconnectMediaContinuity()
+            assertFalse(
+                "clearReconnectMediaContinuity must drop mediaContinuityActive immediately without waiting for another emission",
+                player.state.value.mediaContinuityActive,
+            )
+            snapshotActive.value = false
+            autoReconnectActive.value = false
+            mainScheduler.runCurrent()
+            assertFalse(player.state.value.mediaContinuityActive)
+        } finally {
+            player.release()
+            scope.cancel()
         }
     }
 }

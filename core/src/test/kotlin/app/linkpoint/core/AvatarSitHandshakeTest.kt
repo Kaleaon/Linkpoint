@@ -263,9 +263,7 @@ class AvatarSitHandshakeTest {
 
                 // 3. Request again with the agent already within stop distance -> arrives and confirms AgentSit.
                 val nearAgentPos = Vec3(expectedWorldTarget.x - 0.5f, expectedWorldTarget.y, expectedWorldTarget.z)
-                val ownAvatar = session.scene.get(40L)!!
-                session.scene.putForTest(ownAvatar.copy(position = nearAgentPos))
-                session.setAgentPositionForTest(nearAgentPos)
+                moveOwnAvatarForTest(session, nearAgentPos)
                 grid.sitResponseProvider = { id, _ ->
                     Incoming.AvatarSitResponse(
                         targetId = id,
@@ -389,6 +387,99 @@ class AvatarSitHandshakeTest {
     }
 
     @Test
+    fun rlvaForceSitWithAutoPilotBypassesUnsitRestrictionWhileSeatedButManualSitStillFails() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "RLVa Force AutoPilot", "pw", deviceId = "rlva-force-ap"),
+                )
+                val session = ViewerSession(http, scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+                val notices = session.notices.recordIn(scope)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+                val _ = session.agentPosition.awaitState(what = "agent position initialized") { it != null }
+
+                val benchId = UUID(0x1234, 1L)
+                val distantId = UUID(0x1234, 2L)
+                val redirectedTargetId = distantId
+                val requestedLinksetPrimId = UUID.randomUUID()
+                val distantObj = session.scene.awaitObject(2L)
+                val (distantWorldPos, distantWorldRot) = session.scene.worldTransform(distantObj)!!
+                val localOffset = Vec3(0.25f, -0.25f, 0.55f)
+                val expectedWorldTarget = distantWorldPos + distantWorldRot.rotate(localOffset)
+
+                // Sit on initial bench and enforce @unsit=n.
+                assertTrue(session.sitOn(benchId))
+                grid.awaitCondition(what = "AgentSit sent for initial bench") { grid.agentSitCount.get() == 1 }
+                val _ = session.isSeated.awaitState(what = "avatar seated on initial bench") { it }
+                val _ = session.scene.awaitSceneValue(what = "own avatar parentId != 0") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId != 0L }
+                }
+
+                session.setRlvaEnabled(true)
+                val collarId = UUID.randomUUID()
+                val _ = session.rlva.processCommand(collarId, "Collar", "@unsit=n")
+                assertFalse("@unsit=n must be active", session.rlva.canUnsit())
+
+                // 1. Manual sitOn while seated under @unsit=n must still fail.
+                assertFalse("Manual sitOn must remain blocked under @unsit=n", session.sitOn(distantId))
+                val _ = notices.awaitStateValue(what = "manual sit blocked notice") { list ->
+                    list.filterIsInstance<ViewerNotice.Error>().firstOrNull {
+                        it.text == "Standing up is restricted by RLVa"
+                    }
+                }
+                assertEquals("Manual sitOn must not stand up under @unsit=n", 0, grid.standUpCount.get())
+                assertEquals(AutoPilotState.Idle, session.autoPilot.value)
+                assertTrue(session.isSeated.value)
+
+                // 2. RLVa ForceSit with autoPilot = true (even when simulator redirects targetId to another prim
+                // in the linkset) must bypass @unsit=n, stand up, walk to target, and confirm AgentSit on arrival.
+                grid.sitResponseProvider = { _, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = redirectedTargetId,
+                        autoPilot = true,
+                        sitPosition = localOffset,
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+                grid.sendOwnerSay(collarId, "Collar", "@sit:$requestedLinksetPrimId=force")
+
+                grid.awaitCondition(what = "ForceSit stands up before walking") { grid.standUpCount.get() >= 1 }
+                val _ = session.scene.awaitSceneValue(what = "own avatar unparented for ForceSit walk") { scene ->
+                    scene.get(40L)?.takeIf { it.parentId == 0L }
+                }
+                val walking = session.autoPilot.awaitStateValue(what = "ForceSit walk-to-sit autopilot active") {
+                    (it as? AutoPilotState.WalkingTo)?.takeIf { state ->
+                        kotlin.math.abs(state.targetX - expectedWorldTarget.x) < 1e-3f &&
+                            kotlin.math.abs(state.targetY - expectedWorldTarget.y) < 1e-3f
+                    }
+                }
+                assertEquals(expectedWorldTarget.x, walking.targetX, 1e-3f)
+                assertEquals(expectedWorldTarget.y, walking.targetY, 1e-3f)
+                assertEquals(expectedWorldTarget.z, walking.targetZ!!, 1e-3f)
+                assertFalse("Avatar must stand while walking to ForceSit target", session.isSeated.value)
+
+                // Arrive at target and verify AgentSit is confirmed.
+                moveOwnAvatarForTest(session, expectedWorldTarget)
+                session.stepAutoPilot()
+                grid.awaitCondition(what = "AgentSit sent upon ForceSit autopilot arrival") { grid.agentSitCount.get() == 2 }
+                val _ = session.isSeated.awaitState(what = "avatar seated at ForceSit target") { it }
+                assertEquals(AutoPilotState.Idle, session.autoPilot.value)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun localSitOffsetTransformsWorldHitIntoObjectLocalSpace() {
         val store = SceneStore()
         val obj = SimObject(
@@ -473,6 +564,227 @@ class AvatarSitHandshakeTest {
         assertNull(rig.sitAtOffset)
         assertNull(rig.sitFrameOrigin)
         assertNull(rig.sitFrameRotation)
+        assertNull(rig.sitTargetId)
+    }
+
+    @Test
+    fun cameraRigResolvesChildPrimSitTargetTransformInRotatedLinksetForMonoAndStereo() {
+        val nowNanos = 1_000_000_000L
+        val scene = SceneStore(clockNanos = { nowNanos })
+        val rootId = UUID(10L, 1L)
+        val childSeatId = UUID(10L, 2L)
+
+        // Linkset root at (100, 50, 25) rotated +90 deg around Z (local +X -> world +Y, local +Y -> world -X).
+        val rootPos = Vec3(100f, 50f, 25f)
+        val rootRot = Quat.aroundZ((PI / 2.0).toFloat())
+        scene.putForTest(
+            SimObject(
+                localId = 100L,
+                fullId = rootId,
+                pcode = PCode.PRIM,
+                position = rootPos,
+                rotation = rootRot,
+                scale = Vec3(4f, 4f, 0.5f),
+            ),
+        )
+
+        // Child seat offset (2, 0, 1) in root space and rotated another +90 deg around Z
+        // -> world pos = (100, 50, 25) + rotZ(+90)(2, 0, 1) = (100, 52, 26)
+        // -> world rot = rotZ(+180): local +X -> world -X, local -X -> world +X
+        scene.putForTest(
+            SimObject(
+                localId = 101L,
+                fullId = childSeatId,
+                parentId = 100L,
+                pcode = PCode.PRIM,
+                position = Vec3(2f, 0f, 1f),
+                rotation = Quat.aroundZ((PI / 2.0).toFloat()),
+                scale = Vec3(1f, 1f, 0.5f),
+            ),
+        )
+
+        val rig = CameraRig()
+        val eyeOffset = Vec3(-3f, 0f, 1.5f)
+        val atOffset = Vec3(1f, 0f, 0.5f)
+        rig.applySitCamera(eyeOffset, atOffset, forceMouselook = false, targetId = childSeatId)
+        assertEquals(childSeatId, rig.sitTargetId)
+
+        val resolved = rig.updateSitFrame(scene, fallbackParentLocalId = 100L, nowNanos = nowNanos)
+        assertNotNull(resolved)
+        assertEquals(100f, resolved!!.first.x, 1e-4f)
+        assertEquals(52f, resolved.first.y, 1e-4f)
+        assertEquals(26f, resolved.first.z, 1e-4f)
+        assertEquals(resolved.first, rig.sitFrameOrigin)
+        assertEquals(resolved.second, rig.sitFrameRotation)
+
+        val avatarPos = Vec3(100f, 52f, 26.5f)
+        val mono = rig.resolveMono(avatarPos, avatarEyeHeight = 1.62f)
+        // World eye = (100, 52, 26) + rotZ(+180)(-3, 0, 1.5) = (103, 52, 27.5)
+        assertEquals(103f, mono.eye.x, 1e-4f)
+        assertEquals(52f, mono.eye.y, 1e-4f)
+        assertEquals(27.5f, mono.eye.z, 1e-4f)
+        // World center = (100, 52, 26) + rotZ(+180)(1, 0, 0.5) = (99, 52, 26.5)
+        assertEquals(99f, mono.center.x, 1e-4f)
+        assertEquals(52f, mono.center.y, 1e-4f)
+        assertEquals(26.5f, mono.center.z, 1e-4f)
+
+        // Stereo eyes stay centered on the child-prim mono pose with matching forward vector.
+        val (left, right) = rig.resolveStereoEyes(avatarPos, avatarEyeHeight = 1.62f)
+        val midEye = (left.eye + right.eye) * 0.5f
+        assertEquals(mono.eye.x, midEye.x, 1e-4f)
+        assertEquals(mono.eye.y, midEye.y, 1e-4f)
+        assertEquals(mono.eye.z, midEye.z, 1e-4f)
+        val monoFwd = (mono.center - mono.eye).normalized()
+        val leftFwd = (left.center - left.eye).normalized()
+        val rightFwd = (right.center - right.eye).normalized()
+        assertEquals(monoFwd.x, leftFwd.x, 1e-4f)
+        assertEquals(monoFwd.y, leftFwd.y, 1e-4f)
+        assertEquals(monoFwd.z, leftFwd.z, 1e-4f)
+        assertEquals(monoFwd.x, rightFwd.x, 1e-4f)
+        assertEquals(monoFwd.y, rightFwd.y, 1e-4f)
+        assertEquals(monoFwd.z, rightFwd.z, 1e-4f)
+
+        // copyFrom preserves sitTargetId across backend swaps.
+        val copied = CameraRig()
+        copied.copyFrom(rig)
+        assertEquals(childSeatId, copied.sitTargetId)
+
+        // clearSitCamera resets sitTargetId to null.
+        rig.clearSitCamera()
+        assertNull(rig.sitTargetId)
+        assertNull(rig.sitFrameOrigin)
+        assertNull(rig.sitFrameRotation)
+    }
+
+    @Test
+    fun cameraRigTracksMovingLinksetChildPrimSitTargetAcrossFrames() {
+        var fakeNowNanos = 5_000_000_000L
+        val scene = SceneStore(clockNanos = { fakeNowNanos })
+        val rootId = UUID(20L, 1L)
+        val childSeatId = UUID(20L, 2L)
+
+        // Moving linkset root translating +4 m/s along +X, with child seat offset +2m on +Y.
+        scene.putForTest(
+            SimObject(
+                localId = 200L,
+                fullId = rootId,
+                pcode = PCode.PRIM,
+                position = Vec3(120f, 80f, 30f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(3f, 5f, 1f),
+                velocity = Vec3(4f, 0f, 0f),
+                motionTimestampNanos = fakeNowNanos,
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 201L,
+                fullId = childSeatId,
+                parentId = 200L,
+                pcode = PCode.PRIM,
+                position = Vec3(0f, 2f, 0.5f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(1f, 1f, 0.5f),
+                motionTimestampNanos = fakeNowNanos,
+            ),
+        )
+
+        val rig = CameraRig()
+        val eyeOffset = Vec3(-2f, 0f, 1f)
+        val atOffset = Vec3(2f, 0f, 0.5f)
+        rig.applySitCamera(eyeOffset, atOffset, forceMouselook = false, targetId = childSeatId)
+
+        val t0 = rig.updateSitFrame(scene, fallbackParentLocalId = 200L, nowNanos = fakeNowNanos)
+        assertNotNull(t0)
+        assertEquals(120f, t0!!.first.x, 1e-4f)
+        assertEquals(82f, t0.first.y, 1e-4f)
+        assertEquals(30.5f, t0.first.z, 1e-4f)
+
+        // Advance 0.5 seconds: root moves +2m along +X, so child seat moves to (122, 82, 30.5).
+        fakeNowNanos += 500_000_000L
+        val t1 = rig.updateSitFrame(scene, fallbackParentLocalId = 200L, nowNanos = fakeNowNanos)
+        assertNotNull(t1)
+        assertEquals(122f, t1!!.first.x, 1e-3f)
+        assertEquals(82f, t1.first.y, 1e-3f)
+        assertEquals(30.5f, t1.first.z, 1e-3f)
+
+        val pose = rig.resolveMono(Vec3(122f, 82f, 31f), avatarEyeHeight = 1.62f)
+        assertEquals(120f, pose.eye.x, 1e-3f)
+        assertEquals(82f, pose.eye.y, 1e-3f)
+        assertEquals(31.5f, pose.eye.z, 1e-3f)
+    }
+
+    @Test
+    fun cameraRigFallsBackToRootParentWhenSitTargetMissingZeroOrIncompleteParentChain() {
+        val nowNanos = 2_000_000_000L
+        val scene = SceneStore(clockNanos = { nowNanos })
+        val rootId = UUID(30L, 1L)
+        val childSeatId = UUID(30L, 2L)
+        val orphanChildId = UUID(30L, 3L)
+
+        val rootPos = Vec3(64f, 96f, 22f)
+        val rootRot = Quat.aroundZ((PI / 2.0).toFloat())
+        scene.putForTest(
+            SimObject(
+                localId = 300L,
+                fullId = rootId,
+                pcode = PCode.PRIM,
+                position = rootPos,
+                rotation = rootRot,
+                scale = Vec3(4f, 4f, 1f),
+            ),
+        )
+
+        val rig = CameraRig()
+        rig.applySitCamera(Vec3(-2f, 0f, 1f), Vec3(1f, 0f, 0.5f), forceMouselook = false, targetId = childSeatId)
+
+        // 1. Child prim has not streamed into SceneStore yet -> falls back to root prim (localId 300).
+        val missingFallback = rig.updateSitFrame(scene, fallbackParentLocalId = 300L, nowNanos = nowNanos)
+        assertNotNull(missingFallback)
+        assertEquals(rootPos, missingFallback!!.first)
+        assertEquals(rootPos, rig.sitFrameOrigin)
+
+        // 2. Child prim arrives in SceneStore -> next frame locks onto the child prim transform.
+        scene.putForTest(
+            SimObject(
+                localId = 301L,
+                fullId = childSeatId,
+                parentId = 300L,
+                pcode = PCode.PRIM,
+                position = Vec3(3f, 0f, 1f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(1f, 1f, 0.5f),
+            ),
+        )
+        val lockedChild = rig.updateSitFrame(scene, fallbackParentLocalId = 300L, nowNanos = nowNanos)
+        assertNotNull(lockedChild)
+        // World pos = (64, 96, 22) + rotZ(+90)(3, 0, 1) = (64, 99, 23)
+        assertEquals(64f, lockedChild!!.first.x, 1e-4f)
+        assertEquals(99f, lockedChild.first.y, 1e-4f)
+        assertEquals(23f, lockedChild.first.z, 1e-4f)
+
+        // 3. Zero UUID targetId -> falls back to root prim.
+        rig.applySitCamera(Vec3(-2f, 0f, 1f), Vec3(1f, 0f, 0.5f), forceMouselook = false, targetId = UUID(0L, 0L))
+        val zeroFallback = rig.updateSitFrame(scene, fallbackParentLocalId = 300L, nowNanos = nowNanos)
+        assertNotNull(zeroFallback)
+        assertEquals(rootPos, zeroFallback!!.first)
+
+        // 4. Child prim with incomplete parent chain (missing parentId 999) -> falls back to root prim.
+        scene.putForTest(
+            SimObject(
+                localId = 302L,
+                fullId = orphanChildId,
+                parentId = 999L,
+                pcode = PCode.PRIM,
+                position = Vec3(5f, 5f, 5f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(1f, 1f, 1f),
+            ),
+        )
+        rig.applySitCamera(Vec3(-2f, 0f, 1f), Vec3(1f, 0f, 0.5f), forceMouselook = false, targetId = orphanChildId)
+        val orphanFallback = rig.updateSitFrame(scene, fallbackParentLocalId = 300L, nowNanos = nowNanos)
+        assertNotNull(orphanFallback)
+        assertEquals(rootPos, orphanFallback!!.first)
     }
 
     @Test
@@ -639,7 +951,7 @@ class AvatarSitHandshakeTest {
                 assertFalse("Avatar must remain standing while walking to distant seat", session.isSeated.value)
 
                 // Arrive at target and confirm AgentSit.
-                session.setAgentPositionForTest(expectedWorldTarget)
+                moveOwnAvatarForTest(session, expectedWorldTarget)
                 session.stepAutoPilot()
                 grid.awaitCondition(what = "AgentSit sent upon arrival at distant seat") { grid.agentSitCount.get() == 2 }
                 val _ = session.isSeated.awaitState(what = "seated at distant seat") { it }
@@ -858,9 +1170,7 @@ class AvatarSitHandshakeTest {
                 val localOffset = Vec3(0f, 0f, 0.55f)
                 val expectedWorldTarget = benchWorldPos + benchWorldRot.rotate(localOffset)
                 val nearAgentPos = Vec3(expectedWorldTarget.x - 0.5f, expectedWorldTarget.y, expectedWorldTarget.z)
-                val ownAvatar = session.scene.get(40L)!!
-                session.scene.putForTest(ownAvatar.copy(position = nearAgentPos))
-                session.setAgentPositionForTest(nearAgentPos)
+                moveOwnAvatarForTest(session, nearAgentPos)
                 val benchId = UUID(0x1234, 1L)
                 val responsesIssued = java.util.concurrent.atomic.AtomicInteger(0)
 
@@ -1216,7 +1526,7 @@ class AvatarSitHandshakeTest {
                 )
 
                 // Arrival still completes the pending object sit cleanly.
-                session.setAgentPositionForTest(expectedWorldTarget)
+                moveOwnAvatarForTest(session, expectedWorldTarget)
                 session.stepAutoPilot()
                 grid.awaitCondition(what = "AgentSit sent after passive camera drags") { it.agentSitCount.get() == 1 }
                 val _ = session.isSeated.awaitState(what = "avatar seated after passive camera drags") { it }
@@ -1228,7 +1538,7 @@ class AvatarSitHandshakeTest {
                     scene.get(40L)?.takeIf { it.parentId == 0L }
                 }
                 val farPos = Vec3(expectedWorldTarget.x - 10f, expectedWorldTarget.y, expectedWorldTarget.z)
-                session.setAgentPositionForTest(farPos)
+                moveOwnAvatarForTest(session, farPos)
 
                 assertTrue(session.sitOn(benchId))
                 val _ = session.autoPilot.awaitStateValue(what = "second walk-to-sit autopilot active") { state ->
@@ -1338,5 +1648,104 @@ class AvatarSitHandshakeTest {
                 scope.cancel()
             }
         }
+    }
+
+    @Test
+    fun confirmSitClearsFlightDirectionalMovementAndSprintFlagsAndSendsAgentUpdate() = runBlocking {
+        MockGrid().start().use { grid ->
+            val http = UrlConnectionHttp(app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val login = LoginClient.login(
+                    http,
+                    LoginRequest(Grid("mock", "Mock", grid.loginUrl), "Sit Move Clear", "pw", deviceId = "sit-move-clear"),
+                )
+                val session = createTestViewerSession(http, scope)
+                session.connect(login)
+                val _ = session.scene.awaitObject(40L)
+
+                val directionalAndSprintMask =
+                    AgentControl.AT_POS or
+                        AgentControl.AT_NEG or
+                        AgentControl.LEFT_POS or
+                        AgentControl.LEFT_NEG or
+                        AgentControl.UP_POS or
+                        AgentControl.UP_NEG or
+                        AgentControl.TURN_LEFT or
+                        AgentControl.TURN_RIGHT or
+                        AgentControl.YAW_POS or
+                        AgentControl.YAW_NEG or
+                        AgentControl.FAST_AT or
+                        AgentControl.FAST_LEFT or
+                        AgentControl.FAST_UP
+
+                // Fly forward with strafe, climb, turn, sprint, and mouselook active before sitting on an object.
+                session.setMovement(
+                    forward = 1,
+                    strafe = -1,
+                    up = 1,
+                    turn = -1,
+                    fly = true,
+                    fast = true,
+                    mouselook = true,
+                )
+                assertTrue(session.isFlying.value)
+                assertEquals(1, session.locomotion.value.forward)
+                assertEquals(-1, session.locomotion.value.strafe)
+                assertEquals(1, session.locomotion.value.up)
+                assertEquals(-1, session.locomotion.value.turn)
+                assertTrue(session.locomotion.value.isRunning)
+
+                val benchId = UUID(0x1234, 1L)
+                grid.sitResponseProvider = { id, _ ->
+                    Incoming.AvatarSitResponse(
+                        targetId = id,
+                        autoPilot = false,
+                        sitPosition = Vec3(0f, 0f, 0.55f),
+                        sitRotation = Quat.IDENTITY,
+                        cameraEyeOffset = Vec3.ZERO,
+                        cameraAtOffset = Vec3.ZERO,
+                        forceMouselook = false,
+                    )
+                }
+
+                grid.controlFlagsReceived.clear()
+                assertTrue("Object sit must remain allowed while flying", session.sitOn(benchId))
+                grid.awaitCondition(what = "AgentSit sent and cleared AgentUpdate received") {
+                    it.agentSitCount.get() >= 1 &&
+                        it.controlFlagsReceived.any { flags ->
+                            (flags and AgentControl.MOUSELOOK) != 0L &&
+                                (flags and AgentControl.FLY) == 0L &&
+                                (flags and directionalAndSprintMask) == 0L
+                        }
+                }
+                val _ = session.isSeated.awaitState(what = "avatar seated on object") { it }
+
+                val loco = session.locomotion.value
+                assertFalse("confirmSit must clear flight", session.isFlying.value)
+                assertFalse(loco.isFlying)
+                assertEquals(0, loco.forward)
+                assertEquals(0, loco.strafe)
+                assertEquals(0, loco.up)
+                assertEquals(0, loco.turn)
+                assertFalse("confirmSit must clear locomotion isRunning", loco.isRunning)
+
+                session.logout()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    /**
+     * Moves both the own-avatar `SceneStore` entry (localId 40) and `ViewerSession._agentPosition`.
+     * Updating only `_agentPosition` races with `agentUpdateLoop()` -> `followOwnAvatar()`, which
+     * overwrites `_agentPosition` from `SceneStore` and can prevent `stepAutoPilot()` from
+     * observing arrival under CPU contention.
+     */
+    private fun moveOwnAvatarForTest(session: ViewerSession, pos: Vec3) {
+        val ownAvatar = checkNotNull(session.scene.get(40L)) { "Expected own avatar (localId=40) in scene" }
+        session.scene.putForTest(ownAvatar.copy(position = pos))
+        session.setAgentPositionForTest(pos)
     }
 }

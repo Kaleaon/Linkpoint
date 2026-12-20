@@ -7,6 +7,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -20,7 +22,10 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.ui.BodyShapeStudioSheet
 import app.linkpoint.viewer.ui.BuildStudioSheet
+import app.linkpoint.viewer.ui.EepEditorDialog
+import app.linkpoint.viewer.ui.OutfitLookbookSheet
 import app.linkpoint.viewer.ui.PhototoolsDrawer
 import app.linkpoint.viewer.ui.PoserDrawer
 import app.linkpoint.viewer.ui.QuickPrefsDrawer
@@ -38,7 +43,7 @@ import org.robolectric.annotation.Config
  * expand/collapse content descriptions, and toggle callbacks.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ThemedToolPanelCollapseButtonRobolectricTest {
 
     @get:Rule
@@ -49,6 +54,8 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
         val collapseLabel = app.getString(R.string.world_tool_dock_collapse)
         val expandLabel = app.getString(R.string.world_tool_dock_expand)
+        val expandedState = app.getString(R.string.a11y_state_expanded)
+        val collapsedState = app.getString(R.string.a11y_state_collapsed)
         var collapsed by mutableStateOf(false)
         var toggleCount = 0
         val captured = mutableListOf<UiInteractionSound>()
@@ -85,6 +92,10 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertContentDescriptionEquals(collapseLabel)
+        assertEquals(
+            expandedState,
+            toggleButton.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
         val _ = composeRule.onNodeWithTag("sample_panel_body").assertIsDisplayed()
 
         val _ = toggleButton.performClick()
@@ -93,6 +104,10 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         assertEquals(1, toggleCount)
         assertEquals(listOf(UiInteractionSound.TOGGLE_OFF), captured)
         val _ = toggleButton.assertContentDescriptionEquals(expandLabel)
+        assertEquals(
+            collapsedState,
+            toggleButton.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
         composeRule.onNodeWithTag("sample_panel_body").assertDoesNotExist()
 
         captured.clear()
@@ -102,6 +117,10 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         assertEquals(2, toggleCount)
         assertEquals(listOf(UiInteractionSound.TOGGLE_ON), captured)
         val _ = toggleButton.assertContentDescriptionEquals(collapseLabel)
+        assertEquals(
+            expandedState,
+            toggleButton.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
         val _ = composeRule.onNodeWithTag("sample_panel_body").assertIsDisplayed()
     }
 
@@ -195,8 +214,57 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         }
     }
 
+    @Test
+    fun bodyShapeStudioSheetPreservesCollapseButtonTagStateAndToggle() {
+        assertPanelCollapseContract(
+            tag = "shape_sheet_toggle",
+            expandLabelRes = R.string.settings_outfits_appearance_expand_sheet,
+            collapseLabelRes = R.string.settings_outfits_appearance_collapse_sheet,
+        ) { app, collapsed, onToggle ->
+            BodyShapeStudioSheet(
+                host = app.host,
+                onClose = {},
+                embeddedInSheet = true,
+                collapsedOverride = collapsed,
+                onToggleCollapsedOverride = onToggle,
+            )
+        }
+    }
+
+    @Test
+    fun eepEditorDialogPreservesCollapseButtonTagStateAndToggle() {
+        assertPanelCollapseContract(
+            tag = "eep_peek_toggle",
+            expandLabelRes = R.string.world_eep_editor_peek_expand,
+            collapseLabelRes = R.string.world_eep_editor_peek_collapse,
+        ) { app, collapsed, onToggle ->
+            EepEditorDialog(
+                host = app.host,
+                onDismiss = {},
+                embeddedInSheet = true,
+                collapsedOverride = collapsed,
+                onToggleCollapsedOverride = onToggle,
+            )
+        }
+    }
+
+    @Test
+    fun outfitLookbookSheetPreservesCollapseButtonTagStateAndToggle() {
+        assertPanelCollapseContract(tag = "outfit_lookbook_collapse_toggle") { app, collapsed, onToggle ->
+            OutfitLookbookSheet(
+                host = app.host,
+                onClose = {},
+                embeddedInSheet = true,
+                collapsedOverride = collapsed,
+                onToggleCollapsedOverride = onToggle,
+            )
+        }
+    }
+
     private fun assertPanelCollapseContract(
         tag: String,
+        expandLabelRes: Int = R.string.world_tool_dock_expand,
+        collapseLabelRes: Int = R.string.world_tool_dock_collapse,
         content: @androidx.compose.runtime.Composable (
             app: TestLinkpointApp,
             collapsed: Boolean,
@@ -204,8 +272,10 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         ) -> Unit,
     ) {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
-        val collapseLabel = app.getString(R.string.world_tool_dock_collapse)
-        val expandLabel = app.getString(R.string.world_tool_dock_expand)
+        val collapseLabel = app.getString(collapseLabelRes)
+        val expandLabel = app.getString(expandLabelRes)
+        val expandedState = app.getString(R.string.a11y_state_expanded)
+        val collapsedState = app.getString(R.string.a11y_state_collapsed)
         var collapsed by mutableStateOf(false)
         var toggleCount = 0
         val captured = mutableListOf<UiInteractionSound>()
@@ -227,6 +297,10 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertContentDescriptionEquals(collapseLabel)
+        assertEquals(
+            expandedState,
+            toggleButton.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
 
         captured.clear()
         val _ = toggleButton.performClick()
@@ -235,6 +309,10 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         assertEquals(1, toggleCount)
         assertEquals(listOf(UiInteractionSound.TOGGLE_OFF), captured)
         val _ = toggleButton.assertContentDescriptionEquals(expandLabel)
+        assertEquals(
+            collapsedState,
+            toggleButton.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
 
         captured.clear()
         val _ = toggleButton.performClick()
@@ -243,5 +321,9 @@ class ThemedToolPanelCollapseButtonRobolectricTest {
         assertEquals(2, toggleCount)
         assertEquals(listOf(UiInteractionSound.TOGGLE_ON), captured)
         val _ = toggleButton.assertContentDescriptionEquals(collapseLabel)
+        assertEquals(
+            expandedState,
+            toggleButton.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
     }
 }

@@ -115,12 +115,14 @@ class RenderMemoryBudgetTest {
         val profile2Gb = DeviceMemoryProfile(2L * gib, isLowRamDevice = false, maxJavaHeapBytes = largeHeapBytes)
         val profile3Gb = DeviceMemoryProfile(3L * gib, isLowRamDevice = false, maxJavaHeapBytes = largeHeapBytes)
         val profile4Gb = DeviceMemoryProfile(4L * gib, isLowRamDevice = false, maxJavaHeapBytes = largeHeapBytes)
+        val profile6Gb = DeviceMemoryProfile(6L * gib, isLowRamDevice = false, maxJavaHeapBytes = largeHeapBytes)
         val profile8Gb = DeviceMemoryProfile(8L * gib, isLowRamDevice = false, maxJavaHeapBytes = largeHeapBytes)
 
         assertEquals(96, RenderMemoryBudget.effectiveVramBudgetMb(512, profile2GbLowRam))
         assertEquals(128, RenderMemoryBudget.effectiveVramBudgetMb(512, profile2Gb))
         assertEquals(192, RenderMemoryBudget.effectiveVramBudgetMb(512, profile3Gb))
         assertEquals(256, RenderMemoryBudget.effectiveVramBudgetMb(512, profile4Gb))
+        assertEquals(512, RenderMemoryBudget.effectiveVramBudgetMb(1024, profile6Gb))
         assertEquals(512, RenderMemoryBudget.effectiveVramBudgetMb(512, profile8Gb))
         assertEquals(1024, RenderMemoryBudget.effectiveVramBudgetMb(1024, profile8Gb))
     }
@@ -133,7 +135,7 @@ class RenderMemoryBudgetTest {
             Triple(3L * gib, false, 192),
             Triple(4L * gib, false, 256),
             Triple(4L * gib, true, 128),
-            Triple(6L * gib, false, 768),
+            Triple(6L * gib, false, 512),
             Triple(8L * gib, false, 1024),
         )
         for (heapBytes in listOf(192L * mib, 256L * mib, 512L * mib, 1024L * mib)) {
@@ -167,7 +169,7 @@ class RenderMemoryBudgetTest {
     }
 
     @Test
-    fun `Materials clampCacheCaps never raises CONSTRAINED material caches above RenderTierPolicy 768 slots`() {
+    fun `Materials clampCacheCaps never raises CONSTRAINED material caches above RenderTierPolicy 640 slots`() {
         val highEndBudget = MemoryBudgetProfile.forDevice(
             maxHeapBytes = 1024L * mib,
             totalDeviceRamBytes = 8L * gib,
@@ -184,8 +186,9 @@ class RenderMemoryBudgetTest {
         assertEquals(RenderTierPolicy.CONSTRAINED_MAX_UNLIT_INSTANCES, clampedConstrained.maxUnlit)
         assertEquals(RenderTierPolicy.CONSTRAINED_MAX_LIT_INSTANCES, clampedConstrained.maxLit)
         assertEquals(RenderTierPolicy.CONSTRAINED_MAX_LIT_MASKED_INSTANCES, clampedConstrained.maxLitMasked)
+        assertEquals(0, clampedConstrained.maxLitBlend)
         assertEquals(RenderTierPolicy.CONSTRAINED_MAX_LIT_BLEND_INSTANCES, clampedConstrained.maxLitBlend)
-        assertEquals(768, clampedConstrained.total)
+        assertEquals(640, clampedConstrained.total)
 
         val clampedStandard = Materials.clampCacheCaps(
             deviceTier = DeviceTier.STANDARD,
@@ -212,6 +215,8 @@ class RenderMemoryBudgetTest {
             )
             assertTrue(budget.gpuPrimCacheEntries >= BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_ENTRIES)
             assertTrue(budget.gpuPrimCacheBytes >= BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_BYTES)
+            assertTrue(budget.gpuFoliageCacheEntries >= BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_ENTRIES)
+            assertTrue(budget.gpuFoliageCacheBytes >= BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_BYTES)
             assertTrue(budget.gpuMeshCacheEntries >= BoundedGpuGeometryCache.DEFAULT_MAX_MESH_ENTRIES)
             assertTrue(budget.gpuMeshCacheBytes >= BoundedGpuGeometryCache.DEFAULT_MAX_MESH_BYTES)
             assertTrue(budget.gpuRiggedMeshCacheEntries >= BoundedGpuGeometryCache.DEFAULT_MAX_RIGGED_MESH_ENTRIES)
@@ -326,6 +331,32 @@ class RenderMemoryBudgetTest {
         assertNull(cache["m3"])
         assertNotNull(cache["m4"])
         assertNotNull(cache["m5"])
+
+        // Resizing to 0 (e.g., downgrade to CONSTRAINED) evicts all retained entries.
+        cache.resize(0)
+        assertEquals(0, cache.maxEntries)
+        assertEquals(0, cache.size)
+        assertEquals(listOf(1, 2, 3, 4, 5), retired.map { it.id })
+    }
+
+    @Test
+    fun `BoundedMaterialCache with maxEntries 0 retains no entries and re-enables caching on resize`() {
+        val retired = ArrayList<FakeMaterial>()
+        val cache = BoundedMaterialCache<String, FakeMaterial>(maxEntries = 0) { _, mi ->
+            retired += mi
+        }
+        assertEquals(0, cache.maxEntries)
+        val created = cache.getOrPut("m1") { FakeMaterial(1) }
+        assertEquals(1, created.id)
+        assertEquals(0, cache.size)
+        assertNull(cache["m1"])
+        assertEquals(listOf(1), retired.map { it.id })
+
+        cache.resize(2)
+        assertEquals(2, cache.maxEntries)
+        val cached = cache.getOrPut("m2") { FakeMaterial(2) }
+        assertEquals(1, cache.size)
+        assertEquals(cached, cache["m2"])
     }
 
     @Test

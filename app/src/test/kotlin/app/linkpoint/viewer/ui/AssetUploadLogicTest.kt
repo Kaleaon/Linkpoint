@@ -9,6 +9,7 @@ import app.linkpoint.core.scene.AnimDecoder
 import app.linkpoint.core.scene.BvhEncodeOptions
 import app.linkpoint.core.scene.ColladaToGltfOptions
 import app.linkpoint.core.scene.LlMesh
+import app.linkpoint.viewer.R
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +20,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.UUID
 
 class AssetUploadLogicTest {
@@ -102,7 +104,41 @@ class AssetUploadLogicTest {
             UploadAssetKind.TEXT,
             AssetUploadLogic.detectKind("door.lsl", "default { state_entry() {} }".toByteArray(), UploadAssetKind.MESH),
         )
+        assertEquals(
+            UploadAssetKind.TEXT,
+            AssetUploadLogic.detectKind("greeter.slua", "local x = 1\nll.Say(0, 'hi')".toByteArray(), UploadAssetKind.MESH),
+        )
+        assertEquals(
+            UploadAssetKind.TEXT,
+            AssetUploadLogic.detectKind("controller.luau", "local function run()\nend".toByteArray(), UploadAssetKind.MESH),
+        )
         assertEquals(6, UploadAssetKind.MESH.defaultFolderType)
+    }
+
+    @Test
+    fun inspectTextDistinguishesSluaLslAndPlainNotecards() {
+        val sluaBytes = "-- SLua\nlocal function main()\n    ll.Say(0, \"hello\")\nend\n".toByteArray(Charsets.UTF_8)
+        val sluaInspection = AssetUploadLogic.inspectText(sluaBytes, "greeter.slua")
+        assertTrue(sluaInspection.isSluaScript)
+        assertFalse(sluaInspection.isLslScript)
+        assertTrue(sluaInspection.isScript)
+
+        val luauInspection = AssetUploadLogic.inspectText("local n = 1".toByteArray(Charsets.UTF_8), "helper.luau")
+        assertTrue(luauInspection.isSluaScript)
+        assertFalse(luauInspection.isLslScript)
+        assertTrue(luauInspection.isScript)
+
+        val lslBytes = "default\n{\n    state_entry() { llSay(0, \"hi\"); }\n}\n".toByteArray(Charsets.UTF_8)
+        val lslInspection = AssetUploadLogic.inspectText(lslBytes, "door.lsl")
+        assertTrue(lslInspection.isLslScript)
+        assertFalse(lslInspection.isSluaScript)
+        assertTrue(lslInspection.isScript)
+
+        val notecardBytes = "Welcome to our sim!\nPlease enjoy your stay.\n".toByteArray(Charsets.UTF_8)
+        val notecardInspection = AssetUploadLogic.inspectText(notecardBytes, "welcome.txt")
+        assertFalse(notecardInspection.isLslScript)
+        assertFalse(notecardInspection.isSluaScript)
+        assertFalse(notecardInspection.isScript)
     }
 
     @Test
@@ -302,6 +338,62 @@ class AssetUploadLogicTest {
     }
 
     @Test
+    fun inspectAnimationCompilesPoserBvhWithSlBasisZeroHipDeltaAndStrippedUnmovedLimbs() {
+        val poserBvh = """
+            HIERARCHY
+            ROOT hips
+            {
+              OFFSET 0.0 40.0 0.0
+              CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+              JOINT spine1
+              {
+                OFFSET 0.0 10.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 5.0 0.0
+                }
+              }
+              JOINT lThigh
+              {
+                OFFSET 4.0 -2.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 -18.0 0.0
+                }
+              }
+            }
+            MOTION
+            Frames: 3
+            Frame Time: 0.25
+            0.0 40.0 0.0  0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0
+            0.0 42.0 0.0  0.0 0.0 90.0  0.0 90.0 0.0  0.0 0.0 0.0
+            0.0 40.0 0.0  0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val inspection = AssetUploadLogic.inspectAnimation(
+            bytes = poserBvh,
+            fileName = "poser_wave.bvh",
+            bvhOptions = BvhEncodeOptions(priority = 4, loop = false),
+        )
+        assertTrue(inspection.isBvhSource)
+        assertNull(inspection.warning)
+        assertEquals(3, inspection.frameCount)
+        assertEquals(2, inspection.jointCount)
+        assertNotNull(inspection.encodedAnimBytes)
+
+        val decoded = AnimDecoder.decode(inspection.encodedAnimBytes!!)
+        assertEquals(listOf("mPelvis", "mChest"), decoded.joints.map { it.name })
+        // Frame 0 pelvis position delta is zero despite 40-inch starting hip height.
+        assertEquals(0f, decoded.joints[0].positions[0].position.z, 1e-3f)
+        assertEquals(2f * 0.0254f, decoded.joints[0].positions[1].position.z, 1e-3f)
+        // Yaw (Yrotation=90) -> SL Z; pitch (Xrotation=90) -> SL Y.
+        assertEquals(0.7071f, decoded.joints[0].rotations[1].rotation.z, 1e-2f)
+        assertEquals(0.7071f, decoded.joints[1].rotations[1].rotation.y, 1e-2f)
+    }
+
+    @Test
     fun inspectsWavPcmAndRequiresTranscodedVorbisBeforeQuote() {
         val dataSize = 88200
         val wav =
@@ -401,7 +493,7 @@ class AssetUploadLogicTest {
         val validOgg = buildSyntheticOgg(sampleRate = 44_100, totalSamples = 44_100L * 5L)
         val validInfo = AssetUploadLogic.inspectSound(validOgg, "chime.ogg")
         assertTrue(validInfo.isGridUploadable)
-        assertNull(validInfo.warning)
+        assertNull(validInfo.warningIssue)
         assertEquals(44_100, validInfo.sampleRateHz)
         assertEquals(5.0f, validInfo.durationSec)
         assertTrue(
@@ -419,7 +511,7 @@ class AssetUploadLogicTest {
         val wrongRateOgg = buildSyntheticOgg(sampleRate = 48_000, totalSamples = 48_000L * 2L)
         val wrongRateInfo = AssetUploadLogic.inspectSound(wrongRateOgg, "wrong_rate.ogg")
         assertFalse(wrongRateInfo.isGridUploadable)
-        assertNotNull(wrongRateInfo.warning)
+        assertNotNull(wrongRateInfo.warningIssue)
         assertFalse(
             AssetUploadLogic.isReadyForGridUpload(
                 kind = UploadAssetKind.SOUND,
@@ -435,7 +527,7 @@ class AssetUploadLogicTest {
         val tooLongOgg = buildSyntheticOgg(sampleRate = 44_100, totalSamples = 44_100L * 35L)
         val tooLongInfo = AssetUploadLogic.inspectSound(tooLongOgg, "too_long.ogg")
         assertFalse(tooLongInfo.isGridUploadable)
-        assertNotNull(tooLongInfo.warning)
+        assertNotNull(tooLongInfo.warningIssue)
         assertFalse(
             AssetUploadLogic.isReadyForGridUpload(
                 kind = UploadAssetKind.SOUND,
@@ -451,7 +543,7 @@ class AssetUploadLogicTest {
         val corruptOgg = "OggS-not-vorbis".toByteArray(Charsets.US_ASCII)
         val corruptInfo = AssetUploadLogic.inspectSound(corruptOgg, "corrupt.ogg")
         assertFalse(corruptInfo.isGridUploadable)
-        assertNotNull(corruptInfo.warning)
+        assertNotNull(corruptInfo.warningIssue)
         assertFalse(
             AssetUploadLogic.isReadyForGridUpload(
                 kind = UploadAssetKind.SOUND,
@@ -534,7 +626,15 @@ class AssetUploadLogicTest {
         val insufficient = AssetUploadLogic.validateUploadFeeBalance(quotedFeeLinden = 23, currentBalance = 10)
         assertEquals(PaymentValidationResult.InsufficientBalance(available = 10, requested = 23), insufficient)
         assertFalse(LindenPaymentModalDefaults.canTransmitMoneyTransfer(PaymentModalStep.CONFIRM, insufficient))
-        assertTrue(LindenPaymentModalDefaults.validationMessage(insufficient)!!.contains("L$ 23"))
+        assertEquals(R.string.commerce_linden_payment_error_insufficient_balance, LindenPaymentModalDefaults.validationMessageRes(insufficient))
+        assertEquals(
+            "L$ 23|L$ 10",
+            LindenPaymentModalDefaults.validationMessage(
+                validation = insufficient,
+                resolveString = { _, args -> args.joinToString("|") },
+                locale = Locale.US,
+            ),
+        )
 
         // Unavailable balance blocks paid upload confirmation
         val unavailable = AssetUploadLogic.validateUploadFeeBalance(quotedFeeLinden = 10, currentBalance = null)

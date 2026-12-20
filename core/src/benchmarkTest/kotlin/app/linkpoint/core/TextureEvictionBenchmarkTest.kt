@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.benchmark.BenchmarkReporter
 import app.linkpoint.core.image.TextureEviction
 import app.linkpoint.core.image.TextureLruTracker
 import org.junit.Assert.assertTrue
@@ -18,13 +19,16 @@ class TextureEvictionBenchmarkTest {
 
         data class BenchResult(
             val label: String,
+            val metricName: String,
             val baselineUsPerUpload: Double,
             val trackerUsPerUpload: Double,
+            val trackerFrameUsPerUpload: DoubleArray,
             val speedup: Double,
         )
 
         fun runCase(
             label: String,
+            metricName: String,
             residentCount: Int,
             atCap: Boolean,
         ): BenchResult {
@@ -74,7 +78,7 @@ class TextureEvictionBenchmarkTest {
                 return elapsedNs
             }
 
-            fun runTracker(frames: Int): Long {
+            fun runTracker(frames: Int): Pair<Long, DoubleArray> {
                 val tracker = TextureLruTracker()
                 var nextId = 1
                 for (i in 0 until residentCount) {
@@ -83,8 +87,10 @@ class TextureEvictionBenchmarkTest {
                 }
 
                 var sink = 0L
-                val startNs = System.nanoTime()
-                repeat(frames) {
+                val frameUsPerUpload = DoubleArray(frames)
+                var totalNs = 0L
+                for (frameIdx in 0 until frames) {
+                    val frameStartNs = System.nanoTime()
                     tracker.beginFrame()
                     repeat(uploadsPerFrame) {
                         tracker.evictFor(perTexBytes, budget) { sink++ }
@@ -92,10 +98,12 @@ class TextureEvictionBenchmarkTest {
                             tracker.recordInsert(id(nextId++), perTexBytes, markUsedThisFrame = true)
                         }
                     }
+                    val frameNs = System.nanoTime() - frameStartNs
+                    totalNs += frameNs
+                    frameUsPerUpload[frameIdx] = frameNs.toDouble() / uploadsPerFrame / 1_000.0
                 }
-                val elapsedNs = System.nanoTime() - startNs
                 if (sink == Long.MIN_VALUE) println(sink)
-                return elapsedNs
+                return totalNs to frameUsPerUpload
             }
 
             // JIT warmup
@@ -103,24 +111,26 @@ class TextureEvictionBenchmarkTest {
             val _ = runTracker(warmupFrames)
 
             val baselineNs = runBaseline(measureFrames)
-            val trackerNs = runTracker(measureFrames)
+            val (trackerNs, trackerFrameUsPerUpload) = runTracker(measureFrames)
             val baselineUs = baselineNs.toDouble() / totalUploads / 1_000.0
             val trackerUs = trackerNs.toDouble() / totalUploads / 1_000.0
             val speedup = baselineNs.toDouble() / trackerNs.coerceAtLeast(1L).toDouble()
-            return BenchResult(label, baselineUs, trackerUs, speedup)
+            return BenchResult(label, metricName, baselineUs, trackerUs, trackerFrameUsPerUpload, speedup)
         }
 
         val results = listOf(
-            runCase("T=500 under-budget", residentCount = 500, atCap = false),
-            runCase("T=500 at-256MiB-cap", residentCount = 500, atCap = true),
-            runCase("T=2000 under-budget", residentCount = 2_000, atCap = false),
-            runCase("T=2000 at-256MiB-cap", residentCount = 2_000, atCap = true),
+            runCase("T=500 under-budget", "tracker_t500_under_budget", residentCount = 500, atCap = false),
+            runCase("T=500 at-256MiB-cap", "tracker_t500_at_cap", residentCount = 500, atCap = true),
+            runCase("T=2000 under-budget", "tracker_t2000_under_budget", residentCount = 2_000, atCap = false),
+            runCase("T=2000 at-256MiB-cap", "tracker_t2000_at_cap", residentCount = 2_000, atCap = true),
         )
 
         for (r in results) {
-            println(
-                "BENCH TextureLruTracker [%s]: baseline=%.2f us/upload, tracker=%.3f us/upload, speedup=%.1fx"
-                    .format(r.label, r.baselineUsPerUpload, r.trackerUsPerUpload, r.speedup),
+            BenchmarkReporter.recordSamples(
+                suite = "TextureEvictionBenchmarkTest",
+                metric = r.metricName,
+                unit = "us/upload",
+                samples = r.trackerFrameUsPerUpload,
             )
         }
 

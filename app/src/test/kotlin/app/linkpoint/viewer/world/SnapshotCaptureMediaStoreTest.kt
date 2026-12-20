@@ -176,7 +176,11 @@ class SnapshotCaptureMediaStoreTest {
                 mimeType = "image/jpeg",
             )
 
-            assertEquals("success.jpg", result)
+            assertEquals("success.jpg", result?.fileName)
+            assertEquals(
+                Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "1"),
+                result?.contentUri,
+            )
             assertArrayEquals(payload, tempFile.readBytes())
             assertEquals(1, provider.insertedValues.size)
             assertEquals(1, provider.insertedValues.single().getAsInteger(MediaStore.Images.Media.IS_PENDING))

@@ -12,6 +12,9 @@ import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.tools.GestureAsset
+import app.linkpoint.core.tools.GestureAuthoringError
+import app.linkpoint.core.tools.GestureAuthoringIoException
+import app.linkpoint.core.tools.GestureAuthoringValidationException
 import app.linkpoint.core.tools.GestureEngine
 import app.linkpoint.core.tools.GestureStep
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -27,6 +31,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class GestureAuthoringSessionTest {
@@ -187,8 +192,8 @@ class GestureAuthoringSessionTest {
             val animId = UUID.randomUUID()
             val draft = GestureAsset(
                 version = 2,
-                key = 0,
-                mask = 0,
+                key = GestureEngine.KEY_F2,
+                mask = GestureEngine.MASK_CONTROL,
                 trigger = "/wave",
                 replaceWith = "waves hello",
                 steps = listOf(
@@ -240,11 +245,15 @@ class GestureAuthoringSessionTest {
             assertEquals("/wave", active!!.trigger)
             assertEquals("waves hello", active.replaceWith)
             assertEquals(draft.steps, active.steps)
+            assertEquals(GestureEngine.KEY_F2, active.key)
+            assertEquals(GestureEngine.MASK_CONTROL, active.mask)
             assertTrue(active.loaded)
 
             // Now edit the active gesture and verify _activeGestures refreshes immediately
             nextAssetRef.set(updatedAssetId)
             val edited = draft.copy(
+                key = GestureEngine.KEY_F5,
+                mask = GestureEngine.MASK_SHIFT,
                 trigger = "/hey",
                 replaceWith = "greets warmly",
                 steps = listOf(GestureStep.Chat("Hey there!")),
@@ -258,6 +267,22 @@ class GestureAuthoringSessionTest {
             assertEquals("/hey", refreshedActive.trigger)
             assertEquals("greets warmly", refreshedActive.replaceWith)
             assertEquals(edited.steps, refreshedActive.steps)
+            assertEquals(GestureEngine.KEY_F5, refreshedActive.key)
+            assertEquals(GestureEngine.MASK_SHIFT, refreshedActive.mask)
+
+            // Verify fetchAndParseGestureAsset / loadGestureAsset preserves key and mask on activation
+            session.deactivateGesture(createdItemId)
+            session.activateGesture(savedItem.copy(assetId = updatedAssetId))
+            kotlinx.coroutines.withTimeout(3_000L) {
+                while (session.activeGestures.value.none { it.itemId == createdItemId && it.loaded }) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+            val hydrated = session.activeGestures.value.firstOrNull { it.itemId == createdItemId }
+            assertNotNull(hydrated)
+            assertTrue(hydrated!!.loaded)
+            assertEquals(GestureEngine.KEY_F5, hydrated.key)
+            assertEquals(GestureEngine.MASK_SHIFT, hydrated.mask)
 
             // Verify matchChatTrigger matches the new trigger right away
             val match = GestureEngine.matchChatTrigger("/hey friend", session.activeGestures.value)
@@ -324,7 +349,8 @@ class GestureAuthoringSessionTest {
             try {
                 val _ = session.saveGestureAsset(libraryGesture, GestureAsset(trigger = "/lib"))
                 fail("Expected Library gesture save to be blocked")
-            } catch (e: IllegalArgumentException) {
+            } catch (e: GestureAuthoringValidationException) {
+                assertEquals(GestureAuthoringError.LIBRARY_GESTURE_READ_ONLY, e.error)
                 assertTrue(e.message.orEmpty().contains("Library", ignoreCase = true))
             }
 
@@ -341,9 +367,115 @@ class GestureAuthoringSessionTest {
             try {
                 val _ = session.saveGestureAsset(noModGesture, GestureAsset(trigger = "/nomod"))
                 fail("Expected no-modify gesture save to be blocked")
-            } catch (e: IllegalArgumentException) {
+            } catch (e: GestureAuthoringValidationException) {
+                assertEquals(GestureAuthoringError.NO_MODIFY_PERMISSION, e.error)
+                assertEquals("NoMod Wave", e.itemName)
                 assertTrue(e.message.orEmpty().contains("modify", ignoreCase = true))
             }
+
+            // Missing capability returns typed CAPABILITY_UNAVAILABLE IOException
+            val modGesture = noModGesture.copy(ownerMask = InventoryPermissions.PERM_ALL)
+            try {
+                val _ = session.createGestureAsync(libraryGesturesId, "Lib Create")
+                fail("Expected Library folder gesture creation to be blocked")
+            } catch (e: GestureAuthoringValidationException) {
+                assertEquals(GestureAuthoringError.LIBRARY_FOLDER_READ_ONLY, e.error)
+            }
+
+            // HTTP 404 from step 1 returns typed UPDATE_REQUEST_HTTP_ERROR
+            try {
+                val _ = session.saveGestureAsset(modGesture, GestureAsset(trigger = "/http404"))
+                fail("Expected HTTP 404 update request failure")
+            } catch (e: GestureAuthoringIoException) {
+                assertEquals(GestureAuthoringError.UPDATE_REQUEST_HTTP_ERROR, e.error)
+                assertEquals(404, e.httpStatus)
+            }
+        } finally {
+            session.logout()
+            sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun createGestureAsyncHonorsInjectableUdpTimeoutAndPollOverrides() = runBlocking {
+        val sim = FakeSim()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fetchCount = AtomicInteger(0)
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs)
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = request("POST", url, body, contentType, headers, timeoutMs)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when (url) {
+                "http://sim.test/seed" -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://sim.test/inv")).toByteArray(),
+                )
+
+                "http://sim.test/inv" -> {
+                    fetchCount.incrementAndGet()
+                    val resp = mapOf(
+                        "folders" to listOf(
+                            mapOf(
+                                "folder_id" to gesturesFolderId,
+                                "owner_id" to sim.agent,
+                                "version" to 1,
+                                "descendents" to 0,
+                                "categories" to emptyList<Any>(),
+                                "items" to emptyList<Any>(),
+                            ),
+                        ),
+                    )
+                    HttpResponse(200, Llsd.toXml(resp).toByteArray())
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+        val session = createTestViewerSession(http = http, scope = scope).apply {
+            udpInventoryCreateTimeoutMs = 40L
+            udpInventoryFallbackPollAttempts = 2
+            udpInventoryFallbackPollDelayMs = 15L
+        }
+        try {
+            session.connect(buildLogin(sim, "http://sim.test/seed"))
+            val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2 cap") {
+                "FetchInventoryDescendents2" in it
+            }
+
+            try {
+                withTimeout(1_000L) {
+                    val _ = session.createGestureAsync(
+                        folderId = gesturesFolderId,
+                        name = "Timeout Wave",
+                    )
+                }
+                fail("Expected GestureAuthoringIoException on gesture creation timeout")
+            } catch (e: GestureAuthoringIoException) {
+                assertEquals(GestureAuthoringError.CREATE_TIMEOUT, e.error)
+                assertEquals("Timeout Wave", e.itemName)
+                assertTrue(e.message.orEmpty().contains("Timed out"))
+            }
+
+            assertEquals(2, fetchCount.get())
+            assertTrue(session.inventory.value.items[gesturesFolderId].orEmpty().isEmpty())
+            assertTrue(session.pendingCreations.isEmpty())
         } finally {
             session.logout()
             sim.close()

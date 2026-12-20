@@ -7,12 +7,14 @@ import app.linkpoint.core.model.PaymentValidationResult
 import app.linkpoint.viewer.data.LindenSpendGuardrailConfig
 import app.linkpoint.viewer.data.LindenSpendGuardrailEvaluator
 import app.linkpoint.viewer.data.SpendGuardrailMode
+import app.linkpoint.viewer.ui.GuardrailInputError
 import app.linkpoint.viewer.ui.LindenPaymentModalDefaults
 import app.linkpoint.viewer.ui.ObjectBuySheetLogic
 import app.linkpoint.viewer.ui.PaymentModalStep
 import app.linkpoint.viewer.ui.TopRecipientTotal
 import app.linkpoint.viewer.ui.TransactionsLogic
 import app.linkpoint.viewer.ui.TransactionsTimeWindow
+import app.linkpoint.viewer.ui.validateSpendGuardrailsInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -365,5 +367,57 @@ class LindenSpendGuardrailsTest {
             "linkpoint-linden-ledger-2026-06-15.csv",
             TransactionsLogic.defaultCsvFilename(nowMs = nowMs, zoneId = utc),
         )
+    }
+
+    @Test
+    fun `TransactionsLogic maps each time window to matching inflow and outflow labels and detects active filters`() {
+        assertEquals(R.string.transactions_all_inflow, TransactionsLogic.inflowLabelRes(TransactionsTimeWindow.ALL))
+        assertEquals(R.string.transactions_all_outflow, TransactionsLogic.outflowLabelRes(TransactionsTimeWindow.ALL))
+        assertEquals(R.string.transactions_session_inflow, TransactionsLogic.inflowLabelRes(TransactionsTimeWindow.SESSION))
+        assertEquals(R.string.transactions_session_outflow, TransactionsLogic.outflowLabelRes(TransactionsTimeWindow.SESSION))
+        assertEquals(R.string.transactions_today_inflow, TransactionsLogic.inflowLabelRes(TransactionsTimeWindow.TODAY))
+        assertEquals(R.string.transactions_today_outflow, TransactionsLogic.outflowLabelRes(TransactionsTimeWindow.TODAY))
+        assertEquals(R.string.transactions_7d_inflow, TransactionsLogic.inflowLabelRes(TransactionsTimeWindow.DAYS_7))
+        assertEquals(R.string.transactions_7d_outflow, TransactionsLogic.outflowLabelRes(TransactionsTimeWindow.DAYS_7))
+        assertEquals(R.string.transactions_30d_inflow, TransactionsLogic.inflowLabelRes(TransactionsTimeWindow.DAYS_30))
+        assertEquals(R.string.transactions_30d_outflow, TransactionsLogic.outflowLabelRes(TransactionsTimeWindow.DAYS_30))
+
+        assertFalse(TransactionsLogic.isFiltered(subView = "all", query = ""))
+        assertFalse(TransactionsLogic.isFiltered(subView = "ALL", query = "   "))
+        assertTrue(TransactionsLogic.isFiltered(subView = "payments", query = ""))
+        assertTrue(TransactionsLogic.isFiltered(subView = "receipts", query = ""))
+        assertTrue(TransactionsLogic.isFiltered(subView = "all", query = "vendor"))
+    }
+
+    @Test
+    fun `validateSpendGuardrailsInput rejects out-of-range limits instead of clamping`() {
+        val validBoundary = validateSpendGuardrailsInput(
+            dailyCapText = LindenSpendGuardrailConfig.MAX_LINDEN_LIMIT.toString(),
+            singleLimitText = "0",
+            duplicateWindowText = LindenSpendGuardrailConfig.MAX_DUPLICATE_WINDOW_SECONDS.toString(),
+        )
+        assertTrue(validBoundary.isValid)
+        assertEquals(LindenSpendGuardrailConfig.MAX_LINDEN_LIMIT, validBoundary.dailyCapValue)
+        assertEquals(0, validBoundary.singleLimitValue)
+        assertEquals(LindenSpendGuardrailConfig.MAX_DUPLICATE_WINDOW_SECONDS, validBoundary.duplicateWindowValue)
+
+        val emptyMeansOff = validateSpendGuardrailsInput("", "", "")
+        assertTrue(emptyMeansOff.isValid)
+        assertEquals(0, emptyMeansOff.dailyCapValue)
+        assertEquals(0, emptyMeansOff.singleLimitValue)
+        assertEquals(0, emptyMeansOff.duplicateWindowValue)
+
+        val outOfRange = validateSpendGuardrailsInput(
+            dailyCapText = (LindenSpendGuardrailConfig.MAX_LINDEN_LIMIT + 1).toString(),
+            singleLimitText = "99999999",
+            duplicateWindowText = (LindenSpendGuardrailConfig.MAX_DUPLICATE_WINDOW_SECONDS + 1).toString(),
+        )
+        assertFalse(outOfRange.isValid)
+        assertEquals(GuardrailInputError.EXCEEDS_MAX_LINDEN, outOfRange.dailyCapError)
+        assertEquals(GuardrailInputError.EXCEEDS_MAX_LINDEN, outOfRange.singleLimitError)
+        assertEquals(GuardrailInputError.EXCEEDS_MAX_DUPLICATE_WINDOW, outOfRange.duplicateWindowError)
+        assertNull(outOfRange.dailyCapValue)
+        assertNull(outOfRange.singleLimitValue)
+        assertNull(outOfRange.duplicateWindowValue)
     }
 }

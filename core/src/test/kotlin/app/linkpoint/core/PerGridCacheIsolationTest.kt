@@ -27,9 +27,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -66,6 +66,22 @@ class PerGridCacheIsolationTest {
         tempRoot.deleteRecursively()
     }
 
+    // SoundFetcher.fetch() joins (or starts) the in-flight download and suspends on
+    // its result Deferred, so the wakeup is download completion itself, not an
+    // isReady/delay poll. The withTimeout is only the same 5_000ms deadlock guard
+    // the polls used, now labelled and carrying fetcher.failure(id).
+    private suspend fun awaitSoundReady(
+        fetcher: SoundFetcher,
+        id: UUID,
+        label: String,
+    ) {
+        try {
+            val _ = withTimeout(5_000L) { fetcher.fetch(id).getOrThrow() }
+        } catch (e: TimeoutCancellationException) {
+            throw AssertionError("$label did not complete for $id (failure=${fetcher.failure(id)})", e)
+        }
+    }
+
     @Test
     fun gridCacheKeyDerivationIsDeterministicCollisionFreeAndFilesystemSafe() {
         val safePattern = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -79,10 +95,89 @@ class PerGridCacheIsolationTest {
         assertEquals("local", GridCacheKey.fromIdentity(Grid.LEGACY_MOCK_KEY))
         assertEquals(GridCacheKey.DEFAULT, GridCacheKey.fromIdentity("", ""))
 
+        // Custom keys (and empty keys) paired with built-in preset URIs resolve to the preset namespace,
+        // including case and default-port variants.
+        assertEquals(
+            "agni",
+            GridCacheKey.fromIdentity(
+                app.linkpoint.core.login.LoginClient.customGridKey(Grid.AGNI.loginUrl, "agni"),
+                Grid.AGNI.loginUrl,
+            ),
+        )
+        assertEquals(
+            "agni",
+            GridCacheKey.fromIdentity(
+                "custom-agni-variant",
+                "HTTPS://LOGIN.AGNI.LINDENLAB.COM:443/cgi-bin/login.cgi",
+            ),
+        )
+        assertEquals("agni", GridCacheKey.fromIdentity("", "HTTPS://LOGIN.AGNI.LINDENLAB.COM:443/cgi-bin/login.cgi"))
+        assertEquals(
+            "aditi",
+            GridCacheKey.fromIdentity(
+                app.linkpoint.core.login.LoginClient.customGridKey(Grid.ADITI.loginUrl, "aditi"),
+                "https://LOGIN.ADITI.LINDENLAB.COM:443/cgi-bin/login.cgi",
+            ),
+        )
+        assertEquals(
+            "osgrid",
+            GridCacheKey.fromIdentity(
+                app.linkpoint.core.login.LoginClient.customGridKey(Grid.OSGRID.loginUrl, "osgrid"),
+                "HTTPS://LOGIN.OSGRID.ORG:443/",
+            ),
+        )
+        assertEquals(
+            "kitely",
+            GridCacheKey.fromIdentity(
+                app.linkpoint.core.login.LoginClient.customGridKey(Grid.KITELY.loginUrl, "kitely"),
+                "https://Login.Kitely.Com:443/",
+            ),
+        )
+        assertEquals(
+            "local",
+            GridCacheKey.fromIdentity(
+                app.linkpoint.core.login.LoginClient.customGridKey(Grid.LOCAL.loginUrl, "local"),
+                Grid.LOCAL.loginUrl.replace("http://", "HTTP://"),
+            ),
+        )
+        // Non-default port or non-preset URI still hashes into a distinct custom namespace.
+        val agniCustomPort = GridCacheKey.fromIdentity(
+            "custom-agni-8443",
+            "https://login.agni.lindenlab.com:8443/cgi-bin/login.cgi",
+        )
+        assertNotEquals("agni", agniCustomPort)
+
         // Equivalent normalized URIs (case, default port) map to the same key.
         val customA1 = GridCacheKey.fromIdentity("custom-a", "HTTPS://MyGrid.Example:443/login/")
         val customA2 = GridCacheKey.fromIdentity("custom-a", "https://mygrid.example/login/")
         assertEquals(customA1, customA2)
+        assertEquals(
+            app.linkpoint.core.login.LoginClient.customGridKey("HTTPS://MyGrid.Example:443/login/", "mygrid"),
+            app.linkpoint.core.login.LoginClient.customGridKey("https://mygrid.example/login/", "mygrid"),
+        )
+
+        val customHttp1 = GridCacheKey.fromIdentity("custom-http", "http://mygrid.example:80/login/")
+        val customHttp2 = GridCacheKey.fromIdentity("custom-http", "http://mygrid.example/login/")
+        assertEquals(customHttp1, customHttp2)
+        assertEquals(
+            app.linkpoint.core.login.LoginClient.customGridKey("http://mygrid.example:80/login/", "mygrid"),
+            app.linkpoint.core.login.LoginClient.customGridKey("http://mygrid.example/login/", "mygrid"),
+        )
+
+        // Cross-scheme ports (http:443 and https:80) remain distinct from default ports in both GridCacheKey and LoginClient.
+        val httpPort443 = GridCacheKey.fromIdentity("custom-http-443", "http://mygrid.example:443/login/")
+        val httpsPort80 = GridCacheKey.fromIdentity("custom-https-80", "https://mygrid.example:80/login/")
+        assertNotEquals(customHttp1, httpPort443)
+        assertNotEquals(customA1, httpsPort80)
+        assertNotEquals(httpPort443, httpsPort80)
+        assertNotEquals(
+            app.linkpoint.core.login.LoginClient.customGridKey("http://mygrid.example/login/", "mygrid"),
+            app.linkpoint.core.login.LoginClient.customGridKey("http://mygrid.example:443/login/", "mygrid"),
+        )
+        assertNotEquals(
+            app.linkpoint.core.login.LoginClient.customGridKey("https://mygrid.example/login/", "mygrid"),
+            app.linkpoint.core.login.LoginClient.customGridKey("https://mygrid.example:80/login/", "mygrid"),
+        )
 
         // Distinct ports, paths, schemes, and hosts never collide.
         val port8002 = GridCacheKey.fromIdentity("custom-1", "http://opensim.example:8002/")
@@ -104,6 +199,7 @@ class PerGridCacheIsolationTest {
             GridCacheKey.fromGrid(Grid.KITELY),
             GridCacheKey.fromGrid(Grid.LOCAL),
             GridCacheKey.DEFAULT,
+            agniCustomPort,
             customA1,
             port8002,
             port9000,
@@ -276,8 +372,7 @@ class PerGridCacheIsolationTest {
             // Fetch on Agni.
             val a1 = animFetcher.request(sharedId)!!.await().getOrThrow()
             assertEquals(1.5f, a1.duration, 0.01f)
-            soundFetcher.request(sharedId)
-            withTimeout(5_000) { while (!soundFetcher.isReady(sharedId)) delay(10) }
+            awaitSoundReady(soundFetcher, sharedId, "Agni sound fetch")
             assertEquals(44_100, soundFetcher.peek(sharedId)!!.info.sampleRate)
             val m1 = matFetcher.request(sharedId)!!.await().getOrThrow()
             assertEquals(0.2f, m1.metallicFactor, 0.001f)
@@ -291,8 +386,7 @@ class PerGridCacheIsolationTest {
 
             val a2 = animFetcher.request(sharedId)!!.await().getOrThrow()
             assertEquals(4.25f, a2.duration, 0.01f)
-            soundFetcher.request(sharedId)
-            withTimeout(5_000) { while (!soundFetcher.isReady(sharedId)) delay(10) }
+            awaitSoundReady(soundFetcher, sharedId, "LocalGrid sound fetch")
             assertEquals(22_050, soundFetcher.peek(sharedId)!!.info.sampleRate)
             val m2 = matFetcher.request(sharedId)!!.await().getOrThrow()
             assertEquals(0.8f, m2.metallicFactor, 0.001f)
@@ -1024,7 +1118,9 @@ class PerGridCacheIsolationTest {
             val _ = soundRelease.complete(Unit)
 
             assertEquals(2.0f, withTimeout(5_000) { animDeferred.await().getOrThrow().duration }, 0.01f)
-            withTimeout(5_000) { while (!soundFetcher.isReady(soundId)) delay(10) }
+            // fetch() joins the pre-clear in-flight download (it does not start a new
+            // one), so the no-write-after-clear assertions below still cover that job.
+            awaitSoundReady(soundFetcher, soundId, "pre-clear sound fetch")
 
             assertNull(
                 "Pre-clear animation download must not write to cleared meshesAssets bucket",

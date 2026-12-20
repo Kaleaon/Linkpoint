@@ -133,4 +133,55 @@ class ViewerHostAssetStreamingTierTest {
             }
         }
     }
+
+    @Test
+    fun runtimeReclassificationUpdatesAllSixNonTextureFetchersToConstrainedTier() {
+        val host = buildHost(DeviceTierDefaults.STANDARD, "asset_streaming_reclassify_to_constrained")
+        try {
+            assertEquals(DeviceTier.STANDARD, host.deviceTier)
+            assertEquals(6, host.meshes.maxConcurrent)
+            assertEquals(4, host.meshes.maxDecodeConcurrent)
+            assertEquals(2, host.sculpts.maxConcurrent)
+            assertEquals(4, host.materials.maxConcurrent)
+            assertEquals(2, host.legacyMaterials.maxConcurrent)
+            assertEquals(64, host.legacyMaterials.maxBatchSize)
+            assertEquals(4, host.animations.maxConcurrent)
+            assertEquals(4, host.sounds.maxConcurrent)
+
+            host.applyRuntimeDeviceTierReclassification(DeviceTier.CONSTRAINED)
+
+            assertEquals(DeviceTier.CONSTRAINED, host.deviceTier)
+            assertEquals(AssetStreamingTier.CONSTRAINED, host.assetStreamingTier)
+            assertEquals(DeviceTier.CONSTRAINED, host.memoryBudgetProfile.deviceTier)
+
+            assertEquals(2, host.meshes.maxConcurrent)
+            assertEquals(1, host.meshes.maxPriorityConcurrent)
+            assertEquals(1, host.meshes.maxDecodeConcurrent)
+            assertEquals(1, host.meshes.maxPriorityDecodeConcurrent)
+            assertEquals(16 * 1024 * 1024, host.meshes.maxResponseBytes)
+            assertEquals(16 * 1024 * 1024, host.meshes.maxInflatedBytes)
+
+            assertEquals(1, host.sculpts.maxConcurrent)
+            assertEquals(1, host.sculpts.maxPriorityConcurrent)
+            assertEquals(16 * 1024 * 1024, host.sculpts.maxResponseBytes)
+            assertEquals(J2kDecoder.CONSTRAINED_MAX_SOURCE_PIXELS, host.sculpts.maxSourcePixels)
+
+            assertEquals(2, host.materials.maxConcurrent)
+            assertEquals(1, host.materials.maxPriorityConcurrent)
+            assertEquals(8 * 1024 * 1024, host.materials.maxResponseBytes)
+
+            assertEquals(1, host.legacyMaterials.maxConcurrent)
+            assertEquals(32, host.legacyMaterials.maxBatchSize)
+            assertEquals(512 * 1024, host.legacyMaterials.maxResponseBytes)
+
+            assertEquals(2, host.animations.maxConcurrent)
+            assertEquals(1, host.animations.maxPriorityConcurrent)
+            assertEquals(4 * 1024 * 1024, host.animations.maxResponseBytes)
+
+            assertEquals(2, host.sounds.maxConcurrent)
+            assertEquals(2 * 1024 * 1024, host.sounds.maxBytesPerSound)
+        } finally {
+            host.scope.cancel()
+        }
+    }
 }

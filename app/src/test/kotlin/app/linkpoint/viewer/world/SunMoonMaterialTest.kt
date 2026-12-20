@@ -119,7 +119,9 @@ class SunMoonMaterialTest {
         assertTrue("zenith fallback", src.contains("if (bodyDir.z > 0.99) right = cross(bodyDir, vec3(0.0, 1.0, 0.0));"))
         assertTrue("behind-plane guard", src.contains("if (d < 0.000001) return vec2(2.0);"))
         assertTrue("ray-plane intersection", src.contains("vec3 p = (dir - bodyDir * d) / d;"))
-        // The discs are part of the sky colour, so they tone-map with it.
-        assertTrue("discs tone-mapped with the sky", src.contains("material.baseColor = vec4(toneMapSky(color), 1.0);"))
+        // The discs are part of the sky colour and emit bounded linear HDR radiance into Filament ColorGrading.
+        assertFalse("sky.mat must not call toneMapSky", src.contains("toneMapSky("))
+        assertTrue("sky radiance clamped for bounded bloom", src.contains("color = clamp(color, vec3(0.0), vec3(6.0));"))
+        assertTrue("discs output linear HDR radiance with the sky", src.contains("material.baseColor = vec4(color * getExposure(), 1.0);"))
     }
 }

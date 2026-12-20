@@ -207,11 +207,25 @@ class RenderAttemptRecoveryTest {
             filamentApiPreference = FilamentGraphicsApi.AUTO,
             vulkanCapability = coldCapability,
         )
-        assertEquals(FilamentBackendApi.VULKAN, initialStatus.activeFilamentApi)
+        assertFalse(initialStatus.fallbackOccurred)
+        assertEquals(FilamentBackendApi.OPENGL_ES, initialStatus.activeFilamentApi)
+
+        val verifiedCapability = coldCapability.copy(gpuRenderer = "Immortalis-G925")
+        val verifiedStatus = RenderBackendProbe.mergeAsyncCapabilityRefresh(
+            current = initialStatus,
+            requestedBackend = RenderEngineBackend.FILAMENT,
+            filamentApiPreference = FilamentGraphicsApi.AUTO,
+            glesMajor = 3,
+            glesMinor = 2,
+            vulkanCapability = verifiedCapability,
+        )
+        assertFalse(verifiedStatus.fallbackOccurred)
+        assertEquals(FilamentBackendApi.VULKAN, verifiedStatus.activeFilamentApi)
+        assertEquals("Immortalis-G925", verifiedStatus.vulkanCapability.gpuRenderer)
 
         val denylistedCapability = coldCapability.copy(gpuRenderer = "SwiftShader")
         val refreshed = RenderBackendProbe.mergeAsyncCapabilityRefresh(
-            current = initialStatus,
+            current = verifiedStatus,
             requestedBackend = RenderEngineBackend.FILAMENT,
             filamentApiPreference = FilamentGraphicsApi.AUTO,
             glesMajor = 3,

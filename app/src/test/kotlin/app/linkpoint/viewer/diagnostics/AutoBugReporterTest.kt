@@ -1,12 +1,20 @@
 package app.linkpoint.viewer.diagnostics
 
+import android.app.ApplicationExitInfo
 import android.content.SharedPreferences
+import app.linkpoint.core.diagnostics.BugBreadcrumb
+import app.linkpoint.core.diagnostics.BugReportFormatter
 import app.linkpoint.core.diagnostics.BugReportSeverity
 import app.linkpoint.core.diagnostics.BugReportStatus
+import app.linkpoint.core.diagnostics.PersistedSessionContext
 import app.linkpoint.core.diagnostics.SceneMeshScanSummary
+import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.viewer.BuildConfig
 import app.linkpoint.viewer.data.Prefs
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -14,6 +22,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -394,6 +404,50 @@ class AutoBugReporterTest {
     }
 
     @Test
+    fun meshIntegrityScanDoesNotFileErrorReportForMirroredUvOnlyScan() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-mirrored-uv-test").toFile()
+        try {
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = Prefs(InMemorySharedPreferences()),
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+            )
+            val mirroredUvOnlySummary = SceneMeshScanSummary(
+                timestampMs = 1_797_283_727_987L,
+                totalAssetsScanned = 2,
+                healthyCount = 2,
+                flaggedCount = 0,
+                reversedNormalsCount = 0,
+                invertedUvsCount = 1,
+                negativeScalingCount = 0,
+                reports = emptyList(),
+            )
+
+            val skipped = reporter.captureMeshIntegrityScanReport(mirroredUvOnlySummary)
+            assertEquals("Mirrored-UV-only scan must not create a RENDERER_ERROR report", null, skipped)
+            assertTrue("No bug report should be stored for a 0-flagged scan", reporter.reports.value.isEmpty())
+
+            val reversedNormalsSummary = SceneMeshScanSummary(
+                timestampMs = 1_797_283_727_988L,
+                totalAssetsScanned = 2,
+                healthyCount = 1,
+                flaggedCount = 1,
+                reversedNormalsCount = 1,
+                invertedUvsCount = 1,
+                negativeScalingCount = 0,
+                reports = emptyList(),
+            )
+            val filed = reporter.captureMeshIntegrityScanReport(reversedNormalsSummary)
+            assertNotNull("Reversed-normals scan must still file a BugReport", filed)
+            assertEquals(BugReportSeverity.RENDERER_ERROR, filed!!.severity)
+            assertEquals(1, reporter.reports.value.size)
+        } finally {
+            reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun meshScannerPanelUsesSingleCanonicalReportEmitterAndCopyDoesNotEmitReport() {
         val bugUiFile = File("src/main/kotlin/app/linkpoint/viewer/ui/BugReportUi.kt")
             .takeIf { it.exists() }
@@ -424,6 +478,487 @@ class AutoBugReporterTest {
                 !copyButtonRegion.contains("ensureCapturedScanReport(") &&
                 !copyButtonRegion.contains("captureMeshIntegrityScanReport("),
         )
+    }
+
+    @Test
+    fun updateMaxReportsDirBytesAndReclaimBytesPreserveUnacknowledgedCrashAndPreUiMarker() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-reclaim-test").toFile()
+        try {
+            val prefs = Prefs(InMemorySharedPreferences())
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = prefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                maxReportsDirBytes = 10L * 1024L * 1024L,
+            )
+
+            val reviewedOld = reporter.captureException(
+                throwable = IllegalStateException("old-non-crash"),
+                severity = BugReportSeverity.NON_FATAL_ERROR,
+                title = "Old Reviewed Error",
+                syncToDisk = true,
+            )!!
+            reporter.markReviewed(reviewedOld.id)
+            val reviewedOldSnap = File(reportsDir, "${reviewedOld.id}.snapshot.jpg").apply {
+                writeBytes(ByteArray(4_096) { 0x11 })
+            }
+
+            val unackCrash = reporter.captureException(
+                throwable = RuntimeException("fatal-unack-crash"),
+                severity = BugReportSeverity.FATAL_CRASH,
+                title = "Fatal Crash",
+                syncToDisk = true,
+            )!!
+            reporter.markPreUiCrash()
+            val crashSnap = File(reportsDir, "${unackCrash.id}.snapshot.jpg").apply {
+                writeBytes(ByteArray(4_096) { 0x22 })
+            }
+
+            val latestNonCrash = reporter.captureException(
+                throwable = IllegalArgumentException("latest-non-crash"),
+                severity = BugReportSeverity.NON_FATAL_ERROR,
+                title = "Latest Error",
+                syncToDisk = true,
+            )!!
+            reporter.markReviewed(latestNonCrash.id)
+
+            val orphanSnap = File(reportsDir, "orphan-report.snapshot.jpg").apply {
+                writeBytes(ByteArray(2_048) { 0x33 })
+            }
+            val preUiMarker = File(reportsDir, AutoBugReporter.PRE_UI_CRASH_MARKER_NAME)
+            assertTrue(preUiMarker.isFile)
+            assertTrue(reporter.totalReportsDirBytes() > 10_000L)
+
+            val reclaimed = reporter.reclaimBytes(100_000L)
+            assertTrue("Expected reclaimBytes to free bytes", reclaimed.bytesFreed > 0L)
+            assertFalse("Orphan snapshot must be deleted", orphanSnap.exists())
+            assertFalse("Old reviewed non-crash report must be deleted", File(reportsDir, "${reviewedOld.id}.json").exists())
+            assertFalse("Old reviewed snapshot must be deleted", reviewedOldSnap.exists())
+            assertFalse("Crash snapshot attachment may be stripped under pressure", crashSnap.exists())
+            assertTrue("Unacknowledged fatal crash JSON must be preserved", File(reportsDir, "${unackCrash.id}.json").exists())
+            assertTrue("Pre-UI crash marker must never be deleted during reclamation", preUiMarker.exists())
+            assertTrue("At least one latest report must be preserved", File(reportsDir, "${latestNonCrash.id}.json").exists())
+
+            reporter.updateMaxReportsDirBytes(4L * 1024L * 1024L)
+            assertEquals(4L * 1024L * 1024L, reporter.maxReportsDirBytes)
+        } finally {
+            val _ = reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupLoadsPreviousSessionContextBeforeOverwritingOnDiskQueue() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-startup-ctx-test").toFile()
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "bug-reporter-startup-ctx-io").apply { isDaemon = true }
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        val gate = CountDownLatch(1)
+        executor.execute { val _ = gate.await(5, TimeUnit.SECONDS) }
+
+        try {
+            val exitTimeMs = System.currentTimeMillis()
+            val previousContext = PersistedSessionContext(
+                savedAtMs = exitTimeMs - 5_000L,
+                currentScreen = "WorldTab",
+                gridName = "Second Life",
+                avatarName = "Test Resident",
+                regionName = "Ahern",
+                connectionState = "CONNECTED",
+                breadcrumbs = listOf(
+                    BugBreadcrumb(exitTimeMs - 6_000L, "nav", "Screen: WorldTab"),
+                ),
+            )
+            val sessionFile = File(reportsDir, ".session_context")
+            sessionFile.writeBytes(
+                BugReportFormatter.persistedContextToJson(previousContext).toByteArray(Charsets.UTF_8),
+            )
+
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = Prefs(InMemorySharedPreferences()),
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                ioDispatcher = dispatcher,
+            )
+
+            // Record a new breadcrumb before ioDispatcher has even started startup loading.
+            reporter.noteCurrentScreen("LoginScreen")
+            reporter.recordBreadcrumb("startup", "New run breadcrumb before IO runs")
+
+            // File on disk must still hold the previous run's context until ioDispatcher runs.
+            val beforeDrain = BugReportFormatter.persistedContextFromJson(
+                sessionFile.readBytes().decodeToString(),
+            )
+            assertNotNull(beforeDrain)
+            assertEquals("WorldTab", beforeDrain!!.currentScreen)
+            assertEquals("Ahern", beforeDrain.regionName)
+
+            // Release ioDispatcher and wait for startup + diskQueue to drain.
+            gate.countDown()
+            runBlocking { reporter.awaitPendingDiskWork() }
+
+            // Exit ingestion must still receive the previous run's context that was loaded
+            // before diskQueue overwrote .session_context.
+            reporter.ingestHistoricalExitRecords(
+                listOf(
+                    AutoBugReporter.HistoricalExitRecord(
+                        reason = ApplicationExitInfo.REASON_CRASH_NATIVE,
+                        status = 11,
+                        timestampMs = exitTimeMs,
+                        processName = "app.linkpoint.viewer",
+                        description = "SIGSEGV",
+                    ),
+                ),
+            )
+            val exitReport = reporter.reports.value.firstOrNull {
+                it.severity == BugReportSeverity.NATIVE_OR_ANR
+            }
+            assertNotNull("Expected native crash report to be created", exitReport)
+            assertEquals("WorldTab", exitReport!!.currentScreen)
+            assertEquals("Ahern", exitReport.regionName)
+            assertTrue(
+                "Expected previous run breadcrumb on exit report",
+                exitReport.breadcrumbs.any { it.message == "Screen: WorldTab" },
+            )
+
+            // Meanwhile, .session_context on disk now holds the current run's persisted context.
+            val afterDrain = BugReportFormatter.persistedContextFromJson(
+                sessionFile.readBytes().decodeToString(),
+            )
+            assertNotNull(afterDrain)
+            assertEquals("LoginScreen", afterDrain!!.currentScreen)
+            assertTrue(
+                "Expected current run breadcrumb to be persisted after startup load",
+                afterDrain.breadcrumbs.any { it.message == "New run breadcrumb before IO runs" },
+            )
+        } finally {
+            gate.countDown()
+            dispatcher.close()
+            val _ = executor.shutdownNow()
+            val _ = reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentRecordBreadcrumbCallsDoNotCorruptSessionContext() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-concurrent-ctx-test").toFile()
+        val ioExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "bug-reporter-concurrent-io").apply { isDaemon = true }
+        }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val workerCount = 6
+        val iterationsPerWorker = 40
+        val workers = Executors.newFixedThreadPool(workerCount)
+        val startLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(workerCount)
+        val workerFailure = AtomicBoolean(false)
+
+        try {
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = Prefs(InMemorySharedPreferences()),
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                ioDispatcher = ioDispatcher,
+            )
+
+            repeat(workerCount) { workerId ->
+                workers.execute {
+                    try {
+                        val _ = startLatch.await(5, TimeUnit.SECONDS)
+                        repeat(iterationsPerWorker) { i ->
+                            reporter.recordBreadcrumb("worker-$workerId", "event-$workerId-$i")
+                        }
+                    } catch (_: Throwable) {
+                        workerFailure.set(true)
+                    } finally {
+                        doneLatch.countDown()
+                    }
+                }
+            }
+
+            startLatch.countDown()
+            assertTrue("Worker threads did not finish in time", doneLatch.await(10, TimeUnit.SECONDS))
+            assertFalse("Concurrent recordBreadcrumb threw an exception", workerFailure.get())
+
+            // Record a deterministic final breadcrumb after all workers finish and wait for diskQueue.
+            reporter.recordBreadcrumb("final", "all-workers-complete")
+            runBlocking { reporter.awaitPendingDiskWork() }
+
+            val sessionFile = File(reportsDir, ".session_context")
+            val tmpFile = File(reportsDir, ".session_context.tmp")
+            assertTrue("Expected .session_context to exist", sessionFile.isFile)
+            assertFalse("Expected no leftover .session_context.tmp", tmpFile.exists())
+
+            val parsed = BugReportFormatter.persistedContextFromJson(
+                sessionFile.readBytes().decodeToString(),
+            )
+            assertNotNull("Expected .session_context to remain valid JSON", parsed)
+            assertTrue(
+                "Expected final coalesced breadcrumb to be persisted",
+                parsed!!.breadcrumbs.any { it.message == "all-workers-complete" },
+            )
+        } finally {
+            startLatch.countDown()
+            val _ = workers.shutdownNow()
+            ioDispatcher.close()
+            val _ = ioExecutor.shutdownNow()
+            val _ = reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recordBreadcrumbReturnsWithoutBlockingOnIoDispatcher() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-nonblocking-ctx-test").toFile()
+        val ioExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "bug-reporter-blocked-io").apply { isDaemon = true }
+        }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val gate = CountDownLatch(1)
+        ioExecutor.execute { val _ = gate.await(5, TimeUnit.SECONDS) }
+
+        try {
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = Prefs(InMemorySharedPreferences()),
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                ioDispatcher = ioDispatcher,
+            )
+
+            // With ioDispatcher completely blocked, caller-thread APIs must return immediately
+            // without touching disk.
+            reporter.contextProvider = {
+                AutoBugReporter.SessionContextSnapshot(
+                    gridName = "Second Life",
+                    regionName = "Sandboxes",
+                    currentScreen = "InventoryTab",
+                )
+            }
+            reporter.noteCurrentScreen("ChatTab")
+            reporter.recordBreadcrumb("ui", "Opened local chat")
+            reporter.recordBreadcrumb("ui", "Sent message")
+
+            val sessionFile = File(reportsDir, ".session_context")
+            assertFalse(
+                "recordBreadcrumb/noteCurrentScreen/contextProvider must not write .session_context synchronously",
+                sessionFile.exists(),
+            )
+
+            gate.countDown()
+            runBlocking { reporter.awaitPendingDiskWork() }
+
+            assertTrue("Expected .session_context to be written on ioDispatcher", sessionFile.isFile)
+            val parsed = BugReportFormatter.persistedContextFromJson(
+                sessionFile.readBytes().decodeToString(),
+            )
+            assertNotNull(parsed)
+            assertEquals("InventoryTab", parsed!!.currentScreen)
+            assertEquals("Sandboxes", parsed.regionName)
+            assertTrue(
+                "Expected latest breadcrumb in coalesced snapshot",
+                parsed.breadcrumbs.any { it.message == "Sent message" },
+            )
+        } finally {
+            gate.countDown()
+            ioDispatcher.close()
+            val _ = ioExecutor.shutdownNow()
+            val _ = reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun isValidEndpointRejectsPrivateLoopbackLinkLocalAndCgnatUnderPublicOnly() {
+        val blockedUnderPublicOnly = listOf(
+            "https://192.168.0.1/probe",
+            "https://10.0.0.1/probe",
+            "https://172.16.0.1/probe",
+            "https://100.64.0.1/probe",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:8443/probe",
+            "https://localhost:8443/probe",
+            "https://[::1]:8443/probe",
+            "https://[fe80::1]/probe",
+            "https://[fc00::1]/probe",
+            "https://[::ffff:127.0.0.1]/probe",
+            "http://127.0.0.1:8080/ingest",
+            "http://localhost:9000/reports",
+            "http://bugs.example.com/ingest",
+        )
+        for (url in blockedUnderPublicOnly) {
+            assertFalse(
+                "Expected PUBLIC_ONLY to reject $url",
+                AutoBugReporter.isValidEndpoint(url, EndpointPolicy.PUBLIC_ONLY),
+            )
+            assertFalse(
+                "Expected default policy (PUBLIC_ONLY) to reject $url",
+                AutoBugReporter.isValidEndpoint(url),
+            )
+        }
+
+        assertTrue(AutoBugReporter.isValidEndpoint("https://bugs.example.com/ingest"))
+        assertTrue(AutoBugReporter.isValidEndpoint(AutoBugReporter.DEFAULT_ENDPOINT))
+        assertTrue(AutoBugReporter.isValidEndpoint("http://127.0.0.1:8080/ingest", EndpointPolicy.ALLOW_LOCAL))
+        assertTrue(AutoBugReporter.isValidEndpoint("http://localhost:9000/reports", EndpointPolicy.ALLOW_LOCAL))
+        assertTrue(AutoBugReporter.isValidEndpoint("https://127.0.0.1:8443/probe", EndpointPolicy.ALLOW_LOCAL))
+        assertTrue(AutoBugReporter.isValidEndpoint("https://localhost:8443/probe", EndpointPolicy.ALLOW_LOCAL))
+        assertFalse(AutoBugReporter.isValidEndpoint("http://bugs.example.com/ingest", EndpointPolicy.ALLOW_LOCAL))
+    }
+
+    @Test
+    fun uploadSingleReportRejectsDnsRebindingToPrivateIpWithoutRetrying() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-rebind-test").toFile()
+        try {
+            val dnsLookups = AtomicInteger(0)
+            val rebindingPolicy = EndpointPolicy.withResolver(allowsLocal = false) { _ ->
+                val _ = dnsLookups.incrementAndGet()
+                listOf(InetAddress.getByAddress("rebind.attacker.example", byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())))
+            }
+            val prefs = Prefs(InMemorySharedPreferences()).apply {
+                bugAutoUploadEnabled = false
+                bugUploadEndpoint = "https://rebind.attacker.example/ingest"
+            }
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = prefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                appKey = "test-key",
+                endpointPolicy = rebindingPolicy,
+            ).apply {
+                bypassTestEnvironmentUploadGuard = true
+            }
+            val report = reporter.captureEvent(
+                severity = BugReportSeverity.NON_FATAL_ERROR,
+                title = "DNS rebinding guard test",
+                message = "Should fail immediately on EndpointBlockedException",
+            )!!
+
+            val result = runBlocking { reporter.uploadReportByIdNow(report.id) }
+
+            assertFalse("DNS-rebinding upload must fail under PUBLIC_ONLY", result.uploaded)
+            assertEquals(
+                "Upload failed for report ${report.fingerprint} (Blocked non-public endpoint [REDACTED_IP] (rebind.attacker.example) under public-only policy).",
+                result.message,
+            )
+            assertEquals("Blocked upload must not retry DNS resolution", 1, dnsLookups.get())
+            assertEquals(
+                BugReportStatus.FAILED,
+                reporter.reports.value.first { it.id == report.id }.status,
+            )
+        } finally {
+            val _ = reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun setUploadEndpointAndReloadPreferencesRejectNonPublicEndpointsWhileAllowingBlank() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-endpoint-policy-test").toFile()
+        try {
+            val prefs = Prefs(InMemorySharedPreferences()).apply {
+                bugAutoUploadEnabled = false
+                bugUploadEndpoint = "https://bugs.example.com/ingest"
+            }
+            val reporter = AutoBugReporter(
+                context = null,
+                prefs = prefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                appKey = "test-key",
+                endpointPolicy = EndpointPolicy.PUBLIC_ONLY,
+            )
+
+            // Attempting to set private/link-local/loopback endpoints must be ignored
+            reporter.setUploadEndpoint("https://192.168.0.1/probe")
+            assertEquals("https://bugs.example.com/ingest", reporter.uploadEndpoint.value)
+            assertEquals("https://bugs.example.com/ingest", prefs.bugUploadEndpoint)
+
+            reporter.setUploadEndpoint("https://169.254.169.254/latest/meta-data/")
+            assertEquals("https://bugs.example.com/ingest", reporter.uploadEndpoint.value)
+
+            reporter.setUploadEndpoint("https://127.0.0.1:8443/probe")
+            assertEquals("https://bugs.example.com/ingest", reporter.uploadEndpoint.value)
+
+            // Empty string remains valid to disable uploads
+            reporter.setUploadEndpoint("")
+            assertEquals("", reporter.uploadEndpoint.value)
+            assertEquals("", prefs.bugUploadEndpoint)
+
+            // Persisted non-public endpoint (e.g. from tampered prefs) must be cleared on reloadPreferences
+            prefs.bugUploadEndpoint = "https://192.168.0.1/probe"
+            reporter.reloadPreferences()
+            assertEquals("", reporter.uploadEndpoint.value)
+            assertEquals("", prefs.bugUploadEndpoint)
+        } finally {
+            val _ = reportsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun uploadToLocalTestServerSucceedsWithAllowLocalAndBlocksUnderPublicOnly() {
+        val reportsDir = Files.createTempDirectory("linkpoint-autobugreporter-local-policy-test").toFile()
+        val requestCount = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/ingest") { exchange ->
+            val _ = requestCount.incrementAndGet()
+            val _ = exchange.requestBody.readBytes()
+            val resp = """{"ok":true}""".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, resp.size.toLong())
+            exchange.responseBody.use { it.write(resp) }
+        }
+        server.start()
+        try {
+            val localUrl = "http://127.0.0.1:${server.address.port}/ingest"
+
+            // Under PUBLIC_ONLY, local HTTP server is rejected and receives zero requests
+            val publicPrefs = Prefs(InMemorySharedPreferences()).apply {
+                bugAutoUploadEnabled = false
+                bugUploadEndpoint = localUrl
+            }
+            val publicReporter = AutoBugReporter(
+                context = null,
+                prefs = publicPrefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                appKey = "test-key",
+                endpointPolicy = EndpointPolicy.PUBLIC_ONLY,
+            )
+            val blockedReport = publicReporter.captureEvent(
+                severity = BugReportSeverity.NON_FATAL_ERROR,
+                title = "Blocked local upload",
+                message = "Must not contact 127.0.0.1 under PUBLIC_ONLY",
+            )!!
+            val blockedResult = runBlocking { publicReporter.uploadReportByIdNow(blockedReport.id) }
+            assertFalse(blockedResult.uploaded)
+            assertEquals(0, requestCount.get())
+
+            // Under ALLOW_LOCAL, local HTTP test server upload succeeds via OkHttp
+            val localPrefs = Prefs(InMemorySharedPreferences()).apply {
+                bugAutoUploadEnabled = false
+                bugUploadEndpoint = localUrl
+            }
+            val localReporter = AutoBugReporter(
+                context = null,
+                prefs = localPrefs,
+                reportsDir = reportsDir,
+                installDefaultHandler = false,
+                appKey = "test-key",
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+            val allowedReport = localReporter.captureEvent(
+                severity = BugReportSeverity.NON_FATAL_ERROR,
+                title = "Allowed local upload",
+                message = "Should succeed under ALLOW_LOCAL",
+            )!!
+            val allowedResult = runBlocking { localReporter.uploadReportByIdNow(allowedReport.id) }
+            assertTrue("Expected ALLOW_LOCAL upload to succeed, got: ${allowedResult.message}", allowedResult.uploaded)
+            assertEquals(1, requestCount.get())
+        } finally {
+            server.stop(0)
+            val _ = reportsDir.deleteRecursively()
+        }
     }
 
     private class QueuedDispatcher : CoroutineDispatcher() {

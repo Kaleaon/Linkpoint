@@ -2,6 +2,7 @@ package app.linkpoint.viewer.world
 
 import app.linkpoint.core.env.Env
 import app.linkpoint.core.env.WaterFog
+import app.linkpoint.core.env.WaterTransitionEvaluator
 import app.linkpoint.core.scene.RefractionMode
 import app.linkpoint.core.scene.WaterPrimRefraction
 import app.linkpoint.core.scene.WaterPrimWind
@@ -224,15 +225,11 @@ class EnvironmentPerFrameAnimationTest {
     }
 
     @Test
-    fun `water driver per-frame tick updates camera, time, refraction on plane crossing, and swaps material immediately`() {
+    fun `water driver per-frame tick updates time, refraction on plane crossing, and swaps material immediately`() {
         val waterState = WaterFrameAnimationState()
         var waterUniformCalls = 0
-        var underwaterCamCalls = 0
         var refractionCalls = 0
         val swaps = ArrayList<Boolean>()
-        var lastCamX = 0f
-        var lastCamY = 0f
-        var lastCamZ = 0f
         var lastTime = 0f
         var lastOffset = 0f
         var lastEta = 0f
@@ -241,19 +238,15 @@ class EnvironmentPerFrameAnimationTest {
 
         // Before first sync: safe no-op.
         waterState.applyFrame(
-            cameraX = 1f,
-            cameraY = 2f,
             cameraZ = 18f,
             timeSeconds = 0.5f,
             waterHeight = 20f,
             wantUnderwater = true,
-            onWaterUniforms = { _, _, _, _ -> waterUniformCalls++ },
-            onUnderwaterCameraPos = { _, _, _ -> underwaterCamCalls++ },
+            onWaterUniforms = { _ -> waterUniformCalls++ },
             onRefractionChanged = { _, _, _, _ -> refractionCalls++ },
             onSwapMaterial = { swaps.add(it) },
         )
         assertEquals(0, waterUniformCalls)
-        assertEquals(0, underwaterCamCalls)
         assertEquals(0, refractionCalls)
         assertTrue(swaps.isEmpty())
 
@@ -269,48 +262,34 @@ class EnvironmentPerFrameAnimationTest {
             underwaterApplied = false,
         )
 
-        // Frame 1: still above water, camera moved -> uCameraPos + uTime update, no refraction change, no swap.
+        // Frame 1: still above water, camera moved -> uTime updates, no refraction change, no swap.
         waterState.applyFrame(
-            cameraX = 128f,
-            cameraY = 130f,
             cameraZ = 22f,
             timeSeconds = 1.016f,
             waterHeight = 20f,
             wantUnderwater = false,
-            onWaterUniforms = { x, y, z, t ->
-                lastCamX = x
-                lastCamY = y
-                lastCamZ = z
+            onWaterUniforms = { t ->
                 lastTime = t
                 waterUniformCalls++
             },
-            onUnderwaterCameraPos = { _, _, _ -> underwaterCamCalls++ },
             onRefractionChanged = { _, _, _, _ -> refractionCalls++ },
             onSwapMaterial = { swaps.add(it) },
         )
         assertEquals(1, waterUniformCalls)
-        assertEquals(1, underwaterCamCalls)
-        assertEquals(128f, lastCamX, 1e-6f)
-        assertEquals(130f, lastCamY, 1e-6f)
-        assertEquals(22f, lastCamZ, 1e-6f)
         assertEquals(1.016f, lastTime, 1e-6f)
         assertEquals("refraction must not rewrite when staying above water", 0, refractionCalls)
         assertTrue("material must not swap when staying above water", swaps.isEmpty())
 
         // Frame 2: dive below waterHeight -> immediate refraction update + underwater material swap.
         waterState.applyFrame(
-            cameraX = 128f,
-            cameraY = 130f,
             cameraZ = 19.5f,
             timeSeconds = 1.032f,
             waterHeight = 20f,
             wantUnderwater = true,
-            onWaterUniforms = { _, _, z, t ->
-                lastCamZ = z
+            onWaterUniforms = { t ->
                 lastTime = t
                 waterUniformCalls++
             },
-            onUnderwaterCameraPos = { _, _, _ -> underwaterCamCalls++ },
             onRefractionChanged = { offset, eta, disp, depth ->
                 lastOffset = offset
                 lastEta = eta
@@ -330,19 +309,16 @@ class EnvironmentPerFrameAnimationTest {
         assertEquals(listOf(true), swaps)
         assertTrue(waterState.underwaterApplied)
 
-        // Frame 3: stay below water -> uCameraPos/uTime advance, no redundant swap or refraction write.
+        // Frame 3: stay below water -> uTime advances, no redundant swap or refraction write.
         waterState.applyFrame(
-            cameraX = 129f,
-            cameraY = 131f,
             cameraZ = 18.0f,
             timeSeconds = 1.048f,
             waterHeight = 20f,
             wantUnderwater = true,
-            onWaterUniforms = { _, _, _, t ->
+            onWaterUniforms = { t ->
                 lastTime = t
                 waterUniformCalls++
             },
-            onUnderwaterCameraPos = { _, _, _ -> underwaterCamCalls++ },
             onRefractionChanged = { _, _, _, _ -> refractionCalls++ },
             onSwapMaterial = { swaps.add(it) },
         )
@@ -353,14 +329,11 @@ class EnvironmentPerFrameAnimationTest {
 
         // Frame 4: surface above waterHeight -> immediate refraction flip + swap back to waterMi.
         waterState.applyFrame(
-            cameraX = 129f,
-            cameraY = 131f,
             cameraZ = 20.5f,
             timeSeconds = 1.064f,
             waterHeight = 20f,
             wantUnderwater = false,
-            onWaterUniforms = { _, _, _, _ -> waterUniformCalls++ },
-            onUnderwaterCameraPos = { _, _, _ -> underwaterCamCalls++ },
+            onWaterUniforms = { _ -> waterUniformCalls++ },
             onRefractionChanged = { offset, eta, disp, depth ->
                 lastOffset = offset
                 lastEta = eta
@@ -379,17 +352,19 @@ class EnvironmentPerFrameAnimationTest {
     }
 
     @Test
-    fun `crossing water plane updates fog density and triggers refog with zero redundant broadcasts`() {
+    fun `crossing water plane updates fog density smoothly across meniscus band with zero redundant broadcasts outside it`() {
         val envState = EnvironmentFrameAnimationState()
         val fogCache = WaterFogStateCache()
         val lighting = Lighting()
         val rawDensity = 4.0
         val fogMod = 0.25
+        val waterHeight = 20f
 
-        // Initial 1 Hz sync above water.
+        // Initial 1 Hz sync well above water.
         val initialAboveDensity = WaterFog.modifiedWaterFogDensity(rawDensity, fogMod, underwater = false).toFloat()
+        val fullUnderwaterDensity = WaterFog.modifiedWaterFogDensity(rawDensity, fogMod, underwater = true).toFloat()
         lighting.fogDensity = initialAboveDensity
-        lighting.waterHeight = 20f
+        lighting.waterHeight = waterHeight
         assertTrue("initial refog seeds fogStateCache", fogCache.updateIfChanged(lighting))
 
         envState.recordSync(
@@ -397,16 +372,17 @@ class EnvironmentPerFrameAnimationTest {
             cloudPosDensity1 = doubleArrayOf(0.0, 0.0, 1.0),
             waterFogDensity = rawDensity,
             waterFogMod = fogMod,
-            waterHeight = 20f,
+            waterHeight = waterHeight,
             eyeUnderwater = false,
+            effectiveFogDensity = initialAboveDensity,
             timeSeconds = 1.0f,
             onUpdateCloudScroll = { _, _, _ -> },
         )
 
         var refogBroadcasts = 0
-        fun tick(cameraZ: Float, timeSeconds: Float) {
+        fun tick(cameraZ: Float, timeSeconds: Float): Boolean {
             val changed = envState.stepFrame(
-                waterHeight = 20f,
+                waterHeight = waterHeight,
                 cameraZ = cameraZ,
                 timeSeconds = timeSeconds,
                 cloudInScene = false,
@@ -422,35 +398,75 @@ class EnvironmentPerFrameAnimationTest {
             if (changed && fogCache.updateIfChanged(lighting)) {
                 refogBroadcasts++
             }
+            return changed
         }
 
-        // 30 frames moving above water -> zero refog broadcasts.
+        // 30 frames moving well above the +/-0.18 m meniscus band -> zero refog broadcasts.
         repeat(30) { i ->
-            tick(cameraZ = 25f - i * 0.1f, timeSeconds = 1.0f + (i + 1) * 0.016f)
+            assertFalse(tick(cameraZ = 25f - i * 0.1f, timeSeconds = 1.0f + (i + 1) * 0.016f))
         }
-        assertEquals("staying above water must trigger zero refog broadcasts", 0, refogBroadcasts)
+        assertEquals("staying above meniscus band must trigger zero refog broadcasts", 0, refogBroadcasts)
         assertEquals(initialAboveDensity, lighting.fogDensity, 1e-5f)
 
-        // Frame 31: dive below 20m -> immediate fog density recomputation and 1 refog broadcast.
-        tick(cameraZ = 19.9f, timeSeconds = 1.5f)
-        val expectedUnderwaterDensity = WaterFog.modifiedWaterFogDensity(rawDensity, fogMod, underwater = true).toFloat()
-        assertEquals(1, refogBroadcasts)
-        assertEquals(expectedUnderwaterDensity, lighting.fogDensity, 1e-5f)
-
-        // 30 frames swimming underwater -> zero additional refog broadcasts.
-        repeat(30) { i ->
-            tick(cameraZ = 19.5f - i * 0.1f, timeSeconds = 1.5f + (i + 1) * 0.016f)
+        // Step downward through the +/-0.18 m waterline meniscus band and verify smooth intermediate densities.
+        val bandHeights = floatArrayOf(20.09f, 20.0f, 19.91f)
+        var previousDensity = initialAboveDensity
+        bandHeights.forEachIndexed { index, z ->
+            val expected = WaterTransitionEvaluator.evaluate(
+                cameraZ = z,
+                waterHeight = waterHeight,
+                rawFogDensity = rawDensity.toFloat(),
+                fogModifier = fogMod,
+            ).effectiveFogDensity
+            assertTrue("crossing meniscus band at z=$z should report fog change", tick(cameraZ = z, timeSeconds = 1.5f + index * 0.016f))
+            assertEquals(expected, lighting.fogDensity, 1e-5f)
+            assertTrue("density should transition strictly between above and underwater endpoints", lighting.fogDensity < previousDensity && lighting.fogDensity > fullUnderwaterDensity)
+            previousDensity = lighting.fogDensity
         }
-        assertEquals("staying underwater must trigger zero redundant refog broadcasts", 1, refogBroadcasts)
+        assertEquals(bandHeights.size, refogBroadcasts)
 
-        // Surface above 20m -> immediate restoration of above-water fog density and 1 refog broadcast.
-        tick(cameraZ = 20.1f, timeSeconds = 2.0f)
-        assertEquals(2, refogBroadcasts)
+        // Sub-epsilon jitter inside the band must not trigger a redundant refog broadcast.
+        val broadcastsBeforeJitter = refogBroadcasts
+        assertFalse(tick(cameraZ = 19.91f - 1e-6f, timeSeconds = 1.6f))
+        assertEquals("sub-epsilon jitter must not trigger refog broadcast", broadcastsBeforeJitter, refogBroadcasts)
+
+        // Clear the bottom of the meniscus band -> reaches full underwater density in one broadcast.
+        assertTrue(tick(cameraZ = 19.5f, timeSeconds = 1.65f))
+        assertEquals(broadcastsBeforeJitter + 1, refogBroadcasts)
+        assertEquals(fullUnderwaterDensity, lighting.fogDensity, 1e-5f)
+
+        // 30 frames swimming well below the band -> zero additional refog broadcasts.
+        val broadcastsUnderwater = refogBroadcasts
+        repeat(30) { i ->
+            assertFalse(tick(cameraZ = 19.4f - i * 0.1f, timeSeconds = 1.7f + i * 0.016f))
+        }
+        assertEquals("staying below meniscus band must trigger zero redundant refog broadcasts", broadcastsUnderwater, refogBroadcasts)
+
+        // Surface back into the meniscus band (above waterline) -> intermediate density.
+        val expectedSurfacing = WaterTransitionEvaluator.evaluate(
+            cameraZ = 20.09f,
+            waterHeight = waterHeight,
+            rawFogDensity = rawDensity.toFloat(),
+            fogModifier = fogMod,
+        ).effectiveFogDensity
+        assertTrue(tick(cameraZ = 20.09f, timeSeconds = 2.3f))
+        assertEquals(broadcastsUnderwater + 1, refogBroadcasts)
+        assertEquals(expectedSurfacing, lighting.fogDensity, 1e-5f)
+
+        // Clear the top of the meniscus band -> restores full above-water density, then zero redundant broadcasts.
+        assertTrue(tick(cameraZ = 20.5f, timeSeconds = 2.35f))
+        val broadcastsAbove = refogBroadcasts
+        assertEquals(broadcastsUnderwater + 2, broadcastsAbove)
         assertEquals(initialAboveDensity, lighting.fogDensity, 1e-5f)
+
+        repeat(10) { i ->
+            assertFalse(tick(cameraZ = 20.6f + i * 0.1f, timeSeconds = 2.4f + i * 0.016f))
+        }
+        assertEquals("staying above meniscus band after surfacing must trigger zero redundant broadcasts", broadcastsAbove, refogBroadcasts)
     }
 
     @Test
-    fun `water prim per-frame tick advances scaled time and camera pos per prim`() {
+    fun `water prim per-frame tick advances scaled time per prim`() {
         val slowPrim = WaterFrameAnimationState().apply {
             recordSync(
                 waterHeight = 30f,
@@ -478,41 +494,29 @@ class EnvironmentPerFrameAnimationTest {
 
         val slowTimes = ArrayList<Float>()
         val fastTimes = ArrayList<Float>()
-        val camXs = ArrayList<Float>()
 
         val frameTimes = floatArrayOf(10.0f, 10.016f, 10.032f)
-        for ((idx, t) in frameTimes.withIndex()) {
-            val camX = 100f + idx * 0.5f
+        for (t in frameTimes) {
             slowPrim.applyFrame(
-                cameraX = camX,
-                cameraY = 120f,
                 cameraZ = 32f,
                 timeSeconds = WaterPrimWind.scaledTime(t, timeScale = 0.5f),
                 waterHeight = 30f,
                 wantUnderwater = false,
-                onWaterUniforms = { x, _, _, scaled ->
-                    camXs.add(x)
-                    slowTimes.add(scaled)
-                },
-                onUnderwaterCameraPos = { _, _, _ -> },
+                onWaterUniforms = { scaled -> slowTimes.add(scaled) },
                 onRefractionChanged = { _, _, _, _ -> },
                 onSwapMaterial = { },
             )
             fastPrim.applyFrame(
-                cameraX = camX,
-                cameraY = 120f,
                 cameraZ = 32f,
                 timeSeconds = WaterPrimWind.scaledTime(t, timeScale = 2.5f),
                 waterHeight = 35f,
                 wantUnderwater = false,
-                onWaterUniforms = { _, _, _, scaled -> fastTimes.add(scaled) },
-                onUnderwaterCameraPos = { _, _, _ -> },
+                onWaterUniforms = { scaled -> fastTimes.add(scaled) },
                 onRefractionChanged = { _, _, _, _ -> },
                 onSwapMaterial = { },
             )
         }
 
-        assertEquals(listOf(100f, 100.5f, 101.0f), camXs)
         assertEquals(3, slowTimes.size)
         assertEquals(3, fastTimes.size)
         for (i in frameTimes.indices) {

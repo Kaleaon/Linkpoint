@@ -12,7 +12,7 @@ import app.linkpoint.core.image.TexturePixelFormat
 import app.linkpoint.core.image.TextureUsage
 import app.linkpoint.core.net.HttpResponse
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -49,6 +49,76 @@ class TextureCompressionTest {
         }
         out
     }
+
+    // Completion-driven waits, same pattern as tangentNormalRoutesOpaqueToRg8... below:
+    // observeFullAsync/observeMipAsync fire onReady/onFailed from the cache Deferred's
+    // invokeOnCompletion, so the wakeup is decode completion itself, not a wall-clock
+    // peek/delay poll with a hard iteration ceiling. The withTimeout in awaitObserved is
+    // only a deadlock guard (matching the tangent-normal test); it is not the
+    // synchronization mechanism. onFailed and the guard both carry fetcher.failure(id)
+    // so a decode failure is distinguishable from a hang in the failure message.
+    private fun observeFullDeferred(
+        fetcher: TextureFetcher,
+        id: UUID,
+        targetMaxDimension: Int = fetcher.maxDimension,
+        label: String,
+    ): CompletableDeferred<TextureData> {
+        val ready = CompletableDeferred<TextureData>()
+        assertTrue(
+            "$label: observeFullAsync must accept the request for $id",
+            fetcher.observeFullAsync(
+                id = id,
+                targetMaxDimension = targetMaxDimension,
+                onReady = { val _ = ready.complete(it) },
+                onFailed = {
+                    val _ = ready.completeExceptionally(
+                        AssertionError("$label failed for $id (failure=${fetcher.failure(id)})", it),
+                    )
+                },
+            ),
+        )
+        return ready
+    }
+
+    private fun observeMipDeferred(
+        fetcher: TextureFetcher,
+        id: UUID,
+        targetMaxDimension: Int,
+        label: String,
+    ): CompletableDeferred<TextureData> {
+        val ready = CompletableDeferred<TextureData>()
+        assertTrue(
+            "$label: observeMipAsync must accept the request for $id",
+            fetcher.observeMipAsync(
+                id = id,
+                targetMaxDimension = targetMaxDimension,
+                onReady = { val _ = ready.complete(it) },
+                onFailed = {
+                    val _ = ready.completeExceptionally(
+                        AssertionError("$label failed for $id (failure=${fetcher.failure(id)})", it),
+                    )
+                },
+            ),
+        )
+        return ready
+    }
+
+    private suspend fun CompletableDeferred<TextureData>.awaitObserved(
+        fetcher: TextureFetcher,
+        id: UUID,
+        label: String,
+    ): TextureData = try {
+        withTimeout(5_000L) { await() }
+    } catch (e: TimeoutCancellationException) {
+        throw AssertionError("$label did not complete for $id (failure=${fetcher.failure(id)})", e)
+    }
+
+    private suspend fun awaitObservedFull(
+        fetcher: TextureFetcher,
+        id: UUID,
+        targetMaxDimension: Int = fetcher.maxDimension,
+        label: String,
+    ): TextureData = observeFullDeferred(fetcher, id, targetMaxDimension, label).awaitObserved(fetcher, id, label)
 
     @Test
     fun codecRoundTripPreservesMetadataAndMipBytes() {
@@ -160,15 +230,8 @@ class TextureCompressionTest {
                 blockCompressor = countingCompressor,
                 initialCompressionProfile = profile,
             )
-            assertTrue(f1.request(id))
-            var first: TextureData? = null
-            repeat(100) {
-                first = f1.peek(id)
-                if (first != null) return@repeat
-                delay(10)
-            }
-            assertNotNull(first)
-            val firstData = first!!
+            val firstData = awaitObservedFull(f1, id, label = "first compressed fetch")
+            assertNotNull(firstData)
             assertEquals(TexturePixelFormat.ETC2_RGB8, firstData.pixelFormat)
             assertEquals(5, firstData.levels.size) // 16, 8, 4, 2, 1
             assertEquals(1, httpCalls.get())
@@ -193,15 +256,8 @@ class TextureCompressionTest {
                 blockCompressor = countingCompressor,
                 initialCompressionProfile = profile,
             )
-            assertTrue(f2.request(id))
-            var second: TextureData? = null
-            repeat(100) {
-                second = f2.peek(id)
-                if (second != null) return@repeat
-                delay(10)
-            }
-            assertNotNull(second)
-            val secondData = second!!
+            val secondData = awaitObservedFull(f2, id, label = "disk-cache compressed fetch")
+            assertNotNull(secondData)
             assertEquals(TexturePixelFormat.ETC2_RGB8, secondData.pixelFormat)
             assertEquals(5, secondData.levels.size)
             assertEquals(1, httpCalls.get())
@@ -231,12 +287,10 @@ class TextureCompressionTest {
             blockCompressor = fakeCompressor,
             initialCompressionProfile = profile,
         )
-        assertTrue(fetcher.request(fullId))
-        assertTrue(fetcher.requestMip(mipId, targetMaxDimension = 32))
-        repeat(100) {
-            if (fetcher.peek(fullId) != null && fetcher.peekMip(mipId) != null) return@repeat
-            delay(10)
-        }
+        val fullReady = observeFullDeferred(fetcher, fullId, label = "full compressed fetch")
+        val mipReady = observeMipDeferred(fetcher, mipId, targetMaxDimension = 32, label = "mip compressed fetch")
+        fullReady.awaitObserved(fetcher, fullId, "full compressed fetch")
+        mipReady.awaitObserved(fetcher, mipId, "mip compressed fetch")
         assertEquals(TexturePixelFormat.ASTC_4X4, fetcher.peek(fullId)?.pixelFormat)
         assertEquals(TexturePixelFormat.ASTC_4X4, fetcher.peekMip(mipId)?.pixelFormat)
         assertTrue(fetcher.decodedFullBytes > 0L)
@@ -267,33 +321,16 @@ class TextureCompressionTest {
             maxDimension = 64,
             diskCache = null,
         )
-        assertTrue(fetcher.requestForDistance(id, targetMaxDimension = 32))
-        var partial: TextureData? = null
-        repeat(100) {
-            partial = fetcher.peek(id)
-            if (partial != null) return@repeat
-            delay(10)
-        }
-        assertNotNull(partial)
-        val partialData = partial!!
+        val partialData = awaitObservedFull(fetcher, id, targetMaxDimension = 32, label = "partial distance decode")
+        assertNotNull(partialData)
         assertTrue("Partial distance decode must set isPreviewMip = true", partialData.isPreviewMip)
         assertEquals(32, partialData.targetMaxDimension)
         assertTrue("Partial decode must be smaller than full 61x37", maxOf(partialData.width, partialData.height) <= 32)
         assertEquals(1, httpCalls.get())
 
         // Promoting to full resolution must reuse retained in-memory raw bytes with zero extra HTTP fetches.
-        assertTrue(fetcher.request(id))
-        var full: TextureData? = null
-        repeat(100) {
-            val candidate = fetcher.peek(id)
-            if (candidate != null && !candidate.isPreviewMip) {
-                full = candidate
-                return@repeat
-            }
-            delay(10)
-        }
-        assertNotNull(full)
-        val fullData = full!!
+        val fullData = awaitObservedFull(fetcher, id, label = "full-resolution promotion")
+        assertNotNull(fullData)
         assertFalse("Full-resolution promotion must clear isPreviewMip", fullData.isPreviewMip)
         assertEquals(61, fullData.width)
         assertEquals(37, fullData.height)

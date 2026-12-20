@@ -19,6 +19,7 @@ import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.OutfitActionResult
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
@@ -36,7 +37,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class SavedOutfitContentsListRobolectricTest {
 
     @get:Rule
@@ -306,30 +307,61 @@ class SavedOutfitContentsListRobolectricTest {
 
     @Test
     fun removeFromOutfitActionDeletesOnlyLinkIdAndFormatsOutcomes() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
         val removedIds = mutableListOf<UUID>()
         val ok = executeOutfitItemRemoveFromOutfitAction(
+            context = context,
             linkItem = jacketLink,
             isConnected = true,
             successMessage = "Removed Jacket from outfit",
             failureMessage = "Could not remove Jacket from outfit",
-            removeItem = { id -> removedIds += id },
+            removeItem = { id ->
+                removedIds += id
+                app.linkpoint.core.model.OutfitActionResult.Success(itemCount = 1)
+            },
         )
         assertFalse(ok.isError)
         assertEquals("Removed Jacket from outfit", ok.text)
         assertEquals(listOf(jacketLink.id), removedIds)
         assertTrue("Must never delete target asset UUID", jacketTarget.id !in removedIds)
 
+        val busyFailed = executeOutfitItemRemoveFromOutfitAction(
+            context = context,
+            linkItem = jacketLink,
+            isConnected = true,
+            successMessage = "Removed",
+            failureMessage = "Could not remove Jacket from outfit",
+            removeItem = {
+                app.linkpoint.core.model.OutfitActionResult.Failed("Another outfit operation is in progress; please wait.")
+            },
+        )
+        assertTrue(busyFailed.isError)
+        assertEquals("Another outfit operation is in progress; please wait.", busyFailed.text)
+
+        val sessionDisconnected = executeOutfitItemRemoveFromOutfitAction(
+            context = context,
+            linkItem = jacketLink,
+            isConnected = true,
+            successMessage = "Removed",
+            failureMessage = "Failed",
+            removeItem = { app.linkpoint.core.model.OutfitActionResult.NotConnected },
+        )
+        assertTrue(sessionDisconnected.isError)
+        assertEquals(context.getString(R.string.outfits_action_not_connected), sessionDisconnected.text)
+
         val disconnected = executeOutfitItemRemoveFromOutfitAction(
+            context = context,
             linkItem = jacketLink,
             isConnected = false,
             successMessage = "Removed",
             failureMessage = "Failed",
-            removeItem = { fail("Should not call removeItem when disconnected") },
+            removeItem = { throw AssertionError("Should not call removeItem when disconnected") },
         )
         assertTrue(disconnected.isError)
-        assertTrue(disconnected.text.contains("Not connected", ignoreCase = true))
+        assertEquals(context.getString(R.string.outfits_action_not_connected), disconnected.text)
 
         val failed = executeOutfitItemRemoveFromOutfitAction(
+            context = context,
             linkItem = jacketLink,
             isConnected = true,
             successMessage = "Removed",
@@ -341,6 +373,7 @@ class SavedOutfitContentsListRobolectricTest {
 
         try {
             val _ = executeOutfitItemRemoveFromOutfitAction(
+                context = context,
                 linkItem = jacketLink,
                 isConnected = true,
                 successMessage = "Removed",
@@ -354,11 +387,12 @@ class SavedOutfitContentsListRobolectricTest {
 
         // Non-link original inventory item must be rejected without invoking removeItem.
         val nonLinkRejected = executeOutfitItemRemoveFromOutfitAction(
+            context = context,
             linkItem = jacketTarget.copy(parentId = outfitFolderId),
             isConnected = true,
             successMessage = "Removed",
             failureMessage = "Could not remove original item from outfit",
-            removeItem = { fail("Must never call removeItem for a non-link original inventory item") },
+            removeItem = { throw AssertionError("Must never call removeItem for a non-link original inventory item") },
         )
         assertTrue(nonLinkRejected.isError)
         assertEquals("Could not remove original item from outfit", nonLinkRejected.text)
@@ -426,28 +460,211 @@ class SavedOutfitContentsListRobolectricTest {
 
     @Test
     fun wearAndTakeOffHelpersFormatResultsThroughFormatOutfitActionResult() {
-        val wearOk = executeOutfitItemWearAction("Leather Jacket", replace = false) {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val wearOk = executeOutfitItemWearAction(context, "Leather Jacket", replace = false) {
             OutfitActionResult.Success(itemCount = 1)
         }
         assertFalse(wearOk.isError)
         assertEquals("Added Leather Jacket", wearOk.text)
 
-        val wearReplaceOk = executeOutfitItemWearAction("Leather Jacket", replace = true) {
+        val wearReplaceOk = executeOutfitItemWearAction(context, "Leather Jacket", replace = true) {
             OutfitActionResult.Success(itemCount = 1)
         }
         assertFalse(wearReplaceOk.isError)
         assertEquals("Wearing Leather Jacket", wearReplaceOk.text)
 
-        val takeOffMandatory = executeOutfitItemTakeOffOrDetachAction("Base Shape", isAttachment = false) {
+        val takeOffMandatory = executeOutfitItemTakeOffOrDetachAction(context, "Base Shape", isAttachment = false) {
             OutfitActionResult.MandatoryBodyPart(WearableType.SHAPE)
         }
         assertTrue(takeOffMandatory.isError)
-        assertTrue(takeOffMandatory.text.contains("Shape"))
+        assertEquals(
+            context.getString(R.string.outfits_action_mandatory_body_part, WearableType.SHAPE.label),
+            takeOffMandatory.text,
+        )
 
-        val detachOk = executeOutfitItemTakeOffOrDetachAction("Neon Shades", isAttachment = true) {
+        val takeOffGenericMandatory = executeOutfitItemTakeOffOrDetachAction(context, "Body", isAttachment = false) {
+            OutfitActionResult.MandatoryBodyPart(null)
+        }
+        assertTrue(takeOffGenericMandatory.isError)
+        assertEquals(
+            context.getString(R.string.outfits_action_mandatory_body_part_generic),
+            takeOffGenericMandatory.text,
+        )
+
+        val takeOffOk = executeOutfitItemTakeOffOrDetachAction(context, "Leather Jacket", isAttachment = false) {
+            OutfitActionResult.Success(itemCount = 1)
+        }
+        assertFalse(takeOffOk.isError)
+        assertEquals("Took off Leather Jacket", takeOffOk.text)
+
+        val detachOk = executeOutfitItemTakeOffOrDetachAction(context, "Neon Shades", isAttachment = true) {
             OutfitActionResult.Success(itemCount = 1)
         }
         assertFalse(detachOk.isError)
         assertEquals("Detached Neon Shades", detachOk.text)
+
+        val blankFailure = executeOutfitItemWearAction(context, "Leather Jacket", replace = true) {
+            OutfitActionResult.Failed("")
+        }
+        assertTrue(blankFailure.isError)
+        assertEquals(context.getString(R.string.outfits_action_failed), blankFailure.text)
+    }
+
+    @Test
+    fun unloadedFolderShowsLoadingStateInsteadOfEmptyMessage() {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val emptyMsg = context.getString(app.linkpoint.viewer.R.string.outfits_empty_contents)
+        val unloadedInv = sampleInventory().copy(
+            items = sampleInventory().items - outfitFolderId,
+            loaded = sampleInventory().loaded - outfitFolderId,
+        )
+
+        composeRule.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(
+                app.linkpoint.viewer.ui.components.LocalReduceMotionPreference provides true,
+            ) {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    SavedOutfitContentsList(
+                        folderId = outfitFolderId,
+                        inv = unloadedInv,
+                        wornWearables = emptyMap(),
+                        wornAttachmentIds = emptySet(),
+                        isLoadingContents = false,
+                        isConnected = true,
+                        isOutfitSwapBusy = false,
+                        onWearItem = { _, _ -> },
+                        onTakeOffOrDetachItem = {},
+                        onRemoveItemFromOutfit = {},
+                        testTagPrefix = "unloaded",
+                    )
+                }
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("unloaded_contents_loading_$outfitFolderId").assertIsDisplayed()
+        composeRule.onNode(androidx.compose.ui.test.hasText(emptyMsg)).assertDoesNotExist()
+    }
+
+    @Test
+    fun loadedEmptyFolderShowsEmptyMessageAndHidesLoadingState() {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val emptyMsg = context.getString(app.linkpoint.viewer.R.string.outfits_empty_contents)
+        val loadedEmptyInv = sampleInventory().copy(
+            items = sampleInventory().items + (outfitFolderId to emptyList()),
+            loaded = sampleInventory().loaded + outfitFolderId,
+        )
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                SavedOutfitContentsList(
+                    folderId = outfitFolderId,
+                    inv = loadedEmptyInv,
+                    wornWearables = emptyMap(),
+                    wornAttachmentIds = emptySet(),
+                    isLoadingContents = false,
+                    isConnected = true,
+                    isOutfitSwapBusy = false,
+                    onWearItem = { _, _ -> },
+                    onTakeOffOrDetachItem = {},
+                    onRemoveItemFromOutfit = {},
+                    testTagPrefix = "loaded_empty",
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("loaded_empty_contents_loading_$outfitFolderId").assertDoesNotExist()
+        val _ = composeRule.onNode(androidx.compose.ui.test.hasText(emptyMsg)).assertIsDisplayed()
+    }
+
+    @Test
+    fun trashedTargetLinksShowInTrashBadgeDisableWearAndKeepFindOriginalRemoveAndWornDetachActive() {
+        val context = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val inTrashLabel = context.getString(R.string.outfits_item_badge_in_trash)
+        val trashId = UUID.fromString("00000000-0000-4000-8000-000000000105")
+        val trashedJacket = jacketTarget.copy(parentId = trashId)
+        val trashedShades = shadesTarget.copy(parentId = trashId)
+
+        val base = sampleInventory()
+        val inv = base.copy(
+            folders = base.folders + (trashId to InventoryFolder(trashId, rootId, "Trash", 14, 1)),
+            items = base.items + mapOf(
+                clothingId to emptyList(),
+                objectsId to emptyList(),
+                trashId to listOf(trashedJacket, trashedShades),
+            ),
+            loaded = base.loaded + trashId,
+        )
+
+        val wearCalls = mutableListOf<Pair<UUID, Boolean>>()
+        val takeOffCalls = mutableListOf<UUID>()
+        val removeCalls = mutableListOf<UUID>()
+        val findOriginalCalls = mutableListOf<UUID>()
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                Box(modifier = Modifier.width(150.dp)) {
+                    SavedOutfitContentsList(
+                        folderId = outfitFolderId,
+                        inv = inv,
+                        wornWearables = emptyMap(),
+                        wornAttachmentIds = setOf(trashedShades.id),
+                        isLoadingContents = false,
+                        isConnected = true,
+                        isOutfitSwapBusy = false,
+                        onWearItem = { item, replace -> wearCalls += item.id to replace },
+                        onTakeOffOrDetachItem = { item -> takeOffCalls += item.id },
+                        onRemoveItemFromOutfit = { item -> removeCalls += item.id },
+                        onFindOriginalItem = { item -> findOriginalCalls += item.id },
+                        testTagPrefix = "trashed_outfit",
+                    )
+                }
+            }
+        }
+
+        // Unworn jacket link targeting Trash: shows In Trash badge, no primary ADD/WEAR chip.
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_trash_badge_${jacketLink.id}")
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("trashed_outfit_item_primary_${jacketLink.id}").assertDoesNotExist()
+        val _ = composeRule.onNode(
+            androidx.compose.ui.test.hasContentDescription(
+                app.linkpoint.viewer.ui.components.AccessibleControlsDefaults.formatEntityActionLabel(
+                    inTrashLabel,
+                    trashedJacket.name,
+                ),
+            ),
+        ).assertIsDisplayed()
+
+        // Find Original stays active.
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_find_original_${jacketLink.id}")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+        assertEquals(listOf(jacketLink.id), findOriginalCalls)
+
+        // Overflow menu hides Add and Wear (Replace) but keeps Remove from outfit active.
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_overflow_${jacketLink.id}")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+        composeRule.onNodeWithTag("trashed_outfit_item_menu_add_${jacketLink.id}").assertDoesNotExist()
+        composeRule.onNodeWithTag("trashed_outfit_item_menu_wear_${jacketLink.id}").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_menu_remove_${jacketLink.id}")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+        assertEquals(listOf(jacketLink.id), removeCalls)
+
+        // Worn attachment link targeting Trash: shows both Worn and In Trash badges, and keeps Detach active.
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_worn_badge_${shadesLink.id}").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_trash_badge_${shadesLink.id}").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("trashed_outfit_item_primary_${shadesLink.id}")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+        assertEquals(listOf(shadesLink.id), takeOffCalls)
+        assertTrue(wearCalls.isEmpty())
+
+        // Non-trashed shape link does not show an In Trash badge.
+        composeRule.onNodeWithTag("trashed_outfit_item_trash_badge_${shapeLink.id}").assertDoesNotExist()
     }
 }

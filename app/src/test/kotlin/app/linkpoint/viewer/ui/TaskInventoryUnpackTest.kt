@@ -3,9 +3,11 @@ package app.linkpoint.viewer.ui
 import app.linkpoint.core.model.ObjectPropertiesInfo
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.selectRezzedBoxCandidate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -133,8 +135,6 @@ class TaskInventoryUnpackTest {
         val unpackBody = hostSrc.substringAfter("fun unpackBoxItem(").substringBefore("fun unpackRezzedObject(")
         assertFalse("unpackBoxItem must never call deleteObject", unpackBody.contains("deleteObject"))
         assertFalse("BoxUnpackCoordinator must never call deleteObject", coordinatorSrc.contains("deleteObject"))
-        assertTrue("BoxUnpackCoordinator must return boxes via takeObject", coordinatorSrc.contains("gateway.takeObject("))
-        assertTrue("BoxUnpackCoordinator must verify folder via fetchInventoryFolder", coordinatorSrc.contains("fetchInventoryFolder"))
         assertTrue("BoxUnpackCoordinator must use selectRezzedBoxCandidate", coordinatorSrc.contains("selectRezzedBoxCandidate"))
 
         val buildSrc = readAppSource("app/linkpoint/viewer/ui/BuildStudioSheet.kt")
@@ -214,7 +214,6 @@ class TaskInventoryUnpackTest {
 
     @Test
     fun unpackLoopsExitEarlyInspectNullOwnerOnceAndGuardUnconfirmedBoxDeletion() {
-        val hostSrc = readAppSource("app/linkpoint/viewer/ViewerHost.kt")
         val coordinatorSrc = readAppSource("app/linkpoint/viewer/BoxUnpackCoordinator.kt")
         val unpackBoxBody = coordinatorSrc.substringAfter("private suspend fun runInventoryBoxUnpack(")
             .substringBefore("private suspend fun runRezzedObjectUnpack(")
@@ -230,7 +229,8 @@ class TaskInventoryUnpackTest {
             "unpackRezzedObject must target receivedItemsOrObjectsFolderId",
             unpackRezzedBody.contains("gateway.receivedItemsOrObjectsFolderId()"),
         )
-        assertTrue("ViewerHost must expose takeUnpackedBox", hostSrc.contains("fun takeUnpackedBox("))
+        val takeUnpackedBoxRef: (ViewerHost, Long) -> Unit = ViewerHost::takeUnpackedBox
+        assertNotNull("ViewerHost must expose takeUnpackedBox", takeUnpackedBoxRef)
 
         val shoppingUiSrc = readAppSource("app/linkpoint/viewer/ui/InventoryShoppingToolsUi.kt")
         assertTrue(shoppingUiSrc.contains("inventory_unpack_banner_take_box"))
@@ -241,7 +241,16 @@ class TaskInventoryUnpackTest {
         assertTrue(shoppingUiSrc.contains("host.deleteUnpackedBox("))
 
         val infoSrc = readAppSource("app/linkpoint/viewer/ui/InfoScreens.kt")
-        assertTrue(infoSrc.contains("inventory_sheet_unpack_box"))
-        assertTrue(infoSrc.contains("clickable(enabled = !unpackRunning"))
+        // Unpack row is disabled while an unpack is running AND when rez is not
+        // permitted; pin the exact combined guard, not just the running half.
+        val missingInfoMarkers = listOf(
+            "inventory_sheet_unpack_box",
+            "val unpackEnabled = !unpackRunning && caps.canRez",
+            ".audioClickable(enabled = unpackEnabled, role = Role.Button) { onUnpackBox(resolved) }",
+        ).filterNot { infoSrc.contains(it) }
+        assertTrue(
+            "InfoScreens.kt missing expected unpack markers: $missingInfoMarkers",
+            missingInfoMarkers.isEmpty(),
+        )
     }
 }

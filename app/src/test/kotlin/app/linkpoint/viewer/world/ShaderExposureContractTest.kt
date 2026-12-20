@@ -23,12 +23,10 @@ class ShaderExposureContractTest {
     private companion object {
         /**
          * Explicit allowlist of canonical `.mat` shaders exempt from main-view `getExposure()`:
-         * - `beacon.mat`: UI/navigation sky-beam marker overlay.
          * - `flat.mat`: Simple fallback/debug translucent flat-colour surface.
          * - `probe_ggx_prefilter.mat`: Offscreen cubemap-to-cubemap GGX prefilter pass operating on already-captured linear radiance.
          */
         val NON_WORLD_EXPOSURE_ALLOWLIST = setOf(
-            "beacon.mat",
             "flat.mat",
             "probe_ggx_prefilter.mat",
         )
@@ -136,6 +134,12 @@ class ShaderExposureContractTest {
         assertTrue(
             "prim.mat must apply getExposure() only when uOutputLinear > 0.5 so HUD output stays unexposed",
             prim.contains("materialParams.uOutputLinear > 0.5 ? finalColor * getExposure() : linearToSrgb(finalColor)"),
+        )
+
+        val primMask = stripComments(materials.getValue("prim_mask.mat").fragmentCode)
+        assertTrue(
+            "prim_mask.mat must apply getExposure() only when uOutputLinear > 0.5 so HUD output stays unexposed",
+            primMask.contains("materialParams.uOutputLinear > 0.5 ? finalColor * getExposure() : linearToSrgb(finalColor)"),
         )
 
         val primBlend = stripComments(materials.getValue("prim_blend.mat").fragmentCode)

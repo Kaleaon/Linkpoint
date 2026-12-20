@@ -120,14 +120,14 @@ class McpWorldHudSafetyContractTest {
         )
 
         assertTrue(
-            "copiedNotice must auto-clear after 4 seconds",
-            center.contains("LaunchedEffect(copiedNotice)") &&
-                center.substringAfter("LaunchedEffect(copiedNotice)").substringBefore("LaunchedEffect(presetNotice)").contains("delay(4_000L)"),
+            "copiedNotice must auto-clear via AccessibleAutoDismissEffect with 4s base timeout",
+            center.contains("key = copiedNotice,") &&
+                center.substringAfter("key = copiedNotice,").substringBefore("key = presetNotice,").contains("baseTimeoutMs = 4_000L"),
         )
         assertTrue(
-            "presetNotice must auto-clear after 4 seconds",
-            center.contains("LaunchedEffect(presetNotice)") &&
-                center.substringAfter("LaunchedEffect(presetNotice)").substringBefore("val isRunning").contains("delay(4_000L)"),
+            "presetNotice must auto-clear via AccessibleAutoDismissEffect with 4s base timeout",
+            center.contains("key = presetNotice,") &&
+                center.substringAfter("key = presetNotice,").substringBefore("val isRunning").contains("baseTimeoutMs = 4_000L"),
         )
 
         val presetCard = center
@@ -135,7 +135,9 @@ class McpWorldHudSafetyContractTest {
             .substringBefore("// ---- Per-Tool Permission Matrix ----")
         assertTrue(
             "Quick Permission Profiles card must update presetNotice instead of off-screen copiedNotice",
-            presetCard.contains("presetNotice = \"Applied preset:") &&
+            Regex(
+                """presetNotice\s*=\s*context\.getString\(\s*R\.string\.settings_mcp_control_center_applied_preset\b""",
+            ).containsMatchIn(presetCard) &&
                 !presetCard.contains("copiedNotice ="),
         )
         assertTrue(

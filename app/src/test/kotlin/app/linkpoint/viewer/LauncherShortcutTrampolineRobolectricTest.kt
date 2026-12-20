@@ -46,6 +46,21 @@ class LauncherShortcutTrampolineRobolectricTest {
                 putExtra(LauncherShortcutActions.EXTRA_GRID_KEY, "agni")
                 putExtra(LauncherShortcutActions.EXTRA_RESIDENT_NAME, "Alice Resident")
             },
+            Intent(app, MainActivity::class.java).apply {
+                action = LauncherShortcutActions.ACTION_EQUIP_OUTFIT
+                putExtra(LauncherShortcutActions.EXTRA_OUTFIT_FOLDER_ID, UUID.randomUUID().toString())
+                putExtra(LauncherShortcutActions.EXTRA_OUTFIT_NAME, "Spoofed Outfit")
+            },
+            Intent(app, MainActivity::class.java).apply {
+                action = LauncherShortcutActions.ACTION_OPEN_FRIEND_IM
+                putExtra(LauncherShortcutActions.EXTRA_FRIEND_AGENT_ID, UUID.randomUUID().toString())
+                putExtra(LauncherShortcutActions.EXTRA_FRIEND_NAME, "Spoofed Friend")
+            },
+            Intent(app, MainActivity::class.java).apply {
+                action = LauncherShortcutActions.ACTION_OPEN_FRIEND_PROFILE
+                putExtra(LauncherShortcutActions.EXTRA_FRIEND_AGENT_ID, UUID.randomUUID().toString())
+                putExtra(LauncherShortcutActions.EXTRA_FRIEND_NAME, "Spoofed Friend")
+            },
         )
 
         for (spoofed in spoofedIntents) {
@@ -200,5 +215,101 @@ class LauncherShortcutTrampolineRobolectricTest {
                 shortcut.intent.component?.className,
             )
         }
+    }
+
+    @Test
+    fun trampolineDispatchesOutfitFriendImAndFriendProfileDeepLinks() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.dismissPendingInboundActions()
+
+        val outfitFolderId = UUID.randomUUID()
+        val outfitIntent = LauncherShortcutPlanner.buildEquipOutfitIntent(
+            context = app,
+            folderId = outfitFolderId,
+            outfitName = "Cyberpunk Jacket",
+        )
+        val outfitController = Robolectric.buildActivity(LauncherShortcutActivity::class.java, outfitIntent)
+        val outfitActivity = outfitController.create().get()
+        try {
+            assertTrue(outfitActivity.isFinishing)
+            assertEquals(
+                PendingShortcutAction.EquipOutfit(
+                    folderId = outfitFolderId,
+                    outfitName = "Cyberpunk Jacket",
+                ),
+                host.pendingShortcutAction.value,
+            )
+            assertEquals(
+                MainActivity::class.java.name,
+                Shadows.shadowOf(outfitActivity).nextStartedActivity?.component?.className,
+            )
+        } finally {
+            host.dismissPendingInboundActions()
+            val _ = outfitController.destroy()
+        }
+
+        val friendId = UUID.randomUUID()
+        val friendImIntent = LauncherShortcutPlanner.buildOpenFriendImIntent(
+            context = app,
+            agentId = friendId,
+            friendName = "Maya Resident",
+        )
+        val imController = Robolectric.buildActivity(LauncherShortcutActivity::class.java, friendImIntent)
+        val imActivity = imController.create().get()
+        try {
+            assertTrue(imActivity.isFinishing)
+            assertEquals(
+                PendingShortcutAction.OpenFriendIm(
+                    agentId = friendId,
+                    friendName = "Maya Resident",
+                ),
+                host.pendingShortcutAction.value,
+            )
+            assertEquals(
+                MainActivity::class.java.name,
+                Shadows.shadowOf(imActivity).nextStartedActivity?.component?.className,
+            )
+        } finally {
+            host.dismissPendingInboundActions()
+            val _ = imController.destroy()
+        }
+
+        val friendProfileIntent = LauncherShortcutPlanner.buildOpenFriendProfileIntent(
+            context = app,
+            agentId = friendId,
+            friendName = "Maya Resident",
+        )
+        val profileController = Robolectric.buildActivity(LauncherShortcutActivity::class.java, friendProfileIntent)
+        val profileActivity = profileController.create().get()
+        try {
+            assertTrue(profileActivity.isFinishing)
+            assertEquals(
+                PendingShortcutAction.OpenFriendProfile(
+                    agentId = friendId,
+                    friendName = "Maya Resident",
+                ),
+                host.pendingShortcutAction.value,
+            )
+            assertEquals(
+                MainActivity::class.java.name,
+                Shadows.shadowOf(profileActivity).nextStartedActivity?.component?.className,
+            )
+        } finally {
+            host.dismissPendingInboundActions()
+            val _ = profileController.destroy()
+        }
+    }
+
+    @Test
+    fun systemSearchIndexingPrivacyTogglePersistsState() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.setSystemSearchIndexingEnabled(false)
+        assertEquals(false, host.systemSearchIndexingEnabled.value)
+        assertEquals(false, host.prefs.systemSearchIndexingEnabled)
+        host.setSystemSearchIndexingEnabled(true)
+        assertEquals(true, host.systemSearchIndexingEnabled.value)
+        assertEquals(true, host.prefs.systemSearchIndexingEnabled)
     }
 }

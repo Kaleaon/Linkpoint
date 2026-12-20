@@ -11,10 +11,14 @@ import app.linkpoint.core.scene.CinematicLook
 import app.linkpoint.core.scene.CinematicLookSettings
 import app.linkpoint.core.scene.FilamentAntiAliasing
 import app.linkpoint.core.scene.FilamentDithering
+import app.linkpoint.core.scene.FilamentDofFilter
 import app.linkpoint.core.scene.FilamentPowerLoadPolicy
 import app.linkpoint.core.scene.FilamentQualityLevel
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.FilamentShadowType
+import app.linkpoint.core.scene.FilamentSsrQualityPlan
+import app.linkpoint.core.scene.FilamentTaaBoxType
+import app.linkpoint.core.scene.FilamentTaaQualityPlan
 import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.SpotProjector
 import app.linkpoint.core.scene.ToneMapperCurve
@@ -22,6 +26,8 @@ import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.WaterAabb
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
@@ -59,43 +65,51 @@ class FilamentRenderPolicyTest {
     )
 
     @Test
-    fun `view fog is disabled by default for Z-up worlds and always disabled underwater`() {
-        val frame = sampleAuroraFrame(fogDensity = 0.04f, underwater = false)
+    fun `view fog is enabled by default above water with Z-up-safe bounds and disabled underwater or at zero density`() {
+        val frame = sampleAuroraFrame(fogDensity = 0.5f, underwater = false)
         val defaultPlan = FilamentRenderPolicy.resolveViewFog(
             auroraFrame = frame,
             drawDistanceMeters = 128f,
             cameraFar = 1100f,
             filter = RenderDebugFilter(),
         )
-        assertFalse("Y-up Filament View.FogOptions must be disabled by default", defaultPlan.enabled)
-        assertEquals(0f, defaultPlan.heightFalloff, 0.0001f)
-        assertFalse("IBL fog color injection must be off", defaultPlan.fogColorFromIbl)
-        assertTrue("Radial in-scattering must be disabled", defaultPlan.inScatteringSize < 0f)
+        assertTrue("Z-up-safe Filament View.FogOptions must be enabled by default above water", defaultPlan.enabled)
+        assertEquals("heightFalloff must stay 0 in Z-up world space", 0f, defaultPlan.heightFalloff, 0.0001f)
+        assertEquals("height must stay 0 in Z-up world space", 0f, defaultPlan.height, 0.0001f)
+        assertFalse("fogColorFromIbl must stay false", defaultPlan.fogColorFromIbl)
+        assertTrue("inScatteringSize must stay negative", defaultPlan.inScatteringSize < 0f)
+        assertTrue("maximumOpacity must stay bounded <= 0.45", defaultPlan.maximumOpacity in 0.04f..0.45f)
+        assertTrue("density must stay bounded <= 0.012", defaultPlan.density in 0.0005f..0.012f)
 
-        val underwaterOptIn = FilamentRenderPolicy.resolveViewFog(
+        val underwaterPlan = FilamentRenderPolicy.resolveViewFog(
             auroraFrame = sampleAuroraFrame(fogDensity = 0.08f, underwater = true),
             drawDistanceMeters = 128f,
             cameraFar = 1100f,
-            filter = RenderDebugFilter(showFilamentViewFog = true),
+            filter = RenderDebugFilter(),
         )
-        assertFalse("Filament View.FogOptions must stay disabled underwater", underwaterOptIn.enabled)
+        assertFalse("Filament View.FogOptions must stay disabled underwater", underwaterPlan.enabled)
+
+        val zeroDensityPlan = FilamentRenderPolicy.resolveViewFog(
+            auroraFrame = sampleAuroraFrame(fogDensity = 0.0005f, underwater = false),
+            drawDistanceMeters = 128f,
+            cameraFar = 1100f,
+            filter = RenderDebugFilter(),
+        )
+        assertFalse("Filament View.FogOptions must disable cleanly when fogDensity <= 0.0005", zeroDensityPlan.enabled)
     }
 
     @Test
-    fun `diagnostic view fog opt-in enforces Z-up-safe flat distance fog without IBL or in-scattering`() {
-        val plan = FilamentRenderPolicy.resolveViewFog(
-            auroraFrame = sampleAuroraFrame(fogDensity = 0.5f, underwater = false),
+    fun `diagnostic view fog opt-out disables Filament View FogOptions above water`() {
+        val optOutPlan = FilamentRenderPolicy.resolveViewFog(
+            auroraFrame = sampleAuroraFrame(fogDensity = 0.08f, underwater = false),
             drawDistanceMeters = 128f,
             cameraFar = 1100f,
-            filter = RenderDebugFilter(showFilamentViewFog = true),
+            filter = RenderDebugFilter(showFilamentViewFog = false),
         )
-        assertTrue(plan.enabled)
-        assertEquals("heightFalloff must stay 0 in Z-up world space", 0f, plan.heightFalloff, 0.0001f)
-        assertEquals("height must stay 0 in Z-up world space", 0f, plan.height, 0.0001f)
-        assertFalse("fogColorFromIbl must stay false", plan.fogColorFromIbl)
-        assertTrue("inScatteringSize must stay negative", plan.inScatteringSize < 0f)
-        assertTrue("maximumOpacity must stay bounded <= 0.45", plan.maximumOpacity in 0.04f..0.45f)
-        assertTrue("density must stay bounded <= 0.012", plan.density in 0.0005f..0.012f)
+        assertFalse("Diagnostic opt-out must disable Filament View.FogOptions", optOutPlan.enabled)
+        assertEquals(0f, optOutPlan.heightFalloff, 0.0001f)
+        assertFalse("IBL fog color injection must be off", optOutPlan.fogColorFromIbl)
+        assertTrue("Radial in-scattering must be disabled", optOutPlan.inScatteringSize < 0f)
     }
 
     @Test
@@ -153,6 +167,10 @@ class FilamentRenderPolicyTest {
             ToneMapperCurve.NEUTRAL to "GENERIC",
             ToneMapperCurve.ACES to "ACES",
             ToneMapperCurve.FILMIC to "FILMIC",
+            ToneMapperCurve.AGX to "AGX",
+            ToneMapperCurve.AGX_PUNCHY to "AGX_PUNCHY",
+            ToneMapperCurve.AGX_GOLDEN to "AGX_GOLDEN",
+            ToneMapperCurve.PBR_NEUTRAL to "PBR_NEUTRAL",
             ToneMapperCurve.LINEAR to "LINEAR",
         )
         for ((curve, expected) in expectedLabels) {
@@ -215,6 +233,87 @@ class FilamentRenderPolicyTest {
         assertTrue(phototoolsWithAdaptive.active)
         assertEquals(ToneMapperCurve.LINEAR, phototoolsWithAdaptive.toneMapper)
         assertEquals(0.5f, phototoolsWithAdaptive.exposureEv, 0.0001f)
+    }
+
+    @Test
+    fun `post process clamps bloom anamorphism, forwards lens flare, and resets both when bloom is disabled or constrained`() {
+        val settings = AuroraRenderSettings(bloomStrength = 0.8f)
+        val frame = sampleAuroraFrame(bloomStrength = 0.8f)
+
+        val anamorphic = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            bloomAnamorphism = 2.5f,
+            bloomLensFlare = true,
+        )
+        assertTrue(anamorphic.bloomEnabled)
+        assertEquals(2.5f, anamorphic.bloomAnamorphism, 1e-5f)
+        assertTrue(anamorphic.bloomLensFlare)
+
+        val lowClamped = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            bloomAnamorphism = 0.05f,
+            bloomLensFlare = true,
+        )
+        assertEquals(FilamentRenderPolicy.MIN_BLOOM_ANAMORPHISM, lowClamped.bloomAnamorphism, 1e-5f)
+
+        val highClamped = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            bloomAnamorphism = 12.0f,
+            bloomLensFlare = false,
+        )
+        assertEquals(FilamentRenderPolicy.MAX_BLOOM_ANAMORPHISM, highClamped.bloomAnamorphism, 1e-5f)
+
+        val nonFinite = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            bloomAnamorphism = Float.NaN,
+            bloomLensFlare = true,
+        )
+        assertEquals(FilamentRenderPolicy.DEFAULT_BLOOM_ANAMORPHISM, nonFinite.bloomAnamorphism, 1e-5f)
+        assertTrue(nonFinite.bloomLensFlare)
+
+        // Thermal throttling, battery saver, and glowOn=false must disable bloom and ignore non-default options.
+        val thermalDisabled = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            powerPolicy = FilamentPowerLoadPolicy(thermalThrottling = true),
+            bloomAnamorphism = 2.5f,
+            bloomLensFlare = true,
+        )
+        assertFalse(thermalDisabled.bloomEnabled)
+        assertEquals(1.0f, thermalDisabled.bloomAnamorphism, 1e-5f)
+        assertFalse(thermalDisabled.bloomLensFlare)
+
+        val batteryDisabled = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = true,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            powerPolicy = FilamentPowerLoadPolicy(batterySaverEnabled = true),
+            bloomAnamorphism = 3.0f,
+            bloomLensFlare = true,
+        )
+        assertFalse(batteryDisabled.bloomEnabled)
+        assertEquals(1.0f, batteryDisabled.bloomAnamorphism, 1e-5f)
+        assertFalse(batteryDisabled.bloomLensFlare)
+
+        val glowOff = FilamentRenderPolicy.resolvePostProcess(
+            glowOn = false,
+            auroraSettings = settings,
+            auroraFrame = frame,
+            bloomAnamorphism = 0.5f,
+            bloomLensFlare = true,
+        )
+        assertFalse(glowOff.bloomEnabled)
+        assertEquals(1.0f, glowOff.bloomAnamorphism, 1e-5f)
+        assertFalse(glowOff.bloomLensFlare)
     }
 
     @Test
@@ -351,7 +450,8 @@ class FilamentRenderPolicyTest {
         assertTrue(midHigh.ssaoEnabled)
         assertEquals(FilamentQualityLevel.MEDIUM, midHigh.ssaoQuality)
         assertFalse(midHigh.ssrEnabled)
-        assertEquals(FilamentShadowType.DPCF, midHigh.shadowType)
+        assertEquals(FilamentShadowType.PCF, midHigh.shadowType)
+        assertNull(midHigh.softShadowOptions)
 
         val high = FilamentRenderPolicy.resolveViewQuality(presetLevel = 4, dynamicSkyIbl = true)
         assertTrue(high.msaaEnabled)
@@ -360,7 +460,8 @@ class FilamentRenderPolicyTest {
         assertEquals(FilamentQualityLevel.HIGH, high.ssaoQuality)
         assertEquals(1.0f, high.ssaoResolution, 0.001f)
         assertTrue(high.ssrEnabled)
-        assertEquals(FilamentShadowType.DPCF, high.shadowType)
+        assertEquals(FilamentShadowType.PCF, high.shadowType)
+        assertNull(high.softShadowOptions)
 
         val highUltra = FilamentRenderPolicy.resolveViewQuality(presetLevel = 5, dynamicSkyIbl = true)
         assertTrue(highUltra.msaaEnabled)
@@ -368,26 +469,65 @@ class FilamentRenderPolicyTest {
         assertTrue(highUltra.ssaoEnabled)
         assertEquals(FilamentQualityLevel.HIGH, highUltra.ssaoQuality)
         assertTrue(highUltra.ssrEnabled)
-        assertEquals(FilamentShadowType.DPCF, highUltra.shadowType)
+        assertEquals(FilamentShadowType.PCF, highUltra.shadowType)
+        assertNull(highUltra.softShadowOptions)
 
-        val ultra = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = true)
-        assertTrue(ultra.msaaEnabled)
-        assertEquals(4, ultra.msaaSampleCount)
-        assertTrue(ultra.ssaoEnabled)
-        assertEquals(FilamentQualityLevel.ULTRA, ultra.ssaoQuality)
-        assertEquals(1.0f, ultra.ssaoResolution, 0.001f)
-        assertTrue(ultra.ssrEnabled)
-        assertEquals(FilamentShadowType.PCSS, ultra.shadowType)
+        val ultraStandard = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = true)
+        assertTrue(ultraStandard.msaaEnabled)
+        assertEquals(4, ultraStandard.msaaSampleCount)
+        assertTrue(ultraStandard.ssaoEnabled)
+        assertEquals(FilamentQualityLevel.ULTRA, ultraStandard.ssaoQuality)
+        assertEquals(1.0f, ultraStandard.ssaoResolution, 0.001f)
+        assertTrue(ultraStandard.ssrEnabled)
+        assertEquals(FilamentShadowType.PCF, ultraStandard.shadowType)
+        assertNull(ultraStandard.softShadowOptions)
+
+        val highUltraHighEnd = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = 5,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertEquals(FilamentShadowType.PCSS, highUltraHighEnd.shadowType)
+        assertNotNull(highUltraHighEnd.softShadowOptions)
+
+        val ultraHighEnd = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = 6,
+            dynamicSkyIbl = true,
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertEquals(FilamentShadowType.PCSS, ultraHighEnd.shadowType)
+        assertNotNull(ultraHighEnd.softShadowOptions)
 
         // SSR stays off when Dynamic Sky IBL is disabled.
         val ultraNoIbl = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = false)
         assertFalse(ultraNoIbl.ssrEnabled)
 
-        // Battery saver, GPU overload, and thermal throttling all disable MSAA/SSAO/SSR and step PCSS down to PCF.
+        // Battery saver, GPU overload, thermal throttling, and conserve mode all disable MSAA/SSAO/SSR and step PCSS down to PCF.
         val throttledCases = listOf(
-            FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = true, batterySaver = true),
-            FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = true, gpuOverloaded = true),
-            FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, dynamicSkyIbl = true, thermalThrottling = true),
+            FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                dynamicSkyIbl = true,
+                batterySaver = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                dynamicSkyIbl = true,
+                gpuOverloaded = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                dynamicSkyIbl = true,
+                thermalThrottling = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = 6,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.HIGH_END,
+                powerPolicy = FilamentPowerLoadPolicy(conserveMode = true),
+            ),
         )
         for (plan in throttledCases) {
             assertEquals(FilamentAntiAliasing.FXAA, plan.antiAliasing)
@@ -397,7 +537,53 @@ class FilamentRenderPolicyTest {
             assertFalse(plan.ssaoEnabled)
             assertFalse(plan.ssrEnabled)
             assertEquals(FilamentShadowType.PCF, plan.shadowType)
+            assertNull(plan.softShadowOptions)
         }
+    }
+
+    @Test
+    fun `shadow types never expose DPCF or PCFd and soft shadow plus sun bulb radius stay within safe non-default ranges`() {
+        val enumNames = FilamentShadowType.entries.map { it.name }.toSet()
+        assertEquals(setOf("PCF", "PCSS"), enumNames)
+        assertFalse("DPCF" in enumNames)
+        assertFalse("PCFd" in enumNames)
+
+        for (deviceTier in DeviceTier.entries) {
+            for (preset in 0..6) {
+                val plan = FilamentRenderPolicy.resolveViewQuality(
+                    presetLevel = preset,
+                    dynamicSkyIbl = true,
+                    deviceTier = deviceTier,
+                )
+                if (deviceTier != DeviceTier.HIGH_END || preset < 5) {
+                    assertEquals(FilamentShadowType.PCF, plan.shadowType)
+                    assertNull(plan.softShadowOptions)
+                } else {
+                    assertEquals(FilamentShadowType.PCSS, plan.shadowType)
+                    val soft = requireNotNull(plan.softShadowOptions)
+                    assertTrue(soft.penumbraScale > 0f && soft.penumbraScale < 1.0f)
+                    assertTrue(soft.penumbraRatioScale > 0f && soft.penumbraRatioScale < 1.0f)
+                    assertTrue(
+                        "maxPenumbraRatio must be capped to prevent foliage ghosting",
+                        soft.maxPenumbraRatio > 0f && soft.maxPenumbraRatio <= FilamentRenderPolicy.MAX_SAFE_PCSS_PENUMBRA_RATIO,
+                    )
+                    assertTrue(
+                        "maxSearchRadius must stay bounded for mobile PCSS",
+                        soft.maxSearchRadius > 0f && soft.maxSearchRadius <= FilamentRenderPolicy.MAX_SAFE_PCSS_SEARCH_RADIUS,
+                    )
+                }
+            }
+        }
+
+        assertNull(FilamentRenderPolicy.resolveSoftShadowOptions(presetLevel = 6, shadowType = FilamentShadowType.PCF))
+
+        val sunBulbRadius = FilamentRenderPolicy.resolveSunShadowBulbRadius()
+        assertTrue(sunBulbRadius.isFinite())
+        assertTrue(
+            "Directional sun shadowBulbRadius must stay well below Filament's 1.0 rad default",
+            sunBulbRadius in FilamentRenderPolicy.MIN_SAFE_SUN_SHADOW_BULB_RADIUS_RADIANS..FilamentRenderPolicy.MAX_SAFE_SUN_SHADOW_BULB_RADIUS_RADIANS,
+        )
+        assertTrue(sunBulbRadius < 0.1f)
     }
 
     @Test
@@ -488,12 +674,13 @@ class FilamentRenderPolicyTest {
 
     @Test
     fun `render debug filter reports active overrides for every Filament pass toggle`() {
+        assertTrue(RenderDebugFilter().showFilamentViewFog)
         assertFalse(RenderDebugFilter().hasActiveOverrides)
         assertTrue(RenderDebugFilter(showCloudsAndStars = false).hasActiveOverrides)
         assertTrue(RenderDebugFilter(showSkyAurora = false).hasActiveOverrides)
         assertTrue(RenderDebugFilter(showGodRays = false).hasActiveOverrides)
         assertTrue(RenderDebugFilter(showFilamentBloom = false).hasActiveOverrides)
-        assertTrue(RenderDebugFilter(showFilamentViewFog = true).hasActiveOverrides)
+        assertTrue(RenderDebugFilter(showFilamentViewFog = false).hasActiveOverrides)
         assertTrue(RenderDebugFilter(enableDynamicResolution = false).hasActiveOverrides)
     }
 
@@ -761,6 +948,34 @@ class FilamentRenderPolicyTest {
             ),
         )
         assertFalse(FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail = 2, powerPolicy = normal))
+        assertFalse(
+            FilamentRenderPolicy.shouldReleaseRefractionTarget(
+                shadowDetail = 1,
+                powerPolicy = normal,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            FilamentRenderPolicy.shouldReleaseRefractionTarget(
+                shadowDetail = 2,
+                powerPolicy = normal,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+        )
+        assertTrue(
+            FilamentRenderPolicy.shouldReleaseRefractionTarget(
+                shadowDetail = 2,
+                powerPolicy = normal,
+                deviceTier = DeviceTier.CONSTRAINED,
+            ),
+        )
+        assertTrue(
+            FilamentRenderPolicy.shouldReleaseRefractionTarget(
+                shadowDetail = 1,
+                powerPolicy = normal,
+                deviceTier = DeviceTier.CONSTRAINED,
+            ),
+        )
         assertTrue(FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail = 0, powerPolicy = normal))
 
         val constrainedPolicies = listOf(
@@ -1588,8 +1803,10 @@ class FilamentRenderPolicyTest {
         assertEquals(256, constrainedPolicy.maxUnlitMaterialInstances)
         assertEquals(256, constrainedPolicy.maxLitMaterialInstances)
         assertEquals(128, constrainedPolicy.maxLitMaskedMaterialInstances)
-        assertEquals(128, constrainedPolicy.maxLitBlendMaterialInstances)
-        assertEquals(768, constrainedPolicy.totalMaterialCacheSlots)
+        assertEquals(0, constrainedPolicy.maxLitBlendMaterialInstances)
+        assertEquals(640, constrainedPolicy.totalMaterialCacheSlots)
+        assertFalse(constrainedPolicy.allowLitBlend)
+        assertFalse(constrainedPolicy.allowTwoPassBlend)
 
         for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
             val policy = RenderTierPolicy.forTier(tier)
@@ -1600,11 +1817,14 @@ class FilamentRenderPolicyTest {
             assertEquals(FilamentDithering.TEMPORAL, policy.dithering)
             assertEquals(4, policy.maxSunShadowCascades)
             assertEquals(2048, policy.maxShadowMapSize)
-            assertEquals(FilamentShadowType.PCSS, policy.maxShadowType)
+            val expectedShadowType = if (tier == DeviceTier.HIGH_END) FilamentShadowType.PCSS else FilamentShadowType.PCF
+            assertEquals(expectedShadowType, policy.maxShadowType)
             assertTrue(policy.allowWaterRefraction)
             assertTrue(policy.allowHeavyPostAndAa)
             assertFalse(policy.capOptionalPostFx)
             assertEquals(1536, policy.totalMaterialCacheSlots)
+            assertTrue(policy.allowLitBlend)
+            assertTrue(policy.allowTwoPassBlend)
         }
 
         // resolveViewQuality on CONSTRAINED disables MSAA/SSAO/SSR, uses PCF, and sets dithering NONE.
@@ -1670,7 +1890,8 @@ class FilamentRenderPolicyTest {
             assertTrue(ultra.msaaEnabled)
             assertTrue(ultra.ssaoEnabled)
             assertTrue(ultra.ssrEnabled)
-            assertEquals(FilamentShadowType.PCSS, ultra.shadowType)
+            val expectedShadowType = if (tier == DeviceTier.HIGH_END) FilamentShadowType.PCSS else FilamentShadowType.PCF
+            assertEquals(expectedShadowType, ultra.shadowType)
         }
     }
 
@@ -1771,7 +1992,8 @@ class FilamentRenderPolicyTest {
             assertTrue(high.ssaoBentNormals)
             assertFalse(high.ssaoSsctEnabled)
 
-            // Presets 5..6 (High-Ultra, Ultra): full-res SSAO -> HIGH HDR, LOW upsampling, bent normals on, SSCT on.
+            // Presets 5..6 (High-Ultra, Ultra): full-res SSAO -> HIGH HDR, LOW upsampling, bent normals on,
+            // and SSCT off by default because directional light contact shadows own the sun pass.
             for (preset in 5..6) {
                 val plan = FilamentRenderPolicy.resolveViewQuality(presetLevel = preset, deviceTier = tier)
                 assertEquals("Preset $preset on $tier must use HIGH HDR", FilamentQualityLevel.HIGH, plan.hdrColorBufferQuality)
@@ -1779,9 +2001,57 @@ class FilamentRenderPolicyTest {
                 assertEquals("Preset $preset on $tier must use 1.0f SSAO", 1.0f, plan.ssaoResolution, 0.001f)
                 assertEquals("Preset $preset on $tier must disable bilateral upsampling at full-res", FilamentQualityLevel.LOW, plan.ssaoUpsampling)
                 assertTrue("Preset $preset on $tier must enable bent normals", plan.ssaoBentNormals)
-                assertTrue("Preset $preset on $tier must enable SSCT", plan.ssaoSsctEnabled)
+                assertFalse("Preset $preset on $tier must disable redundant SSCT when directional contact shadows are active", plan.ssaoSsctEnabled)
+
+                val fallbackPlan = FilamentRenderPolicy.resolveViewQuality(
+                    presetLevel = preset,
+                    deviceTier = tier,
+                    directionalContactShadowsActive = false,
+                )
+                assertTrue(
+                    "Preset $preset on $tier may enable SSCT fallback when directional contact shadows are off",
+                    fallbackPlan.ssaoSsctEnabled,
+                )
             }
         }
+
+        // Single contact shadow ownership across all presets (0..6) and device tiers.
+        for (tier in DeviceTier.entries) {
+            for (preset in 0..6) {
+                val shadowDetail = when {
+                    preset >= 4 -> 2
+                    preset >= 2 -> 1
+                    else -> 0
+                }
+                val directionalContactShadows = FilamentRenderPolicy.resolveSunContactShadowsEnabled(
+                    shadowDetail = shadowDetail,
+                    sunShadowsActive = shadowDetail >= 1,
+                    deviceTier = tier,
+                )
+                val plan = FilamentRenderPolicy.resolveViewQuality(
+                    presetLevel = preset,
+                    deviceTier = tier,
+                    directionalContactShadowsActive = directionalContactShadows,
+                )
+                assertFalse(
+                    "Preset $preset on $tier must never enable both directional contact shadows and SSAO SSCT",
+                    directionalContactShadows && plan.ssaoSsctEnabled,
+                )
+                if (preset >= 4 && tier != DeviceTier.CONSTRAINED) {
+                    assertTrue("Preset $preset on $tier must keep directional contact shadows active", directionalContactShadows)
+                    assertFalse("Preset $preset on $tier must disable redundant SSAO SSCT", plan.ssaoSsctEnabled)
+                } else {
+                    assertFalse("Preset $preset on $tier must disable directional contact shadows", directionalContactShadows)
+                }
+            }
+        }
+
+        // Directional contact shadows stay disabled on CONSTRAINED, GPU overload, and Battery Saver.
+        assertFalse(FilamentRenderPolicy.resolveSunContactShadowsEnabled(shadowDetail = 2, deviceTier = DeviceTier.CONSTRAINED))
+        assertFalse(FilamentRenderPolicy.resolveSunContactShadowsEnabled(shadowDetail = 2, gpuOverloaded = true, deviceTier = DeviceTier.HIGH_END))
+        assertFalse(FilamentRenderPolicy.resolveSunContactShadowsEnabled(shadowDetail = 2, batterySaver = true, deviceTier = DeviceTier.HIGH_END))
+        assertFalse(FilamentRenderPolicy.resolveSunContactShadowsEnabled(shadowDetail = 1, deviceTier = DeviceTier.HIGH_END))
+        assertFalse(FilamentRenderPolicy.resolveSunContactShadowsEnabled(shadowDetail = 2, sunShadowsActive = false, deviceTier = DeviceTier.HIGH_END))
 
         // DeviceTier.CONSTRAINED forces MEDIUM HDR and disables all advanced SSAO even on Ultra.
         for (preset in 0..6) {
@@ -1813,6 +2083,383 @@ class FilamentRenderPolicyTest {
             assertEquals(FilamentQualityLevel.LOW, plan.ssaoUpsampling)
             assertFalse(plan.ssaoBentNormals)
             assertFalse(plan.ssaoSsctEnabled)
+            assertEquals(FilamentTaaQualityPlan.DISABLED, plan.taaOptions)
+        }
+    }
+
+    @Test
+    fun `resolveDepthOfField adapts bokeh filter, ring counts, and CoC caps across device tiers and thermal states`() {
+        val disabledByUser = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = false,
+            deviceTier = DeviceTier.HIGH_END,
+        )
+        assertFalse(disabledByUser.enabled)
+        assertEquals(FilamentDofFilter.NONE, disabledByUser.filter)
+        assertFalse(disabledByUser.nativeResolution)
+
+        val constrained = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertFalse("CONSTRAINED tier must disable DoF", constrained.enabled)
+        assertEquals(FilamentDofFilter.NONE, constrained.filter)
+        assertFalse(constrained.nativeResolution)
+
+        val capped = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.HIGH_END,
+            capOptionalPostFx = true,
+        )
+        assertFalse("capOptionalPostFx must disable DoF", capped.enabled)
+
+        val powerCapped = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.HIGH_END,
+            powerPolicy = FilamentPowerLoadPolicy(batterySaverEnabled = true),
+        )
+        assertFalse("Constrained power policy must disable DoF", powerCapped.enabled)
+
+        val standard = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        assertTrue(standard.enabled)
+        assertEquals(FilamentDofFilter.NONE, standard.filter)
+        assertFalse(standard.nativeResolution)
+        assertEquals(3, standard.foregroundRingCount)
+        assertEquals(3, standard.backgroundRingCount)
+        assertEquals(3, standard.fastGatherRingCount)
+        assertEquals(24, standard.maxForegroundCoc)
+        assertEquals(24, standard.maxBackgroundCoc)
+        assertEquals(1.0f, standard.cocScale, 1e-5f)
+
+        val highEndNormal = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.HIGH_END,
+            thermalThrottling = false,
+        )
+        assertTrue(highEndNormal.enabled)
+        assertEquals(FilamentDofFilter.MEDIAN, highEndNormal.filter)
+        assertFalse("nativeResolution must stay false even on HIGH_END", highEndNormal.nativeResolution)
+        assertEquals(4, highEndNormal.foregroundRingCount)
+        assertEquals(4, highEndNormal.backgroundRingCount)
+        assertEquals(4, highEndNormal.fastGatherRingCount)
+        assertEquals(32, highEndNormal.maxForegroundCoc)
+        assertEquals(32, highEndNormal.maxBackgroundCoc)
+
+        val highEndThrottled = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.HIGH_END,
+            thermalThrottling = true,
+            capOptionalPostFx = false,
+        )
+        assertTrue(highEndThrottled.enabled)
+        assertEquals(FilamentDofFilter.NONE, highEndThrottled.filter)
+        assertFalse(highEndThrottled.nativeResolution)
+        assertEquals(3, highEndThrottled.foregroundRingCount)
+        assertEquals(3, highEndThrottled.backgroundRingCount)
+        assertEquals(3, highEndThrottled.fastGatherRingCount)
+        assertEquals(24, highEndThrottled.maxForegroundCoc)
+        assertEquals(24, highEndThrottled.maxBackgroundCoc)
+
+        // Forwarding CinematicLook.dofCocScale preserves f-stop scaling and clamps/sanitizes extremes.
+        val wideApertureGrade = CinematicLook.resolve(
+            CinematicLookSettings(dofEnabled = true, dofApertureFStop = 1.4f),
+        )
+        val forwardedWide = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.HIGH_END,
+            cocScale = wideApertureGrade.dofCocScale,
+        )
+        assertTrue(forwardedWide.enabled)
+        assertEquals(wideApertureGrade.dofCocScale, forwardedWide.cocScale, 1e-5f)
+        assertEquals(2.0f, forwardedWide.cocScale, 1e-5f)
+
+        val stoppedDownGrade = CinematicLook.resolve(
+            CinematicLookSettings(dofEnabled = true, dofApertureFStop = 11.0f),
+        )
+        val forwardedNarrow = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.STANDARD,
+            cocScale = stoppedDownGrade.dofCocScale,
+        )
+        assertTrue(forwardedNarrow.enabled)
+        assertEquals(stoppedDownGrade.dofCocScale, forwardedNarrow.cocScale, 1e-5f)
+
+        val clampedHigh = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.STANDARD,
+            cocScale = 9.0f,
+        )
+        assertEquals(4.0f, clampedHigh.cocScale, 1e-5f)
+
+        val nonFiniteCoc = FilamentRenderPolicy.resolveDepthOfField(
+            requestedEnabled = true,
+            deviceTier = DeviceTier.STANDARD,
+            cocScale = Float.NaN,
+        )
+        assertEquals(1.0f, nonFiniteCoc.cocScale, 1e-5f)
+    }
+
+    @Test
+    fun `resolveVignette clamps parameters, guards feather floor, and uses opaque black border`() {
+        val disabled = FilamentRenderPolicy.resolveVignette(enabled = false)
+        assertFalse(disabled.enabled)
+        assertEquals(0.5f, disabled.midPoint, 1e-5f)
+        assertEquals(0.5f, disabled.roundness, 1e-5f)
+        assertEquals(0.5f, disabled.feather, 1e-5f)
+        assertEquals(0f, disabled.colorR, 1e-5f)
+        assertEquals(0f, disabled.colorG, 1e-5f)
+        assertEquals(0f, disabled.colorB, 1e-5f)
+        assertEquals(1f, disabled.colorA, 1e-5f)
+
+        val clampedLow = FilamentRenderPolicy.resolveVignette(
+            enabled = true,
+            midPoint = -0.5f,
+            roundness = -1.0f,
+            feather = 0.0f,
+        )
+        assertTrue(clampedLow.enabled)
+        assertEquals(0.0f, clampedLow.midPoint, 1e-5f)
+        assertEquals(0.0f, clampedLow.roundness, 1e-5f)
+        assertEquals(0.05f, clampedLow.feather, 1e-5f)
+
+        val clampedHigh = FilamentRenderPolicy.resolveVignette(
+            enabled = true,
+            midPoint = 2.5f,
+            roundness = 3.0f,
+            feather = 1.8f,
+        )
+        assertEquals(1.0f, clampedHigh.midPoint, 1e-5f)
+        assertEquals(1.0f, clampedHigh.roundness, 1e-5f)
+        assertEquals(1.0f, clampedHigh.feather, 1e-5f)
+
+        val nonFinite = FilamentRenderPolicy.resolveVignette(
+            enabled = true,
+            midPoint = Float.NaN,
+            roundness = Float.POSITIVE_INFINITY,
+            feather = Float.NEGATIVE_INFINITY,
+        )
+        assertEquals(0.5f, nonFinite.midPoint, 1e-5f)
+        assertEquals(0.5f, nonFinite.roundness, 1e-5f)
+        assertEquals(0.5f, nonFinite.feather, 1e-5f)
+    }
+
+    @Test
+    fun `resolveViewQuality and resolveTaaQuality apply preset-tiered TAA policy with FSR sharpening exclusion and throttle step-downs`() {
+        // Presets 0..3 (Low..Mid-High) do not enable TAA by default.
+        for (preset in 0..3) {
+            val plan = FilamentRenderPolicy.resolveViewQuality(presetLevel = preset, deviceTier = DeviceTier.HIGH_END)
+            assertEquals("Preset $preset must keep TAA disabled", FilamentTaaQualityPlan.DISABLED, plan.taaOptions)
+        }
+
+        // Unthrottled High (4), High-Ultra (5), Ultra (6) on STANDARD and HIGH_END tiers.
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            val high = FilamentRenderPolicy.resolveViewQuality(presetLevel = 4, deviceTier = tier).taaOptions
+            assertTrue("High on $tier must enable TAA", high.enabled)
+            assertTrue("High on $tier must enable preventFlickering", high.preventFlickering)
+            assertEquals(FilamentTaaBoxType.AABB_VARIANCE, high.boxType)
+            assertEquals(FilamentRenderPolicy.HIGH_TAA_VARIANCE_GAMMA, high.varianceGamma, 1e-4f)
+            assertTrue(
+                "varianceGamma must stay within Filament [0.6, 1.25] bounds",
+                high.varianceGamma in FilamentRenderPolicy.MIN_TAA_VARIANCE_GAMMA..FilamentRenderPolicy.MAX_TAA_VARIANCE_GAMMA,
+            )
+            assertFalse("High must keep depthDisocclusion disabled", high.depthDisocclusion)
+            assertEquals(FilamentRenderPolicy.DEFAULT_TAA_FEEDBACK_WITH_MOTION_VECTORS, high.feedback, 1e-4f)
+            assertEquals(FilamentRenderPolicy.DISABLED_TAA_UPSCALING_FACTOR, high.upscaling, 1e-4f)
+            assertEquals(FilamentRenderPolicy.TAA_NATIVE_SHARPNESS, high.sharpness, 1e-4f)
+
+            val highUltra = FilamentRenderPolicy.resolveViewQuality(presetLevel = 5, deviceTier = tier).taaOptions
+            assertTrue(highUltra.enabled)
+            assertTrue(highUltra.preventFlickering)
+            assertEquals(FilamentTaaBoxType.AABB_VARIANCE, highUltra.boxType)
+            assertEquals(FilamentRenderPolicy.HIGH_ULTRA_TAA_VARIANCE_GAMMA, highUltra.varianceGamma, 1e-4f)
+            assertTrue("High-Ultra on $tier must enable depthDisocclusion", highUltra.depthDisocclusion)
+            assertEquals(FilamentRenderPolicy.TAA_NATIVE_SHARPNESS, highUltra.sharpness, 1e-4f)
+
+            val ultra = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, deviceTier = tier).taaOptions
+            assertTrue(ultra.enabled)
+            assertTrue(ultra.preventFlickering)
+            assertEquals(FilamentTaaBoxType.AABB_VARIANCE, ultra.boxType)
+            assertEquals(FilamentRenderPolicy.ULTRA_TAA_VARIANCE_GAMMA, ultra.varianceGamma, 1e-4f)
+            assertTrue("Ultra on $tier must enable depthDisocclusion", ultra.depthDisocclusion)
+            assertEquals(FilamentRenderPolicy.TAA_NATIVE_SHARPNESS, ultra.sharpness, 1e-4f)
+        }
+
+        // Dynamic resolution without FSR 1.0 enables 1.25f TAA upscaling and stronger post-TAA sharpness.
+        val taaUpscaling = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = 6,
+            deviceTier = DeviceTier.HIGH_END,
+            dynamicResolutionActive = true,
+            fsrUpscalingActive = false,
+        ).taaOptions
+        assertTrue(taaUpscaling.enabled)
+        assertEquals(FilamentRenderPolicy.DEFAULT_TAA_UPSCALING_FACTOR, taaUpscaling.upscaling, 1e-4f)
+        assertEquals(FilamentRenderPolicy.TAA_UPSCALING_SHARPNESS, taaUpscaling.sharpness, 1e-4f)
+        assertTrue(taaUpscaling.sharpness > FilamentRenderPolicy.TAA_NATIVE_SHARPNESS)
+
+        // FSR 1.0 ULTRA upscaling disables TAA upscaling AND forces TAA sharpness to 0.0f to avoid double sharpening.
+        val fsrActive = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = 6,
+            deviceTier = DeviceTier.HIGH_END,
+            dynamicResolutionActive = true,
+            fsrUpscalingActive = true,
+        ).taaOptions
+        assertTrue(fsrActive.enabled)
+        assertEquals(FilamentRenderPolicy.DISABLED_TAA_UPSCALING_FACTOR, fsrActive.upscaling, 1e-4f)
+        assertEquals(0.0f, fsrActive.sharpness, 1e-4f)
+        assertTrue(fsrActive.preventFlickering)
+        assertEquals(FilamentTaaBoxType.AABB_VARIANCE, fsrActive.boxType)
+        assertTrue(fsrActive.depthDisocclusion)
+
+        // Without motion vectors, feedback falls back to 0.12f and varianceGamma tightens within [0.6, 1.25].
+        val noMotionVectors = FilamentRenderPolicy.resolveViewQuality(
+            presetLevel = 6,
+            deviceTier = DeviceTier.HIGH_END,
+            motionVectorsSupported = false,
+        ).taaOptions
+        assertTrue(noMotionVectors.enabled)
+        assertEquals(FilamentRenderPolicy.DEFAULT_TAA_FEEDBACK_WITHOUT_MOTION_VECTORS, noMotionVectors.feedback, 1e-4f)
+        assertEquals(FilamentRenderPolicy.NO_MOTION_VECTORS_TAA_VARIANCE_GAMMA, noMotionVectors.varianceGamma, 1e-4f)
+
+        // DeviceTier.CONSTRAINED disables TAA across all presets.
+        for (preset in 4..6) {
+            val constrained = FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = preset,
+                deviceTier = DeviceTier.CONSTRAINED,
+                dynamicResolutionActive = true,
+            ).taaOptions
+            assertEquals(FilamentTaaQualityPlan.DISABLED, constrained)
+        }
+
+        // shouldUpdateTaaOptions skips redundant updates when resolved TAA plans are equal.
+        assertTrue(FilamentRenderPolicy.shouldUpdateTaaOptions(null, taaUpscaling))
+        assertFalse(FilamentRenderPolicy.shouldUpdateTaaOptions(taaUpscaling, taaUpscaling.copy()))
+        assertTrue(FilamentRenderPolicy.shouldUpdateTaaOptions(taaUpscaling, fsrActive))
+    }
+
+    @Test
+    fun `resolveSsrQuality and resolveViewQuality scale SSR ray parameters by preset and device tier with throttle fallbacks`() {
+        // Presets 0..3 keep SSR disabled by default in resolveViewQuality.
+        for (preset in 0..3) {
+            val viewPlan = FilamentRenderPolicy.resolveViewQuality(
+                presetLevel = preset,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.HIGH_END,
+            )
+            assertFalse("Preset $preset must keep SSR disabled by default", viewPlan.ssrEnabled)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.thickness, viewPlan.ssrThickness, 1e-4f)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.bias, viewPlan.ssrBias, 1e-4f)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.maxDistance, viewPlan.ssrMaxDistance, 1e-4f)
+            assertEquals(FilamentSsrQualityPlan.DISABLED.stride, viewPlan.ssrStride, 1e-4f)
+        }
+
+        // Manual SSR toggle on custom presets below tier 4 maps to the HIGH baseline.
+        for (preset in 0..3) {
+            for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+                val customSsr = FilamentRenderPolicy.resolveSsrQuality(
+                    presetLevel = preset,
+                    ssrRequested = true,
+                    dynamicSkyIbl = true,
+                    deviceTier = tier,
+                )
+                assertTrue("Custom preset $preset with manual SSR must stay enabled", customSsr.enabled)
+                assertEquals(FilamentRenderPolicy.HIGH_SSR_MAX_DISTANCE, customSsr.maxDistance, 1e-4f)
+                assertEquals(FilamentRenderPolicy.HIGH_SSR_THICKNESS, customSsr.thickness, 1e-4f)
+                assertEquals(FilamentRenderPolicy.HIGH_SSR_BIAS, customSsr.bias, 1e-4f)
+                assertEquals(FilamentRenderPolicy.HIGH_SSR_STRIDE, customSsr.stride, 1e-4f)
+            }
+        }
+
+        // Monotonic maxDistance growth from HIGH (4) -> HIGH_ULTRA (5) -> ULTRA (6) on both STANDARD and HIGH_END,
+        // with DeviceTier.STANDARD capping ray-march distance and stride cost versus DeviceTier.HIGH_END.
+        val highStd = FilamentRenderPolicy.resolveViewQuality(presetLevel = 4, deviceTier = DeviceTier.STANDARD)
+        val highUltraStd = FilamentRenderPolicy.resolveViewQuality(presetLevel = 5, deviceTier = DeviceTier.STANDARD)
+        val ultraStd = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, deviceTier = DeviceTier.STANDARD)
+
+        val highHi = FilamentRenderPolicy.resolveViewQuality(presetLevel = 4, deviceTier = DeviceTier.HIGH_END)
+        val highUltraHi = FilamentRenderPolicy.resolveViewQuality(presetLevel = 5, deviceTier = DeviceTier.HIGH_END)
+        val ultraHi = FilamentRenderPolicy.resolveViewQuality(presetLevel = 6, deviceTier = DeviceTier.HIGH_END)
+
+        assertTrue(highStd.ssrEnabled && highUltraStd.ssrEnabled && ultraStd.ssrEnabled)
+        assertTrue(highHi.ssrEnabled && highUltraHi.ssrEnabled && ultraHi.ssrEnabled)
+
+        assertEquals(FilamentRenderPolicy.HIGH_SSR_MAX_DISTANCE, highStd.ssrMaxDistance, 1e-4f)
+        assertEquals(FilamentRenderPolicy.HIGH_ULTRA_STANDARD_SSR_MAX_DISTANCE, highUltraStd.ssrMaxDistance, 1e-4f)
+        assertEquals(FilamentRenderPolicy.ULTRA_STANDARD_SSR_MAX_DISTANCE, ultraStd.ssrMaxDistance, 1e-4f)
+        assertTrue(highStd.ssrMaxDistance < highUltraStd.ssrMaxDistance)
+        assertTrue(highUltraStd.ssrMaxDistance < ultraStd.ssrMaxDistance)
+
+        assertEquals(FilamentRenderPolicy.HIGH_SSR_MAX_DISTANCE, highHi.ssrMaxDistance, 1e-4f)
+        assertEquals(FilamentRenderPolicy.HIGH_ULTRA_HIGH_END_SSR_MAX_DISTANCE, highUltraHi.ssrMaxDistance, 1e-4f)
+        assertEquals(FilamentRenderPolicy.ULTRA_HIGH_END_SSR_MAX_DISTANCE, ultraHi.ssrMaxDistance, 1e-4f)
+        assertTrue(highHi.ssrMaxDistance < highUltraHi.ssrMaxDistance)
+        assertTrue(highUltraHi.ssrMaxDistance < ultraHi.ssrMaxDistance)
+
+        // DeviceTier.STANDARD caps ray cost compared to DeviceTier.HIGH_END on HIGH_ULTRA and ULTRA.
+        assertTrue(highUltraStd.ssrMaxDistance < highUltraHi.ssrMaxDistance)
+        assertTrue(ultraStd.ssrMaxDistance < ultraHi.ssrMaxDistance)
+        assertTrue(highUltraStd.ssrStride > highUltraHi.ssrStride)
+        assertTrue(ultraStd.ssrStride > ultraHi.ssrStride)
+
+        // Ray-march invariants hold across every active tier: stride >= 1.0f and thickness > bias > 0f.
+        for (plan in listOf(highStd, highUltraStd, ultraStd, highHi, highUltraHi, ultraHi)) {
+            assertTrue("stride must be >= 1.0f", plan.ssrStride >= 1.0f)
+            assertTrue("bias must be > 0f", plan.ssrBias > 0f)
+            assertTrue("thickness must exceed bias", plan.ssrThickness > plan.ssrBias)
+        }
+
+        // All throttle guards, DeviceTier.CONSTRAINED, and missing dynamicSkyIbl fall back to DISABLED.
+        val disabledPlans = listOf(
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = true,
+                dynamicSkyIbl = true,
+                batterySaver = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = true,
+                dynamicSkyIbl = true,
+                gpuOverloaded = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = true,
+                dynamicSkyIbl = true,
+                thermalThrottling = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = true,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.HIGH_END,
+                powerPolicy = FilamentPowerLoadPolicy(conserveMode = true),
+            ),
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = true,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.CONSTRAINED,
+            ),
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = true,
+                dynamicSkyIbl = false,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+            FilamentRenderPolicy.resolveSsrQuality(
+                presetLevel = 6,
+                ssrRequested = false,
+                dynamicSkyIbl = true,
+                deviceTier = DeviceTier.HIGH_END,
+            ),
+        )
+        for (plan in disabledPlans) {
+            assertEquals(FilamentSsrQualityPlan.DISABLED, plan)
         }
     }
 }

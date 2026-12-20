@@ -332,4 +332,165 @@ class OutfitActionResultTest {
             }
         }
     }
+
+    @Test
+    fun toUserMessageFormatsAllVariantsWithBlankFallbacksAndPreservesToString() {
+        assertEquals("Outfit action succeeded.", OutfitActionResult.Success().toUserMessage())
+        assertEquals("Outfit action succeeded.", OutfitActionResult.Success(detail = "   ").toUserMessage())
+        assertEquals("Wore 2 items.", OutfitActionResult.Success(itemCount = 2, detail = "Wore 2 items.").toUserMessage())
+
+        assertEquals(
+            "Not connected to Second Life. Connect first to make outfit changes.",
+            OutfitActionResult.NotConnected.toUserMessage(),
+        )
+
+        assertEquals(
+            "Locked by RLVa",
+            OutfitActionResult.BlockedByRlva("Locked by RLVa").toUserMessage(),
+        )
+        assertEquals(
+            "Action is restricted by RLVa.",
+            OutfitActionResult.BlockedByRlva(null).toUserMessage(),
+        )
+        assertEquals(
+            "Action is restricted by RLVa.",
+            OutfitActionResult.BlockedByRlva("   ").toUserMessage(),
+        )
+
+        assertEquals(
+            "Cannot remove required Shape without a replacement.",
+            OutfitActionResult.MandatoryBodyPart(WearableType.SHAPE).toUserMessage(),
+        )
+        assertEquals(
+            "Cannot remove required body part without a replacement.",
+            OutfitActionResult.MandatoryBodyPart(null).toUserMessage(),
+        )
+
+        assertEquals(
+            "Notecards cannot be worn.",
+            OutfitActionResult.UnsupportedItem(7, "Notecards cannot be worn.").toUserMessage(),
+        )
+        assertEquals(
+            "This item type cannot be worn, attached, or rezzed.",
+            OutfitActionResult.UnsupportedItem(7, null).toUserMessage(),
+        )
+        assertEquals(
+            "This item type cannot be worn, attached, or rezzed.",
+            OutfitActionResult.UnsupportedItem(7, "  ").toUserMessage(),
+        )
+
+        assertEquals(
+            "Shirt is not currently worn.",
+            OutfitActionResult.NotWorn("Shirt is not currently worn.").toUserMessage(),
+        )
+        assertEquals(
+            "Item is not currently worn.",
+            OutfitActionResult.NotWorn(null).toUserMessage(),
+        )
+        assertEquals(
+            "Item is not currently worn.",
+            OutfitActionResult.NotWorn("\t").toUserMessage(),
+        )
+
+        assertEquals(
+            "Network timeout",
+            OutfitActionResult.Failed("Network timeout").toUserMessage(),
+        )
+        assertEquals(
+            "Outfit action failed.",
+            OutfitActionResult.Failed("").toUserMessage(),
+        )
+        assertEquals(
+            "Outfit action failed.",
+            OutfitActionResult.Failed("   ").toUserMessage(),
+        )
+
+        // Default Kotlin toString() remains structured for logs and test assertions.
+        assertEquals("NotConnected", OutfitActionResult.NotConnected.toString())
+        assertEquals("BlockedByRlva(reason=Locked)", OutfitActionResult.BlockedByRlva("Locked").toString())
+        assertEquals("Failed(reason=boom)", OutfitActionResult.Failed("boom").toString())
+    }
+
+    @Test
+    fun bulkWearAndDetachPopulateFormattedErrorsAndTypedOutfitFailures() = runBlocking {
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val session = ViewerSession(noopHttp(), scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+                session.connect(buildLogin(sim))
+                val _ = sim.awaitPacket(Msg.CompleteAgentMovement)
+
+                val notecard = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "Readme",
+                    assetType = 7,
+                    invType = 7,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                )
+                val unwornShirt = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "Unworn Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SHIRT.code,
+                )
+                val meshItem = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = objectsId,
+                    name = "Locked Collar",
+                    assetType = 49,
+                    invType = 22,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                )
+
+                session.rlva.enabled = true
+                val rlvRelayId = UUID.randomUUID()
+                val _ = session.rlva.processCommand(rlvRelayId, "RLV Relay", "@addattach=n")
+
+                val wearBulk = session.wearOrAddItemsBulkAsync(listOf(notecard, meshItem))
+                assertEquals(0, wearBulk.succeeded)
+                assertEquals(2, wearBulk.failed)
+                assertEquals(setOf(notecard.id, meshItem.id), wearBulk.failedIds)
+                assertEquals(2, wearBulk.outfitFailures.size)
+                assertTrue(wearBulk.outfitFailures[0] is OutfitActionResult.UnsupportedItem)
+                assertTrue(wearBulk.outfitFailures[1] is OutfitActionResult.BlockedByRlva)
+                assertEquals(
+                    wearBulk.outfitFailures.map { it.toUserMessage() },
+                    wearBulk.errors,
+                )
+                assertFalse(wearBulk.errors.any { it.contains("UnsupportedItem(") || it.contains("BlockedByRlva(") })
+
+                val shapeBodyPart = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = rootId,
+                    name = "Default Shape",
+                    assetType = 13,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SHAPE.code,
+                )
+                val detachBulk = session.detachItemsBulkAsync(listOf(unwornShirt, shapeBodyPart))
+                assertEquals(0, detachBulk.succeeded)
+                assertEquals(2, detachBulk.failed)
+                assertEquals(setOf(unwornShirt.id, shapeBodyPart.id), detachBulk.failedIds)
+                assertEquals(2, detachBulk.outfitFailures.size)
+                assertTrue(detachBulk.outfitFailures[0] is OutfitActionResult.NotWorn)
+                assertTrue(detachBulk.outfitFailures[1] is OutfitActionResult.MandatoryBodyPart)
+                assertEquals(
+                    detachBulk.outfitFailures.map { it.toUserMessage() },
+                    detachBulk.errors,
+                )
+                assertFalse(detachBulk.errors.any { it.contains("NotWorn(") || it.contains("MandatoryBodyPart(") })
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
 }

@@ -1,8 +1,10 @@
 package app.linkpoint.viewer
 
 import android.content.ContextWrapper
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.audio.SoundFetcher
 import app.linkpoint.core.cache.BackgroundAssetCacheEngine
+import app.linkpoint.core.image.LocalTextureRegistry
 import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.image.TextureFetcher
 import app.linkpoint.core.image.TexturePixelFormat
@@ -43,6 +45,13 @@ class MemoryBudgetProfileTest {
         const val MIB: Long = 1024L * 1024L
         const val GIB: Long = 1024L * 1024L * 1024L
     }
+
+    private data class ConstrainedDeviceCase(
+        val ramBytes: Long,
+        val isLowRam: Boolean,
+        val label: String,
+        val expectedEffectiveHeap: Long,
+    )
 
     @Test
     fun `constrained 192 MiB and 256 MiB heaps keep cumulative JVM heap caches at or below 55 percent`() {
@@ -96,6 +105,7 @@ class MemoryBudgetProfileTest {
                     assertTrue(
                         "GPU geometry caches must scale down on $heapMb MiB heap",
                         profile.gpuPrimCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_BYTES &&
+                            profile.gpuFoliageCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_BYTES &&
                             profile.gpuMeshCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_MESH_BYTES &&
                             profile.gpuRiggedMeshCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_RIGGED_MESH_BYTES &&
                             profile.gpuSculptCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_SCULPT_BYTES,
@@ -109,7 +119,7 @@ class MemoryBudgetProfileTest {
     fun `high-end 512 MiB and 1024 MiB heaps preserve exact legacy default ceilings on non-constrained RAM`() {
         for (heapMb in listOf(512L, 1024L)) {
             val heapBytes = heapMb * MIB
-            for (ramGb in listOf(0L, 6L, 8L)) {
+            for (ramGb in listOf(0L, 8L)) {
                 val ramBytes = ramGb * GIB
                 val profile = MemoryBudgetProfile.forDevice(
                     maxHeapBytes = heapBytes,
@@ -130,12 +140,15 @@ class MemoryBudgetProfileTest {
                 assertEquals(SoundFetcher.DEFAULT_MAX_CACHE_BYTES, profile.soundRawCacheBytes)
                 assertEquals(AndroidSoundBackend.DEFAULT_MAX_PCM_CACHE_BYTES, profile.soundPcmCacheBytes)
                 assertEquals(StreamingCacheController.DEFAULT_MEMORY_CACHE_BYTES, profile.coilMemoryCacheBytes)
+                assertEquals(LocalTextureRegistry.DEFAULT_MAX_TOTAL_BYTES, profile.localTextureCacheBytes)
                 assertEquals(SharedRenderResourcePool.DEFAULT_TEXTURE_STAGING_POOL_BYTES, profile.textureStagingPoolBytes)
                 assertEquals(SharedRenderResourcePool.DEFAULT_TEXTURE_STAGING_SLAB_BYTES, profile.textureStagingSlabBytes)
                 assertEquals(SharedRenderResourcePool.DEFAULT_GEOMETRY_SCRATCH_POOL_BYTES, profile.geometryScratchPoolBytes)
                 assertEquals(SharedRenderResourcePool.DEFAULT_GEOMETRY_SCRATCH_SLAB_BYTES, profile.geometryScratchSlabBytes)
                 assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_BYTES, profile.gpuPrimCacheBytes)
                 assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_ENTRIES, profile.gpuPrimCacheEntries)
+                assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_BYTES, profile.gpuFoliageCacheBytes)
+                assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_ENTRIES, profile.gpuFoliageCacheEntries)
                 assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_MESH_BYTES, profile.gpuMeshCacheBytes)
                 assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_MESH_ENTRIES, profile.gpuMeshCacheEntries)
                 assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_RIGGED_MESH_BYTES, profile.gpuRiggedMeshCacheBytes)
@@ -168,14 +181,43 @@ class MemoryBudgetProfileTest {
     fun `constrained 2-4 GiB and low-RAM devices with 512 MiB largeHeap scale below legacy defaults`() {
         val largeHeapBytes = 512L * MIB
         val deviceCases = listOf(
-            Triple(2L * GIB, true, "2 GiB low-RAM"),
-            Triple(2L * GIB, false, "2 GiB"),
-            Triple(3L * GIB, false, "3 GiB"),
-            Triple(4L * GIB, false, "4 GiB"),
-            Triple(8L * GIB, true, "8 GiB low-RAM"),
+            ConstrainedDeviceCase(
+                ramBytes = 2L * GIB,
+                isLowRam = true,
+                label = "2 GiB low-RAM",
+                expectedEffectiveHeap = 128L * MIB,
+            ),
+            ConstrainedDeviceCase(
+                ramBytes = 2L * GIB,
+                isLowRam = false,
+                label = "2 GiB",
+                expectedEffectiveHeap = 192L * MIB,
+            ),
+            ConstrainedDeviceCase(
+                ramBytes = 3L * GIB,
+                isLowRam = false,
+                label = "3 GiB",
+                expectedEffectiveHeap = 256L * MIB,
+            ),
+            ConstrainedDeviceCase(
+                ramBytes = 4L * GIB,
+                isLowRam = false,
+                label = "4 GiB",
+                expectedEffectiveHeap = 384L * MIB,
+            ),
+            ConstrainedDeviceCase(
+                ramBytes = 8L * GIB,
+                isLowRam = true,
+                label = "8 GiB low-RAM",
+                expectedEffectiveHeap = 192L * MIB,
+            ),
         )
-        for ((ramBytes, isLowRam, label) in deviceCases) {
-            val expectedEffectiveHeap = MemoryBudgetProfile.physicalRamHeapCeilingBytes(ramBytes, isLowRam)
+        for ((ramBytes, isLowRam, label, expectedEffectiveHeap) in deviceCases) {
+            assertEquals(
+                "$label physicalRamHeapCeilingBytes",
+                expectedEffectiveHeap,
+                MemoryBudgetProfile.physicalRamHeapCeilingBytes(ramBytes, isLowRam),
+            )
             val maxAllowedJvmBytes = (expectedEffectiveHeap * 55L) / 100L
             for (vramMb in listOf(64, 128, 256, 512, 1024)) {
                 val profile = MemoryBudgetProfile.forDevice(
@@ -219,6 +261,10 @@ class MemoryBudgetProfileTest {
                 assertTrue("$label soundPcm must scale down", profile.soundPcmCacheBytes < AndroidSoundBackend.DEFAULT_MAX_PCM_CACHE_BYTES)
                 assertTrue("$label coilMemory must scale down", profile.coilMemoryCacheBytes < StreamingCacheController.DEFAULT_MEMORY_CACHE_BYTES)
                 assertTrue(
+                    "$label localTextureCacheBytes must stay <= constrained 4 MiB cap",
+                    profile.localTextureCacheBytes <= LocalTextureRegistry.CONSTRAINED_MAX_TOTAL_BYTES,
+                )
+                assertTrue(
                     "$label sharedTexturePool must scale down",
                     profile.sharedTexturePoolBytes < SharedRenderResourcePool.DEFAULT_MAX_TEXTURE_POOL_BYTES,
                 )
@@ -251,6 +297,14 @@ class MemoryBudgetProfileTest {
                 // GPU geometry caches and entry counts scale down.
                 assertTrue("$label gpuPrimBytes must scale down", profile.gpuPrimCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_BYTES)
                 assertTrue("$label gpuPrimEntries must scale down", profile.gpuPrimCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_ENTRIES)
+                assertTrue(
+                    "$label gpuFoliageBytes must scale down",
+                    profile.gpuFoliageCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_BYTES,
+                )
+                assertTrue(
+                    "$label gpuFoliageEntries must scale down",
+                    profile.gpuFoliageCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_ENTRIES,
+                )
                 assertTrue("$label gpuMeshBytes must scale down", profile.gpuMeshCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_MESH_BYTES)
                 assertTrue("$label gpuMeshEntries must scale down", profile.gpuMeshCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_MESH_ENTRIES)
                 assertTrue(
@@ -276,6 +330,87 @@ class MemoryBudgetProfileTest {
                 assertTrue("$label maxLitBlendMaterials must scale down", profile.maxLitBlendMaterials < Materials.DEFAULT_MAX_LIT_BLEND_INSTANCES)
             }
         }
+    }
+
+    @Test
+    fun `physicalRamHeapCeilingBytes enforces unknown-RAM and high-RAM boundary ceilings`() {
+        assertEquals(
+            "Unknown RAM with isLowRamDevice=true must cap at 192 MiB",
+            192L * MIB,
+            MemoryBudgetProfile.physicalRamHeapCeilingBytes(
+                totalDeviceRamBytes = 0L,
+                isLowRamDevice = true,
+            ),
+        )
+        assertEquals(
+            "Unknown RAM with isLowRamDevice=false must preserve HIGH_END_HEAP_THRESHOLD_BYTES",
+            MemoryBudgetProfile.HIGH_END_HEAP_THRESHOLD_BYTES,
+            MemoryBudgetProfile.physicalRamHeapCeilingBytes(
+                totalDeviceRamBytes = 0L,
+                isLowRamDevice = false,
+            ),
+        )
+        assertEquals(
+            "6 GiB physical RAM must use intermediate 448 MiB ceiling",
+            MemoryBudgetProfile.MID_TIER_6GB_HEAP_CEILING_BYTES,
+            MemoryBudgetProfile.physicalRamHeapCeilingBytes(
+                totalDeviceRamBytes = 6L * GIB,
+                isLowRamDevice = false,
+            ),
+        )
+        assertEquals(
+            "High-end RAM above 6 GiB must preserve 512 MiB ceiling",
+            512L * MIB,
+            MemoryBudgetProfile.physicalRamHeapCeilingBytes(
+                totalDeviceRamBytes = 8L * GIB,
+                isLowRamDevice = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `6 GiB physical RAM uses intermediate scaled JVM and GPU tier between 4 GiB and 8 GiB`() {
+        val largeHeapBytes = 512L * MIB
+        val profile4Gb = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = largeHeapBytes,
+            totalDeviceRamBytes = 4L * GIB,
+            vramBudgetMb = 512,
+        )
+        val profile6Gb = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = largeHeapBytes,
+            totalDeviceRamBytes = 6L * GIB,
+            vramBudgetMb = 512,
+        )
+        val profile8Gb = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = largeHeapBytes,
+            totalDeviceRamBytes = 8L * GIB,
+            vramBudgetMb = 512,
+        )
+
+        val maxAllowed6GbJvmBytes = (MemoryBudgetProfile.MID_TIER_6GB_HEAP_CEILING_BYTES * 55L) / 100L
+        assertTrue(
+            "6 GiB total JVM cache (${profile6Gb.totalJvmHeapCacheBytes / MIB} MiB) must stay <= 55% of 448 MiB (${maxAllowed6GbJvmBytes / MIB} MiB)",
+            profile6Gb.totalJvmHeapCacheBytes <= maxAllowed6GbJvmBytes,
+        )
+        assertTrue(
+            "6 GiB total JVM cache must sit strictly between 4 GiB and 8 GiB",
+            profile4Gb.totalJvmHeapCacheBytes < profile6Gb.totalJvmHeapCacheBytes &&
+                profile6Gb.totalJvmHeapCacheBytes < profile8Gb.totalJvmHeapCacheBytes,
+        )
+        assertTrue(
+            "6 GiB GPU geometry cache must sit strictly between 4 GiB and 8 GiB",
+            profile4Gb.totalGpuGeometryCacheBytes < profile6Gb.totalGpuGeometryCacheBytes &&
+                profile6Gb.totalGpuGeometryCacheBytes < profile8Gb.totalGpuGeometryCacheBytes,
+        )
+        assertEquals(512L * MIB, profile6Gb.gpuTextureBudgetBytes)
+
+        // Requesting 1024 MiB VRAM on 6 GiB must clamp to the 512 MiB intermediate cap.
+        val profile6GbUltraReq = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = largeHeapBytes,
+            totalDeviceRamBytes = 6L * GIB,
+            vramBudgetMb = 1024,
+        )
+        assertEquals(512L * MIB, profile6GbUltraReq.gpuTextureBudgetBytes)
     }
 
     @Test
@@ -551,6 +686,87 @@ class MemoryBudgetProfileTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `deviceTier CONSTRAINED scales down caches above 4 GiB RAM while STANDARD preserves legacy defaults`() {
+        val constrained = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * MIB,
+            totalDeviceRamBytes = 8L * GIB,
+            vramBudgetMb = 256,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        val standard6Gb = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * MIB,
+            totalDeviceRamBytes = 6L * GIB,
+            vramBudgetMb = 256,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        val constrained6Gb = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * MIB,
+            totalDeviceRamBytes = 6L * GIB,
+            vramBudgetMb = 256,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        val standard = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * MIB,
+            totalDeviceRamBytes = 8L * GIB,
+            vramBudgetMb = 256,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        val highEnd = MemoryBudgetProfile.forDevice(
+            maxHeapBytes = 512L * MIB,
+            totalDeviceRamBytes = 8L * GIB,
+            vramBudgetMb = 256,
+            deviceTier = DeviceTier.HIGH_END,
+        )
+
+        assertEquals(DeviceTier.CONSTRAINED, constrained.deviceTier)
+        assertEquals(DeviceTier.STANDARD, standard.deviceTier)
+        assertEquals(DeviceTier.HIGH_END, highEnd.deviceTier)
+        assertTrue(
+            "CONSTRAINED 6 GiB must scale strictly below STANDARD 6 GiB",
+            constrained6Gb.totalJvmHeapCacheBytes < standard6Gb.totalJvmHeapCacheBytes &&
+                constrained6Gb.totalGpuGeometryCacheBytes < standard6Gb.totalGpuGeometryCacheBytes,
+        )
+
+        // STANDARD and HIGH_END preserve exact 76 MiB GPU geometry ceiling and legacy defaults.
+        assertEquals(76L * MIB, standard.totalGpuGeometryCacheBytes)
+        assertEquals(76L * MIB, highEnd.totalGpuGeometryCacheBytes)
+        assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_BYTES, standard.gpuPrimCacheBytes)
+        assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_BYTES, standard.gpuFoliageCacheBytes)
+        assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_MESH_BYTES, standard.gpuMeshCacheBytes)
+        assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_RIGGED_MESH_BYTES, standard.gpuRiggedMeshCacheBytes)
+        assertEquals(BoundedGpuGeometryCache.DEFAULT_MAX_SCULPT_BYTES, standard.gpuSculptCacheBytes)
+        assertEquals(SharedRenderResourcePool.DEFAULT_TEXTURE_STAGING_POOL_BYTES, standard.textureStagingPoolBytes)
+        assertEquals(SharedRenderResourcePool.DEFAULT_GEOMETRY_SCRATCH_POOL_BYTES, standard.geometryScratchPoolBytes)
+        assertEquals(MeshFetcher.DEFAULT_MAX_DECODED_MESH_CACHE_BYTES, standard.meshDecodedCacheBytes)
+
+        // CONSTRAINED on 6 GiB RAM scales down GPU geometry caches below 76 MiB, native staging pools, and JVM caches.
+        assertTrue(
+            "CONSTRAINED 6 GiB profile must reduce totalGpuGeometryCacheBytes below 76 MiB (was ${constrained.totalGpuGeometryCacheBytes / MIB} MiB)",
+            constrained.totalGpuGeometryCacheBytes < 76L * MIB,
+        )
+        assertTrue(constrained.gpuPrimCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_BYTES)
+        assertTrue(constrained.gpuFoliageCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_BYTES)
+        assertTrue(constrained.gpuMeshCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_MESH_BYTES)
+        assertTrue(constrained.gpuRiggedMeshCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_RIGGED_MESH_BYTES)
+        assertTrue(constrained.gpuSculptCacheBytes < BoundedGpuGeometryCache.DEFAULT_MAX_SCULPT_BYTES)
+        assertTrue(constrained.gpuPrimCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_PRIM_ENTRIES)
+        assertTrue(constrained.gpuFoliageCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_FOLIAGE_ENTRIES)
+        assertTrue(constrained.gpuMeshCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_MESH_ENTRIES)
+        assertTrue(constrained.gpuRiggedMeshCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_RIGGED_MESH_ENTRIES)
+        assertTrue(constrained.gpuSculptCacheEntries < BoundedGpuGeometryCache.DEFAULT_MAX_SCULPT_ENTRIES)
+        assertTrue(constrained.textureStagingPoolBytes < SharedRenderResourcePool.DEFAULT_TEXTURE_STAGING_POOL_BYTES)
+        assertTrue(constrained.geometryScratchPoolBytes < SharedRenderResourcePool.DEFAULT_GEOMETRY_SCRATCH_POOL_BYTES)
+        assertTrue(constrained.meshDecodedCacheBytes < MeshFetcher.DEFAULT_MAX_DECODED_MESH_CACHE_BYTES)
+        assertTrue(constrained.meshDecodedCacheEntries < MeshFetcher.DEFAULT_MAX_DECODED_MESH_ENTRIES)
+        assertTrue(constrained.animCacheBytes < AnimFetcher.DEFAULT_MAX_ANIM_CACHE_BYTES)
+        assertTrue(constrained.legacyMaterialCacheEntries < LegacyMaterialFetcher.DEFAULT_MAX_CACHE_ENTRIES)
+        assertTrue(constrained.soundRawCacheBytes < SoundFetcher.DEFAULT_MAX_CACHE_BYTES)
+        assertTrue(constrained.localTextureCacheBytes <= LocalTextureRegistry.CONSTRAINED_MAX_TOTAL_BYTES)
+        assertEquals(LocalTextureRegistry.DEFAULT_MAX_TOTAL_BYTES, standard.localTextureCacheBytes)
+        assertEquals(LocalTextureRegistry.DEFAULT_MAX_TOTAL_BYTES, highEnd.localTextureCacheBytes)
     }
 
     @Test

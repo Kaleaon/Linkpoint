@@ -343,4 +343,134 @@ class VideoRecordingPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun evaluateReplayBlocksConstrainedLowPresetBatterySaverThermalConserveAndLowStorage() {
+        val constrained = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.CONSTRAINED,
+            graphicsPresetLevel = 3,
+            availableStorageBytes = plentyStorage,
+        )
+        assertFalse(constrained.allowed)
+        assertEquals(VideoPolicyBlockReason.CONSTRAINED_DEVICE, constrained.blockReason)
+        assertEquals(0L, constrained.maxBufferBytes)
+
+        val lowPreset = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = VideoRecordingPolicy.LOW_GRAPHICS_PRESET_LEVEL,
+            availableStorageBytes = plentyStorage,
+        )
+        assertFalse(lowPreset.allowed)
+        assertEquals(VideoPolicyBlockReason.LOW_GRAPHICS_PRESET, lowPreset.blockReason)
+
+        val batterySaver = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            powerPolicy = FilamentPowerLoadPolicy(batterySaverEnabled = true),
+            availableStorageBytes = plentyStorage,
+        )
+        assertFalse(batterySaver.allowed)
+        assertEquals(VideoPolicyBlockReason.BATTERY_SAVER, batterySaver.blockReason)
+
+        val throttling = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            thermalLevel = VideoThermalLevel.THROTTLING,
+            availableStorageBytes = plentyStorage,
+        )
+        assertFalse(throttling.allowed)
+        assertEquals(VideoPolicyBlockReason.THERMAL_THROTTLING, throttling.blockReason)
+
+        val conserve = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            budgetTier = VideoBudgetTier.CONSERVE,
+            availableStorageBytes = plentyStorage,
+        )
+        assertFalse(conserve.allowed)
+        assertEquals(VideoPolicyBlockReason.CONSERVE_BUDGET, conserve.blockReason)
+
+        val lowStorage = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            availableStorageBytes = VideoRecordingPolicy.MIN_START_FREE_STORAGE_BYTES - 1L,
+        )
+        assertFalse(lowStorage.allowed)
+        assertEquals(VideoPolicyBlockReason.INSUFFICIENT_STORAGE, lowStorage.blockReason)
+    }
+
+    @Test
+    fun evaluateReplayEnforcesMemoryAndBitrateCeilingsAndAutoDisarmsOnDegradation() {
+        val full = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            budgetTier = VideoBudgetTier.FULL,
+            thermalLevel = VideoThermalLevel.NONE,
+            availableStorageBytes = plentyStorage,
+        )
+        assertTrue(full.allowed)
+        assertEquals(VideoRecordingResolutionCap.FHD_1080P, full.maxResolution)
+        assertEquals(VideoRecordingPolicy.FULL_MAX_BITRATE_BPS, full.maxBitrateBps)
+        assertEquals(VideoRecordingPolicy.FULL_REPLAY_BUFFER_BYTES, full.maxBufferBytes)
+        assertEquals(15, full.clampWindowSeconds(15))
+        assertEquals(10, full.clampWindowSeconds(5))
+        assertEquals(30, full.clampWindowSeconds(60))
+
+        val balanced = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.STANDARD,
+            graphicsPresetLevel = 3,
+            budgetTier = VideoBudgetTier.BALANCED,
+            availableStorageBytes = plentyStorage,
+        )
+        assertTrue(balanced.allowed)
+        assertEquals(VideoRecordingResolutionCap.HD_720P, balanced.maxResolution)
+        assertEquals(VideoRecordingPolicy.CAPPED_MAX_BITRATE_BPS, balanced.maxBitrateBps)
+        assertEquals(VideoRecordingPolicy.BALANCED_REPLAY_BUFFER_BYTES, balanced.maxBufferBytes)
+
+        val elevated = VideoRecordingPolicy.evaluateReplay(
+            deviceTier = DeviceTier.HIGH_END,
+            graphicsPresetLevel = 4,
+            thermalLevel = VideoThermalLevel.ELEVATED,
+            budgetTier = VideoBudgetTier.FULL,
+            availableStorageBytes = plentyStorage,
+        )
+        assertTrue(elevated.allowed)
+        assertEquals(VideoRecordingResolutionCap.HD_720P, elevated.maxResolution)
+        assertEquals(VideoRecordingPolicy.CAPPED_MAX_BITRATE_BPS, elevated.maxBitrateBps)
+        assertEquals(VideoRecordingPolicy.BALANCED_REPLAY_BUFFER_BYTES, elevated.maxBufferBytes)
+
+        // Active 32 MiB armed buffer auto-disarms when budget drops to BALANCED (16 MiB cap).
+        assertEquals(
+            VideoPolicyStopTrigger.POWER_OR_THERMAL_POLICY,
+            VideoRecordingPolicy.evaluateActiveReplayDisarmReason(
+                decision = balanced,
+                availableStorageBytes = plentyStorage,
+                activeResolution = VideoRecordingResolutionCap.HD_720P,
+                activeBitrateBps = VideoRecordingPolicy.CAPPED_MAX_BITRATE_BPS,
+                activeBufferMaxBytes = VideoRecordingPolicy.FULL_REPLAY_BUFFER_BYTES,
+            ),
+        )
+
+        // Low storage auto-disarms.
+        assertEquals(
+            VideoPolicyStopTrigger.LOW_STORAGE,
+            VideoRecordingPolicy.evaluateActiveReplayDisarmReason(
+                decision = full,
+                availableStorageBytes = VideoRecordingPolicy.MIN_ACTIVE_FREE_STORAGE_BYTES - 1L,
+                activeResolution = VideoRecordingResolutionCap.HD_720P,
+                activeBitrateBps = 4_000_000,
+                activeBufferMaxBytes = VideoRecordingPolicy.BALANCED_REPLAY_BUFFER_BYTES,
+            ),
+        )
+
+        // Severe thermal auto-disarms.
+        assertEquals(
+            VideoPolicyStopTrigger.SEVERE_THERMAL,
+            VideoRecordingPolicy.evaluateActiveReplayDisarmReason(
+                decision = full,
+                availableStorageBytes = plentyStorage,
+                isSevereThermal = true,
+            ),
+        )
+    }
 }

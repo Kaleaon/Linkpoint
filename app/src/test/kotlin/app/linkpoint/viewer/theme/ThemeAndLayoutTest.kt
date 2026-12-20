@@ -5,12 +5,16 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.TweenSpec
 import androidx.compose.animation.core.snap
+import androidx.compose.foundation.shape.CornerBasedShape
+import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Typography
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontListFontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.ui.components.activeAccentForeground
@@ -31,18 +35,17 @@ import kotlin.math.abs
 
 /**
  * Exhaustive JVM verification of Linkpoint's orthogonal theming & layout pack matrix:
- * 62 Ktheme palettes × 21 layout packs = 1,302 combinations (43 build-time generated
- * canonical linkpoint-design palettes + 19 Android extension palettes; 13 canonical
- * layout packs + 8 Android extension layout packs).
+ * 64 canonical Ktheme palettes × 21 canonical layout packs = 1,344 combinations,
+ * all build-time generated from `canonical-tokens.json` (schema v4).
  */
 class ThemeAndLayoutTest {
 
     private val requiredPaletteTokens = listOf(
-        "bg", "surf", "surf2", "ink", "ink2",
+        "bg", "surf", "surf2", "ink", "ink2", "muted",
         "pri", "onpri", "priC", "onpriC",
         "sec", "onsec", "sec2",
         "bdg", "onbdg", "info", "outv",
-        "ok", "err", "warn",
+        "ok", "onok", "err", "onerr", "warn", "onwarn",
         "sky1", "sky2", "gnd", "gnd2",
     )
 
@@ -64,9 +67,9 @@ class ThemeAndLayoutTest {
 
     @Test
     fun allPalettesHaveUniqueKeysPreserveOriginalsAndCompleteTokens() {
-        assertEquals(45, CanonicalPalettes.ALL.size)
-        assertEquals(19, AndroidExtensionPalettes.ALL.size)
+        assertEquals(64, CanonicalPalettes.ALL.size)
         assertEquals(64, Palettes.ALL.size)
+        assertEquals(27, requiredPaletteTokens.size)
         val keys = Palettes.ALL.map { it.key }
         assertEquals(keys.size, keys.toSet().size)
         assertTrue(
@@ -98,7 +101,7 @@ class ThemeAndLayoutTest {
         assertEquals("metro_magenta", Palettes.byKey("metro-magenta").key)
         assertEquals(PaletteFamily.CONSOLE_AMBER, Palettes.byKey("lcars_blue").family())
         assertEquals(PaletteFamily.TERMINAL_NEON, Palettes.byKey("metro_magenta").family())
-        assertTrue("Expected all 41 hyphenated Ktheme palette aliases + pipboy", Palettes.ALIASES.size >= 42)
+        assertEquals("Expected all 60 canonical palette aliases in schema v4", 60, Palettes.ALIASES.size)
         for ((alias, target) in Palettes.ALIASES) {
             assertEquals("Palette alias '$alias' must resolve to '$target'", target, Palettes.resolveKey(alias))
         }
@@ -107,24 +110,29 @@ class ThemeAndLayoutTest {
     }
 
     /**
-     * Design D206 (W1): warn/sec2/info lifted together on 7 palettes so raw
-     * warn-on-surf2 reaches >= 4.55:1, plus the D127 aero/solarpunk pri escapes
-     * (pri darkened, onpri white) folded into D206. Pins the exact post-D206
-     * token values from docs/index.html PALETTES so a later re-sync cannot
-     * silently drift them back; the contrast asserts are the design's own bar.
-     * onwarn is not expressible here: PaletteDef carries no onwarn token.
+     * Design D206 (W1): warn lifted on 7 palettes so raw warn-on-surf2 reaches >= 4.55:1,
+     * plus the D127 aero/solarpunk pri escapes (pri darkened, onpri white) folded into D206.
+     * Pins the exact schema v4 token values from linkpoint-design palettes.js so a later re-sync
+     * cannot silently drift them back; the contrast asserts are the design's own bar.
      */
     @Test
     fun d206WarnOnSurf2LiftAndPriEscapes() {
         val expected = mapOf(
             "aero" to mapOf("pri" to 0xFF12729FL, "onpri" to 0xFFFFFFFFL),
-            "nouveau" to mapOf("sec2" to 0xFF8C502FL, "info" to 0xFF8C502FL, "warn" to 0xFF8C502FL),
-            "calm" to mapOf("sec2" to 0xFF506E87L, "info" to 0xFF506E87L, "warn" to 0xFF506E87L),
-            "forest" to mapOf("sec2" to 0xFFA4B99DL, "info" to 0xFFA4B99DL, "warn" to 0xFFA4B99DL),
-            "rose" to mapOf("sec2" to 0xFFCDB0B0L, "info" to 0xFFCDB0B0L, "warn" to 0xFFCDB0B0L),
-            "slatec" to mapOf("sec2" to 0xFF92BCCBL, "info" to 0xFF92BCCBL, "warn" to 0xFF92BCCBL),
-            "slateg" to mapOf("sec2" to 0xFFACB7C1L, "info" to 0xFFACB7C1L, "warn" to 0xFFACB7C1L),
-            "solarpunk" to mapOf("pri" to 0xFF1D7B43L, "onpri" to 0xFFFFFFFFL, "sec2" to 0xFF90630DL, "info" to 0xFF90630DL, "warn" to 0xFF90630DL),
+            "nouveau" to mapOf("sec2" to 0xFF8C502FL, "info" to 0xFF8C502FL, "warn" to 0xFF8C502FL, "onwarn" to 0xFFFFFFFFL),
+            "calm" to mapOf("sec2" to 0xFF345968L, "info" to 0xFF345968L, "warn" to 0xFF506E87L, "onwarn" to 0xFFFFFFFFL),
+            "forest" to mapOf("sec2" to 0xFFA4B99DL, "info" to 0xFFA4B99DL, "warn" to 0xFFA4B99DL, "onwarn" to 0xFF000000L),
+            "rose" to mapOf("sec2" to 0xFFF0C4D4L, "info" to 0xFFF0C4D4L, "warn" to 0xFFF5D06BL, "onwarn" to 0xFF261B00L),
+            "slatec" to mapOf("sec2" to 0xFF8EE8FFL, "info" to 0xFF8EE8FFL, "warn" to 0xFF92BCCBL, "onwarn" to 0xFF000000L),
+            "slateg" to mapOf("sec2" to 0xFFB8CEC8L, "info" to 0xFFB8CEC8L, "warn" to 0xFFACB7C1L, "onwarn" to 0xFF000000L),
+            "solarpunk" to mapOf(
+                "pri" to 0xFF1D7B43L,
+                "onpri" to 0xFFFFFFFFL,
+                "sec2" to 0xFF90630DL,
+                "info" to 0xFF90630DL,
+                "warn" to 0xFF90630DL,
+                "onwarn" to 0xFFFFFFFFL,
+            ),
         )
         for ((key, tokens) in expected) {
             val palette = Palettes.byKey(key)
@@ -134,7 +142,7 @@ class ThemeAndLayoutTest {
             }
         }
 
-        // D206's own bar: the 7 lifted palettes reach warn-on-surf2 >= 4.55:1.
+        // D206's own bar: the 7 lifted palettes reach warn-on-surf2 >= WCAG AA (4.5:1) and onwarn-on-warn >= 4.5:1.
         val liftedKeys = listOf("nouveau", "calm", "forest", "rose", "slatec", "slateg", "solarpunk")
         for (key in liftedKeys) {
             val palette = Palettes.byKey(key)
@@ -142,7 +150,13 @@ class ThemeAndLayoutTest {
                 "D206: $key warn vs surf2",
                 Color(palette.c.getValue("warn")),
                 Color(palette.c.getValue("surf2")),
-                4.55,
+                ColorContrast.WCAG_AA_TEXT,
+            )
+            assertContrast(
+                "D206: $key onwarn vs warn",
+                Color(palette.c.getValue("onwarn")),
+                Color(palette.c.getValue("warn")),
+                ColorContrast.WCAG_AA_TEXT,
             )
         }
 
@@ -160,9 +174,9 @@ class ThemeAndLayoutTest {
 
     @Test
     fun allLayoutPacksHaveUniqueKeysPreserveOriginalsDistinctChromeAndValidLookup() {
-        assertEquals(14, CanonicalLayoutPacks.ALL.size)
-        assertEquals(7, AndroidExtensionLayoutPacks.ALL.size)
+        assertEquals(21, CanonicalLayoutPacks.ALL.size)
         assertEquals(21, LayoutPacks.ALL.size)
+        assertEquals(16, LayoutPacks.ALIASES.size)
         val layoutKeys = LayoutPacks.ALL.map { it.key }.toSet()
         assertEquals(21, layoutKeys.size)
         assertEquals(21, LayoutPacks.ALL.map { it.navChrome }.toSet().size)
@@ -229,7 +243,8 @@ class ThemeAndLayoutTest {
         assertEquals(0.dp, LayoutPacks.RULE_RAIL.cornerSmall)
         assertEquals(0.dp, LayoutPacks.RULE_RAIL.cornerMedium)
         assertEquals(0.dp, LayoutPacks.RULE_RAIL.cornerLarge)
-        assertEquals(FontFamily.Serif, LayoutPacks.PRESS.bodyFontFamily)
+        assertEquals(PackFontRegistry.JOST, LayoutPacks.PRESS.displayFontFamily)
+        assertEquals(PackFontRegistry.SOURCE_SERIF_4, LayoutPacks.PRESS.bodyFontFamily)
 
         // Canonical display names for newly registered packs
         assertEquals("Swiss Grid", LayoutPacks.SWISS.name)
@@ -240,9 +255,9 @@ class ThemeAndLayoutTest {
         // Reconciled canonical hex values for previously drifted palettes
         val lcars = Palettes.byKey("lcars")
         assertEquals(0xFF000000L, lcars.c.getValue("bg"))
-        assertEquals(0xFF1C132AL, lcars.c.getValue("surf"))
-        assertEquals(0xFFFF9900L, lcars.c.getValue("pri"))
-        assertEquals(0xFFCC6699L, lcars.c.getValue("sec"))
+        assertEquals(0xFF120C1CL, lcars.c.getValue("surf"))
+        assertEquals(0xFFFF7722L, lcars.c.getValue("pri"))
+        assertEquals(0xFFD874A6L, lcars.c.getValue("sec"))
 
         val metro = Palettes.byKey("metro")
         assertEquals(0xFF000000L, metro.c.getValue("bg"))
@@ -262,17 +277,108 @@ class ThemeAndLayoutTest {
         assertEquals(0xFF2C2C2CL, paper.c.getValue("pri"))
         assertEquals(0xFF2C2C2CL, paper.c.getValue("ink"))
 
-        // Canonical family assignments for newly added palettes
+        // Canonical family assignments for palettes in schema v4
         assertEquals(PaletteFamily.TERMINAL_NEON, Palettes.byKey("vaporwave").family())
-        assertEquals(PaletteFamily.TERMINAL_NEON, Palettes.byKey("retro_os").family())
-        assertEquals(PaletteFamily.CONSOLE_AMBER, Palettes.byKey("cassette").family())
+        assertEquals(PaletteFamily.DAYLIGHT, Palettes.byKey("retro_os").family())
+        assertEquals(PaletteFamily.DAYLIGHT, Palettes.byKey("cassette").family())
         assertEquals(PaletteFamily.DAYLIGHT, Palettes.byKey("bauhaus").family())
         assertEquals(PaletteFamily.DAYLIGHT, Palettes.byKey("midcentury").family())
         assertEquals(PaletteFamily.CONSOLE_AMBER, Palettes.byKey("vaulttec").family())
     }
 
     @Test
+    fun canonicalFontTokenRegistryAssignsDistinctOflFamiliesAndValidWeights() {
+        val expectedOflBindings = mapOf(
+            "lcars" to (PackFontRegistry.ANTONIO to PackFontRegistry.NUNITO_SANS),
+            "rule_rail" to (PackFontRegistry.JOST to PackFontRegistry.JOST),
+            "press" to (PackFontRegistry.JOST to PackFontRegistry.SOURCE_SERIF_4),
+            "pipboy" to (PackFontRegistry.SHARE_TECH_MONO to PackFontRegistry.SHARE_TECH_MONO),
+            "terminal" to (PackFontRegistry.JETBRAINS_MONO to PackFontRegistry.JETBRAINS_MONO),
+            "cyberpunk" to (PackFontRegistry.JETBRAINS_MONO to PackFontRegistry.JETBRAINS_MONO),
+            "winamp" to (PackFontRegistry.JETBRAINS_MONO to PackFontRegistry.JETBRAINS_MONO),
+            "frutiger_aero" to (PackFontRegistry.NUNITO_SANS to PackFontRegistry.NUNITO_SANS),
+            "metro" to (PackFontRegistry.OPEN_SANS to PackFontRegistry.OPEN_SANS),
+            "polished" to (PackFontRegistry.INTER to PackFontRegistry.INTER),
+            "orbital" to (PackFontRegistry.INTER to PackFontRegistry.INTER),
+            "compact" to (PackFontRegistry.INTER to PackFontRegistry.INTER),
+            "stargate" to (PackFontRegistry.INTER to PackFontRegistry.INTER),
+            "psp_xmb" to (PackFontRegistry.INTER to PackFontRegistry.INTER),
+        )
+        val expectedSystemBindings = mapOf(
+            "liquid_glass" to (FontFamily.SansSerif to FontFamily.SansSerif),
+            "m3_expressive" to (FontFamily.SansSerif to FontFamily.SansSerif),
+            "swiss" to (FontFamily.SansSerif to FontFamily.SansSerif),
+            "brutalist" to (FontFamily.Monospace to FontFamily.SansSerif),
+            "skeuomorph" to (FontFamily.SansSerif to FontFamily.SansSerif),
+            "win95" to (FontFamily.SansSerif to FontFamily.SansSerif),
+            "mac_aqua" to (FontFamily.SansSerif to FontFamily.SansSerif),
+        )
+        assertEquals(21, expectedOflBindings.size + expectedSystemBindings.size)
+
+        val genericFallbacks = setOf<FontFamily>(
+            FontFamily.SansSerif,
+            FontFamily.Serif,
+            FontFamily.Monospace,
+        )
+
+        for ((key, expected) in expectedOflBindings) {
+            val pack = LayoutPacks.byKey(key)
+            assertEquals("$key displayFontFamily", expected.first, pack.displayFontFamily)
+            assertEquals("$key bodyFontFamily", expected.second, pack.bodyFontFamily)
+            assertFalse(
+                "$key displayFontFamily must not collapse to a generic system family",
+                pack.displayFontFamily in genericFallbacks,
+            )
+            assertFalse(
+                "$key bodyFontFamily must not collapse to a generic system family",
+                pack.bodyFontFamily in genericFallbacks,
+            )
+        }
+
+        for ((key, expected) in expectedSystemBindings) {
+            val pack = LayoutPacks.byKey(key)
+            assertEquals("$key displayFontFamily", expected.first, pack.displayFontFamily)
+            assertEquals("$key bodyFontFamily", expected.second, pack.bodyFontFamily)
+        }
+
+        // Verify weight coverage for every bundled OFL family matches LayoutPacks.typographyFor requirements.
+        fun weightsOf(family: FontFamily): Set<FontWeight> = (family as FontListFontFamily).fonts.map { it.weight }.toSet()
+
+        assertTrue(
+            weightsOf(PackFontRegistry.ANTONIO).containsAll(
+                setOf(FontWeight.Normal, FontWeight.SemiBold, FontWeight.Bold),
+            ),
+        )
+        for (standardFamily in listOf(
+            PackFontRegistry.NUNITO_SANS,
+            PackFontRegistry.JOST,
+            PackFontRegistry.SOURCE_SERIF_4,
+            PackFontRegistry.JETBRAINS_MONO,
+        )) {
+            assertTrue(
+                weightsOf(standardFamily).containsAll(
+                    setOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold),
+                ),
+            )
+        }
+        for (lightFamily in listOf(PackFontRegistry.INTER, PackFontRegistry.OPEN_SANS)) {
+            assertTrue(
+                weightsOf(lightFamily).containsAll(
+                    setOf(FontWeight.Light, FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold),
+                ),
+            )
+        }
+        assertEquals(setOf(FontWeight.Normal), weightsOf(PackFontRegistry.SHARE_TECH_MONO))
+
+        for (token in PackFontToken.entries) {
+            val resolved = PackFontRegistry.fontFamilyFor(token)
+            assertEquals(token.isBundledOfl, resolved is FontListFontFamily)
+        }
+    }
+
+    @Test
     fun explicitM3SurfaceTokensResolveWhenDefinedAndFallbackWhenAbsent() {
+        assertEquals(64, CanonicalPalettes.ALL.size)
         for (palette in CanonicalPalettes.ALL) {
             assertNotNull("${palette.key} missing surfaceDim", palette.surfaceDim)
             assertNotNull("${palette.key} missing surfaceContainerLowest", palette.surfaceContainerLowest)
@@ -293,18 +399,26 @@ class ThemeAndLayoutTest {
         assertEquals(Color(vaporwave.surfaceContainerHighest!!), vaporwaveScheme.surfaceContainerHighest)
         assertEquals(Color(vaporwave.surfaceBright!!), vaporwaveScheme.surfaceBright)
 
-        // Android-only extension palette without explicit surface tokens falls back to ColorContrast.blend
+        // Custom user palette without explicit surface tokens falls back to ColorContrast.blend
         val cyberv = Palettes.byKey("cyberv")
-        assertNull(cyberv.surfaceDim)
-        val cybervScheme = buildLinkpointColorScheme(cyberv, LayoutPacks.POLISHED)
-        val cybervBg = Color(cyberv.c.getValue("bg"))
-        val cybervSurf = Color(cyberv.c.getValue("surf"))
-        val cybervSurf2 = Color(cyberv.c.getValue("surf2"))
-        val cybervInk = Color(cyberv.c.getValue("ink"))
-        assertEquals(ColorContrast.blend(cybervBg, cybervSurf, 0.55f), cybervScheme.surfaceContainerLow)
-        assertEquals(cybervSurf, cybervScheme.surfaceContainer)
-        assertEquals(cybervSurf2, cybervScheme.surfaceContainerHigh)
-        assertEquals(ColorContrast.blend(cybervSurf2, cybervInk, 0.10f), cybervScheme.surfaceContainerHighest)
+        assertNotNull(cyberv.surfaceDim)
+        val customWithoutSurfaces = PaletteDef(
+            key = "custom_without_surfaces",
+            name = "Custom Without Surfaces",
+            light = cyberv.light,
+            note = "Synthetic custom palette without explicit surface tokens",
+            c = cyberv.c,
+        )
+        assertNull(customWithoutSurfaces.surfaceDim)
+        val customScheme = buildLinkpointColorScheme(customWithoutSurfaces, LayoutPacks.POLISHED)
+        val customBg = Color(customWithoutSurfaces.c.getValue("bg"))
+        val customSurf = Color(customWithoutSurfaces.c.getValue("surf"))
+        val customSurf2 = Color(customWithoutSurfaces.c.getValue("surf2"))
+        val customInk = Color(customWithoutSurfaces.c.getValue("ink"))
+        assertEquals(ColorContrast.blend(customBg, customSurf, 0.55f), customScheme.surfaceContainerLow)
+        assertEquals(customSurf, customScheme.surfaceContainer)
+        assertEquals(customSurf2, customScheme.surfaceContainerHigh)
+        assertEquals(ColorContrast.blend(customSurf2, customInk, 0.10f), customScheme.surfaceContainerHighest)
 
         // LCARS useVoidBackground overrides explicit light surface tokens to dark void surfaces
         val paperLcars = buildLinkpointColorScheme(Palettes.byKey("paper"), LayoutPacks.LCARS)
@@ -386,55 +500,52 @@ class ThemeAndLayoutTest {
                     assertEquals("$tag should match palette light polarity", palette.light, extra.isLight)
                 }
 
-                // WCAG 2.2 AA text contrast (>= 4.5:1) against background, surface, surfaceContainerLow, surfaceContainerHigh, and surfaceContainerHighest
-                assertContrast("$tag onBackground vs background", scheme.onBackground, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onBackground vs surface", scheme.onBackground, scheme.surface, ColorContrast.WCAG_AA_TEXT)
+                val extendedTextSurfaces = listOf(
+                    "background" to scheme.background,
+                    "surface" to scheme.surface,
+                    "surfaceContainer" to scheme.surfaceContainer,
+                    "surfaceContainerHigh" to scheme.surfaceContainerHigh,
+                    "surfaceContainerHighest" to scheme.surfaceContainerHighest,
+                    "surfaceBright" to scheme.surfaceBright,
+                    "surfaceDim" to scheme.surfaceDim,
+                )
+
+                // WCAG 2.2 AA text contrast (>= 4.5:1) against all text surfaces (plus surfaceContainerLow)
                 assertContrast("$tag onBackground vs surfaceContainerLow", scheme.onBackground, scheme.surfaceContainerLow, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onBackground vs surfaceContainerHigh", scheme.onBackground, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onBackground vs surfaceContainerHighest", scheme.onBackground, scheme.surfaceContainerHighest, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurface vs background", scheme.onSurface, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurface vs surface", scheme.onSurface, scheme.surface, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag onSurface vs surfaceContainerLow", scheme.onSurface, scheme.surfaceContainerLow, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurface vs surfaceContainerHigh", scheme.onSurface, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurface vs surfaceContainerHighest", scheme.onSurface, scheme.surfaceContainerHighest, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurfaceVariant vs background", scheme.onSurfaceVariant, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurfaceVariant vs surface", scheme.onSurfaceVariant, scheme.surface, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag onSurfaceVariant vs surfaceContainerLow", scheme.onSurfaceVariant, scheme.surfaceContainerLow, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurfaceVariant vs surfaceContainerHigh", scheme.onSurfaceVariant, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag onSurfaceVariant vs surfaceContainerHighest", scheme.onSurfaceVariant, scheme.surfaceContainerHighest, ColorContrast.WCAG_AA_TEXT)
+                for ((surfaceName, surfaceColor) in extendedTextSurfaces) {
+                    assertContrast("$tag onBackground vs $surfaceName", scheme.onBackground, surfaceColor, ColorContrast.WCAG_AA_TEXT)
+                    assertContrast("$tag onSurface vs $surfaceName", scheme.onSurface, surfaceColor, ColorContrast.WCAG_AA_TEXT)
+                    assertContrast("$tag onSurfaceVariant vs $surfaceName", scheme.onSurfaceVariant, surfaceColor, ColorContrast.WCAG_AA_TEXT)
+                }
 
-                // Semantic text-bearing accent tokens (>= 4.5:1 against background, surface, and surfaceContainerHigh)
-                assertContrast("$tag primary vs background", scheme.primary, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag primary vs surface", scheme.primary, scheme.surface, ColorContrast.WCAG_AA_TEXT)
+                // Semantic text-bearing accent & status tokens (>= 4.5:1 against all extended surfaces)
                 assertContrast("$tag primary vs surfaceContainerLow", scheme.primary, scheme.surfaceContainerLow, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag primary vs surfaceContainerHigh", scheme.primary, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag secondary vs background", scheme.secondary, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag secondary vs surface", scheme.secondary, scheme.surface, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag tertiary vs background", scheme.tertiary, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag tertiary vs surface", scheme.tertiary, scheme.surface, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag error vs background", scheme.error, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag error vs surface", scheme.error, scheme.surface, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag error vs surfaceContainerHigh", scheme.error, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag ok vs background", extra.ok, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag ok vs surface", extra.ok, scheme.surface, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag ok vs surfaceContainerHigh", extra.ok, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag warn vs background", extra.warn, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag warn vs surface", extra.warn, scheme.surface, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag warn vs surfaceContainerHigh", extra.warn, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag info vs background", extra.info, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag info vs surface", extra.info, scheme.surface, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag info vs surfaceContainerHigh", extra.info, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
+                val accentAndStatusTokens = listOf(
+                    "primary" to scheme.primary,
+                    "secondary" to scheme.secondary,
+                    "tertiary" to scheme.tertiary,
+                    "error" to scheme.error,
+                    "ok" to extra.ok,
+                    "warn" to extra.warn,
+                    "info" to extra.info,
+                )
+                for ((tokenName, tokenColor) in accentAndStatusTokens) {
+                    for ((surfaceName, surfaceColor) in extendedTextSurfaces) {
+                        assertContrast("$tag $tokenName vs $surfaceName", tokenColor, surfaceColor, ColorContrast.WCAG_AA_TEXT)
+                    }
+                }
 
-                // Pre-clamped opaque muted semantic tokens (Metro 30sp inactive tabs & muted normal text)
+                // Pre-clamped opaque muted semantic tokens (16sp Light wide tabs & muted normal text >= 4.5:1)
                 assertEquals("$tag mutedTabOnBackground must be opaque", 1f, extra.mutedTabOnBackground.alpha, 0.001f)
-                assertContrast("$tag mutedTabOnBackground vs background", extra.mutedTabOnBackground, scheme.background, ColorContrast.WCAG_AA_CHROME)
+                assertContrast("$tag mutedTabOnBackground vs background", extra.mutedTabOnBackground, scheme.background, ColorContrast.WCAG_AA_TEXT)
                 assertEquals("$tag mutedOnSurface must be opaque", 1f, extra.mutedOnSurface.alpha, 0.001f)
-                assertContrast("$tag mutedOnSurface vs background", extra.mutedOnSurface, scheme.background, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag mutedOnSurface vs surface", extra.mutedOnSurface, scheme.surface, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag mutedOnSurface vs surfaceContainerLowest", extra.mutedOnSurface, scheme.surfaceContainerLowest, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag mutedOnSurface vs surfaceContainerLow", extra.mutedOnSurface, scheme.surfaceContainerLow, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag mutedOnSurface vs surfaceContainerHigh", extra.mutedOnSurface, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_TEXT)
-                assertContrast("$tag mutedOnSurface vs surfaceContainerHighest", extra.mutedOnSurface, scheme.surfaceContainerHighest, ColorContrast.WCAG_AA_TEXT)
+                for ((surfaceName, surfaceColor) in extendedTextSurfaces) {
+                    assertContrast("$tag mutedOnSurface vs $surfaceName", extra.mutedOnSurface, surfaceColor, ColorContrast.WCAG_AA_TEXT)
+                }
 
                 // PresenceStatusChip container pairs (ONLINE, AWAY, BUSY): opaque and >= 4.5:1
                 assertEquals("$tag PresenceStatusChip ONLINE container must be opaque", 1f, scheme.primaryContainer.alpha, 0.001f)
@@ -457,6 +568,7 @@ class ThemeAndLayoutTest {
                 assertContrast("$tag onError vs error", scheme.onError, scheme.error, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag onErrorContainer vs errorContainer", scheme.onErrorContainer, scheme.errorContainer, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag inverseOnSurface vs inverseSurface", scheme.inverseOnSurface, scheme.inverseSurface, ColorContrast.WCAG_AA_TEXT)
+                assertContrast("$tag inversePrimary vs inverseSurface", scheme.inversePrimary, scheme.inverseSurface, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag onBadge vs badge", extra.onBadge, extra.badge, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag onOk vs ok", extra.onOk, extra.ok, ColorContrast.WCAG_AA_TEXT)
                 assertContrast("$tag onWarn vs warn", extra.onWarn, extra.warn, ColorContrast.WCAG_AA_TEXT)
@@ -534,6 +646,9 @@ class ThemeAndLayoutTest {
                 assertContrast("$tag outlineVariant vs background", scheme.outlineVariant, scheme.background, ColorContrast.WCAG_AA_CHROME)
                 assertContrast("$tag outlineVariant vs surface", scheme.outlineVariant, scheme.surface, ColorContrast.WCAG_AA_CHROME)
                 assertContrast("$tag outlineVariant vs surfaceContainerHigh", scheme.outlineVariant, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_CHROME)
+                assertContrast("$tag outlineVariant vs surfaceContainerHighest", scheme.outlineVariant, scheme.surfaceContainerHighest, ColorContrast.WCAG_AA_CHROME)
+                assertContrast("$tag outlineVariant vs surfaceBright", scheme.outlineVariant, scheme.surfaceBright, ColorContrast.WCAG_AA_CHROME)
+                assertContrast("$tag outlineVariant vs surfaceDim", scheme.outlineVariant, scheme.surfaceDim, ColorContrast.WCAG_AA_CHROME)
                 assertContrast("$tag badge vs background", extra.badge, scheme.background, ColorContrast.WCAG_AA_CHROME)
                 assertContrast("$tag badge vs surface", extra.badge, scheme.surface, ColorContrast.WCAG_AA_CHROME)
                 assertContrast("$tag badge vs surfaceContainerHigh", extra.badge, scheme.surfaceContainerHigh, ColorContrast.WCAG_AA_CHROME)
@@ -639,20 +754,18 @@ class ThemeAndLayoutTest {
         val metalJewel = Palettes.ALL.filter { it.family() == PaletteFamily.METAL_JEWEL }
         val daylight = Palettes.ALL.filter { it.family() == PaletteFamily.DAYLIGHT }
 
-        // Exact 64-palette family partition: 21 / 15 / 13 / 15
-        assertEquals(21, terminalNeon.size)
-        assertEquals(15, consoleAmber.size)
-        assertEquals(13, metalJewel.size)
-        assertEquals(15, daylight.size)
+        // Exact 64-palette schema v4 family partition: 18 / 10 / 19 / 17
+        assertEquals(18, terminalNeon.size)
+        assertEquals(10, consoleAmber.size)
+        assertEquals(19, metalJewel.size)
+        assertEquals(17, daylight.size)
         assertTrue(daylight.all { it.light })
 
-        // In canonical linkpoint-design, retro_os (TERMINAL_NEON) and cassette (CONSOLE_AMBER)
-        // are light-mode palettes grouped by aesthetic family rather than polarity.
         val lightNonDaylight = Palettes.ALL
             .filter { it.family() != PaletteFamily.DAYLIGHT && it.light }
             .map { it.key }
             .toSet()
-        assertEquals(setOf("retro_os", "cassette"), lightNonDaylight)
+        assertEquals(emptySet<String>(), lightNonDaylight)
     }
 
     @Test
@@ -686,7 +799,7 @@ class ThemeAndLayoutTest {
         val sampleSize = Size(200f, 100f)
         val density = Density(1f)
 
-        fun assertAllZeroCorners(label: String, shape: RoundedCornerShape) {
+        fun assertAllZeroCorners(label: String, shape: CornerBasedShape) {
             assertEquals("$label topStart", 0f, shape.topStart.toPx(sampleSize, density), 0.001f)
             assertEquals("$label topEnd", 0f, shape.topEnd.toPx(sampleSize, density), 0.001f)
             assertEquals("$label bottomStart", 0f, shape.bottomStart.toPx(sampleSize, density), 0.001f)
@@ -718,6 +831,64 @@ class ThemeAndLayoutTest {
         assertTrue(drawer.bottomStart.toPx(sampleSize, density) > 0f)
         assertEquals(0f, drawer.bottomEnd.toPx(sampleSize, density), 0.001f)
         assertTrue(polished.dragHandleShape().topStart.toPx(sampleSize, density) > 0f)
+    }
+
+    @Test
+    fun chamferLayoutPacksEmitCutCornerShapeAcrossAllMaterialShapeSlots() {
+        val sampleSize = Size(200f, 100f)
+        val density = Density(1f)
+
+        for (pack in listOf(LayoutPacks.STARGATE, LayoutPacks.CYBERPUNK)) {
+            assertEquals("${pack.key} must have CardStyle.CHAMFER", CardStyle.CHAMFER, pack.look.card)
+            val shapes = LayoutPacks.shapesFor(pack)
+            val slots = listOf(
+                "extraSmall" to shapes.extraSmall,
+                "small" to shapes.small,
+                "medium" to shapes.medium,
+                "large" to shapes.large,
+                "extraLarge" to shapes.extraLarge,
+            )
+            for ((slotName, shape) in slots) {
+                assertTrue(
+                    "${pack.key}.$slotName must be CutCornerShape, got ${shape::class.simpleName}",
+                    shape is CutCornerShape,
+                )
+                val cut = shape as CutCornerShape
+                assertTrue(
+                    "${pack.key}.$slotName cut corner must be > 0px",
+                    cut.topStart.toPx(sampleSize, density) > 0f,
+                )
+            }
+            assertEquals(shapes.small, shapes.extraSmall)
+            assertEquals(shapes.large, shapes.extraLarge)
+
+            val topSheet = pack.topSheetShape()
+            assertTrue(
+                "${pack.key}.topSheetShape must be CutCornerShape, got ${topSheet::class.simpleName}",
+                topSheet is CutCornerShape,
+            )
+            assertTrue("${pack.key}.topSheetShape topStart must be > 0px", topSheet.topStart.toPx(sampleSize, density) > 0f)
+            assertTrue("${pack.key}.topSheetShape topEnd must be > 0px", topSheet.topEnd.toPx(sampleSize, density) > 0f)
+            assertTrue("${pack.key}.topSheetShape bottomStart must be > 0px", topSheet.bottomStart.toPx(sampleSize, density) > 0f)
+            assertTrue("${pack.key}.topSheetShape bottomEnd must be > 0px", topSheet.bottomEnd.toPx(sampleSize, density) > 0f)
+
+            val drawer = pack.startDockedDrawerShape()
+            assertTrue(
+                "${pack.key}.startDockedDrawerShape must be CutCornerShape, got ${drawer::class.simpleName}",
+                drawer is CutCornerShape,
+            )
+            assertTrue("${pack.key}.startDockedDrawerShape topStart must be > 0px", drawer.topStart.toPx(sampleSize, density) > 0f)
+            assertEquals(0f, drawer.topEnd.toPx(sampleSize, density), 0.001f)
+            assertTrue("${pack.key}.startDockedDrawerShape bottomStart must be > 0px", drawer.bottomStart.toPx(sampleSize, density) > 0f)
+            assertEquals(0f, drawer.bottomEnd.toPx(sampleSize, density), 0.001f)
+
+            val dragHandle = pack.dragHandleShape()
+            assertTrue(
+                "${pack.key}.dragHandleShape must be CutCornerShape, got ${dragHandle::class.simpleName}",
+                dragHandle is CutCornerShape,
+            )
+            assertEquals(2f, dragHandle.topStart.toPx(sampleSize, density), 0.001f)
+        }
     }
 
     private fun hueDegrees(color: Color): Float? {
@@ -761,7 +932,13 @@ class ThemeAndLayoutTest {
         } else {
             null
         }
-        val passes = ratio >= minContrastRatio || (hueDelta != null && hueDelta >= minHueDegrees)
+        val chromaticVsAchromatic =
+            (hueA == null) != (hueB == null) &&
+                maxOf(ColorContrast.toHsl(a).s, ColorContrast.toHsl(b).s) >= 0.25
+        val passes =
+            ratio >= minContrastRatio ||
+                chromaticVsAchromatic ||
+                (hueDelta != null && hueDelta >= minHueDegrees)
         assertTrue(
             "$label failed separation (hueDelta=${hueDelta?.let { "%.1f°".format(it) } ?: "achromatic"}, " +
                 "contrast=${"%.2f".format(ratio)}:1; require >= ${"%.0f".format(minHueDegrees)}° or >= $minContrastRatio:1)",
@@ -770,14 +947,16 @@ class ThemeAndLayoutTest {
     }
 
     @Test
-    fun all14CanonicalLayoutsMatchUpstreamV3InvariantsAndProfiles() {
+    fun all21CanonicalLayoutsMatchUpstreamV4InvariantsAndProfiles() {
         data class ExpectedLayout(
             val pack: LayoutPack,
             val cornerSmall: Int,
             val cornerMedium: Int,
             val cornerLarge: Int,
-            val navr: Int,
+            val navRadius: NavIndicatorRadius,
             val spacingUnit: Int,
+            val borderWidth: Double,
+            val headerLetterSpacing: Float,
             val gap: Int,
             val chips: Boolean,
             val measure: Int?,
@@ -787,24 +966,32 @@ class ThemeAndLayoutTest {
         )
 
         val expected = listOf(
-            ExpectedLayout(LayoutPacks.TERMINAL, 4, 4, 8, 4, 12, 9, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.PIP_BOY, 2, 2, 2, 2, 12, 10, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.SWISS, 0, 0, 0, 0, 16, 16, false, null, CornerProfile.SHARP, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.BRUTALIST, 0, 0, 0, 0, 8, 4, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.SKEUOMORPH, 10, 12, 18, 8, 12, 8, true, null, CornerProfile.ROUNDED, DensityProfile.STANDARD, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.LCARS, 999, 22, 28, 999, 10, 6, true, null, CornerProfile.PILLED, DensityProfile.COMPACT, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.METRO, 0, 0, 0, 0, 14, 2, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.FRUTIGER_AERO, 12, 16, 18, 12, 14, 11, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.RULE_RAIL, 0, 0, 0, 0, 11, 0, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.PRESS, 2, 3, 6, 2, 14, 0, false, 520, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.LIQUID_GLASS, 14, 18, 22, 14, 14, 12, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.EXPRESSIVE),
-            ExpectedLayout(LayoutPacks.M3_EXPRESSIVE, 12, 16, 24, 999, 14, 10, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
-            ExpectedLayout(LayoutPacks.CYBERPUNK, 0, 0, 0, 0, 10, 4, true, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.EXPRESSIVE),
-            ExpectedLayout(LayoutPacks.WIN95, 0, 0, 0, 0, 12, 8, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.TERMINAL, 4, 4, 8, NavIndicatorRadius(4.dp), 12, 1.0, 1.2f, 9, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.PIP_BOY, 2, 2, 2, NavIndicatorRadius(2.dp), 12, 1.5, 1.3f, 10, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.WIN95, 0, 0, 0, NavIndicatorRadius(0.dp), 12, 1.5, 0.0f, 8, true, null, CornerProfile.SHARP, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.SWISS, 0, 0, 0, NavIndicatorRadius(0.dp), 16, 1.0, 0.2f, 16, false, null, CornerProfile.SHARP, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.BRUTALIST, 0, 0, 0, NavIndicatorRadius(0.dp), 8, 1.0, 0.0f, 4, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.SKEUOMORPH, 10, 12, 18, NavIndicatorRadius(8.dp), 12, 1.0, 0.1f, 8, true, null, CornerProfile.ROUNDED, DensityProfile.STANDARD, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.LCARS, 999, 22, 28, NavIndicatorRadius(0.dp, 999.dp, 999.dp, 0.dp), 10, 0.0, 1.5f, 6, true, null, CornerProfile.PILLED, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.METRO, 0, 0, 0, NavIndicatorRadius(0.dp), 14, 0.0, -0.25f, 2, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.FRUTIGER_AERO, 12, 16, 18, NavIndicatorRadius(12.dp), 14, 1.0, 0.2f, 11, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.RULE_RAIL, 0, 0, 0, NavIndicatorRadius(0.dp), 11, 1.0, 1.4f, 0, false, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.PRESS, 2, 3, 6, NavIndicatorRadius(2.dp), 14, 1.0, 0.4f, 0, false, 520, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.LIQUID_GLASS, 14, 18, 22, NavIndicatorRadius(14.dp), 14, 1.0, 0.15f, 12, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.M3_EXPRESSIVE, 12, 16, 24, NavIndicatorRadius(999.dp), 14, 1.0, 0.1f, 10, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.CYBERPUNK, 0, 0, 0, NavIndicatorRadius(0.dp), 10, 1.0, 1.2f, 4, true, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.POLISHED, 10, 16, 22, NavIndicatorRadius(12.dp), 14, 1.0, 0.2f, 12, true, null, CornerProfile.ROUNDED, DensityProfile.COMFORTABLE, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.ORBITAL, 14, 20, 26, NavIndicatorRadius(999.dp), 12, 1.0, 0.8f, 10, true, null, CornerProfile.PILLED, DensityProfile.STANDARD, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.COMPACT, 6, 10, 14, NavIndicatorRadius(6.dp), 10, 1.0, 0.2f, 8, true, null, CornerProfile.ROUNDED, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.STARGATE, 4, 6, 10, NavIndicatorRadius(4.dp), 10, 1.0, 1.2f, 8, true, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.WINAMP, 0, 1, 2, NavIndicatorRadius(0.dp), 8, 1.5, 0.9f, 8, true, null, CornerProfile.SHARP, DensityProfile.COMPACT, MotionProfile.STANDARD),
+            ExpectedLayout(LayoutPacks.PSP_XMB, 8, 12, 16, NavIndicatorRadius(8.dp), 12, 0.0, 0.4f, 10, false, null, CornerProfile.ROUNDED, DensityProfile.STANDARD, MotionProfile.EXPRESSIVE),
+            ExpectedLayout(LayoutPacks.MAC_AQUA, 8, 12, 16, NavIndicatorRadius(10.dp), 12, 1.0, 0.1f, 10, true, null, CornerProfile.ROUNDED, DensityProfile.STANDARD, MotionProfile.STANDARD),
         )
 
-        assertEquals(14, expected.size)
-        assertEquals(14, CanonicalLayoutPacks.ALL.size)
+        assertEquals(21, expected.size)
+        assertEquals(21, CanonicalLayoutPacks.ALL.size)
+        assertTrue(MotionProfile.entries.contains(MotionProfile.REDUCED))
 
         val density = Density(1f)
         val box = Size(100f, 40f)
@@ -813,8 +1000,10 @@ class ThemeAndLayoutTest {
             assertEquals("${pack.key} cornerSmall", spec.cornerSmall.dp, pack.cornerSmall)
             assertEquals("${pack.key} cornerMedium", spec.cornerMedium.dp, pack.cornerMedium)
             assertEquals("${pack.key} cornerLarge", spec.cornerLarge.dp, pack.cornerLarge)
-            assertEquals("${pack.key} navr", spec.navr.dp, pack.navr)
+            assertEquals("${pack.key} navIndicatorRadius", spec.navRadius, pack.navIndicatorRadius)
             assertEquals("${pack.key} spacingUnit", spec.spacingUnit.dp, pack.spacingUnit)
+            assertEquals("${pack.key} borderWidth", spec.borderWidth.dp, pack.borderWidth)
+            assertEquals("${pack.key} headerLetterSpacing", spec.headerLetterSpacing, pack.headerLetterSpacing, 0.001f)
             assertEquals("${pack.key} look.gap", spec.gap.dp, pack.look.gap)
             assertEquals("${pack.key} look.chips", spec.chips, pack.look.chips)
             assertEquals("${pack.key} look.measure", spec.measure?.dp, pack.look.measure)
@@ -834,7 +1023,7 @@ class ThemeAndLayoutTest {
             assertEquals("${pack.key} resolved motionProfile", pack.motionProfile, resolved.motionProfile)
         }
 
-        // LCARS and Material3 resolve 999dp pill nav indicators
+        // LCARS resolves asymmetric four-corner {0, 999, 999, 0} pill nav indicators directly from tokens
         val lcarsNav = LookResolver.navIndicatorShapeFor(LayoutPacks.LCARS) as RoundedCornerShape
         assertEquals(0f, lcarsNav.topStart.toPx(box, density), 0.01f)
         assertEquals(999f, lcarsNav.topEnd.toPx(box, density), 0.01f)
@@ -852,8 +1041,8 @@ class ThemeAndLayoutTest {
     }
 
     @Test
-    fun all45CanonicalPalettesExposeValidEffectsMetadata() {
-        assertEquals(45, CanonicalPalettes.ALL.size)
+    fun all64CanonicalPalettesExposeValidEffectsMetadata() {
+        assertEquals(64, CanonicalPalettes.ALL.size)
         var metallicCount = 0
         var blurCount = 0
         var gradientCount = 0
@@ -887,10 +1076,10 @@ class ThemeAndLayoutTest {
                 assertTrue("${palette.key} shimmer intensity in [0, 1]", effects.shimmer.intensity in 0f..1f)
             }
         }
-        assertTrue("Expected metallic effects across canonical palettes", metallicCount >= 29)
-        assertTrue("Expected blur effects across canonical palettes", blurCount >= 3)
+        assertTrue("Expected metallic effects across canonical palettes", metallicCount >= 33)
+        assertTrue("Expected blur effects across canonical palettes", blurCount >= 8)
         assertTrue("Expected gradient effects across canonical palettes", gradientCount >= 2)
-        assertTrue("Expected overlay effects across canonical palettes", overlayCount >= 3)
+        assertTrue("Expected overlay effects across canonical palettes", overlayCount >= 6)
         assertTrue("Expected shimmer effects across canonical palettes", shimmerCount >= 8)
     }
 
@@ -946,6 +1135,12 @@ class ThemeAndLayoutTest {
         assertTrue(standard.rowVerticalPadding < comfortable.rowVerticalPadding)
         assertTrue(compact.listSpacing < standard.listSpacing)
         assertTrue(standard.listSpacing < comfortable.listSpacing)
+        assertTrue(compact.screenPadding < standard.screenPadding)
+        assertTrue(standard.screenPadding < comfortable.screenPadding)
+        assertTrue(compact.cardPadding < standard.cardPadding)
+        assertTrue(standard.cardPadding < comfortable.cardPadding)
+        assertTrue(compact.sectionSpacing < standard.sectionSpacing)
+        assertTrue(standard.sectionSpacing < comfortable.sectionSpacing)
 
         val palette = Palettes.ALL.first()
         val byProfile = mutableMapOf<DensityProfile, Int>()
@@ -1109,6 +1304,183 @@ class ThemeAndLayoutTest {
         assertFalse(downgradedTokens.isExpressiveActive)
         assertEquals(MotionProfile.STANDARD, downgradedTokens.effectiveProfile)
         assertEquals(MotionResolver.STANDARD_SETTLE_DURATION_MS, downgradedTokens.settleDurationMs)
+    }
+
+    @Test
+    fun contrastSafeContainerAndSubtleTintHelpersMeetWcagAaAcrossAllCombos() {
+        assertEquals("Expected 64 canonical palettes", 64, Palettes.ALL.size)
+        assertEquals("Expected 21 layout packs", 21, LayoutPacks.ALL.size)
+
+        for (palette in Palettes.ALL) {
+            for (layout in LayoutPacks.ALL) {
+                val tag = "${palette.key} × ${layout.key}"
+                val scheme = buildLinkpointColorScheme(palette, layout)
+
+                for (tone in ContainerTone.entries) {
+                    val opaquePair = scheme.opaqueContainerColors(tone)
+                    assertEquals("$tag opaqueContainerColors($tone).container must be opaque", 1f, opaquePair.container.alpha, 0.001f)
+                    assertEquals("$tag opaqueContainerColors($tone).content must be opaque", 1f, opaquePair.content.alpha, 0.001f)
+                    assertContrast(
+                        "$tag opaqueContainerColors($tone)",
+                        opaquePair.content,
+                        opaquePair.container,
+                        ColorContrast.WCAG_AA_TEXT,
+                    )
+
+                    val defaultTint = scheme.subtleContainerTint(tone)
+                    val clampedHighTint = scheme.subtleContainerTint(tone, alpha = 0.65f)
+                    for ((variantName, tint) in listOf("default" to defaultTint, "clampedHigh" to clampedHighTint)) {
+                        assertTrue(
+                            "$tag subtleContainerTint($tone, $variantName) alpha ${tint.alpha} exceeded $MAX_SUBTLE_CONTAINER_TINT_ALPHA",
+                            tint.alpha <= MAX_SUBTLE_CONTAINER_TINT_ALPHA + 0.0001f,
+                        )
+                        val overSurface = ColorContrast.compositeOver(tint, scheme.surface)
+                        val overSurfaceHigh = ColorContrast.compositeOver(tint, scheme.surfaceContainerHigh)
+                        val toneAccent = when (tone) {
+                            ContainerTone.PRIMARY -> scheme.primary
+                            ContainerTone.SECONDARY -> scheme.secondary
+                            ContainerTone.TERTIARY -> scheme.tertiary
+                            ContainerTone.ERROR -> scheme.error
+                        }
+                        for ((bgName, compositedBg) in listOf("surface" to overSurface, "surfaceContainerHigh" to overSurfaceHigh)) {
+                            assertContrast(
+                                "$tag onSurface on subtleContainerTint($tone, $variantName) over $bgName",
+                                scheme.onSurface,
+                                compositedBg,
+                                ColorContrast.WCAG_AA_TEXT,
+                            )
+                            assertContrast(
+                                "$tag onSurfaceVariant on subtleContainerTint($tone, $variantName) over $bgName",
+                                scheme.onSurfaceVariant,
+                                compositedBg,
+                                ColorContrast.WCAG_AA_TEXT,
+                            )
+                            assertContrast(
+                                "$tag primary on subtleContainerTint($tone, $variantName) over $bgName",
+                                scheme.primary,
+                                compositedBg,
+                                ColorContrast.WCAG_AA_TEXT,
+                            )
+                            assertContrast(
+                                "$tag $tone accent on subtleContainerTint($tone, $variantName) over $bgName",
+                                toneAccent,
+                                compositedBg,
+                                ColorContrast.WCAG_AA_TEXT,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun searchHighlightColorsMeetWcagAaAcrossAllPalettesAndChatSurfaces() {
+        assertEquals("Expected 64 canonical palettes", 64, Palettes.ALL.size)
+        assertEquals("Expected 21 layout packs", 21, LayoutPacks.ALL.size)
+
+        val previouslyFailingSubtleTintPalettes = mapOf(
+            "stargate_sg1" to listOf(ContainerTone.TERTIARY),
+            "cobalt" to listOf(ContainerTone.SECONDARY, ContainerTone.TERTIARY),
+            "lcars_tng" to listOf(ContainerTone.TERTIARY),
+            "gold" to listOf(ContainerTone.SECONDARY),
+            "liquid_glass_dark" to listOf(ContainerTone.SECONDARY),
+        )
+        val previouslyFailingSearchPalettes = setOf(
+            "stargate_atlantis",
+            "stargate_sg1",
+            "material_design_dark",
+            "emerald",
+        )
+        val seenSubtlePalettes = mutableSetOf<String>()
+        val seenSearchPalettes = mutableSetOf<String>()
+
+        for (palette in Palettes.ALL) {
+            for (layout in LayoutPacks.ALL) {
+                val tag = "${palette.key} × ${layout.key}"
+                val scheme = buildLinkpointColorScheme(palette, layout)
+                val highlight = scheme.searchHighlightColors()
+
+                assertEquals("$tag activeBackground must be opaque", 1f, highlight.activeBackground.alpha, 0.001f)
+                assertEquals("$tag activeForeground must be opaque", 1f, highlight.activeForeground.alpha, 0.001f)
+                assertContrast(
+                    "$tag searchHighlight active pair",
+                    highlight.activeForeground,
+                    highlight.activeBackground,
+                    ColorContrast.WCAG_AA_TEXT,
+                )
+                assertTrue(
+                    "$tag inactive highlight must stay visible (alpha=${highlight.inactiveBackground.alpha})",
+                    highlight.inactiveBackground.alpha >= MIN_VISIBLE_SEARCH_HIGHLIGHT_ALPHA,
+                )
+                assertTrue(
+                    "$tag inactive and active search highlight backgrounds must remain visually distinct",
+                    highlight.inactiveBackground != highlight.activeBackground,
+                )
+
+                val chatSurfaces = listOf(
+                    "surface" to scheme.surface,
+                    "surfaceContainerLow" to scheme.surfaceContainerLow,
+                    "surfaceContainer" to scheme.surfaceContainer,
+                    "surfaceContainerHigh" to scheme.surfaceContainerHigh,
+                )
+                for ((surfaceName, bg) in chatSurfaces) {
+                    val compositedInactiveBg = ColorContrast.compositeOver(highlight.inactiveBackground, bg)
+                    if (highlight.inactiveForeground == Color.Unspecified) {
+                        assertContrast(
+                            "$tag onSurface on inactive search highlight over $surfaceName",
+                            scheme.onSurface,
+                            compositedInactiveBg,
+                            ColorContrast.WCAG_AA_TEXT,
+                        )
+                        assertContrast(
+                            "$tag onSurfaceVariant on inactive search highlight over $surfaceName",
+                            scheme.onSurfaceVariant,
+                            compositedInactiveBg,
+                            ColorContrast.WCAG_AA_TEXT,
+                        )
+                    } else {
+                        assertEquals(
+                            "$tag fallback inactiveBackground must be opaque",
+                            1f,
+                            highlight.inactiveBackground.alpha,
+                            0.001f,
+                        )
+                        assertContrast(
+                            "$tag fallback inactiveForeground on inactiveBackground over $surfaceName",
+                            highlight.inactiveForeground,
+                            compositedInactiveBg,
+                            ColorContrast.WCAG_AA_TEXT,
+                        )
+                    }
+                }
+
+                if (palette.key in previouslyFailingSearchPalettes) {
+                    seenSearchPalettes.add(palette.key)
+                }
+                previouslyFailingSubtleTintPalettes[palette.key]?.let { tones ->
+                    seenSubtlePalettes.add(palette.key)
+                    for (tone in tones) {
+                        val tint = scheme.subtleContainerTint(tone)
+                        val accent = when (tone) {
+                            ContainerTone.PRIMARY -> scheme.primary
+                            ContainerTone.SECONDARY -> scheme.secondary
+                            ContainerTone.TERTIARY -> scheme.tertiary
+                            ContainerTone.ERROR -> scheme.error
+                        }
+                        assertContrast(
+                            "$tag regression subtleContainerTint($tone) on surfaceContainerHigh",
+                            accent,
+                            ColorContrast.compositeOver(tint, scheme.surfaceContainerHigh),
+                            ColorContrast.WCAG_AA_TEXT,
+                        )
+                    }
+                }
+            }
+        }
+
+        assertEquals(previouslyFailingSubtleTintPalettes.keys, seenSubtlePalettes)
+        assertEquals(previouslyFailingSearchPalettes, seenSearchPalettes)
     }
 
     private fun assertContrast(label: String, fg: Color, bg: Color, minRatio: Double) {

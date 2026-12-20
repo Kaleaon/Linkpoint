@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -34,6 +35,7 @@ import app.linkpoint.core.net.Circuit
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.ui.components.CommerceConfirmationDialogDefaults
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,7 +57,7 @@ import java.util.UUID
 import javax.xml.parsers.DocumentBuilderFactory
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class SellLandAndAbandonUiTest {
     @get:Rule
     val composeRule = createComposeRule()
@@ -154,7 +156,7 @@ class SellLandAndAbandonUiTest {
             EstateToolsSection(
                 host = app.host,
                 parcel = sampleParcel(owner = ownerId),
-                onStatus = {},
+                onFeedback = {},
             )
         }
 
@@ -171,7 +173,7 @@ class SellLandAndAbandonUiTest {
             EstateToolsSection(
                 host = app.host,
                 parcel = sampleParcel(owner = otherId),
-                onStatus = {},
+                onFeedback = {},
             )
         }
 
@@ -188,7 +190,7 @@ class SellLandAndAbandonUiTest {
             EstateToolsSection(
                 host = app.host,
                 parcel = sampleParcel(owner = ownerId),
-                onStatus = {},
+                onFeedback = {},
             )
         }
 
@@ -227,7 +229,7 @@ class SellLandAndAbandonUiTest {
                     flags = ParcelFlags.FOR_SALE,
                     salePrice = 2500,
                 ),
-                onStatus = {},
+                onFeedback = {},
             )
         }
 
@@ -245,7 +247,7 @@ class SellLandAndAbandonUiTest {
             EstateToolsSection(
                 host = app.host,
                 parcel = sampleParcel(owner = ownerId),
-                onStatus = {},
+                onFeedback = {},
             )
         }
 
@@ -570,5 +572,35 @@ class SellLandAndAbandonUiTest {
                 )
             }
         }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    @Test
+    fun sellLandModalRendersWarningChromeAndDynamicItemizedLedgerBreakdown() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        configureSession(app.host.session, ConnectionState.CONNECTED, ownerId)
+        val balanceField = ViewerSession::class.java.getDeclaredField("_balance")
+        balanceField.isAccessible = true
+        (balanceField.get(app.host.session) as MutableStateFlow<Int?>).value = 1_500
+
+        composeRule.setContent {
+            SellLandModal(
+                host = app.host,
+                parcel = sampleParcel(owner = ownerId),
+                onDismiss = {},
+                onSubmitSale = { _, _, _ -> },
+            )
+        }
+
+        val _ = composeRule.onNodeWithTag("sell_land_modal").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_BORDER_TEST_TAG).assertExists()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_ICON_TEST_TAG).assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("sell_land_current_balance").assertTextContains("1,500", substring = true)
+
+        composeRule.onNodeWithTag("sell_land_price_input").performTextInput("2500")
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("sell_land_ledger_amount").assertTextContains("2,500", substring = true)
+        val _ = composeRule.onNodeWithTag("sell_land_projected_balance").assertTextContains("4,000", substring = true)
     }
 }

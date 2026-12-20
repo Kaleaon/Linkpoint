@@ -136,7 +136,8 @@ class GltfMaterialTest {
         )
         assertEquals(0f, mrWithoutOcclusion.occlusionStrength, 0f)
 
-        // ResolvedPbr.resolve(null, null) defaults occlusionStrength to 0f, normalScale and emissiveStrength to 1f.
+        // ResolvedPbr.resolve(null, null) defaults normalScale and emissiveStrength to 1f,
+        // and occlusionStrength to 0f when no occlusionTexture is present.
         val defaultResolved = ResolvedPbr.resolve(null, null)
         assertEquals(1f, defaultResolved.normalScale, 0f)
         assertEquals(0f, defaultResolved.occlusionStrength, 0f)
@@ -147,14 +148,135 @@ class GltfMaterialTest {
             defaultResolved.fingerprint(),
             ResolvedPbr.resolve(GltfMaterial(normalScale = 0.5f), null).fingerprint(),
         )
+        val occBase = ResolvedPbr.resolve(
+            GltfMaterial(textures = mapOf(TextureSlot.OCCLUSION to mrUuid), occlusionStrength = 1.0f),
+            null,
+        )
         assertNotEquals(
-            defaultResolved.fingerprint(),
-            ResolvedPbr.resolve(GltfMaterial(occlusionStrength = 0.5f), null).fingerprint(),
+            occBase.fingerprint(),
+            ResolvedPbr.resolve(
+                GltfMaterial(textures = mapOf(TextureSlot.OCCLUSION to mrUuid), occlusionStrength = 0.5f),
+                null,
+            ).fingerprint(),
         )
         assertNotEquals(
             defaultResolved.fingerprint(),
             ResolvedPbr.resolve(GltfMaterial(emissiveStrength = 2.0f), null).fingerprint(),
         )
+    }
+
+    @Test fun textureSlotOrdinalsPreserveWireCompatibility() {
+        assertEquals(0, TextureSlot.BASE_COLOR.ordinal)
+        assertEquals(1, TextureSlot.NORMAL.ordinal)
+        assertEquals(2, TextureSlot.METALLIC_ROUGHNESS.ordinal)
+        assertEquals(3, TextureSlot.EMISSIVE.ordinal)
+        assertEquals(4, TextureSlot.OCCLUSION.ordinal)
+    }
+
+    @Test fun occlusionTextureNonOrmPackedSeparateStandaloneAndInvalid() {
+        val occUuid = UUID.fromString("bbbbbbbb-cccc-dddd-eeee-ffffffffffff")
+
+        // 1. Non-ORM MR-only material (no occlusionTexture): slot is absent and strength is 0f.
+        val nonOrm = GltfMaterial.parseGltf(
+            gltf("""{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":1}}}"""),
+        )
+        assertEquals(mrUuid, nonOrm.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertNull(nonOrm.textures[TextureSlot.OCCLUSION])
+        assertEquals(0f, nonOrm.occlusionStrength, 0f)
+        assertEquals(0f, ResolvedPbr.resolve(nonOrm, null).occlusionStrength, 0f)
+
+        // 2. Packed ORM (occlusionTexture shares MR texture index): slot binds mrUuid, strength defaults to 1f.
+        val packedOrm = GltfMaterial.parseGltf(
+            gltf(
+                """{
+                |"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":1}},
+                |"occlusionTexture":{"index":1}
+                |}
+                """.trimMargin(),
+            ),
+        )
+        assertEquals(mrUuid, packedOrm.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(mrUuid, packedOrm.textures[TextureSlot.OCCLUSION])
+        assertEquals(1f, packedOrm.occlusionStrength, 0f)
+
+        // 3. Separate occlusionTexture with independent KHR_texture_transform.
+        val separateJson = """{"asset":{"version":"2.0"},"materials":[{
+            |"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":1}},
+            |"occlusionTexture":{"index":2,"strength":0.75,"extensions":{"KHR_texture_transform":{"offset":[0.25,0.5],"scale":[2.0,4.0],"rotation":0.3}}}
+            |}],"textures":[{"source":0},{"source":1},{"source":2}],"images":[{"uri":"$baseUuid"},{"uri":"$mrUuid"},{"uri":"$occUuid"}]}
+        """.trimMargin()
+        val separate = GltfMaterial.parseGltf(separateJson)
+        assertEquals(mrUuid, separate.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(occUuid, separate.textures[TextureSlot.OCCLUSION])
+        assertEquals(0.75f, separate.occlusionStrength, 0.001f)
+        val occXf = separate.transforms[TextureSlot.OCCLUSION]!!
+        assertEquals(0.25f, occXf.offsetU, 0.001f)
+        assertEquals(0.5f, occXf.offsetV, 0.001f)
+        assertEquals(2f, occXf.scaleU, 0.001f)
+        assertEquals(4f, occXf.scaleV, 0.001f)
+        assertEquals(0.3f, occXf.rotation, 0.001f)
+
+        // 4. Standalone occlusionTexture without metallicRoughnessTexture.
+        val standalone = GltfMaterial.parseGltf(
+            gltf("""{"occlusionTexture":{"index":1,"strength":0.6}}"""),
+        )
+        assertNull(standalone.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(mrUuid, standalone.textures[TextureSlot.OCCLUSION])
+        assertEquals(0.6f, standalone.occlusionStrength, 0.001f)
+
+        // 5. Invalid non-UUID occlusionTexture URI leaves slot absent and strength 0f.
+        val invalidUri = GltfMaterial.parseGltf(
+            """{"materials":[{"occlusionTexture":{"index":0,"strength":0.9}}],"textures":[{"source":0}],"images":[{"uri":"not-a-uuid"}]}""",
+        )
+        assertNull(invalidUri.textures[TextureSlot.OCCLUSION])
+        assertEquals(0f, invalidUri.occlusionStrength, 0f)
+    }
+
+    @Test fun resolvedPbrOverrideKeepsPackedOrmBoundButPreservesSeparateOcclusion() {
+        val occUuid = UUID.fromString("bbbbbbbb-cccc-dddd-eeee-ffffffffffff")
+        val overrideMrUuid = UUID.fromString("cccccccc-dddd-eeee-ffff-111111111111")
+        val overrideXf = app.linkpoint.core.scene.TextureTransform(0.1f, 0.2f, 3f, 4f, 0.25f)
+        val overrideXfPatch = app.linkpoint.core.scene.TextureTransformOverride(
+            offsetU = 0.1f,
+            offsetV = 0.2f,
+            scaleU = 3f,
+            scaleV = 4f,
+            rotation = 0.25f,
+        )
+
+        // Packed ORM base + MR-only 0x4175 override -> occlusion tracks overridden MR texture & transform.
+        val packedBase = GltfMaterial(
+            textures = mapOf(
+                TextureSlot.METALLIC_ROUGHNESS to mrUuid,
+                TextureSlot.OCCLUSION to mrUuid,
+            ),
+            occlusionStrength = 0.8f,
+        )
+        val mrOverride = app.linkpoint.core.scene.MaterialOverride(
+            textures = listOf(null, null, overrideMrUuid),
+            transforms = mapOf(TextureSlot.METALLIC_ROUGHNESS to overrideXfPatch),
+        )
+        val resolvedPacked = ResolvedPbr.resolve(packedBase, mrOverride)
+        assertEquals(overrideMrUuid, resolvedPacked.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(overrideMrUuid, resolvedPacked.textures[TextureSlot.OCCLUSION])
+        assertEquals(overrideXf, resolvedPacked.transforms[TextureSlot.OCCLUSION])
+        assertEquals(0.8f, resolvedPacked.occlusionStrength, 0.001f)
+
+        // Separate occlusion base + MR-only 0x4175 override -> separate occlusion texture & transform stay intact.
+        val separateOccXf = app.linkpoint.core.scene.TextureTransform(0.5f, 0.5f, 2f, 2f, 0f)
+        val separateBase = GltfMaterial(
+            textures = mapOf(
+                TextureSlot.METALLIC_ROUGHNESS to mrUuid,
+                TextureSlot.OCCLUSION to occUuid,
+            ),
+            transforms = mapOf(TextureSlot.OCCLUSION to separateOccXf),
+            occlusionStrength = 0.65f,
+        )
+        val resolvedSeparate = ResolvedPbr.resolve(separateBase, mrOverride)
+        assertEquals(overrideMrUuid, resolvedSeparate.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(occUuid, resolvedSeparate.textures[TextureSlot.OCCLUSION])
+        assertEquals(separateOccXf, resolvedSeparate.transforms[TextureSlot.OCCLUSION])
+        assertEquals(0.65f, resolvedSeparate.occlusionStrength, 0.001f)
     }
 
     @Test fun factorsClampToUnitRange() {

@@ -9,6 +9,7 @@ import app.linkpoint.core.model.WornWearable
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
+import app.linkpoint.viewer.PendingWearableEditRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -598,5 +599,305 @@ class OutfitsTabLogicTest {
         assertTrue(tempHudEntry.isTemporary)
         assertEquals(502L, tempHudEntry.localId)
         assertEquals("Experience Temp HUD", tempHudEntry.name)
+    }
+
+    @Test
+    fun hasDetachableBodyAttachmentsReturnsFalseWhenEmptyOrOnlyHudsAreWorn() {
+        val sceneHudId = UUID.randomUUID()
+        val cofHudLinkId = UUID.randomUUID()
+        val cofHudTargetId = UUID.randomUUID()
+        val reconcilerHudId = UUID.randomUUID()
+
+        assertFalse(hasDetachableBodyAttachments(emptyList(), emptySet()))
+
+        val cofHudLink =
+            testItem(
+                id = cofHudLinkId,
+                parentId = cofId,
+                name = "AO HUD",
+                assetType = InventoryActionLogic.ASSET_LINK,
+                invType = 6,
+                assetId = cofHudTargetId,
+            )
+        val sceneHudEntry =
+            MergedWornAttachment(
+                key = "worn_$sceneHudId",
+                name = "Radar HUD",
+                detachItemId = sceneHudId,
+                localId = 601L,
+                attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+                testTagId = sceneHudId.toString(),
+            )
+        val cofHudEntry =
+            MergedWornAttachment(
+                key = "worn_$cofHudLinkId",
+                name = "AO HUD",
+                inventoryItem = cofHudLink,
+                detachItemId = cofHudTargetId,
+                localId = null,
+                attachmentPoint = 0, // Not in scene yet; resolved via tracker
+                testTagId = cofHudLinkId.toString(),
+            )
+        val trackedPoints =
+            mapOf(
+                cofHudTargetId to AttachmentPoint.HUD_CENTER,
+                reconcilerHudId to AttachmentPoint.HUD_BOTTOM_LEFT,
+            )
+
+        assertFalse(
+            "HUD-only scene, COF, and wornAttachmentIds must disable Detach All",
+            hasDetachableBodyAttachments(
+                wornAttachments = listOf(sceneHudEntry, cofHudEntry),
+                wornAttachmentIds = setOf(sceneHudId, cofHudTargetId, reconcilerHudId),
+                resolveTrackedPointId = { trackedPoints[it] },
+            ),
+        )
+        assertFalse(
+            "Scene HUD already represented in wornAttachments must remain non-detachable even without tracker",
+            hasDetachableBodyAttachments(
+                wornAttachments = listOf(sceneHudEntry),
+                wornAttachmentIds = setOf(sceneHudId),
+                resolveTrackedPointId = null,
+            ),
+        )
+    }
+
+    @Test
+    fun hasDetachableBodyAttachmentsReturnsTrueForBodyOrUnknownPointAttachments() {
+        val hudId = UUID.randomUUID()
+        val bodyId = UUID.randomUUID()
+        val pendingUnknownEntryId = UUID.randomUUID()
+        val pendingUnknownTrackedId = UUID.randomUUID()
+
+        val hudEntry =
+            MergedWornAttachment(
+                key = "worn_$hudId",
+                name = "Dance HUD",
+                detachItemId = hudId,
+                localId = 701L,
+                attachmentPoint = AttachmentPoint.HUD_CENTER,
+                testTagId = hudId.toString(),
+            )
+        val bodyEntry =
+            MergedWornAttachment(
+                key = "worn_$bodyId",
+                name = "Mesh Hair",
+                detachItemId = bodyId,
+                localId = 702L,
+                attachmentPoint = 2, // Skull
+                testTagId = bodyId.toString(),
+            )
+        val unknownPointEntry =
+            MergedWornAttachment(
+                key = "worn_$pendingUnknownEntryId",
+                name = "Pending Attachment",
+                detachItemId = pendingUnknownEntryId,
+                localId = null,
+                attachmentPoint = 0,
+                testTagId = pendingUnknownEntryId.toString(),
+            )
+
+        assertTrue(
+            "Body attachment alongside HUD must enable Detach All",
+            hasDetachableBodyAttachments(
+                wornAttachments = listOf(hudEntry, bodyEntry),
+                wornAttachmentIds = setOf(hudId, bodyId),
+            ),
+        )
+        assertTrue(
+            "Unknown-point (0/null) merged attachment alongside HUD must enable Detach All",
+            hasDetachableBodyAttachments(
+                wornAttachments = listOf(hudEntry, unknownPointEntry),
+                wornAttachmentIds = setOf(hudId, pendingUnknownEntryId),
+                resolveTrackedPointId = { null },
+            ),
+        )
+        assertTrue(
+            "Unknown-point (null) ID in wornAttachmentIds alongside HUD must enable Detach All",
+            hasDetachableBodyAttachments(
+                wornAttachments = listOf(hudEntry),
+                wornAttachmentIds = setOf(hudId, pendingUnknownTrackedId),
+                resolveTrackedPointId = { if (it == hudId) AttachmentPoint.HUD_CENTER else null },
+            ),
+        )
+    }
+
+    @Test
+    fun resolvePendingWearableEditTargetSelectsRequestedSlotAndSpecificLayer() {
+        val tattooLayer1Id = UUID.randomUUID()
+        val tattooLayer2Id = UUID.randomUUID()
+        val wornWearables = mapOf(
+            WearableType.SHAPE to listOf(
+                WornWearable(WearableType.SHAPE, UUID.randomUUID(), UUID.randomUUID(), "Everyday Shape"),
+            ),
+            WearableType.TATTOO to listOf(
+                WornWearable(WearableType.TATTOO, tattooLayer1Id, UUID.randomUUID(), "Base Tattoo"),
+                WornWearable(WearableType.TATTOO, tattooLayer2Id, UUID.randomUUID(), "Floral Tattoo"),
+            ),
+        )
+        val availableSlots = listOf(
+            WearableType.SHAPE,
+            WearableType.SKIN,
+            WearableType.HAIR,
+            WearableType.EYES,
+            WearableType.TATTOO,
+        )
+
+        val resolved = resolvePendingWearableEditTarget(
+            request = PendingWearableEditRequest(
+                requestId = 42L,
+                wearableType = WearableType.TATTOO,
+                itemId = tattooLayer2Id,
+            ),
+            availableSlots = availableSlots,
+            wornWearables = wornWearables,
+            currentSelectedLayerIds = emptyMap(),
+        )
+
+        assertEquals(WearableType.TATTOO, resolved.selectedSlot)
+        assertEquals(tattooLayer2Id, resolved.selectedLayerIds[WearableType.TATTOO])
+    }
+
+    @Test
+    fun resolvePendingWearableEditTargetFallsBackToShapeWhenWearableWasRemoved() {
+        val removedJacketId = UUID.randomUUID()
+        val existingShirtId = UUID.randomUUID()
+        val availableSlots = listOf(
+            WearableType.SHAPE,
+            WearableType.SKIN,
+            WearableType.HAIR,
+            WearableType.EYES,
+        )
+
+        val resolved = resolvePendingWearableEditTarget(
+            request = PendingWearableEditRequest(
+                requestId = 43L,
+                wearableType = WearableType.JACKET,
+                itemId = removedJacketId,
+            ),
+            availableSlots = availableSlots,
+            wornWearables = emptyMap(),
+            currentSelectedLayerIds = mapOf(WearableType.SHIRT to existingShirtId),
+        )
+
+        assertEquals(WearableType.SHAPE, resolved.selectedSlot)
+        assertEquals(mapOf(WearableType.SHIRT to existingShirtId), resolved.selectedLayerIds)
+    }
+
+    @Test
+    fun resolvePendingWearableEditTargetKeepsSlotWhenRequestedLayerWasRemoved() {
+        val remainingLayerId = UUID.randomUUID()
+        val removedLayerId = UUID.randomUUID()
+        val wornWearables = mapOf(
+            WearableType.TATTOO to listOf(
+                WornWearable(WearableType.TATTOO, remainingLayerId, UUID.randomUUID(), "Base Tattoo"),
+            ),
+        )
+        val availableSlots = listOf(
+            WearableType.SHAPE,
+            WearableType.SKIN,
+            WearableType.HAIR,
+            WearableType.EYES,
+            WearableType.TATTOO,
+        )
+
+        val resolved = resolvePendingWearableEditTarget(
+            request = PendingWearableEditRequest(
+                requestId = 44L,
+                wearableType = WearableType.TATTOO,
+                itemId = removedLayerId,
+            ),
+            availableSlots = availableSlots,
+            wornWearables = wornWearables,
+            currentSelectedLayerIds = mapOf(WearableType.TATTOO to remainingLayerId),
+        )
+
+        assertEquals(WearableType.TATTOO, resolved.selectedSlot)
+        assertEquals(remainingLayerId, resolved.selectedLayerIds[WearableType.TATTOO])
+    }
+
+    @Test
+    fun resolveActiveOutfitTitleUsesActiveFolderNameOrLocalizedFallback() {
+        val state = makeState()
+        assertEquals("Formal Gala", resolveActiveOutfitTitle(formalId, state, "Custom Look"))
+        assertEquals("Custom Look", resolveActiveOutfitTitle(null, state, "Custom Look"))
+        assertEquals("Custom Look", resolveActiveOutfitTitle(UUID.randomUUID(), state, "Custom Look"))
+    }
+
+    @Test
+    fun partitionWornItemsSplitsBodyAndShapeIncludingPhysicsFromClothingAndAttachments() {
+        val shape = WornWearable(WearableType.SHAPE, UUID.randomUUID(), UUID.randomUUID(), "Shape")
+        val skin = WornWearable(WearableType.SKIN, UUID.randomUUID(), UUID.randomUUID(), "Skin")
+        val hair = WornWearable(WearableType.HAIR, UUID.randomUUID(), UUID.randomUUID(), "Hair")
+        val eyes = WornWearable(WearableType.EYES, UUID.randomUUID(), UUID.randomUUID(), "Eyes")
+        val physics = WornWearable(WearableType.PHYSICS, UUID.randomUUID(), UUID.randomUUID(), "Physics")
+        val shirt = WornWearable(WearableType.SHIRT, UUID.randomUUID(), UUID.randomUUID(), "Shirt")
+        val tattoo = WornWearable(WearableType.TATTOO, UUID.randomUUID(), UUID.randomUUID(), "Tattoo")
+        val alpha = WornWearable(WearableType.ALPHA, UUID.randomUUID(), UUID.randomUUID(), "Alpha")
+        val hudEntry = MergedWornAttachment(
+            key = "hud_1",
+            name = "AO HUD",
+            inventoryItem = null,
+            detachItemId = UUID.randomUUID(),
+            localId = 101L,
+            attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+            testTagId = "hud_1",
+        )
+
+        val groups = partitionWornItems(
+            wearables = listOf(shape, skin, hair, eyes, physics, shirt, tattoo, alpha),
+            attachments = listOf(hudEntry),
+        )
+
+        assertEquals(listOf(shape, skin, hair, eyes, physics), groups.bodyAndShape)
+        assertEquals(listOf(shirt, tattoo, alpha), groups.clothingAndLayers)
+        assertEquals(listOf(hudEntry), groups.attachmentsAndHuds)
+    }
+
+    @Test
+    fun countWornHudAttachmentsClassifiesHudAndBodyAttachmentsViaAttachmentPoints() {
+        val hudAttachId = UUID.randomUUID()
+        val trackedHudAttachId = UUID.randomUUID()
+        val bodyAttachId = UUID.randomUUID()
+
+        val hudEntry = MergedWornAttachment(
+            key = "hud_direct",
+            name = "Dance HUD",
+            inventoryItem = null,
+            detachItemId = hudAttachId,
+            localId = 201L,
+            attachmentPoint = AttachmentPoint.HUD_CENTER,
+            testTagId = "hud_direct",
+        )
+        val trackedHudEntry = MergedWornAttachment(
+            key = "hud_tracked",
+            name = "Camera HUD",
+            inventoryItem = null,
+            detachItemId = trackedHudAttachId,
+            localId = null,
+            attachmentPoint = 0,
+            testTagId = "hud_tracked",
+        )
+        val bodyEntry = MergedWornAttachment(
+            key = "body_watch",
+            name = "Wrist Watch",
+            inventoryItem = null,
+            detachItemId = bodyAttachId,
+            localId = 202L,
+            attachmentPoint = 5, // Left Hand (body attachment)
+            testTagId = "body_watch",
+        )
+
+        val trackedPoints = mapOf(trackedHudAttachId to AttachmentPoint.HUD_BOTTOM_LEFT)
+        assertTrue(isWornHudAttachment(hudEntry))
+        assertTrue(isWornHudAttachment(trackedHudEntry, resolveTrackedPointId = trackedPoints::get))
+        assertFalse(isWornHudAttachment(bodyEntry, resolveTrackedPointId = trackedPoints::get))
+        assertEquals(
+            2,
+            countWornHudAttachments(
+                wornAttachments = listOf(hudEntry, trackedHudEntry, bodyEntry),
+                resolveTrackedPointId = trackedPoints::get,
+            ),
+        )
     }
 }

@@ -590,6 +590,240 @@ class SoundSceneTest {
         assertFalse("dropped preload must not be requested on resume", uncachedPreload in assets.requested)
     }
 
+    // ---- sound UUID blacklisting, rolling history, stop actions, and deduplication -------------
+
+    @Test fun blacklistedSoundUuidIsBlockedInObjectAttachedAndOneShotAndStopsActiveChannelOnNextTick() {
+        val blacklisted = HashSet<UUID>()
+        val localSounds = SoundScene(
+            backend = backend,
+            assets = assets,
+            clock = { now },
+            blacklistedSoundIds = { blacklisted.toSet() },
+        )
+        assets.ready += listOf(a, b, c)
+
+        // Start a looping object sound, then blacklist it: next tick stops it immediately.
+        emitter(1, 102f, 100f, loop(a))
+        localSounds.tick(here, world)
+        assertEquals(1, localSounds.activeChannels)
+        assertEquals(1, backend.plays().size)
+
+        blacklisted += a
+        backend.clear()
+        localSounds.tick(here, world)
+        assertEquals(0, localSounds.activeChannels)
+        assertEquals(1, backend.stops().size)
+        assertTrue(backend.plays().isEmpty())
+
+        // Blacklisted Attached sound and Trigger one-shot never play or request assets.
+        blacklisted += b
+        blacklisted += c
+        val uncachedBlacklisted = UUID.randomUUID()
+        blacklisted += uncachedBlacklisted
+        assets.requested.clear()
+
+        put(ObjectSpec(2, position = Vec3(103f, 100f, 30f)))
+        localSounds.onEvent(SoundEvent.Attached(b, fullId(2), 1f, SoundFlags.LOOP))
+        localSounds.onEvent(SoundEvent.Trigger(c, UUID.randomUUID(), UUID.randomUUID(), Vec3(101f, 100f, 30f), 1f))
+        localSounds.onEvent(SoundEvent.Trigger(uncachedBlacklisted, UUID.randomUUID(), UUID.randomUUID(), Vec3(101f, 100f, 30f), 1f))
+        localSounds.onEvent(SoundEvent.Preload(listOf(uncachedBlacklisted)))
+        localSounds.tick(here, world)
+
+        assertEquals(0, localSounds.activeChannels)
+        assertTrue("blacklisted sounds must never play", backend.plays().isEmpty())
+        assertFalse("blacklisted sound must not be requested", uncachedBlacklisted in assets.requested)
+
+        // Removing a from blacklist allows the looping sound to resume on the next tick.
+        val _ = blacklisted.remove(a)
+        localSounds.tick(here, world)
+        assertEquals(1, localSounds.activeChannels)
+        assertEquals(a, backend.plays().single().soundId)
+    }
+
+    @Test fun rollingHistoryRecordsObjectAttachedAndOneShotSoundsAndRetainsFinishedOneShot() {
+        assets.ready += listOf(a, b, c)
+
+        // 1. Object looping sound
+        emitter(1, 105f, 100f, loop(a))
+        sounds.tick(here, world)
+
+        // 2. Attached sound on an object
+        now += 1_000L
+        put(ObjectSpec(2, position = Vec3(103f, 100f, 30f)))
+        sounds.onEvent(SoundEvent.Attached(b, fullId(2), 0.9f, SoundFlags.LOOP))
+        sounds.tick(here, world)
+
+        // 3. One-shot Trigger from an avatar (objectId == ownerId)
+        now += 1_000L
+        val avatarId = UUID.randomUUID()
+        sounds.onEvent(SoundEvent.Trigger(c, avatarId, avatarId, Vec3(102f, 100f, 30f), 1f))
+        sounds.tick(here, world)
+
+        val shotPlay = backend.plays().last { it.soundId == c }
+        assertEquals(3, sounds.soundHistory.size)
+        val shotEntryWhilePlaying = sounds.soundHistory.first()
+        assertEquals(c, shotEntryWhilePlaying.soundId)
+        assertEquals(SoundSourceCategory.AVATAR, shotEntryWhilePlaying.sourceCategory)
+        assertEquals(Vec3(102f, 100f, 30f), shotEntryWhilePlaying.worldPosition)
+        assertEquals(2f, shotEntryWhilePlaying.distanceMeters, 1e-3f)
+        assertFalse(shotEntryWhilePlaying.looping)
+        assertTrue(shotEntryWhilePlaying.active)
+        assertEquals(3_000L, shotEntryWhilePlaying.timestampMs)
+
+        // After one-shot finishes, it remains in soundHistory with active == false.
+        sounds.onChannelFinished(shotPlay.channel)
+        val shotEntryAfterFinish = sounds.soundHistory.first { it.soundId == c }
+        assertFalse(shotEntryAfterFinish.active)
+        assertEquals(3, sounds.soundHistory.size)
+
+        // Object and attached entries remain active and categorized as OBJECT.
+        val objEntry = sounds.soundHistory.first { it.soundId == a }
+        val attachedEntry = sounds.soundHistory.first { it.soundId == b }
+        assertTrue(objEntry.active)
+        assertTrue(objEntry.looping)
+        assertEquals(SoundSourceCategory.OBJECT, objEntry.sourceCategory)
+        assertTrue(attachedEntry.active)
+        assertTrue(attachedEntry.looping)
+        assertEquals(SoundSourceCategory.OBJECT, attachedEntry.sourceCategory)
+    }
+
+    @Test fun rollingHistoryIsBoundedToMaxEntriesAndClearedOnStopAll() {
+        val cappedScene = SoundScene(
+            backend = backend,
+            assets = assets,
+            clock = { now },
+            maxHistoryEntries = 3,
+        )
+        val ids = List(5) { UUID.randomUUID() }
+        assets.ready += ids
+
+        for ((index, soundId) in ids.withIndex()) {
+            now += 100L
+            cappedScene.onEvent(SoundEvent.Trigger(soundId, UUID.randomUUID(), UUID.randomUUID(), Vec3(101f, 100f, 30f), 1f))
+            cappedScene.tick(here, world)
+            val play = backend.plays().last()
+            cappedScene.onChannelFinished(play.channel)
+            assertTrue(cappedScene.soundHistory.size <= 3)
+            if (index >= 2) {
+                assertEquals(3, cappedScene.soundHistory.size)
+            }
+        }
+
+        // Newest 3 sounds retained in newest-first order.
+        assertEquals(listOf(ids[4], ids[3], ids[2]), cappedScene.soundHistory.map { it.soundId })
+
+        // stopAll clears history (region change / disconnect lifecycle).
+        cappedScene.stopAll()
+        assertTrue(cappedScene.soundHistory.isEmpty())
+    }
+
+    @Test fun stopSoundAndStopActiveSoundsSilenceLoopsAndOneShotsWithoutClearingHistory() {
+        assets.ready += listOf(a, b)
+        emitter(1, 102f, 100f, loop(a))
+        emitter(2, 104f, 100f, loop(b))
+        sounds.tick(here, world)
+        assertEquals(2, sounds.activeChannels)
+        assertEquals(2, sounds.soundHistory.size)
+
+        // Stop only sound a: a stops and stays stopped on next tick, b keeps playing, history is preserved.
+        backend.clear()
+        sounds.stopSound(a)
+        assertEquals(1, sounds.activeChannels)
+        assertEquals(1, backend.stops().size)
+        assertFalse(sounds.soundHistory.first { it.soundId == a }.active)
+        assertTrue(sounds.soundHistory.first { it.soundId == b }.active)
+
+        backend.clear()
+        sounds.tick(here, world)
+        assertEquals(1, sounds.activeChannels)
+        assertTrue("manually stopped loop must not restart on next tick", backend.plays().isEmpty())
+
+        // Stop all active sounds: all channels stop, history remains intact with active == false.
+        backend.clear()
+        sounds.stopActiveSounds()
+        assertEquals(0, sounds.activeChannels)
+        assertEquals(1, backend.stops().size)
+        assertEquals(2, sounds.soundHistory.size)
+        assertTrue(sounds.soundHistory.none { it.active })
+
+        backend.clear()
+        sounds.tick(here, world)
+        assertEquals(0, sounds.activeChannels)
+        assertTrue("stopped loops must remain stopped on subsequent ticks", backend.plays().isEmpty())
+    }
+
+    @Test fun filterSoundHistoryFiltersBySourceCategoryAndDeduplicatesRepeatedAssets() {
+        val entries = listOf(
+            SoundHistoryEntry(
+                id = 4L,
+                soundId = a,
+                objectId = UUID.randomUUID(),
+                ownerId = UUID.randomUUID(),
+                label = "Gesture Pop",
+                sourceCategory = SoundSourceCategory.AVATAR,
+                worldPosition = Vec3(101f, 100f, 30f),
+                distanceMeters = 1f,
+                looping = false,
+                active = false,
+                timestampMs = 4_000L,
+            ),
+            SoundHistoryEntry(
+                id = 3L,
+                soundId = b,
+                objectId = UUID.randomUUID(),
+                ownerId = UUID.randomUUID(),
+                label = "Fountain Loop",
+                sourceCategory = SoundSourceCategory.OBJECT,
+                worldPosition = Vec3(105f, 100f, 30f),
+                distanceMeters = 5f,
+                looping = true,
+                active = true,
+                timestampMs = 3_000L,
+            ),
+            SoundHistoryEntry(
+                id = 2L,
+                soundId = a,
+                objectId = UUID.randomUUID(),
+                ownerId = UUID.randomUUID(),
+                label = "Gesture Pop",
+                sourceCategory = SoundSourceCategory.AVATAR,
+                worldPosition = Vec3(101f, 100f, 30f),
+                distanceMeters = 1f,
+                looping = false,
+                active = true,
+                timestampMs = 2_000L,
+            ),
+            SoundHistoryEntry(
+                id = 1L,
+                soundId = b,
+                objectId = UUID.randomUUID(),
+                ownerId = UUID.randomUUID(),
+                label = "Fountain Loop",
+                sourceCategory = SoundSourceCategory.OBJECT,
+                worldPosition = Vec3(105f, 100f, 30f),
+                distanceMeters = 5f,
+                looping = true,
+                active = false,
+                timestampMs = 1_000L,
+            ),
+        )
+
+        assertEquals(4, filterSoundHistory(entries, SoundExplorerFilter.ALL, deduplicateRepeatedAssets = false).size)
+        assertEquals(
+            listOf(4L, 2L),
+            filterSoundHistory(entries, SoundExplorerFilter.AVATARS, deduplicateRepeatedAssets = false).map { it.id },
+        )
+        assertEquals(
+            listOf(3L, 1L),
+            filterSoundHistory(entries, SoundExplorerFilter.OBJECTS, deduplicateRepeatedAssets = false).map { it.id },
+        )
+
+        val dedupAll = filterSoundHistory(entries, SoundExplorerFilter.ALL, deduplicateRepeatedAssets = true)
+        assertEquals(listOf(4L, 3L), dedupAll.map { it.id })
+        assertTrue("active flag is preserved when an older duplicate is still active", dedupAll.first { it.id == 4L }.active)
+        assertTrue(dedupAll.first { it.id == 3L }.active)
+    }
+
     // ---- local HUD non-spatial bypass ----------------------------------------------------------
 
     private class SpatialTrackingBackend : SoundBackend {
@@ -925,5 +1159,120 @@ class SoundSceneTest {
         localScene.masterVolume = 0f
         localScene.tick(Listener(Vec3(250f, 100f, 30f)), localWorld)
         assertEquals(0, localScene.activeChannels)
+    }
+
+    // ---- muted spatial radar telemetry ---------------------------------------------------------
+
+    @Test fun mutedTelemetryReportsRightBearingWithoutPlayingOrRequestingAssets() {
+        sounds.enabled = false
+        sounds.telemetryEnabled = true
+        // Listener at (100, 100, 30) facing +X (east); -Y (south) is to the listener's right (+PI/2).
+        emitter(1, 100f, 90f, loop(a, gain = 1f), z = 30f)
+
+        sounds.tick(here, world)
+
+        assertTrue("SoundBackend.play must never be called while muted", backend.plays().isEmpty())
+        assertTrue("SoundBackend.setVolume must never be called while muted", backend.calls.none { it.op == "vol" })
+        assertTrue("Sound assets must not be requested during muted telemetry", assets.requested.isEmpty())
+        assertEquals(0, sounds.activeChannels)
+
+        val info = sounds.activeSources.single()
+        assertEquals(a, info.soundId)
+        assertEquals((Math.PI / 2.0).toFloat(), info.azimuthRad, 0.05f)
+        assertEquals(0f, info.elevationRad, 0.05f)
+        assertEquals(SoundSourceCategory.OBJECT, info.sourceCategory)
+        assertFalse(info.nonSpatial)
+        assertTrue(info.loudness > 0f)
+    }
+
+    @Test fun mutedTelemetryStopsExistingChannelsAndRespectsMuteAndBlacklist() {
+        val muted = HashSet<UUID>()
+        val blacklisted = HashSet<UUID>()
+        val localBackend = FakeBackend()
+        val localAssets = FakeAssets()
+        val localScene = SoundScene(
+            backend = localBackend,
+            assets = localAssets,
+            clock = { now },
+            mutedIds = { muted },
+            blacklistedSoundIds = { blacklisted },
+        )
+
+        localAssets.ready += a
+        emitter(1, 105f, 100f, loop(a))
+        emitter(2, 100f, 95f, loop(b))
+        localScene.tick(here, world)
+        assertEquals(1, localScene.activeChannels)
+
+        // Mute audio while enabling radar telemetry: active channel stops, telemetry tracks unmuted emitters.
+        localBackend.clear()
+        localAssets.requested.clear()
+        localScene.masterVolume = 0f
+        localScene.telemetryEnabled = true
+        localScene.tick(here, world)
+
+        assertEquals(1, localBackend.stops().size)
+        assertTrue(localBackend.plays().isEmpty())
+        assertTrue(localBackend.calls.none { it.op == "vol" })
+        assertTrue(localAssets.requested.isEmpty())
+        assertEquals(2, localScene.activeSources.size)
+
+        // Muting object 1 and blacklisting sound b hides both from telemetry.
+        muted += fullId(1)
+        blacklisted += b
+        localScene.tick(here, world)
+        assertTrue(localScene.activeSources.isEmpty())
+
+        // Disabling telemetry (e.g., SoundRadarMode.OFF or Zen mode) clears telemetry.
+        muted.clear()
+        blacklisted.clear()
+        localScene.telemetryEnabled = false
+        localScene.tick(here, world)
+        assertTrue(localScene.activeSources.isEmpty())
+    }
+
+    @Test fun mutedTelemetryExcludesLocalHudAndHandlesOneShotWithoutFetchingAssets() {
+        val selfAvatarId = UUID.fromString("5a5a5a5a-0000-4000-8000-0000000000e1")
+        val hudRootId = UUID.fromString("5a5a5a5a-0000-4000-8000-0000000000e2")
+        val localWorld = SceneStore()
+        val localBackend = FakeBackend()
+        val localAssets = FakeAssets()
+        val localScene = SoundScene(
+            backend = localBackend,
+            assets = localAssets,
+            clock = { now },
+            localAvatarId = { selfAvatarId },
+        )
+        localScene.enabled = false
+        localScene.telemetryEnabled = true
+
+        val avatarPos = Vec3(100f, 100f, 30f)
+        localWorld.putForTest(SimObject(localId = 400L, fullId = selfAvatarId, pcode = PCode.AVATAR, position = avatarPos))
+        localWorld.putForTest(
+            SimObject(
+                localId = 401L,
+                fullId = hudRootId,
+                parentId = 400L,
+                attachmentPoint = AttachmentPoint.HUD_BOTTOM,
+                position = Vec3.ZERO,
+                sound = loop(a, gain = 1f),
+            ),
+        )
+
+        // Trigger a 3D one-shot above and in front of the listener (+X, +Z).
+        localScene.onEvent(SoundEvent.Trigger(b, UUID.randomUUID(), UUID.randomUUID(), Vec3(105f, 100f, 35f), 1f))
+        localScene.tick(here, localWorld)
+
+        assertTrue("Zero asset requests during muted telemetry", localAssets.requested.isEmpty())
+        assertTrue("Zero backend plays during muted telemetry", localBackend.plays().isEmpty())
+        val single = localScene.activeSources.single()
+        assertEquals("Local HUD sound excluded; only 3D one-shot reported", b, single.soundId)
+        assertEquals(0f, single.azimuthRad, 0.05f)
+        assertEquals((Math.PI / 4.0).toFloat(), single.elevationRad, 0.05f)
+        assertFalse(single.looping)
+
+        // Subsequent tick after one-shot was emitted no longer repeats the consumed shot.
+        localScene.tick(here, localWorld)
+        assertTrue(localScene.activeSources.isEmpty())
     }
 }

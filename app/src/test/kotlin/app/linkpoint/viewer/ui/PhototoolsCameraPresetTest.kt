@@ -105,7 +105,7 @@ class PhototoolsCameraPresetTest {
             distance = 2.2f
             fovDegrees = 35f
             rollDegrees = -8f
-            mode = CameraMode.FREE_PAN
+            selectMode(CameraMode.FREE_PAN)
             freeOffset = Vec3(1f, 2f, 3f)
         }
 

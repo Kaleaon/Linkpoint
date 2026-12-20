@@ -1,10 +1,13 @@
 package app.linkpoint.viewer.ui
 
+import app.linkpoint.viewer.data.ChatLogStore
 import app.linkpoint.viewer.ui.components.OverflowMenuAction
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.UUID
 
 /**
  * Unit and source-contract tests for WCAG 2.2 SC 1.4.4 (Resize Text) and SC 1.4.10 (Reflow)
@@ -12,13 +15,20 @@ import java.io.File
  */
 class ReflowAndOverflowUiTest {
 
-    private fun uiFile(relativePath: String): String {
+    private fun uiRootDir(): File {
         val candidates = listOf(
-            File("src/main/kotlin/app/linkpoint/viewer/ui/$relativePath"),
-            File("app/src/main/kotlin/app/linkpoint/viewer/ui/$relativePath"),
+            File("src/main/kotlin/app/linkpoint/viewer/ui"),
+            File("app/src/main/kotlin/app/linkpoint/viewer/ui"),
         )
-        val file = candidates.firstOrNull { it.isFile }
-            ?: error("Could not locate UI source file: $relativePath (cwd=${File(".").absolutePath})")
+        return candidates.firstOrNull { it.isDirectory }
+            ?: error("Could not locate UI source root (cwd=${File(".").absolutePath})")
+    }
+
+    private fun uiFile(relativePath: String): String {
+        val file = File(uiRootDir(), relativePath)
+        if (!file.isFile) {
+            error("Could not locate UI source file: $relativePath (cwd=${File(".").absolutePath})")
+        }
         return file.readText()
     }
 
@@ -150,5 +160,135 @@ class ReflowAndOverflowUiTest {
 
         val mapSrc = uiFile("MapScreen.kt")
         assertTrue(mapSrc.contains("ThemedFlowActionRow("))
+    }
+
+    @Test
+    fun horizontalScrollIsRestrictedToDocumentedNonChipAllowlistAcrossUiTree() {
+        // Explicit allowlist of the 11 verified non-chip horizontalScroll sites under
+        // app/src/main/kotlin/app/linkpoint/viewer/ui/ (WCAG 2.2 SC 1.4.10 Reflow guardrail).
+        // Chip and button rows must use ThemedFlowActionRow (or ThemedOverflowActionMenu) instead.
+        val allowlist: Map<String, Int> = linkedMapOf(
+            // 1: Featured layout/palette combo preview cards (appearance_featured_combos)
+            "AppearancePicker.kt" to 1,
+            // 1: Inventory folder breadcrumb trail (inventory_breadcrumb_row)
+            "InfoScreens.kt" to 1,
+            // 1: Monospace LSL script source code editor (lsl_source_input)
+            "LslScriptEditorDialog.kt" to 1,
+            // 1: Mesh upload queue item preview strip
+            "MeshUploadDialog.kt" to 1,
+            // 1: Custom notification filter tab Surface strip
+            "NotificationCenterUi.kt" to 1,
+            // 1: Quick routines card carousel (quick_routines_carousel)
+            "QuickRoutinesSection.kt" to 1,
+            // 2: Shared adaptive compact nav bar primitives (2 overloads)
+            "ShellChromePrimitives.kt" to 2,
+            // 2: Custom WorldToolSafetyPill and WorldToolMoreLinkPill strips
+            "WorldScreen.kt" to 2,
+            // 1: Shared ThemedSegmentedSubViewBar scroll-mode primitive
+            "components/ThemedSegmentedSubViewBar.kt" to 1,
+        )
+
+        val root = uiRootDir()
+        val actualCounts = linkedMapOf<String, Int>()
+        root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
+            .forEach { file ->
+                val relPath = file.relativeTo(root).invariantSeparatorsPath
+                val occurrences = uiFile(relPath).split(".horizontalScroll(").size - 1
+                if (occurrences > 0) {
+                    actualCounts[relPath] = occurrences
+                }
+            }
+
+        assertEquals(
+            "Only the 11 documented non-chip horizontalScroll sites are permitted under ui/. " +
+                "Migrate chip/button strips to ThemedFlowActionRow.",
+            allowlist,
+            actualCounts,
+        )
+    }
+
+    @Test
+    fun partitionImSwitcherIndicesKeepsSmallListInlineWithNoOverflow() {
+        val partitioned = partitionImSwitcherIndices(totalCount = 4, activeIndex = 2, maxInline = 6)
+        assertEquals(listOf(0, 1, 2, 3), partitioned.inline)
+        assertEquals(emptyList<Int>(), partitioned.overflow)
+    }
+
+    @Test
+    fun partitionImSwitcherIndicesMovesExcessThreadsToOverflowAndKeepsActiveInline() {
+        val partitioned = partitionImSwitcherIndices(totalCount = 9, activeIndex = 7, maxInline = 6)
+        assertEquals(listOf(0, 1, 2, 3, 4, 7), partitioned.inline)
+        assertEquals(listOf(5, 6, 8), partitioned.overflow)
+    }
+
+    @Test
+    fun imSwitcherStripShowsInThreadOnlyWhenAnotherEntryExists() {
+        assertFalse(imSwitcherStripVisible(totalEntries = 1, inThread = true, chipsLook = true))
+        assertTrue(imSwitcherStripVisible(totalEntries = 2, inThread = true, chipsLook = false))
+        assertTrue(imSwitcherStripVisible(totalEntries = 1, inThread = false, chipsLook = true))
+        assertFalse(imSwitcherStripVisible(totalEntries = 3, inThread = false, chipsLook = false))
+        assertFalse(imSwitcherStripVisible(totalEntries = 0, inThread = false, chipsLook = true))
+    }
+
+    @Test
+    fun imSwitcherActiveIndexUsesConferencesThenThreadsOrdering() {
+        val confA = UUID.randomUUID()
+        val confB = UUID.randomUUID()
+        val peerA = UUID.randomUUID()
+        val peerB = UUID.randomUUID()
+        val conferences = listOf(confA, confB)
+        val peers = listOf(peerA, peerB)
+        assertEquals(3, imSwitcherActiveIndex(conferences, peers, null, peerB))
+        assertEquals(1, imSwitcherActiveIndex(conferences, peers, confB, null))
+        assertEquals(null, imSwitcherActiveIndex(conferences, peers, null, null))
+        assertEquals(null, imSwitcherActiveIndex(conferences, peers, UUID.randomUUID(), peerA))
+    }
+
+    @Test
+    fun partitionChatLogChannelIndicesKeepsAllAndSelectedChannelInline() {
+        val channels = listOf(
+            ChatLogStore.CHANNEL_ALL to "All",
+            "local" to "Local",
+            "im:1" to "Alice",
+            "im:2" to "Bob",
+            "im:3" to "Carol",
+            "im:4" to "Dave",
+            "im:5" to "Eve",
+            "im:6" to "Frank",
+            "im:7" to "Grace",
+        )
+        val partitioned = partitionChatLogChannelIndices(
+            channels = channels,
+            selectedChannel = "im:6",
+            maxInline = 6,
+        )
+        assertEquals(listOf(0, 1, 2, 3, 4, 7), partitioned.inline)
+        assertEquals(listOf(5, 6, 8), partitioned.overflow)
+    }
+
+    @Test
+    fun partitionChatLogChannelIndicesPreservesBothPinnedChannelsWhenBothAreBeyondCap() {
+        val channels = listOf(
+            "local" to "Local",
+            "im:1" to "Alice",
+            "im:2" to "Bob",
+            "im:3" to "Carol",
+            "im:4" to "Dave",
+            "im:5" to "Eve",
+            "im:6" to "Frank",
+            "im:7" to "Grace",
+            ChatLogStore.CHANNEL_ALL to "All",
+        )
+        val partitioned = partitionChatLogChannelIndices(
+            channels = channels,
+            selectedChannel = "im:7",
+            maxInline = 6,
+        )
+        assertEquals(6, partitioned.inline.size)
+        assertTrue(8 in partitioned.inline)
+        assertTrue(7 in partitioned.inline)
+        assertEquals(listOf(4, 5, 6), partitioned.overflow)
     }
 }

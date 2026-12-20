@@ -629,6 +629,226 @@ class PassTargetTeardownAndShadowCapTest {
         )
     }
 
+    @Test
+    fun detachLocalProbeBeforeReleaseDestroysIndirectLightBeforeTargetRetirementWhenDynamicSkyIblDisabled() {
+        val events = mutableListOf<String>()
+        val destroyed = mutableListOf<String>()
+        val deferredQueue = DeferredTextureDestroyQueue<String>(
+            frameDelay = DeferredTextureDestroyQueue.DEFAULT_FRAME_DELAY,
+            isAlive = { true },
+            destroy = { destroyed += it },
+        )
+
+        var activeLocalProbeTexture: String? = "probe_cached_0"
+        var activeLocalProbeSh: FloatArray? = FloatArray(27) { 0.1f }
+        var iblInstalled = true
+
+        detachLocalProbeBeforeRelease(
+            hasActiveLocalProbe = activeLocalProbeTexture != null || activeLocalProbeSh != null,
+            dynamicSkyIbl = false,
+            iblInstalled = iblInstalled,
+            clearActiveLocalProbe = {
+                activeLocalProbeTexture = null
+                activeLocalProbeSh = null
+                events += "clear_local_probe"
+            },
+            restoreOutdoorReflections = {
+                events += "restore_outdoor_ibl"
+            },
+            destroyIndirectLight = {
+                iblInstalled = false
+                events += "destroy_ibl"
+            },
+        )
+        assertFalse("IndirectLight must be destroyed before retiring probe cubemaps", iblInstalled)
+        LocalProbeTextureLifecycle.releaseTargets(
+            staging = "probe_staging",
+            depth = "probe_depth",
+            cached = listOf("probe_cached_0", "probe_cached_1"),
+            retire = { tex ->
+                assertFalse("IndirectLight must already be detached when retiring $tex", iblInstalled)
+                val _ = deferredQueue.enqueue(tex)
+            },
+        )
+        events += "release_local_probe"
+
+        assertNull(activeLocalProbeTexture)
+        assertNull(activeLocalProbeSh)
+        assertEquals(
+            listOf("clear_local_probe", "destroy_ibl", "release_local_probe"),
+            events,
+        )
+        assertEquals(4, deferredQueue.pendingCount)
+        assertEquals(4, deferredQueue.flushAll())
+        assertEquals(
+            listOf("probe_staging", "probe_depth", "probe_cached_0", "probe_cached_1"),
+            destroyed,
+        )
+
+        // Even if activeLocalProbeTexture/Sh were already null, dynamicSkyIbl == false with an
+        // installed IndirectLight must still destroy IBL before retiring cached targets.
+        events.clear()
+        iblInstalled = true
+        detachLocalProbeBeforeRelease(
+            hasActiveLocalProbe = false,
+            dynamicSkyIbl = false,
+            iblInstalled = iblInstalled,
+            clearActiveLocalProbe = { events += "clear_local_probe" },
+            restoreOutdoorReflections = { events += "restore_outdoor_ibl" },
+            destroyIndirectLight = {
+                iblInstalled = false
+                events += "destroy_ibl"
+            },
+        )
+        assertFalse(iblInstalled)
+        assertEquals(listOf("destroy_ibl"), events)
+    }
+
+    @Test
+    fun aggressiveOffscreenPassTeardownDetachesActiveLocalProbeShOnlyAndHandlesDisabledDynamicSkyIbl() {
+        val events = mutableListOf<String>()
+        val destroyed = mutableListOf<String>()
+        val deferredQueue = DeferredTextureDestroyQueue<String>(
+            frameDelay = DeferredTextureDestroyQueue.DEFAULT_FRAME_DELAY,
+            isAlive = { true },
+            destroy = { destroyed += it },
+        )
+
+        val iblState = IndirectLightState<String>()
+        val ambient = floatArrayOf(0.5f, 0.5f, 0.5f)
+        val outdoorSh = FloatArray(27) { if (it < 3) 0.2f else 0f }
+        val indoorSh = FloatArray(27) { if (it < 3) 0.5f else 0.02f }
+        val init = iblState.planEnvironmentUpdate(
+            sh = outdoorSh,
+            ambient = ambient,
+            reflections = "skyCube",
+            probeScale = 1.0,
+            localProbeAmbiance = 1.0f,
+        ) as IndirectLightState.UpdateDecision.Rebuild
+        iblState.onLightBuilt(init.shFingerprint, init.reflections, init.intensity)
+        val enter = iblState.planReflectionsUpdate("skyCube", shOverride = indoorSh) as IndirectLightState.UpdateDecision.Rebuild
+        iblState.onLightBuilt(enter.shFingerprint, enter.reflections, enter.intensity)
+        assertTrue(iblState.isUsingLocalProbeSh)
+
+        var activeLocalProbeTexture: String? = null
+        var activeLocalProbeSh: FloatArray? = indoorSh
+        var dynamicSkyIbl = true
+        var iblInstalled = true
+
+        fun runTrimTeardown(
+            staging: String,
+            depth: String,
+            cached: String,
+            verifyBeforeRelease: () -> Unit,
+        ) {
+            runAggressiveOffscreenPassTeardown(
+                unbindAndReleaseProjectorShadow = { events += "projector" },
+                unbindAndReleaseRefraction = { events += "refraction" },
+                unbindPlanarMirror = { events += "unbind_mirror" },
+                releasePlanarMirrorTarget = { events += "release_mirror" },
+                hasActiveLocalProbe = activeLocalProbeTexture != null || activeLocalProbeSh != null || (!dynamicSkyIbl && iblInstalled),
+                restoreOutdoorReflections = {
+                    detachLocalProbeBeforeRelease(
+                        hasActiveLocalProbe = activeLocalProbeTexture != null || activeLocalProbeSh != null,
+                        dynamicSkyIbl = dynamicSkyIbl,
+                        iblInstalled = iblInstalled,
+                        clearActiveLocalProbe = {
+                            activeLocalProbeTexture = null
+                            activeLocalProbeSh = null
+                            events += "clear_local_probe"
+                        },
+                        restoreOutdoorReflections = {
+                            val decision = iblState.planReflectionsUpdate("skyCube", shOverride = null)
+                            assertTrue(decision is IndirectLightState.UpdateDecision.Rebuild)
+                            val rebuild = decision as IndirectLightState.UpdateDecision.Rebuild
+                            iblState.onLightBuilt(rebuild.shFingerprint, rebuild.reflections, rebuild.intensity)
+                            events += "restore_outdoor_ibl"
+                        },
+                        destroyIndirectLight = {
+                            iblInstalled = false
+                            iblState.reset()
+                            events += "destroy_ibl"
+                        },
+                    )
+                },
+                hasAllocatedLocalProbeTargets = true,
+                releaseLocalProbeTargets = {
+                    verifyBeforeRelease()
+                    LocalProbeTextureLifecycle.releaseTargets(
+                        staging = staging,
+                        depth = depth,
+                        cached = listOf(cached),
+                        retire = { val _ = deferredQueue.enqueue(it) },
+                    )
+                    events += "release_local_probe"
+                },
+            )
+        }
+
+        // Case 1: Only activeLocalProbeSh is non-null while dynamicSkyIbl == true.
+        runTrimTeardown(
+            staging = "probe_staging",
+            depth = "probe_depth",
+            cached = "probe_cached_0",
+            verifyBeforeRelease = {
+                assertNull("activeLocalProbeSh must be cleared before releaseTargets()", activeLocalProbeSh)
+                assertFalse("IndirectLightState must clear localProbeSh before releaseTargets()", iblState.isUsingLocalProbeSh)
+            },
+        )
+
+        assertNull(activeLocalProbeSh)
+        assertFalse(iblState.isUsingLocalProbeSh)
+        assertTrue(iblInstalled)
+        assertEquals(
+            listOf(
+                "projector",
+                "refraction",
+                "unbind_mirror",
+                "release_mirror",
+                "clear_local_probe",
+                "restore_outdoor_ibl",
+                "release_local_probe",
+            ),
+            events,
+        )
+
+        // Case 2: Stopped aggressive trim with dynamicSkyIbl == false destroys IBL before flushAll().
+        events.clear()
+        val _ = deferredQueue.flushAll()
+        destroyed.clear()
+        activeLocalProbeTexture = "probe_cached_1"
+        activeLocalProbeSh = indoorSh
+        dynamicSkyIbl = false
+        iblInstalled = true
+
+        runTrimTeardown(
+            staging = "probe_staging_2",
+            depth = "probe_depth_2",
+            cached = "probe_cached_1",
+            verifyBeforeRelease = {
+                assertFalse("IndirectLight must be destroyed before retiring targets", iblInstalled)
+            },
+        )
+
+        assertNull(activeLocalProbeTexture)
+        assertNull(activeLocalProbeSh)
+        assertFalse(iblInstalled)
+        assertEquals(
+            listOf(
+                "projector",
+                "refraction",
+                "unbind_mirror",
+                "release_mirror",
+                "clear_local_probe",
+                "destroy_ibl",
+                "release_local_probe",
+            ),
+            events,
+        )
+        assertEquals(3, deferredQueue.flushAll())
+        assertEquals(listOf("probe_staging_2", "probe_depth_2", "probe_cached_1"), destroyed)
+    }
+
     private fun seedAllocatedPostFbos(pass: GlesPostBloomPass, quadVbo: Int) {
         setIntField(pass, "quadVbo", quadVbo)
         setIntField(pass, "sceneFbo", 10)

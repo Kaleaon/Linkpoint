@@ -800,4 +800,156 @@ class GroupLandAccountingTest {
             testScope.cancel()
         }
     }
+
+    @Test
+    fun groupParcelsAndAccountingEnforceLruCapAndResizeInPlace() {
+        val controller = GroupLandAccountingController(
+            requireConnected = {},
+            agentId = { agentId },
+            sessionId = { sessionId },
+            hasGroupPower = { _, _ -> true },
+            sendPacket = {},
+            requestAgentDataUpdate = {},
+            requestGroupProfile = {},
+            onSystemMessage = {},
+            onErrorNotice = {},
+            maxCachedGroups = 3,
+        )
+
+        val g1 = UUID.randomUUID()
+        val g2 = UUID.randomUUID()
+        val g3 = UUID.randomUUID()
+        val g4 = UUID.randomUUID()
+
+        for ((idx, gid) in listOf(g1, g2, g3, g4).withIndex()) {
+            val tx = controller.requestGroupParcels(gid)
+            controller.onPlacesReply(
+                Incoming.PlacesReply(
+                    queryId = gid,
+                    transactionId = tx,
+                    parcels = listOf(
+                        GroupParcelInfo(
+                            ownerId = gid,
+                            name = "Parcel $idx",
+                            description = "",
+                            actualArea = 512,
+                            billableArea = 512,
+                            flags = 0,
+                            globalX = 0f,
+                            globalY = 0f,
+                            globalZ = 0f,
+                            simName = "Sim",
+                            snapshotId = Messages.NULL_UUID,
+                            dwell = 0f,
+                            price = 0,
+                        ),
+                    ),
+                    hasMore = false,
+                ),
+            )
+            val req = controller.requestAccountSummary(gid)!!
+            controller.onGroupAccountSummaryReply(
+                Incoming.GroupAccountSummaryReply(
+                    GroupAccountSummary(
+                        groupId = gid,
+                        requestId = req,
+                        intervalDays = 7,
+                        currentInterval = 0,
+                        startDate = "2026-12-08",
+                        balance = idx * 100,
+                        totalCredits = 0,
+                        totalDebits = 0,
+                    ),
+                ),
+            )
+        }
+
+        // LRU cap of 3 evicts g1 while keeping g2, g3, g4.
+        assertEquals(setOf(g2, g3, g4), controller.groupParcels.value.keys)
+        assertEquals(setOf(g2, g3, g4), controller.groupAccounting.value.keys)
+
+        // Shrinking capacity to 2 evicts oldest (g2) in place.
+        controller.updateMaxCachedGroups(2)
+        assertEquals(2, controller.currentMaxCachedGroups)
+        assertEquals(setOf(g3, g4), controller.groupParcels.value.keys)
+        assertEquals(setOf(g3, g4), controller.groupAccounting.value.keys)
+    }
+
+    @Test
+    fun trimCachesHandlesAllMemoryTrimTiersWhilePreservingProtectedAndInFlightGroups() {
+        val controller = GroupLandAccountingController(
+            requireConnected = {},
+            agentId = { agentId },
+            sessionId = { sessionId },
+            hasGroupPower = { _, _ -> true },
+            sendPacket = {},
+            requestAgentDataUpdate = {},
+            requestGroupProfile = {},
+            onSystemMessage = {},
+            onErrorNotice = {},
+            maxCachedGroups = 4,
+        )
+
+        val protectedGroup = UUID.randomUUID()
+        val idleGroup1 = UUID.randomUUID()
+        val idleGroup2 = UUID.randomUUID()
+        val inFlightGroup = UUID.randomUUID()
+
+        fun completeGroup(gid: UUID) {
+            val tx = controller.requestGroupParcels(gid)
+            controller.onPlacesReply(
+                Incoming.PlacesReply(
+                    queryId = gid,
+                    transactionId = tx,
+                    parcels = emptyList(),
+                    hasMore = false,
+                ),
+            )
+            val req = controller.requestAccountSummary(gid)!!
+            controller.onGroupAccountSummaryReply(
+                Incoming.GroupAccountSummaryReply(
+                    GroupAccountSummary(
+                        groupId = gid,
+                        requestId = req,
+                        intervalDays = 7,
+                        currentInterval = 0,
+                        startDate = "2026-12-08",
+                        balance = 100,
+                        totalCredits = 0,
+                        totalDebits = 0,
+                    ),
+                ),
+            )
+        }
+
+        completeGroup(protectedGroup)
+        completeGroup(idleGroup1)
+        completeGroup(idleGroup2)
+        // Leave inFlightGroup loading without replying.
+        val _ = controller.requestGroupParcels(inFlightGroup)
+        val _ = controller.requestAccountSummary(inFlightGroup)
+
+        assertEquals(4, controller.groupParcels.value.size)
+        assertEquals(4, controller.groupAccounting.value.size)
+
+        // 1. MODERATE halves capacity (4 / 2 = 2), evicting idleGroup1 & idleGroup2 while keeping protectedGroup & inFlightGroup.
+        controller.trimCaches(MemoryTrimTier.MODERATE, protectedGroupIds = setOf(protectedGroup))
+        assertEquals(setOf(protectedGroup, inFlightGroup), controller.groupParcels.value.keys)
+        assertEquals(setOf(protectedGroup, inFlightGroup), controller.groupAccounting.value.keys)
+
+        // Re-add one idle group so NORMAL has something to evict.
+        completeGroup(idleGroup1)
+        assertTrue(idleGroup1 in controller.groupParcels.value)
+        assertTrue(idleGroup1 in controller.groupAccounting.value)
+
+        // 2. NORMAL evicts unprotected idleGroup1 while keeping protectedGroup and inFlightGroup.
+        controller.trimCaches(MemoryTrimTier.NORMAL, protectedGroupIds = setOf(protectedGroup))
+        assertEquals(setOf(protectedGroup, inFlightGroup), controller.groupParcels.value.keys)
+        assertEquals(setOf(protectedGroup, inFlightGroup), controller.groupAccounting.value.keys)
+
+        // 3. AGGRESSIVE evicts protectedGroup too, keeping only actively in-flight inFlightGroup.
+        controller.trimCaches(MemoryTrimTier.AGGRESSIVE, protectedGroupIds = setOf(protectedGroup))
+        assertEquals(setOf(inFlightGroup), controller.groupParcels.value.keys)
+        assertEquals(setOf(inFlightGroup), controller.groupAccounting.value.keys)
+    }
 }

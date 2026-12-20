@@ -1124,4 +1124,169 @@ class AisClientTest {
         assertTrue(job.isCancelled)
         assertEquals("Cancelled retry must not issue additional transport calls", 1, cancelCalls)
     }
+
+    @Test
+    fun testUpdateCategoryThumbnailSerializesSetAndClearLlsd() = runBlocking {
+        val folderId = "11111111-1111-4111-8111-111111111111"
+        val thumbId = UUID.fromString("22222222-2222-4222-8222-222222222222")
+        val recordedRequests = mutableListOf<Triple<String, String, String?>>()
+
+        val client = AisClient(
+            transport = FakeAisTransport { method, url, body, headers ->
+                assertEquals(AisClient.CONTENT_TYPE_LLSD_XML, headers["Content-Type"])
+                recordedRequests += Triple(method, url, body)
+                AisHttpResponse(200, """{"category_id":"$folderId","_updated_category_versions":{"$folderId":7}}""")
+            },
+            capabilityUrl = "http://grid.example/ais",
+        )
+
+        val setRes = client.updateCategoryThumbnailWithVersions(folderId, thumbId)
+        assertEquals(folderId, setRes.value)
+        assertEquals(mapOf(folderId to 7), setRes.categoryVersions)
+        assertTrue(setRes.usedAis)
+
+        val clearRes = client.updateCategoryThumbnailWithVersions(folderId, null)
+        assertEquals(folderId, clearRes.value)
+        assertTrue(clearRes.usedAis)
+
+        assertEquals(2, recordedRequests.size)
+        assertEquals("PATCH", recordedRequests[0].first)
+        assertEquals("http://grid.example/ais/category/$folderId", recordedRequests[0].second)
+        val setMap = Llsd.parseXml(recordedRequests[0].third!!).asLlsdMap()!!
+        assertEquals(thumbId, setMap["thumbnail"].asLlsdMap()?.get("asset_id"))
+
+        assertEquals("PATCH", recordedRequests[1].first)
+        assertEquals("http://grid.example/ais/category/$folderId", recordedRequests[1].second)
+        val clearMap = Llsd.parseXml(recordedRequests[1].third!!).asLlsdMap()!!
+        val clearedThumb = clearMap["thumbnail"].asLlsdMap()
+        assertNotNull("Clear thumbnail must serialize an empty thumbnail map", clearedThumb)
+        assertTrue("Clear thumbnail map must be empty", clearedThumb!!.isEmpty())
+    }
+
+    @Test
+    fun testUpdateItemPropertiesWithVersionsSerializesThumbnailSetAndClear() = runBlocking {
+        val itemId = "33333333-3333-4333-8333-333333333333"
+        val thumbId = UUID.fromString("44444444-4444-4444-8444-444444444444")
+        val recordedBodies = mutableListOf<String>()
+
+        val client = AisClient(
+            transport = FakeAisTransport { method, url, body, headers ->
+                assertEquals("PATCH", method)
+                assertEquals("http://grid.example/ais/item/$itemId", url)
+                assertEquals(AisClient.CONTENT_TYPE_LLSD_XML, headers["Content-Type"])
+                recordedBodies += body!!
+                AisHttpResponse(200, """{"item_id":"$itemId"}""")
+            },
+            capabilityUrl = "http://grid.example/ais",
+        )
+
+        val setResult = client.updateItemPropertiesWithVersions(
+            itemId,
+            InventoryItemPropertiesUpdate(thumbnailId = thumbId),
+        )
+        assertEquals(itemId, setResult.value)
+
+        val clearResult = client.updateItemPropertiesWithVersions(
+            itemId,
+            InventoryItemPropertiesUpdate(clearThumbnail = true),
+        )
+        assertEquals(itemId, clearResult.value)
+
+        val setMap = Llsd.parseXml(recordedBodies[0]).asLlsdMap()!!
+        assertEquals(thumbId, setMap["thumbnail"].asLlsdMap()?.get("asset_id"))
+
+        val clearMap = Llsd.parseXml(recordedBodies[1]).asLlsdMap()!!
+        val clearedThumb = clearMap["thumbnail"].asLlsdMap()
+        assertNotNull("Clear item thumbnail must serialize an empty thumbnail map", clearedThumb)
+        assertTrue("Clear item thumbnail map must be empty", clearedThumb!!.isEmpty())
+    }
+
+    @Test
+    fun testUpdateItemThumbnailSerializesSetClearAndNilUuidLlsd() = runBlocking {
+        val itemId = "33333333-3333-4333-8333-333333333333"
+        val parentFolderId = "11111111-1111-4111-8111-111111111111"
+        val thumbId = UUID.fromString("44444444-4444-4444-8444-444444444444")
+        val recordedRequests = mutableListOf<Triple<String, String, String?>>()
+        val notifiedVersions = mutableListOf<Map<String, Int>>()
+
+        val client = AisClient(
+            transport = FakeAisTransport { method, url, body, headers ->
+                assertEquals(AisClient.CONTENT_TYPE_LLSD_XML, headers["Content-Type"])
+                recordedRequests += Triple(method, url, body)
+                AisHttpResponse(200, """{"item_id":"$itemId","_categories_versions":{"$parentFolderId":12}}""")
+            },
+            capabilityUrl = "http://grid.example/ais",
+            onFolderVersionsUpdated = { notifiedVersions += it },
+        )
+
+        val setRes = client.updateItemThumbnailWithVersions(itemId, thumbId)
+        assertEquals(itemId, setRes.value)
+        assertEquals(mapOf(parentFolderId to 12), setRes.categoryVersions)
+        assertTrue(setRes.usedAis)
+
+        val clearRes = client.updateItemThumbnailWithVersions(itemId, null)
+        assertEquals(itemId, clearRes.value)
+        assertTrue(clearRes.usedAis)
+
+        val nilRes = client.updateItemThumbnailWithVersions(itemId, Llsd.NIL_UUID)
+        assertEquals(itemId, nilRes.value)
+        assertTrue(nilRes.usedAis)
+
+        assertEquals(3, recordedRequests.size)
+        for (req in recordedRequests) {
+            assertEquals("PATCH", req.first)
+            assertEquals("http://grid.example/ais/item/$itemId", req.second)
+        }
+        val setMap = Llsd.parseXml(recordedRequests[0].third!!).asLlsdMap()!!
+        assertEquals(thumbId, setMap["thumbnail"].asLlsdMap()?.get("asset_id"))
+
+        val clearMap = Llsd.parseXml(recordedRequests[1].third!!).asLlsdMap()!!
+        val clearedThumb = clearMap["thumbnail"].asLlsdMap()
+        assertNotNull("Clear item thumbnail must serialize an empty thumbnail map", clearedThumb)
+        assertTrue("Clear item thumbnail map must be empty", clearedThumb!!.isEmpty())
+
+        val nilMap = Llsd.parseXml(recordedRequests[2].third!!).asLlsdMap()!!
+        val nilThumb = nilMap["thumbnail"].asLlsdMap()
+        assertNotNull("NIL_UUID item thumbnail must serialize an empty thumbnail map", nilThumb)
+        assertTrue("NIL_UUID item thumbnail map must be empty", nilThumb!!.isEmpty())
+
+        assertEquals(3, notifiedVersions.size)
+        assertEquals(mapOf(parentFolderId to 12), notifiedVersions[0])
+    }
+
+    @Test
+    fun testUpdateCategoryThumbnailWithVersionsExtractsTopLevelVersionFromJsonAndLlsdXml() = runBlocking {
+        val folderId = "11111111-1111-4111-8111-111111111111"
+        val thumbId = UUID.fromString("22222222-2222-4222-8222-222222222222")
+
+        // JSON response with top-level version only (no _categories_versions, no category_id).
+        val jsonNotified = mutableListOf<Map<String, Int>>()
+        val jsonClient = AisClient(
+            transport = FakeAisTransport { _, _, _, _ ->
+                AisHttpResponse(200, """{"version":9}""")
+            },
+            capabilityUrl = "http://grid.example/ais",
+            onFolderVersionsUpdated = { jsonNotified += it },
+        )
+        val jsonRes = jsonClient.updateCategoryThumbnailWithVersions(folderId, thumbId)
+        assertEquals(folderId, jsonRes.value)
+        assertTrue(jsonRes.usedAis)
+        assertEquals(mapOf(folderId to 9), jsonRes.categoryVersions)
+        assertEquals(listOf(mapOf(folderId to 9)), jsonNotified)
+
+        // LLSD XML response with top-level version only (no _categories_versions, no category_id).
+        val xmlNotified = mutableListOf<Map<String, Int>>()
+        val xmlClient = AisClient(
+            transport = FakeAisTransport { _, _, _, _ ->
+                AisHttpResponse(200, Llsd.toXml(mapOf("version" to 11)))
+            },
+            capabilityUrl = "http://grid.example/ais",
+            onFolderVersionsUpdated = { xmlNotified += it },
+        )
+        val xmlRes = xmlClient.updateCategoryThumbnailWithVersions(folderId, null)
+        assertEquals(folderId, xmlRes.value)
+        assertTrue(xmlRes.usedAis)
+        assertEquals(mapOf(folderId to 11), xmlRes.categoryVersions)
+        assertEquals(listOf(mapOf(folderId to 11)), xmlNotified)
+    }
 }

@@ -57,7 +57,7 @@ class SharedViewportPickCoordinatorDoubleTapTest {
             }
         },
         pickHud = { _, _, _, _, _ -> null },
-        onTap = { _, _, _, _ -> false },
+        onTap = { _, _, _, _ -> HudTapOutcome.MISS },
         activateVirtualPrim = { _, _, _, _, _ -> false },
         beginTouchObject = { _, _, _, _, _, _, _ -> false },
         updateTouchObject = { _, _, _, _, _, _, _ -> },
@@ -237,6 +237,44 @@ class SharedViewportPickCoordinatorDoubleTapTest {
             assertTrue(hits.isEmpty())
         } finally {
             pool.shutdown()
+        }
+    }
+
+    @Test
+    fun pickTerrainAtScreenResolvesHeightmapPointAndReturnsNullOnSkyOrInvalidViewport() {
+        val scene = SceneStore()
+        val heightmap = Heightmap().apply {
+            // Patch (4, 4) covers x in [64..79], y in [64..79] at z = 22m.
+            put(TerrainPatch(4, 4, FloatArray(256) { 22f }))
+        }
+        val groundPose = CameraPose(
+            eye = Vec3(70f, 65f, 32f),
+            center = Vec3(70f, 75f, 22f),
+            up = Vec3(0f, 0f, 1f),
+        )
+        val (groundCoordinator, groundPool) = buildCoordinator(scene, heightmap, groundPose) {}
+        try {
+            val hit = groundCoordinator.pickTerrainAtScreen(500f, 500f, 1000, 1000)
+            assertTrue("Expected terrain hit, got null", hit != null)
+            assertEquals(70f, hit!!.x, 0.05f)
+            assertEquals(75f, hit.y, 0.05f)
+            assertEquals(22f, hit.z, 0.05f)
+            assertEquals(null, groundCoordinator.pickTerrainAtScreen(500f, 500f, 0, 1000))
+            assertEquals(null, groundCoordinator.pickTerrainAtScreen(500f, 500f, 1000, 0))
+        } finally {
+            groundPool.shutdown()
+        }
+
+        val skyPose = CameraPose(
+            eye = Vec3(70f, 65f, 32f),
+            center = Vec3(70f, 75f, 60f),
+            up = Vec3(0f, 0f, 1f),
+        )
+        val (skyCoordinator, skyPool) = buildCoordinator(scene, heightmap, skyPose) {}
+        try {
+            assertEquals(null, skyCoordinator.pickTerrainAtScreen(500f, 500f, 1000, 1000))
+        } finally {
+            skyPool.shutdown()
         }
     }
 }

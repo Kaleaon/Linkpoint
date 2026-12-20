@@ -1,11 +1,15 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.env.WaterFog
 import app.linkpoint.core.scene.MatFileParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.pow
 
 /**
  * Water fog — the underwater look for objects seen through water (design
@@ -44,6 +48,7 @@ class WaterFogMaterialTest {
     }
 
     private val blend get() = mat("prim_blend.mat")
+    private val blend2Pass get() = mat("prim_blend_2pass.mat")
     private val masked get() = mat("prim_lit_mask.mat")
     private val litBlend get() = mat("prim_lit_blend.mat")
     private val terrain get() = mat("terrain.mat")
@@ -52,19 +57,21 @@ class WaterFogMaterialTest {
 
     private val foggedMaterials get() = listOf(
         "prim_blend.mat" to blend,
+        "prim_blend_2pass.mat" to blend2Pass,
         "prim_lit.mat" to opaqueLit,
         "prim_lit_mask.mat" to masked,
         "prim_lit_blend.mat" to litBlend,
         "terrain.mat" to terrain,
     )
 
-    // The NoClip core (waterFogF.glsl:40-73) — the same five lines in all
+    // The NoClip core (waterFogF.glsl:40-73) — the same six lines in all
     // fogged materials; a changed constant moves a pinned value.
     private val noClipLines = listOf(
         "float t1 = -kd * pow(0.98, ks * e0);",
-        "float t2 = max(kd + ks * es, 1e-4);",
+        "float t2 = kd + ks * es;",
         "float t3 = pow(0.98, t2 * l) - 1.0;",
-        "float L = pow(clamp(t1 / t2 * t3, 0.0, 1.0), 1.0 / 1.7);",
+        "float inscatter = abs(t2) < 1e-4 ? t1 * l * log(0.98) : t1 / t2 * t3;",
+        "float L = pow(clamp(inscatter, 0.0, 1.0), 1.0 / 1.7);",
         "float D = pow(0.98, l * kd);",
     )
 
@@ -84,6 +91,76 @@ class WaterFogMaterialTest {
             for (line in noClipLines) {
                 assertTrue("$name: $line", src.contains(line))
             }
+        }
+    }
+
+    @Test fun signedExtinctionMatchesCpuReferenceForUpwardAndNearZeroRays() {
+        // Mirror the shader's exact float formula for upward underwater rays (t2 < 0)
+        // and the near-zero boundary (abs(t2) < 1e-4) against WaterFog.waterFogViewNoClip.
+        val fogColor = doubleArrayOf(0.0156, 0.149, 0.2509)
+        val waterHeight = 20.0
+        val eyePos = doubleArrayOf(0.0, 0.0, 5.0)
+        val kd = 1.0
+        val ks = 2.0
+
+        fun shaderInscatterL(fragPos: DoubleArray): Double {
+            val dx = fragPos[0] - eyePos[0]
+            val dy = fragPos[1] - eyePos[1]
+            val dz = fragPos[2] - eyePos[2]
+            val rayLen = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            val es = -(dz / rayLen)
+            val e0 = (waterHeight - eyePos[2]).coerceAtLeast(0.0)
+            val l = rayLen.coerceAtLeast(0.1)
+            val t1 = -kd * 0.98.pow(ks * e0)
+            val t2 = kd + ks * es
+            val t3 = 0.98.pow(t2 * l) - 1.0
+            val inscatter = if (abs(t2) < 1e-4) t1 * l * ln(0.98) else t1 / t2 * t3
+            return inscatter.coerceIn(0.0, 1.0).pow(1.0 / 1.7)
+        }
+
+        // Case 1: Steep upward underwater ray -> view.z = +1, es = -1, t2 = 1.0 - 2.0 = -1.0 < 0.
+        val upwardFrag = doubleArrayOf(0.0, 0.0, 19.0)
+        val upwardRef = WaterFog.waterFogViewNoClip(upwardFrag, eyePos, waterHeight, kd, ks, fogColor)
+        val upwardL = shaderInscatterL(upwardFrag)
+        val linearB = upwardRef.rgb[2] / upwardL
+        assertTrue("Upward ray inscatter L must be finite and positive", upwardL.isFinite() && upwardL > 0.0)
+        assertEquals(upwardRef.rgb[2], linearB * upwardL, 1e-9)
+
+        // Verify the old positive clamp max(t2, 1e-4) would have under-estimated upward inscatter.
+        val e0 = waterHeight - eyePos[2]
+        val lUp = 14.0
+        val t1 = -kd * 0.98.pow(ks * e0)
+        val clampedL = ((t1 / 1e-4) * (0.98.pow(1e-4 * lUp) - 1.0)).coerceIn(0.0, 1.0).pow(1.0 / 1.7)
+        assertTrue(
+            "Signed negative t2 ($upwardL) must exceed positive-clamped t2 ($clampedL)",
+            upwardL > clampedL,
+        )
+
+        // Case 2: Exact zero boundary -> view.z = +0.5, es = -0.5, t2 = 1.0 + 2.0 * (-0.5) = 0.0.
+        val horizonDist = 10.0
+        val zeroFrag = doubleArrayOf(horizonDist * kotlin.math.sqrt(3.0) / 2.0, 0.0, eyePos[2] + horizonDist * 0.5)
+        val zeroRef = WaterFog.waterFogViewNoClip(zeroFrag, eyePos, waterHeight, kd, ks, fogColor)
+        val zeroL = shaderInscatterL(zeroFrag)
+        assertTrue("Exact t2 == 0 inscatter must be finite and positive", zeroL.isFinite() && zeroL > 0.0)
+        assertEquals(zeroRef.rgb[2], linearB * zeroL, 1e-9)
+
+        // Case 3: Continuity and monotonicity across t2 = +2e-4 -> +5e-5 -> 0 -> -5e-5 -> -2e-4.
+        val samples = listOf(2e-4, 5e-5, 0.0, -5e-5, -2e-4).map { targetT2 ->
+            val targetViewZ = (kd - targetT2) / ks
+            val xy = horizonDist * kotlin.math.sqrt(1.0 - targetViewZ * targetViewZ)
+            val frag = doubleArrayOf(xy, 0.0, eyePos[2] + horizonDist * targetViewZ)
+            val ref = WaterFog.waterFogViewNoClip(frag, eyePos, waterHeight, kd, ks, fogColor)
+            val lVal = shaderInscatterL(frag)
+            assertTrue("t2=$targetT2 must produce finite L", lVal.isFinite() && lVal > 0.0)
+            assertEquals("t2=$targetT2 must match CPU reference", ref.rgb[2], linearB * lVal, 1e-9)
+            lVal
+        }
+        // As t2 decreases from +2e-4 to -2e-4, upward scattering stays smooth and non-decreasing.
+        for (i in 0 until samples.lastIndex) {
+            assertTrue(
+                "Expected monotonic non-decreasing inscatter across t2=0: ${samples[i]} <= ${samples[i + 1]}",
+                samples[i] <= samples[i + 1] + 1e-6,
+            )
         }
     }
 
@@ -117,26 +194,29 @@ class WaterFogMaterialTest {
         assertTrue("particle.mat must premultiply exposed RGB by alpha", particle.contains("material.baseColor = vec4(c.rgb * getExposure() * c.a, c.a);"))
         assertTrue("particle_add.mat must weight exposed additive RGB by alpha", particleAdd.contains("material.baseColor = vec4(c.rgb * getExposure() * c.a, c.a);"))
 
-        val assetsMaterialsDir = listOf(
+        val prop = System.getProperty("linkpoint.generated.materials.dir")
+        val assetsMaterialsDir = listOfNotNull(
+            prop?.let { File(it) },
+            File("build/generated/assets/materials"),
+            File("app/build/generated/assets/materials"),
             File("src/main/assets/materials"),
             File("app/src/main/assets/materials"),
         ).firstOrNull { it.isDirectory }
-        if (assetsMaterialsDir != null) {
-            val canonicalMats = materialsDir().listFiles { f -> f.isFile && f.extension == "mat" }.orEmpty()
-            assertTrue("Expected canonical .mat files under ${materialsDir()}", canonicalMats.isNotEmpty())
-            for (matFile in canonicalMats) {
-                val filamat = File(assetsMaterialsDir, "${matFile.nameWithoutExtension}.filamat")
-                assertTrue(
-                    "Precompiled ${filamat.name} must exist and be non-empty under $assetsMaterialsDir",
-                    filamat.isFile && filamat.length() > 0L,
-                )
-            }
-            val strayMats = assetsMaterialsDir.listFiles { f -> f.isFile && f.extension == "mat" }.orEmpty()
+            ?: throw AssertionError("generated assets/materials dir not found")
+        val canonicalMats = materialsDir().listFiles { f -> f.isFile && f.extension == "mat" }.orEmpty()
+        assertTrue("Expected canonical .mat files under ${materialsDir()}", canonicalMats.isNotEmpty())
+        for (matFile in canonicalMats) {
+            val filamat = File(assetsMaterialsDir, "${matFile.nameWithoutExtension}.filamat")
             assertTrue(
-                "assets/materials must not carry duplicate .mat copies: ${strayMats.map { it.name }}",
-                strayMats.isEmpty(),
+                "Precompiled ${filamat.name} must exist and be non-empty under $assetsMaterialsDir",
+                filamat.isFile && filamat.length() > 0L,
             )
         }
+        val strayMats = assetsMaterialsDir.listFiles { f -> f.isFile && f.extension == "mat" }.orEmpty()
+        assertTrue(
+            "assets/materials must not carry duplicate .mat copies: ${strayMats.map { it.name }}",
+            strayMats.isEmpty(),
+        )
     }
 
     @Test fun maskedAndLitBlendFogLiveInsideMaterialWithCorrectPostLightingBlending() {

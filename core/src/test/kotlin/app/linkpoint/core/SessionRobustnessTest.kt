@@ -142,10 +142,21 @@ class SessionRobustnessTest {
             assertSame("the old circuit is restored", original, s.currentCircuit)
             assertEquals("Testville", s.region.value?.name)
             // The silent socket did receive our attempt (so we really tried), and the old simulator still hears us.
-            silent.soTimeout = 2000
-            val got = DatagramPacket(ByteArray(2048), 2048)
-            silent.receive(got)
-            assertEquals(Msg.UseCircuitCode, PacketCodec.decode(got.data, got.length).messageId)
+            // Other circuit traffic (e.g. RetrieveInstantMessages) can reach the
+            // silent socket first, so drain datagrams until UseCircuitCode shows.
+            silent.soTimeout = 500
+            val seen = mutableListOf<Int>()
+            val deadline = System.nanoTime() + 8_000_000_000L
+            while (Msg.UseCircuitCode !in seen && System.nanoTime() < deadline) {
+                val got = DatagramPacket(ByteArray(2048), 2048)
+                try {
+                    silent.receive(got)
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                }
+                seen += PacketCodec.decode(got.data, got.length).messageId
+            }
+            assertTrue("UseCircuitCode among $seen", Msg.UseCircuitCode in seen)
             s.sendChat("still here")
             val _ = origin.awaitChat(timeoutMs = 8_000) { it == "still here" }
             s.logout()
@@ -487,6 +498,399 @@ class SessionRobustnessTest {
             )
             assertTrue(Llsd.NIL_UUID !in s.inventory.value.folders)
             assertTrue(recovery.telemetryLogs.value.any { it.code == "INVENTORY_RECORD_SKIPPED" })
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test fun inventoryFetchHandlesBenignRecordShapesWithoutSkipAlarm() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val rootId = UUID.fromString("00000000-0000-4000-8000-000000000001")
+            val childFolderId = UUID.fromString("00000000-0000-4000-8000-0000000000b1")
+            val validItemId = UUID.fromString("10000000-0000-4000-8000-0000000000b1")
+            val otherFolderItemId = UUID.fromString("10000000-0000-4000-8000-0000000000b2")
+            val http =
+                FakeHttp { url, _ ->
+                    when {
+                        url.endsWith("/seed") -> {
+                            HttpResponse(
+                                200,
+                                Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://caps.test/inv")).toByteArray(),
+                            )
+                        }
+
+                        url.endsWith("/inv") -> {
+                            HttpResponse(
+                                200,
+                                Llsd.toXml(
+                                    mapOf(
+                                        "folders" to listOf(
+                                            // Benign empty nil-UUID folder placeholder
+                                            mapOf(
+                                                "folder_id" to Llsd.NIL_UUID,
+                                                "categories" to emptyList<Any>(),
+                                                "items" to emptyList<Any>(),
+                                            ),
+                                            mapOf(
+                                                "folder_id" to rootId,
+                                                "categories" to listOf(
+                                                    // Benign self-echo of the fetched root folder
+                                                    mapOf(
+                                                        "category_id" to rootId,
+                                                        "parent_id" to Llsd.NIL_UUID,
+                                                        "name" to "My Inventory",
+                                                    ),
+                                                    // Benign empty nil-UUID category placeholder
+                                                    mapOf(
+                                                        "category_id" to Llsd.NIL_UUID,
+                                                        "parent_id" to rootId,
+                                                        "name" to "",
+                                                    ),
+                                                    // Real child folder
+                                                    mapOf(
+                                                        "category_id" to childFolderId,
+                                                        "parent_id" to rootId,
+                                                        "name" to "Real Child",
+                                                    ),
+                                                ),
+                                                "items" to listOf(
+                                                    // Benign empty nil-UUID item placeholder
+                                                    mapOf(
+                                                        "item_id" to Llsd.NIL_UUID,
+                                                        "parent_id" to rootId,
+                                                        "name" to "",
+                                                    ),
+                                                    // Real item
+                                                    mapOf(
+                                                        "item_id" to validItemId,
+                                                        "parent_id" to rootId,
+                                                        "name" to "Valid Item",
+                                                        "type" to "notecard",
+                                                        "inv_type" to "notecard",
+                                                    ),
+                                                ),
+                                            ),
+                                            mapOf(
+                                                "folder_id" to childFolderId,
+                                                "categories" to listOf(
+                                                    // Benign root folder record with zero parent UUID
+                                                    mapOf(
+                                                        "category_id" to rootId,
+                                                        "parent_id" to Llsd.NIL_UUID,
+                                                        "name" to "My Inventory",
+                                                    ),
+                                                ),
+                                                "items" to listOf(
+                                                    // Benign cross-folder item whose parent is another known folder in the batch
+                                                    mapOf(
+                                                        "item_id" to otherFolderItemId,
+                                                        "parent_id" to rootId,
+                                                        "name" to "Belongs To Root",
+                                                        "type" to "notecard",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ).toByteArray(),
+                            )
+                        }
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                }
+            val recovery = ErrorRecoveryManager(BasicNetworkMonitor(initialOnline = true), sc)
+            val s = ViewerSession(
+                http,
+                sc,
+                errorRecoveryManager = recovery,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            s.connect(
+                login(sim.socket.localPort, sim.agent, "http://caps.test/seed").copy(
+                    inventoryRootId = rootId.toString(),
+                    inventorySkeleton = listOf(
+                        app.linkpoint.core.model.InventoryFolder(
+                            id = rootId,
+                            parentId = null,
+                            name = "My Inventory",
+                            typeDefault = 8,
+                            version = 1,
+                        ),
+                    ),
+                ),
+            )
+            val _ = s.capabilities.awaitStateValue(timeoutMs = 8_000) { it["FetchInventoryDescendents2"] }
+            val beforeFolderCount = s.inventory.value.folders.size
+            s.fetchInventoryFolders(listOf(rootId, childFolderId))
+
+            val inv = s.inventory.value
+            assertEquals(beforeFolderCount + 1, inv.folders.size)
+            assertEquals(rootId, inv.folders[childFolderId]?.parentId)
+            assertEquals(null, inv.folders[rootId]?.parentId)
+            assertEquals(1, inv.items.values.sumOf { it.size })
+            assertEquals(listOf("Valid Item"), inv.items[rootId].orEmpty().map { it.name })
+            assertTrue(inv.items[childFolderId].orEmpty().isEmpty())
+            assertTrue(
+                "Benign record shapes must not emit INVENTORY_RECORD_SKIPPED",
+                recovery.telemetryLogs.value.none { it.code == "INVENTORY_RECORD_SKIPPED" },
+            )
+            assertTrue(
+                "Benign-only batch must not emit INVENTORY_RECORD_REPAIRED",
+                recovery.telemetryLogs.value.none { it.code == "INVENTORY_RECORD_REPAIRED" },
+            )
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test fun inventoryFetchRepairsNilAndStaleParentRecordsWithoutDropping() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val rootId = UUID.fromString("00000000-0000-4000-8000-000000000001")
+            val knownSiblingId = UUID.fromString("00000000-0000-4000-8000-0000000000c0")
+            val nilParentFolderId = UUID.fromString("00000000-0000-4000-8000-0000000000c1")
+            val selfParentFolderId = UUID.fromString("00000000-0000-4000-8000-0000000000c2")
+            val unknownParentFolderId = UUID.fromString("00000000-0000-4000-8000-0000000000c3")
+            val nestedKnownParentFolderId = UUID.fromString("00000000-0000-4000-8000-0000000000c4")
+            val nilParentItemId = UUID.fromString("10000000-0000-4000-8000-0000000000c1")
+            val unknownParentUuid = UUID.fromString("99999999-0000-4000-8000-000000000099")
+            val http =
+                FakeHttp { url, _ ->
+                    when {
+                        url.endsWith("/seed") -> {
+                            HttpResponse(
+                                200,
+                                Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://caps.test/inv")).toByteArray(),
+                            )
+                        }
+
+                        url.endsWith("/inv") -> {
+                            HttpResponse(
+                                200,
+                                Llsd.toXml(
+                                    mapOf(
+                                        "folders" to listOf(
+                                            mapOf(
+                                                "folder_id" to knownSiblingId,
+                                                "categories" to emptyList<Any>(),
+                                                "items" to emptyList<Any>(),
+                                            ),
+                                            mapOf(
+                                                "folder_id" to rootId,
+                                                "categories" to listOf(
+                                                    mapOf(
+                                                        "category_id" to nilParentFolderId,
+                                                        "parent_id" to Llsd.NIL_UUID,
+                                                        "name" to "Nil Parent Folder",
+                                                    ),
+                                                    mapOf(
+                                                        "category_id" to selfParentFolderId,
+                                                        "parent_id" to selfParentFolderId,
+                                                        "name" to "Self Parent Folder",
+                                                    ),
+                                                    mapOf(
+                                                        "category_id" to unknownParentFolderId,
+                                                        "parent_id" to unknownParentUuid,
+                                                        "name" to "Orphan Parent Folder",
+                                                    ),
+                                                    mapOf(
+                                                        "category_id" to nestedKnownParentFolderId,
+                                                        "parent_id" to knownSiblingId,
+                                                        "name" to "Known Other Parent Folder",
+                                                    ),
+                                                ),
+                                                "items" to listOf(
+                                                    mapOf(
+                                                        "item_id" to nilParentItemId,
+                                                        "parent_id" to Llsd.NIL_UUID,
+                                                        "name" to "Nil Parent Item",
+                                                        "type" to "notecard",
+                                                        "inv_type" to "notecard",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ).toByteArray(),
+                            )
+                        }
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                }
+            val recovery = ErrorRecoveryManager(BasicNetworkMonitor(initialOnline = true), sc)
+            val s = ViewerSession(
+                http,
+                sc,
+                errorRecoveryManager = recovery,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            s.connect(login(sim.socket.localPort, sim.agent, "http://caps.test/seed"))
+            val _ = s.capabilities.awaitStateValue(timeoutMs = 8_000) { it["FetchInventoryDescendents2"] }
+            val beforeFolderCount = s.inventory.value.folders.size
+            s.fetchInventoryFolders(listOf(rootId, knownSiblingId))
+
+            val inv = s.inventory.value
+            assertEquals(beforeFolderCount + 4, inv.folders.size)
+            assertEquals(rootId, inv.folders[nilParentFolderId]?.parentId)
+            assertEquals(rootId, inv.folders[selfParentFolderId]?.parentId)
+            assertEquals(rootId, inv.folders[unknownParentFolderId]?.parentId)
+            assertEquals(knownSiblingId, inv.folders[nestedKnownParentFolderId]?.parentId)
+            assertEquals(1, inv.items.values.sumOf { it.size })
+            val repairedItem = inv.items[rootId].orEmpty().single()
+            assertEquals(nilParentItemId, repairedItem.id)
+            assertEquals(rootId, repairedItem.parentId)
+
+            assertTrue(recovery.telemetryLogs.value.none { it.code == "INVENTORY_RECORD_SKIPPED" })
+            val repairedLog = recovery.telemetryLogs.value.firstOrNull { it.code == "INVENTORY_RECORD_REPAIRED" }
+            assertNotNull("Expected INVENTORY_RECORD_REPAIRED telemetry entry", repairedLog)
+            val details = repairedLog!!.details.orEmpty()
+            assertEquals("0", details["dropped_total"])
+            assertEquals("5", details["repaired_total"])
+            assertEquals("1", details["repaired.category_nil_parent_reparented"])
+            assertEquals("1", details["repaired.category_self_parent_reparented"])
+            assertEquals("1", details["repaired.category_known_parent_preserved"])
+            assertEquals("1", details["repaired.category_unknown_parent_reparented"])
+            assertEquals("1", details["repaired.item_nil_parent_reparented"])
+            val uuidRegex = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+            assertFalse("Telemetry message must not contain UUIDs: ${repairedLog.message}", uuidRegex.containsMatchIn(repairedLog.message))
+            assertTrue(
+                "Telemetry details must not contain UUIDs",
+                details.values.none { uuidRegex.containsMatchIn(it) },
+            )
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test fun inventoryFetchTelemetryBreaksDownDroppedRepairedAndBenignWithoutIds() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val rootId = UUID.fromString("00000000-0000-4000-8000-000000000001")
+            val repairedFolderId = UUID.fromString("00000000-0000-4000-8000-0000000000d1")
+            val repairedItemId = UUID.fromString("10000000-0000-4000-8000-0000000000d1")
+            val wrongParentItemId = UUID.fromString("10000000-0000-4000-8000-0000000000d2")
+            val unknownParentId = UUID.fromString("88888888-0000-4000-8000-000000000088")
+            val http =
+                FakeHttp { url, _ ->
+                    when {
+                        url.endsWith("/seed") -> {
+                            HttpResponse(
+                                200,
+                                Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://caps.test/inv")).toByteArray(),
+                            )
+                        }
+
+                        url.endsWith("/inv") -> {
+                            HttpResponse(
+                                200,
+                                Llsd.toXml(
+                                    mapOf(
+                                        "folders" to listOf(
+                                            // Dropped: non-map folder
+                                            "not-a-folder-map",
+                                            // Dropped: missing folder_id
+                                            mapOf("categories" to emptyList<Any>(), "items" to emptyList<Any>()),
+                                            // Dropped: nil folder_id with non-empty child payload
+                                            mapOf(
+                                                "folder_id" to Llsd.NIL_UUID,
+                                                "items" to listOf(mapOf("item_id" to UUID.randomUUID(), "name" to "Lost")),
+                                            ),
+                                            mapOf(
+                                                "folder_id" to rootId,
+                                                "categories" to listOf(
+                                                    // Benign: self-echo + empty nil placeholder
+                                                    mapOf("category_id" to rootId, "parent_id" to Llsd.NIL_UUID, "name" to "Root"),
+                                                    mapOf("category_id" to Llsd.NIL_UUID, "parent_id" to rootId, "name" to ""),
+                                                    // Repaired: nil parent
+                                                    mapOf("category_id" to repairedFolderId, "parent_id" to Llsd.NIL_UUID, "name" to "Repaired Folder"),
+                                                    // Dropped: non-map, missing id, named nil id
+                                                    42,
+                                                    mapOf("parent_id" to rootId, "name" to "Missing Id Folder"),
+                                                    mapOf("category_id" to Llsd.NIL_UUID, "parent_id" to rootId, "name" to "Named Nil Folder"),
+                                                ),
+                                                "items" to listOf(
+                                                    // Benign: empty nil placeholder
+                                                    mapOf("item_id" to Llsd.NIL_UUID, "parent_id" to rootId, "name" to ""),
+                                                    // Repaired: nil parent
+                                                    mapOf(
+                                                        "item_id" to repairedItemId,
+                                                        "parent_id" to Llsd.NIL_UUID,
+                                                        "name" to "Repaired Item",
+                                                        "type" to "notecard",
+                                                    ),
+                                                    // Dropped: non-map, missing id, named nil id, unknown parent mismatch
+                                                    "not-an-item-map",
+                                                    mapOf("parent_id" to rootId, "name" to "Missing Id Item", "type" to "notecard"),
+                                                    mapOf("item_id" to Llsd.NIL_UUID, "parent_id" to rootId, "name" to "Named Nil Item", "type" to "notecard"),
+                                                    mapOf(
+                                                        "item_id" to wrongParentItemId,
+                                                        "parent_id" to unknownParentId,
+                                                        "name" to "Unknown Parent Item",
+                                                        "type" to "notecard",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ).toByteArray(),
+                            )
+                        }
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                }
+            val recovery = ErrorRecoveryManager(BasicNetworkMonitor(initialOnline = true), sc)
+            val s = ViewerSession(
+                http,
+                sc,
+                errorRecoveryManager = recovery,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            s.connect(login(sim.socket.localPort, sim.agent, "http://caps.test/seed"))
+            val _ = s.capabilities.awaitStateValue(timeoutMs = 8_000) { it["FetchInventoryDescendents2"] }
+            val beforeFolderCount = s.inventory.value.folders.size
+            s.fetchInventoryFolder(rootId)
+
+            val inv = s.inventory.value
+            assertEquals(beforeFolderCount + 1, inv.folders.size)
+            assertEquals("Repaired Folder", inv.folders[repairedFolderId]?.name)
+            assertEquals(rootId, inv.folders[repairedFolderId]?.parentId)
+            assertEquals(1, inv.items.values.sumOf { it.size })
+            assertEquals(listOf("Repaired Item"), inv.items[rootId].orEmpty().map { it.name })
+
+            val skipLog = recovery.telemetryLogs.value.firstOrNull { it.code == "INVENTORY_RECORD_SKIPPED" }
+            assertNotNull("Expected INVENTORY_RECORD_SKIPPED telemetry entry", skipLog)
+            val details = skipLog!!.details.orEmpty()
+            assertEquals("10", details["dropped_total"])
+            assertEquals("2", details["repaired_total"])
+            assertEquals("3", details["benign_total"])
+            assertEquals("1", details["dropped.folder_not_map"])
+            assertEquals("1", details["dropped.folder_missing_id"])
+            assertEquals("1", details["dropped.folder_nil_id"])
+            assertEquals("1", details["dropped.category_not_map"])
+            assertEquals("1", details["dropped.category_missing_id"])
+            assertEquals("1", details["dropped.category_nil_id"])
+            assertEquals("1", details["dropped.item_not_map"])
+            assertEquals("1", details["dropped.item_missing_id"])
+            assertEquals("1", details["dropped.item_nil_id"])
+            assertEquals("1", details["dropped.item_parent_mismatch"])
+            assertEquals("1", details["repaired.category_nil_parent_reparented"])
+            assertEquals("1", details["repaired.item_nil_parent_reparented"])
+            assertEquals("1", details["benign.category_self_echo"])
+            assertEquals("1", details["benign.category_nil_placeholder"])
+            assertEquals("1", details["benign.item_nil_placeholder"])
+            assertTrue(skipLog.message.contains("dropped:"))
+            assertTrue(skipLog.message.contains("repaired: 2"))
+            assertTrue(skipLog.message.contains("benign: 3"))
+            val uuidRegex = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+            assertFalse("Telemetry message must not contain UUIDs: ${skipLog.message}", uuidRegex.containsMatchIn(skipLog.message))
+            assertTrue(
+                "Telemetry details must not contain UUIDs",
+                details.values.none { uuidRegex.containsMatchIn(it) },
+            )
             s.logout()
             sc.cancel()
         }

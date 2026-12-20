@@ -1,24 +1,30 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.AnimFetcher
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.BundledAnims
+import app.linkpoint.core.scene.CameraPose
+import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.LlMesh
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.MeshSkinner
 import app.linkpoint.core.scene.PCode
 import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.Ray3
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SculptInfo
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.WorldPicker
 import app.linkpoint.viewer.world.gles.GlesDrawnObject
 import app.linkpoint.viewer.world.gles.updateGlesObjectTransform
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
 import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
+import app.linkpoint.viewer.world.shared.SharedSceneCuller
 import app.linkpoint.viewer.world.shared.SharedWorldPickingSupport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -665,5 +671,220 @@ class AnimeshControllerAndPickingTest {
         } finally {
             pool.shutdown()
         }
+    }
+
+    @Test
+    fun sharedSceneCullerAnchorsOffsetAnimeshChildMeshAtRootInLinearAndIndexedPasses() {
+        val scene = SceneStore()
+        val meshId = UUID.randomUUID()
+        val root = SimObject(
+            localId = 100L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.PRIM,
+            isAnimesh = true,
+            position = Vec3(128f, 145f, 25f),
+            scale = Vec3(1f, 1f, 1f),
+            sculpt = SculptInfo(meshId, type = 5),
+        )
+        // Child prim offset sits far behind the camera (-40m Y), well outside the forward frustum,
+        // while the Animesh root is directly in front of the camera.
+        val riggedChildMesh = SimObject(
+            localId = 101L,
+            fullId = UUID.randomUUID(),
+            parentId = 100L,
+            pcode = PCode.PRIM,
+            isAnimesh = false,
+            position = Vec3(0f, -40f, 0f),
+            scale = Vec3(0.5f, 0.5f, 0.5f),
+            sculpt = SculptInfo(meshId, type = 5),
+        )
+        // Non-mesh child prim at the same off-frustum offset must still be culled at its own position.
+        val rigidChildPrim = SimObject(
+            localId = 102L,
+            fullId = UUID.randomUUID(),
+            parentId = 100L,
+            pcode = PCode.PRIM,
+            isAnimesh = false,
+            position = Vec3(0f, -40f, 0f),
+            scale = Vec3(0.5f, 0.5f, 0.5f),
+        )
+        scene.putForTest(root)
+        scene.putForTest(riggedChildMesh)
+        scene.putForTest(rigidChildPrim)
+
+        val camPose = CameraPose(
+            eye = Vec3(128f, 128f, 25f),
+            center = Vec3(128f, 145f, 25f),
+            up = Vec3(0f, 0f, 1f),
+            fovYDegrees = 60f,
+        )
+        val culler = FrustumCuller.fromCamera(camPose, aspect = 16f / 9f, near = 0.1f, far = 128f)
+        val filter = RenderDebugFilter()
+
+        val indexed = SharedSceneCuller.collectCandidates(
+            scene = scene,
+            camX = camPose.eye.x,
+            camY = camPose.eye.y,
+            camZ = camPose.eye.z,
+            drawDistanceMeters = 128f,
+            culler = culler,
+            filter = filter,
+            selfLocalId = null,
+            isMouselook = false,
+            waterHiddenLocalIds = emptySet(),
+            isJellyDolled = { false },
+        )
+        val indexedIds = indexed.candidates.map { it.obj.localId }.toSet()
+        assertTrue("Indexed pass must keep Animesh root visible", 100L in indexedIds)
+        assertTrue("Indexed pass must keep offset Animesh child mesh visible via animeshRoot", 101L in indexedIds)
+        assertFalse("Indexed pass must still cull non-mesh child prim behind camera", 102L in indexedIds)
+
+        val linear = SharedSceneCuller.collectCandidates(
+            all = scene.snapshot(),
+            scene = scene,
+            camX = camPose.eye.x,
+            camY = camPose.eye.y,
+            camZ = camPose.eye.z,
+            drawDistanceMeters = 128f,
+            culler = culler,
+            filter = filter,
+            selfLocalId = null,
+            isMouselook = false,
+            waterHiddenLocalIds = emptySet(),
+            isJellyDolled = { false },
+        )
+        val linearIds = linear.candidates.map { it.obj.localId }.toSet()
+        assertTrue("Linear pass must keep Animesh root visible", 100L in linearIds)
+        assertTrue("Linear pass must keep offset Animesh child mesh visible via animeshRoot", 101L in linearIds)
+        assertFalse("Linear pass must still cull non-mesh child prim behind camera", 102L in linearIds)
+    }
+
+    @Test
+    fun worldPickerHitsLargePosedAnimeshBeyondThreePointSixMetersWithPickingSupportBounds() {
+        val scene = SceneStore()
+        val pool = SharedRenderResourcePool()
+        val meshId = UUID.randomUUID()
+        // Wingtip triangle positioned in local space around joint mWing1Left (0, 0, 0) in bind space;
+        // posed joint offset shifts mWing1Left to +4.2m along +X (total span > 3.6m).
+        val wingFace = MeshFace(
+            faceIndex = 0,
+            positions = floatArrayOf(
+                -0.4f, 0f, -0.4f,
+                0.4f, 0f, -0.4f,
+                0f, 0f, 0.5f,
+            ),
+            normals = floatArrayOf(
+                0f, -1f, 0f,
+                0f, -1f, 0f,
+                0f, -1f, 0f,
+            ),
+            uvs = floatArrayOf(0f, 0f, 1f, 0f, 0.5f, 1f),
+            indices = intArrayOf(0, 1, 2),
+            skinJoints = intArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            skinWeights = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f),
+        )
+        val wingSkin = sampleSkin(jointName = "mTail1")
+        val decodedWing = LlMesh.Decoded(
+            lod = "high_lod",
+            faces = listOf(wingFace),
+            hasSkin = true,
+            skin = wingSkin,
+        )
+
+        val dragonRoot = SimObject(
+            localId = 200L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.PRIM,
+            isAnimesh = true,
+            position = Vec3(128f, 140f, 25f),
+            scale = Vec3(1f, 1f, 1f),
+            sculpt = SculptInfo(meshId, type = 5),
+        )
+        scene.putForTest(dragonRoot)
+
+        val largePose = AvatarRig.computeAnimeshPose(
+            jointPosOverrides = mapOf("mTail1" to Vec3(4.2f, 0f, 0f)),
+        )
+        val tailJointPos = largePose.jointPosition("mTail1")
+        assertTrue("Posed tail joint must extend beyond 3.6m", tailJointPos.x > 3.6f)
+
+        val support = SharedWorldPickingSupport(
+            scene = scene,
+            sharedPool = pool,
+            lodFactorProvider = { 1.0f },
+            peekMesh = { id, _ -> if (id == meshId) decodedWing else null },
+            requestMesh = {},
+            requestSculpt = { false },
+            peekSculpt = { null },
+            animeshPoseProvider = { rootId -> if (rootId == 200L) largePose else null },
+        )
+
+        try {
+            val extents = support.riggedHalfExtentsForObject(dragonRoot)
+            assertNotNull(extents)
+            assertTrue("Posed half-extents must exceed 3.6m along X (got ${extents!!.x})", extents.x > 3.6f)
+
+            val ray = Ray3(
+                origin = Vec3(128f + tailJointPos.x, 132f, 25f + tailJointPos.z),
+                dir = Vec3(0f, 1f, 0f),
+            )
+            val hit = WorldPicker.pick(
+                ray = ray,
+                scene = scene,
+                geometryProvider = support::cpuFacesForPick,
+                transformProvider = support::pickTransformForObject,
+                isRiggedProvider = support::isRiggedMeshObject,
+                riggedHalfExtentsProvider = support::riggedHalfExtentsForObject,
+            )
+            assertNotNull("WorldPicker.pick must hit posed Animesh limb beyond 3.6m", hit)
+            assertEquals(200L, hit!!.obj.localId)
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    @Test
+    fun poseCoordinatorClearRemovesAvatarAndAnimeshPelvisOffsets() {
+        val scene = SceneStore()
+        val coordinator = SharedAvatarPoseCoordinator()
+        val meshId = UUID.randomUUID()
+        val avatar = SimObject(
+            localId = 301L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.AVATAR,
+            position = Vec3(128f, 128f, 25f),
+            scale = Vec3(0.5f, 0.5f, 1.8f),
+        )
+        val animesh = SimObject(
+            localId = 302L,
+            fullId = UUID.randomUUID(),
+            pcode = PCode.PRIM,
+            isAnimesh = true,
+            position = Vec3(130f, 128f, 25f),
+            sculpt = SculptInfo(meshId, type = 5),
+        )
+        scene.putForTest(avatar)
+        scene.putForTest(animesh)
+
+        coordinator.updatePoses(scene = scene, dt = 0.016f, nowNanos = 1_000_000_000L)
+        val skinWithPelvis = LlMesh.MeshSkin(
+            jointNames = listOf("mPelvis"),
+            bindShape = identityMat4(),
+            inverseBind = listOf(identityMat4()),
+            altInverseBind = null,
+            pelvisOffset = 0.35f,
+        )
+        coordinator.updateJointOverrides(
+            avatarSkins = mapOf(301L to listOf(skinWithPelvis)),
+            animeshSkins = mapOf(302L to listOf(skinWithPelvis)),
+        )
+        assertEquals(0.35f, coordinator.stateFor(301L)!!.pelvisOffsetZ, 1e-5f)
+        assertEquals(0.35f, coordinator.animeshStateFor(302L)!!.pelvisOffsetZ, 1e-5f)
+
+        // After clear(), recreating states for the same localIds must start with zero pelvisOffsetZ.
+        coordinator.clear()
+        coordinator.updatePoses(scene = scene, dt = 0.016f, nowNanos = 2_000_000_000L)
+        assertEquals(0f, coordinator.stateFor(301L)!!.pelvisOffsetZ, 1e-5f)
+        assertEquals(0f, coordinator.animeshStateFor(302L)!!.pelvisOffsetZ, 1e-5f)
     }
 }

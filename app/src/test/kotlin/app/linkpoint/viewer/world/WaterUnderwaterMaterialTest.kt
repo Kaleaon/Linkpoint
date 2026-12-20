@@ -54,17 +54,24 @@ class WaterUnderwaterMaterialTest {
         assertTrue("uFogDensity", src.contains("{ type : float,  name : uFogDensity }"))
         assertTrue("uFogKS", src.contains("{ type : float,  name : uFogKS }"))
         assertTrue("uWaterHeight", src.contains("{ type : float,  name : uWaterHeight }"))
-        assertTrue("uCameraPos", src.contains("{ type : float3, name : uCameraPos }"))
         assertTrue("uSurfaceAmbient", src.contains("{ type : float3, name : uSurfaceAmbient }"))
         assertTrue("uLightColor", src.contains("{ type : float3, name : uLightColor }"))
+        assertFalse("underwater.mat must not declare mono uCameraPos uniform", src.contains("uCameraPos"))
+        assertTrue(
+            "underwater.mat must use Filament per-view getWorldCameraPosition()",
+            src.contains("getWorldCameraPosition()"),
+        )
     }
 
     @Test fun fogTermPresent() {
         // getWaterFogViewNoClip (waterFogF.glsl:40-73), ported from
         // WaterFog.kt: F = 0.98, t1/t2/t3, L with the 1/1.7 exponent, D.
         assertTrue("t1", src.contains("float t1 = -kd * pow(0.98, ks * e0);"))
+        assertTrue("t2 signed", src.contains("float t2 = kd + ks * es;"))
+        assertFalse("t2 not clamped to positive 1e-4", src.contains("max(kd + ks * es, 1e-4)"))
         assertTrue("t3", src.contains("float t3 = pow(0.98, t2 * l) - 1.0;"))
-        assertTrue("L exponent 1/1.7", src.contains("pow(clamp(t1 / t2 * t3, 0.0, 1.0), 1.0 / 1.7)"))
+        assertTrue("near-zero guard", src.contains("float inscatter = abs(t2) < 1e-4 ? t1 * l * log(0.98) : t1 / t2 * t3;"))
+        assertTrue("L exponent 1/1.7", src.contains("pow(clamp(inscatter, 0.0, 1.0), 1.0 / 1.7)"))
         assertTrue("D attenuation", src.contains("float fogD = pow(0.98, l * kd);"))
         // Volumetric lighting (spec §3 `V`, Phase 5 track): the fog term
         // is scaled by 1 + V * volumetric — V = 0 (or absent) is exactly

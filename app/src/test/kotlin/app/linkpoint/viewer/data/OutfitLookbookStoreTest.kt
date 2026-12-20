@@ -4,9 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.cache.GridCacheKey
+import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.ui.resolveOutfitThumbnailBitmap
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -248,5 +252,349 @@ class OutfitLookbookStoreTest {
 
         val _ = prefs.removeCustomGrid(customGrid.key)
         assertTrue(store.loadOutfitMetadata(customScope).isEmpty())
+    }
+
+    @Test
+    fun perAccountFileCapAndGlobalByteCapEvictOldestUnpinnedThumbnailsFirst() {
+        val cappedRoot = tempFolder.newFolder("outfit_lookbook_capped")
+        val cappedStore = OutfitLookbookStore(
+            rootDir = cappedRoot,
+            prefs = prefs,
+            maxTotalBytes = 512L,
+            maxFilesPerAccount = 2,
+        )
+        val scope = prefs.canonicalAccountScope(Grid.AGNI.key, "Cap Tester")
+        val pinnedOld = UUID.randomUUID()
+        val unpinnedOld = UUID.randomUUID()
+        val unpinnedNew = UUID.randomUUID()
+        val payload = ByteArray(128) { 0x2A }
+
+        val _ = cappedStore.setPinned(scope, pinnedOld, pinned = true)
+        assertTrue(cappedStore.saveThumbnailBytes(scope, pinnedOld, payload))
+        val _ = cappedStore.thumbnailFile(scope, pinnedOld).setLastModified(1_000L)
+
+        assertTrue(cappedStore.saveThumbnailBytes(scope, unpinnedOld, payload))
+        val _ = cappedStore.thumbnailFile(scope, unpinnedOld).setLastModified(2_000L)
+
+        // Third thumbnail exceeds per-account cap of 2; unpinnedOld must be evicted while pinnedOld survives.
+        assertTrue(cappedStore.saveThumbnailBytes(scope, unpinnedNew, payload))
+
+        assertTrue("Pinned favorite thumbnail must survive per-account cap eviction", cappedStore.hasThumbnail(scope, pinnedOld))
+        assertFalse("Oldest unpinned thumbnail must be evicted when over per-account file cap", cappedStore.hasThumbnail(scope, unpinnedOld))
+        assertTrue("Newly saved thumbnail must be retained", cappedStore.hasThumbnail(scope, unpinnedNew))
+        assertEquals(256L, cappedStore.totalBytesOnDisk())
+    }
+
+    @Test
+    fun updateLimitsAndReclaimBytesPreservePinnedFavoritesLongest() {
+        val reclaimRoot = tempFolder.newFolder("outfit_lookbook_reclaim")
+        val reclaimStore = OutfitLookbookStore(
+            rootDir = reclaimRoot,
+            prefs = prefs,
+            maxTotalBytes = 4_096L,
+            maxFilesPerAccount = 16,
+        )
+        val scopeA = prefs.canonicalAccountScope(Grid.AGNI.key, "Reclaim Alice")
+        val scopeB = prefs.canonicalAccountScope(Grid.AGNI.key, "Reclaim Bob")
+        val pinnedA = UUID.randomUUID()
+        val unpinnedA = UUID.randomUUID()
+        val unpinnedB = UUID.randomUUID()
+        val payload = ByteArray(300) { 0x11 }
+
+        val _ = reclaimStore.setPinned(scopeA, pinnedA, pinned = true)
+        assertTrue(reclaimStore.saveThumbnailBytes(scopeA, pinnedA, payload))
+        val _ = reclaimStore.thumbnailFile(scopeA, pinnedA).setLastModified(1_000L)
+
+        assertTrue(reclaimStore.saveThumbnailBytes(scopeA, unpinnedA, payload))
+        val _ = reclaimStore.thumbnailFile(scopeA, unpinnedA).setLastModified(2_000L)
+
+        assertTrue(reclaimStore.saveThumbnailBytes(scopeB, unpinnedB, payload))
+        val _ = reclaimStore.thumbnailFile(scopeB, unpinnedB).setLastModified(3_000L)
+
+        assertEquals(900L, reclaimStore.totalBytesOnDisk())
+
+        // Reclaim 300 bytes -> must delete oldest unpinned (unpinnedA) and preserve pinnedA & unpinnedB.
+        val reclaimed = reclaimStore.reclaimBytes(300L)
+        assertEquals(1, reclaimed.filesRemoved)
+        assertEquals(300L, reclaimed.bytesFreed)
+        assertTrue(reclaimStore.hasThumbnail(scopeA, pinnedA))
+        assertFalse(reclaimStore.hasThumbnail(scopeA, unpinnedA))
+        assertTrue(reclaimStore.hasThumbnail(scopeB, unpinnedB))
+
+        // Downgrading limits to 350 bytes must evict unpinnedB and keep pinnedA.
+        reclaimStore.updateLimits(maxTotalBytes = 350L, maxFilesPerAccount = 4)
+        assertEquals(300L, reclaimStore.totalBytesOnDisk())
+        assertTrue(reclaimStore.hasThumbnail(scopeA, pinnedA))
+        assertFalse(reclaimStore.hasThumbnail(scopeB, unpinnedB))
+    }
+
+    @Test
+    fun saveSyncedThumbnailPersistsAssetIdSidecarAndLocalSaveInvalidatesIt() {
+        val accountScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Sync Resident")
+        val outfitId = UUID.randomUUID()
+        val syncedAssetId = UUID.fromString("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        val bmp = Bitmap.createBitmap(128, 96, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.MAGENTA)
+        }
+        try {
+            assertNull(store.loadSyncedThumbnailAssetId(accountScope, outfitId))
+            assertTrue(store.saveSyncedThumbnail(accountScope, outfitId, syncedAssetId, bmp))
+            assertTrue(store.hasThumbnail(accountScope, outfitId))
+            assertEquals(syncedAssetId, store.loadSyncedThumbnailAssetId(accountScope, outfitId))
+
+            // Saving a local-only preview replaces the synced sidecar with LocalOverride(null)
+            assertTrue(store.saveThumbnail(accountScope, outfitId, bmp))
+            assertTrue(store.hasThumbnail(accountScope, outfitId))
+            assertNull(store.loadSyncedThumbnailAssetId(accountScope, outfitId))
+            assertEquals(
+                OutfitThumbnailProvenance.LocalOverride(overriddenRemoteAssetId = null),
+                store.loadThumbnailProvenance(accountScope, outfitId),
+            )
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun saveThumbnailRecordsLocalOverrideForActiveRemoteAssetId() {
+        val accountScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Override Resident")
+        val outfitId = UUID.randomUUID()
+        val remoteAssetId = UUID.fromString("22222222-3333-4444-8555-666666666666")
+        val bmp = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.GREEN)
+        }
+        try {
+            assertTrue(
+                store.saveThumbnail(
+                    accountScope = accountScope,
+                    folderId = outfitId,
+                    source = bmp,
+                    overriddenRemoteAssetId = remoteAssetId,
+                ),
+            )
+            assertEquals(
+                OutfitThumbnailProvenance.LocalOverride(overriddenRemoteAssetId = remoteAssetId),
+                store.loadThumbnailProvenance(accountScope, outfitId),
+            )
+            assertNull(store.loadSyncedThumbnailAssetId(accountScope, outfitId))
+
+            // NULL_UUID is normalized to null
+            assertTrue(
+                store.saveThumbnail(
+                    accountScope = accountScope,
+                    folderId = outfitId,
+                    source = bmp,
+                    overriddenRemoteAssetId = Messages.NULL_UUID,
+                ),
+            )
+            assertEquals(
+                OutfitThumbnailProvenance.LocalOverride(overriddenRemoteAssetId = null),
+                store.loadThumbnailProvenance(accountScope, outfitId),
+            )
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun resolverPreservesLocalOverrideUntilRemoteAssetChangesAndEvictsClearedSyncedCache() = runTest {
+        val accountScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Resolver Resident")
+        val outfitId = UUID.randomUUID()
+        val remoteAssetA = UUID.fromString("aaaaaaaa-1111-4222-8333-444444444444")
+        val remoteAssetB = UUID.fromString("bbbbbbbb-1111-4222-8333-444444444444")
+        val localBmp = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.GREEN)
+        }
+        val remoteTextureB = solidRgbaTexture(width = 16, height = 12, r = 0, g = 0, b = 255)
+        try {
+            // 1. Save local override while remoteAssetA is active -> resolver returns local bitmap and skips remote fetch.
+            assertTrue(
+                store.saveThumbnail(
+                    accountScope = accountScope,
+                    folderId = outfitId,
+                    source = localBmp,
+                    overriddenRemoteAssetId = remoteAssetA,
+                ),
+            )
+            var fetchCount = 0
+            val keptLocal = resolveOutfitThumbnailBitmap(
+                store = store,
+                accountScope = accountScope,
+                folderId = outfitId,
+                remoteTextureId = remoteAssetA,
+                fetchRemoteTexture = {
+                    fetchCount++
+                    remoteTextureB
+                },
+            )
+            assertNotNull(keptLocal)
+            assertEquals(0, fetchCount)
+            assertEquals(
+                OutfitThumbnailProvenance.LocalOverride(remoteAssetA),
+                store.loadThumbnailProvenance(accountScope, outfitId),
+            )
+            keptLocal?.recycle()
+
+            // 2. Remote texture changes to remoteAssetB -> resolver fetches B and saves it as Synced(B).
+            val fetchedB = resolveOutfitThumbnailBitmap(
+                store = store,
+                accountScope = accountScope,
+                folderId = outfitId,
+                remoteTextureId = remoteAssetB,
+                fetchRemoteTexture = { id ->
+                    fetchCount++
+                    assertEquals(remoteAssetB, id)
+                    remoteTextureB
+                },
+            )
+            assertNotNull(fetchedB)
+            assertEquals(1, fetchCount)
+            assertEquals(
+                OutfitThumbnailProvenance.Synced(remoteAssetB),
+                store.loadThumbnailProvenance(accountScope, outfitId),
+            )
+            fetchedB?.recycle()
+
+            // 3. Remote texture cleared to null on a Synced cache -> resolver deletes stale WebP & sidecar and returns null.
+            val afterClear = resolveOutfitThumbnailBitmap(
+                store = store,
+                accountScope = accountScope,
+                folderId = outfitId,
+                remoteTextureId = null,
+                fetchRemoteTexture = {
+                    fetchCount++
+                    null
+                },
+            )
+            assertNull(afterClear)
+            assertFalse(store.hasThumbnail(accountScope, outfitId))
+            assertNull(store.loadThumbnailProvenance(accountScope, outfitId))
+
+            // 4. Remote texture null on a LocalOverride -> keeps local bitmap.
+            assertTrue(
+                store.saveThumbnail(
+                    accountScope = accountScope,
+                    folderId = outfitId,
+                    source = localBmp,
+                    overriddenRemoteAssetId = remoteAssetB,
+                ),
+            )
+            val localAfterRemoteClear = resolveOutfitThumbnailBitmap(
+                store = store,
+                accountScope = accountScope,
+                folderId = outfitId,
+                remoteTextureId = null,
+                fetchRemoteTexture = { null },
+            )
+            assertNotNull(localAfterRemoteClear)
+            assertTrue(store.hasThumbnail(accountScope, outfitId))
+            localAfterRemoteClear?.recycle()
+
+            // 5. Legacy sidecar-less .webp file -> treated as local preview when remote is null (never deleted).
+            assertTrue(store.thumbnailAssetIdFile(accountScope, outfitId).delete())
+            assertNull(store.loadThumbnailProvenance(accountScope, outfitId))
+            val legacyLocal = resolveOutfitThumbnailBitmap(
+                store = store,
+                accountScope = accountScope,
+                folderId = outfitId,
+                remoteTextureId = null,
+                fetchRemoteTexture = { null },
+            )
+            assertNotNull(legacyLocal)
+            assertTrue(store.hasThumbnail(accountScope, outfitId))
+            legacyLocal?.recycle()
+        } finally {
+            localBmp.recycle()
+        }
+    }
+
+    private fun solidRgbaTexture(
+        width: Int,
+        height: Int,
+        r: Int,
+        g: Int,
+        b: Int,
+    ): TextureData {
+        val rgba = ByteArray(width * height * 4)
+        var i = 0
+        while (i < rgba.size) {
+            rgba[i] = r.toByte()
+            rgba[i + 1] = g.toByte()
+            rgba[i + 2] = b.toByte()
+            rgba[i + 3] = 0xFF.toByte()
+            i += 4
+        }
+        return TextureData(
+            width = width,
+            height = height,
+            hasAlpha = false,
+            levels = listOf(rgba),
+        )
+    }
+
+    @Test
+    fun deleteThumbnailRemovesWebpAndSyncedAssetIdSidecar() {
+        val accountScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Clear Resident")
+        val outfitId = UUID.randomUUID()
+        val syncedAssetId = UUID.fromString("11111111-2222-4333-8444-555555555555")
+        val bmp = Bitmap.createBitmap(80, 60, Bitmap.Config.ARGB_8888)
+        try {
+            assertTrue(store.saveSyncedThumbnail(accountScope, outfitId, syncedAssetId, bmp))
+        } finally {
+            bmp.recycle()
+        }
+
+        assertTrue(store.hasThumbnail(accountScope, outfitId))
+        assertEquals(syncedAssetId, store.loadSyncedThumbnailAssetId(accountScope, outfitId))
+
+        val _ = store.deleteThumbnail(accountScope, outfitId)
+        assertFalse(store.hasThumbnail(accountScope, outfitId))
+        assertNull(store.loadSyncedThumbnailAssetId(accountScope, outfitId))
+    }
+
+    @Test
+    fun perGridBytesOnDiskGroupsDirectAndCanonicalAccountScopesAndClearAllGridsRemovesAllThumbnails() {
+        val customGrid = Grid(
+            key = "custom_lookbook_scope_grid",
+            label = "Custom Lookbook Grid",
+            loginUrl = "https://custom-lookbook.example.test:8002/login",
+        )
+        val _ = prefs.addCustomGrid(customGrid)
+        val customGridCacheKey = GridCacheKey.fromGrid(customGrid)
+
+        val agniAlice = prefs.canonicalAccountScope(Grid.AGNI.key, "Alice Resident")
+        val agniBob = prefs.canonicalAccountScope(Grid.AGNI.key, "Bob Resident")
+        val agniDirect = Grid.AGNI.key
+        val osgridAlice = prefs.canonicalAccountScope(Grid.OSGRID.key, "Alice Resident")
+        val customAlice = prefs.canonicalAccountScope(customGrid.key, "Alice Resident")
+
+        val payload100 = ByteArray(100) { 0x11 }
+        val payload250 = ByteArray(250) { 0x22 }
+        val payload400 = ByteArray(400) { 0x33 }
+        val payload500 = ByteArray(500) { 0x44 }
+
+        assertTrue(store.saveThumbnailBytes(agniAlice, UUID.randomUUID(), payload100))
+        assertTrue(store.saveThumbnailBytes(agniBob, UUID.randomUUID(), payload250))
+        assertTrue(store.saveThumbnailBytes(agniDirect, UUID.randomUUID(), payload100))
+        assertTrue(store.saveThumbnailBytes(osgridAlice, UUID.randomUUID(), payload400))
+        assertTrue(store.saveThumbnailBytes(customAlice, UUID.randomUUID(), payload500))
+
+        val perGrid = store.perGridBytesOnDisk()
+        assertEquals(450L, perGrid[Grid.AGNI.key])
+        assertEquals(400L, perGrid[Grid.OSGRID.key])
+        assertEquals(500L, perGrid[customGridCacheKey])
+        assertEquals(store.totalBytesOnDisk(), perGrid.values.sum())
+
+        // Clearing a single grid removes both direct <safeGrid> and canonical <safeGrid>_<accountHash> dirs.
+        assertEquals(3, store.clearGrid(Grid.AGNI.key))
+        val afterAgniClear = store.perGridBytesOnDisk()
+        assertNull(afterAgniClear[Grid.AGNI.key])
+        assertEquals(400L, afterAgniClear[Grid.OSGRID.key])
+        assertEquals(500L, afterAgniClear[customGridCacheKey])
+
+        // Clearing all grids removes all remaining thumbnail directories.
+        assertEquals(2, store.clearAllGrids())
+        assertTrue(store.perGridBytesOnDisk().isEmpty())
+        assertEquals(0L, store.totalBytesOnDisk())
     }
 }

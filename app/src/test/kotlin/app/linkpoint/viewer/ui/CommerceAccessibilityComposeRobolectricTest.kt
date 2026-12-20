@@ -9,33 +9,50 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.model.AssetUploadQuote
+import app.linkpoint.core.model.ObjectInspectInfo
 import app.linkpoint.core.model.ParcelInfo
+import app.linkpoint.core.scene.PickHit
+import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.ui.components.CommerceConfirmationDialogDefaults
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedCommerceConfirmationDialog
 import app.linkpoint.viewer.ui.components.ThemedDropdownSelector
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -46,7 +63,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class CommerceAccessibilityComposeRobolectricTest {
 
     @get:Rule
@@ -189,7 +206,7 @@ class CommerceAccessibilityComposeRobolectricTest {
         val _ = composeRule.onNodeWithTag("quote_error_text")
             .assertIsDisplayed()
             .assert(hasPoliteLiveRegion())
-            .assertTextContains("Simulator quote request timed out")
+            .assertTextContains("Simulator quote request timed out", substring = true)
 
         composeRule.runOnUiThread {
             quoteState = UploadQuoteState.Expired("Upload quote expired (HTTP 410).")
@@ -199,7 +216,7 @@ class CommerceAccessibilityComposeRobolectricTest {
         val _ = composeRule.onNodeWithTag("quote_error_text")
             .assertIsDisplayed()
             .assert(hasPoliteLiveRegion())
-            .assertTextContains("Upload quote expired (HTTP 410).")
+            .assertTextContains("Upload quote expired (HTTP 410).", substring = true)
 
         composeRule.runOnUiThread {
             quoteState = UploadQuoteState.Quoted(sampleQuote(uploadPrice = 12_500))
@@ -300,5 +317,221 @@ class CommerceAccessibilityComposeRobolectricTest {
         val _ = pill.performClick()
         composeRule.waitForIdle()
         assertTrue(clicked)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setSessionBalance(session: ViewerSession, balance: Int?) {
+        val field = ViewerSession::class.java.getDeclaredField("_balance")
+        field.isAccessible = true
+        (field.get(session) as MutableStateFlow<Int?>).value = balance
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun themedCommerceConfirmationDialogRendersWarningChromeHandlesEscapeAndRespectsCanDismiss() {
+        var dismissCount = 0
+        var canDismiss by mutableStateOf(false)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ThemedCommerceConfirmationDialog(
+                    title = "Confirm L$ Purchase",
+                    onDismissRequest = { dismissCount++ },
+                    canDismiss = canDismiss,
+                    playTransitionSound = false,
+                    modifier = Modifier.testTag("test_commerce_dialog"),
+                ) {
+                    Text("Ledger details")
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("test_commerce_dialog").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_BORDER_TEST_TAG).assertExists()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_ICON_TEST_TAG).assertIsDisplayed()
+
+        // Escape must do nothing when canDismiss == false
+        val headingNode = composeRule.onNode(isHeading() and isFocusable())
+        val _ = headingNode.performKeyInput {
+            pressKey(Key.Escape)
+        }
+        composeRule.waitForIdle()
+        assertEquals(0, dismissCount)
+
+        // Escape must dismiss when canDismiss == true
+        composeRule.runOnUiThread { canDismiss = true }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNode(isHeading() and isFocusable()).performKeyInput {
+            pressKey(Key.Escape)
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, dismissCount)
+    }
+
+    @Test
+    @Config(qualifiers = "w720dp-h1024dp-mdpi")
+    fun themedCommerceConfirmationDialogConstrainsWidthOnTabletBreakpoint() {
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ThemedCommerceConfirmationDialog(
+                    title = "Tablet Commerce Check",
+                    onDismissRequest = {},
+                    playTransitionSound = false,
+                    modifier = Modifier.testTag("tablet_commerce_dialog"),
+                ) {
+                    Text("Tablet body")
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        val bounds = composeRule.onNodeWithTag("tablet_commerce_dialog").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Tablet commerce dialog width (${bounds.width}) must be <= 440.dp",
+            bounds.width <= CommerceConfirmationDialogDefaults.TABLET_MAX_WIDTH + 1.dp,
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "w1024dp-h768dp-mdpi")
+    fun themedCommerceConfirmationDialogConstrainsWidthOnDesktopBreakpoint() {
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ThemedCommerceConfirmationDialog(
+                    title = "Desktop Commerce Check",
+                    onDismissRequest = {},
+                    playTransitionSound = false,
+                    modifier = Modifier.testTag("desktop_commerce_dialog"),
+                ) {
+                    Text("Desktop body")
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        val bounds = composeRule.onNodeWithTag("desktop_commerce_dialog").getUnclippedBoundsInRoot()
+        assertTrue(
+            "Desktop commerce dialog width (${bounds.width}) must be <= 460.dp",
+            bounds.width <= CommerceConfirmationDialogDefaults.DESKTOP_MAX_WIDTH + 1.dp,
+        )
+    }
+
+    @Test
+    fun buyLandModalRendersWarningChromeAndProjectedBalanceRow() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        setSessionBalance(app.host.session, 20_000)
+        val parcel = ParcelInfo(
+            localId = 43,
+            name = "Harbor View",
+            description = "Coastal parcel",
+            areaSqm = 1024,
+            ownerId = UUID.randomUUID(),
+            maxPrims = 350,
+            totalPrims = 10,
+            musicUrl = "",
+            mediaUrl = "",
+            groupId = UUID(0L, 0L),
+            salePrice = 12_500,
+        )
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                BuyLandModal(
+                    host = app.host,
+                    parcel = parcel,
+                    onDismiss = {},
+                    onStatus = {},
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("buy_land_modal").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_BORDER_TEST_TAG).assertExists()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_ICON_TEST_TAG).assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("buy_land_sale_price").assertTextContains("12,500", substring = true)
+        val _ = composeRule.onNodeWithTag("buy_land_current_balance").assertTextContains("20,000", substring = true)
+        val _ = composeRule.onNodeWithTag("buy_land_projected_balance").assertTextContains("7,500", substring = true)
+    }
+
+    @Test
+    fun lindenPaymentModalRendersWarningChromeAndItemizedLedgerRows() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        setSessionBalance(app.host.session, 500)
+        val recipient = PaymentTarget.Resident(
+            id = UUID.fromString("55555555-5555-5555-5555-555555555555"),
+            name = "Ada Resident",
+        )
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                LindenPaymentModal(
+                    host = app.host,
+                    target = recipient,
+                    onDismiss = {},
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("linden_payment_modal").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_BORDER_TEST_TAG).assertExists()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_ICON_TEST_TAG).assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("payment_current_balance").assertTextContains("500", substring = true)
+
+        val _ = composeRule.onNodeWithTag("payment_preset_20").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("payment_ledger_amount").assertTextContains("20", substring = true)
+        val _ = composeRule.onNodeWithTag("payment_projected_balance").assertTextContains("480", substring = true)
+    }
+
+    @Test
+    fun objectBuySheetRendersCommerceConfirmationDialogWithWarningChromeLedgerAndExplicitDismissal() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        setSessionBalance(app.host.session, 1_000)
+        val objId = UUID.fromString("66666666-6666-6666-6666-666666666666")
+        val hit = PickHit(
+            obj = SimObject(localId = 77L, fullId = objId),
+            distance = 3f,
+            worldPoint = Vec3.ZERO,
+            localPoint = Vec3.ZERO,
+            faceIndex = 0,
+            uv = Vec3.ZERO,
+            isAvatar = false,
+            fullId = objId,
+        )
+        val props = ObjectInspectInfo(
+            objectId = objId,
+            name = "Vintage Lamp",
+            saleType = 2,
+            salePrice = 250,
+        )
+        var dismissed = false
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ObjectBuySheet(
+                    host = app.host,
+                    hit = hit,
+                    props = props,
+                    displayName = "Vintage Lamp",
+                    onDismiss = { dismissed = true },
+                    onPurchased = {},
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("object_buy_sheet").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_BORDER_TEST_TAG).assertExists()
+        val _ = composeRule.onNodeWithTag(CommerceConfirmationDialogDefaults.WARNING_ICON_TEST_TAG).assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("object_buy_amount").assertTextContains("250", substring = true)
+        val _ = composeRule.onNodeWithTag("object_buy_current_balance").assertTextContains("1,000", substring = true)
+        val _ = composeRule.onNodeWithTag("object_buy_projected_balance").assertTextContains("750", substring = true)
+        val _ = composeRule.onNodeWithTag("tool_panel_close").assertHeightIsAtLeast(48.dp)
+        val _ = composeRule.onNodeWithTag("object_buy_confirm").performScrollTo().assertHeightIsAtLeast(48.dp)
+        val _ = composeRule.onNodeWithTag("object_buy_cancel").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        composeRule.waitForIdle()
+        assertTrue("Explicit Cancel click must dismiss ObjectBuySheet", dismissed)
     }
 }

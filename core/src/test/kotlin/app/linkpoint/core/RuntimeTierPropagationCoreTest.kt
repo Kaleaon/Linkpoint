@@ -137,6 +137,7 @@ class RuntimeTierPropagationCoreTest {
             for (i in 1..40) {
                 session.dispatchMessageForTest(encodeReplyTaskInventory(UUID(0x5555L, i.toLong()), ""))
             }
+            session.flushPendingMapState()
 
             assertEquals(450, session.chat.value.size)
             assertEquals(180, session.mapBlocks.value.size)

@@ -77,6 +77,68 @@ class UndoSnackbarTimeoutTest {
     }
 
     @Test
+    fun resolveAccessibleTimeoutMsForwardsFlagsAndReturnsScaledTimeout() {
+        val fakeA11y = FakeComposeAccessibilityManager(recommendedMs = 24_000L)
+
+        val effective =
+            resolveAccessibleTimeoutMs(
+                baseTimeoutMs = 4_000L,
+                accessibilityManager = fakeA11y,
+                containsIcons = true,
+                containsText = true,
+                containsControls = false,
+            )
+
+        assertEquals(24_000L, effective)
+        assertEquals(4_000L, fakeA11y.lastOriginalTimeoutMillis)
+        assertEquals(true, fakeA11y.lastContainsIcons)
+        assertEquals(true, fakeA11y.lastContainsText)
+        assertEquals(false, fakeA11y.lastContainsControls)
+    }
+
+    @Test
+    fun resolveAccessibleTimeoutMsPreservesLongMaxValueAndClampsMinimum() {
+        val indefiniteA11y = FakeComposeAccessibilityManager(recommendedMs = Long.MAX_VALUE)
+        assertEquals(
+            Long.MAX_VALUE,
+            resolveAccessibleTimeoutMs(
+                baseTimeoutMs = 3_200L,
+                accessibilityManager = indefiniteA11y,
+                containsText = true,
+                containsControls = true,
+            ),
+        )
+
+        val shorterA11y = FakeComposeAccessibilityManager(recommendedMs = 500L)
+        assertEquals(
+            3_200L,
+            resolveAccessibleTimeoutMs(
+                baseTimeoutMs = 3_200L,
+                accessibilityManager = shorterA11y,
+                containsText = true,
+                containsControls = true,
+            ),
+        )
+
+        assertEquals(
+            8_000L,
+            resolveAccessibleTimeoutMs(
+                baseTimeoutMs = 8_000L,
+                accessibilityManager = null,
+                containsText = true,
+                containsControls = true,
+            ),
+        )
+        assertEquals(
+            0L,
+            resolveAccessibleTimeoutMs(
+                baseTimeoutMs = -250L,
+                accessibilityManager = null,
+            ),
+        )
+    }
+
+    @Test
     fun fallsBackToSafeBaseTimeoutWhenAccessibilityManagerIsNull() {
         assertEquals(
             UNDO_SNACKBAR_TIMEOUT_MS,

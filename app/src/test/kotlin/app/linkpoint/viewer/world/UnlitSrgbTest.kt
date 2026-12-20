@@ -36,7 +36,7 @@ class UnlitSrgbTest {
         return f.readText()
     }
 
-    private fun unlitMats(): List<Pair<String, String>> = listOf("prim.mat", "prim_mask.mat", "prim_blend.mat").map { it to mat(it) }
+    private fun unlitMats(): List<Pair<String, String>> = listOf("prim.mat", "prim_mask.mat", "prim_blend.mat", "prim_blend_2pass.mat").map { it to mat(it) }
 
     @Test
     fun unlitMaterialsDecodeSrgbTextureAndFaceColor() {
@@ -44,8 +44,9 @@ class UnlitSrgbTest {
             assertTrue("$name: must define srgbToLinear", src.contains("vec3 srgbToLinear(vec3 c)"))
             assertTrue("$name: must define linearToSrgb for HUD output", src.contains("vec3 linearToSrgb(vec3 c)"))
             assertTrue(
-                "$name: diffuse texture must be decoded with srgbToLinear",
-                src.contains("vec4 base = materialParams.uUseTexture > 0.5 ? vec4(srgbToLinear(tex.rgb), tex.a) : vec4(1.0);"),
+                "$name: diffuse texture must rely on hardware sRGB for uUseTexture == 1.0 and decode RGB565 via srgbToLinear when > 1.5",
+                src.contains("if (materialParams.uUseTexture > 1.5) {\n            tex.rgb = srgbToLinear(tex.rgb);\n        }") &&
+                    src.contains("vec4 base = materialParams.uUseTexture > 0.5 ? tex : vec4(1.0);"),
             )
             assertTrue(
                 "$name: face color must be decoded with srgbToLinear",
@@ -117,7 +118,7 @@ class UnlitSrgbTest {
         val sky = mat("sky.mat")
         assertTrue(
             "sky.mat must scale linear sky radiance by getExposure()",
-            sky.contains("material.baseColor.rgb *= getExposure();"),
+            sky.contains("material.baseColor = vec4(color * getExposure(), 1.0);"),
         )
 
         val water = mat("water.mat")
@@ -126,6 +127,44 @@ class UnlitSrgbTest {
             water.contains("float cameraExposure = getExposure();") &&
                 water.contains("sampled /= max(cameraExposure, 1e-4);") &&
                 water.contains("color *= cameraExposure;"),
+        )
+    }
+
+    @Test
+    fun unlitEnvironmentMaterialsDecodeSrgbUniformsAndApplyExposure() {
+        val envMats = listOf("aurora_sky.mat", "god_rays.mat", "weather_precip.mat").map { it to mat(it) }
+        for ((name, src) in envMats) {
+            assertTrue("$name: must define srgbToLinear", src.contains("vec3 srgbToLinear(vec3 c)"))
+            assertTrue(
+                "$name: srgbToLinear must clamp negative inputs before pow",
+                src.contains("max(c, vec3(0.0))"),
+            )
+            assertTrue(
+                "$name: must scale linear radiance by getExposure()",
+                src.contains("getExposure()"),
+            )
+        }
+
+        val aurora = mat("aurora_sky.mat")
+        assertTrue(
+            "aurora_sky.mat must decode mixed aurora color via srgbToLinear before exposure scaling",
+            aurora.contains("auroraCol = srgbToLinear(auroraCol);") &&
+                aurora.contains("material.baseColor = vec4(auroraCol * getExposure() * alpha, alpha);"),
+        )
+
+        val godRays = mat("god_rays.mat")
+        assertTrue(
+            "god_rays.mat must decode uRayColor via srgbToLinear before exposure scaling",
+            godRays.contains("vec3 rayCol = srgbToLinear(materialParams.uRayColor);") &&
+                godRays.contains("material.baseColor = vec4(rayCol * getExposure() * intensity, intensity);"),
+        )
+
+        val weatherPrecip = mat("weather_precip.mat")
+        assertTrue(
+            "weather_precip.mat must decode uTint via srgbToLinear before applying linear uLightningBoost",
+            weatherPrecip.contains("vec3 baseTint = srgbToLinear(materialParams.uTint);") &&
+                weatherPrecip.contains("vec3 litTint = baseTint * (1.0 + materialParams.uLightningBoost * 0.65);") &&
+                weatherPrecip.contains("material.baseColor = vec4(litTint * getExposure() * finalAlpha, finalAlpha);"),
         )
     }
 }

@@ -34,7 +34,7 @@ import org.robolectric.shadows.ShadowAlarmManager
 import java.time.Instant
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class CalendarScreenRobolectricTest {
 
     @get:Rule
@@ -89,6 +89,49 @@ class CalendarScreenRobolectricTest {
 
         assertTrue(EventReminderStore.loadAll(app).isEmpty())
         val _ = composeRule.onNodeWithTag("calendar_upcoming_empty").assertIsDisplayed()
+    }
+
+    @Test
+    fun calendarScreenShowsOnlyRemindersForActiveGrid() {
+        val nowMs = System.currentTimeMillis()
+        val agniReminder = ScheduledEventReminder(
+            id = "event_agni_101",
+            title = "Agni Concert",
+            regionName = "Harbor Bay",
+            localX = 128,
+            localY = 64,
+            localZ = 25,
+            slurl = "secondlife://Harbor%20Bay/128/64/25",
+            startTimeUtcMs = nowMs + 3L * 60L * 60_000L,
+            endTimeUtcMs = nowMs + 4L * 60L * 60_000L,
+            leadTimeMinutes = 15,
+            triggerAtUtcMs = nowMs + 2L * 60L * 60_000L + 45L * 60_000L,
+            gridScope = "agni",
+        )
+        val osgridReminder = ScheduledEventReminder(
+            id = "event_osgrid_202",
+            title = "OSgrid Meetup",
+            regionName = "Welcome",
+            localX = 128,
+            localY = 128,
+            localZ = 25,
+            slurl = "secondlife://Welcome/128/128/25",
+            startTimeUtcMs = nowMs + 3L * 60L * 60_000L,
+            endTimeUtcMs = nowMs + 4L * 60L * 60_000L,
+            leadTimeMinutes = 15,
+            triggerAtUtcMs = nowMs + 2L * 60L * 60_000L + 45L * 60_000L,
+            gridScope = "osgrid",
+        )
+        val _ = EventReminderStore.upsert(app, agniReminder)
+        val _ = EventReminderStore.upsert(app, osgridReminder)
+
+        app.host.activeGridCacheKey.value = "osgrid"
+        composeRule.setContent {
+            CalendarScreen(host = app.host)
+        }
+
+        val _ = composeRule.onNodeWithTag("calendar_reminder_card_event_osgrid_202").assertIsDisplayed()
+        composeRule.onNodeWithTag("calendar_reminder_card_event_agni_101").assertDoesNotExist()
     }
 
     @Test

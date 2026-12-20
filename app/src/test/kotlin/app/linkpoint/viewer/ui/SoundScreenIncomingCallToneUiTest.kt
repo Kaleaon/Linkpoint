@@ -22,6 +22,7 @@ import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Rule
@@ -32,7 +33,7 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class SoundScreenIncomingCallToneUiTest {
 
     @get:Rule
@@ -85,6 +86,7 @@ class SoundScreenIncomingCallToneUiTest {
         composeRule.runOnUiThread {
             host.setIncomingVoiceCallRingtone(Prefs.NOTIFICATION_TONE_SILENT)
         }
+        runBlocking { host.awaitPendingToneRotations() }
         composeRule.waitForIdle()
         val _ = switchNode.assertTextContains("Silent", substring = true)
         val _ = previewNode.assertIsNotEnabled()
@@ -92,7 +94,9 @@ class SoundScreenIncomingCallToneUiTest {
         // Clicking OS Channel Settings targets the rotated active channel revision (v3).
         val _ = osSettingsNode.performScrollTo()
         val _ = osSettingsNode.performClick()
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            Shadows.shadowOf(app).peekNextStartedActivity() != null
+        }
         val channelSettingsIntent = Shadows.shadowOf(app).nextStartedActivity
         assertNotNull("Expected OS channel settings intent", channelSettingsIntent)
         assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, channelSettingsIntent.action)
@@ -139,6 +143,7 @@ class SoundScreenIncomingCallToneUiTest {
         composeRule.runOnUiThread {
             host.setMissedVoiceCallTone(Prefs.NOTIFICATION_TONE_SILENT)
         }
+        runBlocking { host.awaitPendingToneRotations() }
         composeRule.waitForIdle()
         val _ = switchNode.assertTextContains("Silent", substring = true)
         val _ = previewNode.assertIsNotEnabled()
@@ -146,7 +151,9 @@ class SoundScreenIncomingCallToneUiTest {
         // Clicking OS Channel Settings targets the rotated active channel revision (v2).
         val _ = osSettingsNode.performScrollTo()
         val _ = osSettingsNode.performClick()
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            Shadows.shadowOf(app).peekNextStartedActivity() != null
+        }
         val channelSettingsIntent = Shadows.shadowOf(app).nextStartedActivity
         assertNotNull("Expected OS channel settings intent", channelSettingsIntent)
         assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, channelSettingsIntent.action)
@@ -193,6 +200,7 @@ class SoundScreenIncomingCallToneUiTest {
         composeRule.runOnUiThread {
             host.setAppUpdatesTone(Prefs.NOTIFICATION_TONE_SILENT)
         }
+        runBlocking { host.awaitPendingToneRotations() }
         composeRule.waitForIdle()
         val _ = switchNode.assertTextContains("Silent", substring = true)
         val _ = previewNode.assertIsNotEnabled()
@@ -200,7 +208,9 @@ class SoundScreenIncomingCallToneUiTest {
         // Clicking OS Channel Settings targets the rotated active channel revision (v2).
         val _ = osSettingsNode.performScrollTo()
         val _ = osSettingsNode.performClick()
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            Shadows.shadowOf(app).peekNextStartedActivity() != null
+        }
         val channelSettingsIntent = Shadows.shadowOf(app).nextStartedActivity
         assertNotNull("Expected OS channel settings intent", channelSettingsIntent)
         assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, channelSettingsIntent.action)

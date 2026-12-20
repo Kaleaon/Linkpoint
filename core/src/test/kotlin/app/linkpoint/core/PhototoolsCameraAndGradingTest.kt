@@ -4,10 +4,12 @@ import app.linkpoint.core.scene.CameraBookmark
 import app.linkpoint.core.scene.CameraBookmarkCodec
 import app.linkpoint.core.scene.CameraFocusTarget
 import app.linkpoint.core.scene.CameraMode
+import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.CinematicLook
 import app.linkpoint.core.scene.CinematicLookCodec
 import app.linkpoint.core.scene.CinematicLookSettings
+import app.linkpoint.core.scene.DofFocusMode
 import app.linkpoint.core.scene.PhotoLookFilter
 import app.linkpoint.core.scene.SavedLookPreset
 import app.linkpoint.core.scene.StudioBackdropMode
@@ -226,11 +228,52 @@ class PhototoolsCameraAndGradingTest {
             ),
         )
         assertTrue(graded.active)
+        assertTrue(graded.colorGradingActive)
         val weights = CinematicLook.threeWayWeights(graded)
         assertTrue("Cool shadows reduce red and boost blue", weights.shadows[0] < 1f && weights.shadows[2] > 1f)
         assertTrue("Warm highlights boost red and reduce blue", weights.highlights[0] > 1f && weights.highlights[2] < 1f)
         assertTrue("Shadow weight negative", weights.shadows[3] < 0f)
         assertTrue("Highlight weight positive", weights.highlights[3] > 0f)
+    }
+
+    @Test
+    fun dofAloneKeepsColorGradingInactiveWhilePreservingActivePostFlag() {
+        val dofOnly = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                dofFocusDistanceMeters = 8.5f,
+                dofApertureFStop = 2.0f,
+            ),
+        )
+        assertTrue("DoF still requires post-processing", dofOnly.active)
+        assertFalse("DoF alone must not mark colorGradingActive", dofOnly.colorGradingActive)
+
+        val withFilter = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                lookFilter = PhotoLookFilter.GOLDEN_FILM,
+            ),
+        )
+        assertTrue(withFilter.active)
+        assertTrue(withFilter.colorGradingActive)
+
+        val withToneMapper = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                toneMapper = ToneMapperCurve.FILMIC,
+            ),
+        )
+        assertTrue(withToneMapper.active)
+        assertTrue(withToneMapper.colorGradingActive)
+
+        val withExposure = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                exposureEv = 0.25f,
+            ),
+        )
+        assertTrue(withExposure.active)
+        assertTrue(withExposure.colorGradingActive)
     }
 
     @Test
@@ -337,5 +380,294 @@ class PhototoolsCameraAndGradingTest {
         // Standard touch orbit still works normally after Gyro Viewfinder is disabled.
         rig.handleTouchDrag(deltaXPx = -100f, deltaYPx = 0f)
         assertTrue("Standard touch drag must remain active when gyro is disabled", rig.yaw != framedYaw)
+    }
+
+    @Test
+    fun vignetteAloneActivatesColorGradingAndClampsFeatherFloor() {
+        val vignetteOnly = CinematicLook.resolve(
+            CinematicLookSettings(
+                vignetteEnabled = true,
+                vignetteMidPoint = 0.65f,
+                vignetteRoundness = 0.4f,
+                vignetteFeather = 0.0f,
+            ),
+        )
+        assertTrue("Vignette must activate post-processing", vignetteOnly.active)
+        assertTrue("Vignette alone must activate colorGradingActive so post-processing stays enabled", vignetteOnly.colorGradingActive)
+        assertTrue(vignetteOnly.vignetteEnabled)
+        assertEquals(0.65f, vignetteOnly.vignetteMidPoint, 1e-5f)
+        assertEquals(0.4f, vignetteOnly.vignetteRoundness, 1e-5f)
+        assertEquals(0.05f, vignetteOnly.vignetteFeather, 1e-5f)
+
+        val nonFinite = CinematicLookSettings(
+            vignetteEnabled = true,
+            vignetteMidPoint = Float.NaN,
+            vignetteRoundness = Float.POSITIVE_INFINITY,
+            vignetteFeather = Float.NEGATIVE_INFINITY,
+        ).sanitized()
+        assertEquals(0.5f, nonFinite.vignetteMidPoint, 1e-5f)
+        assertEquals(0.5f, nonFinite.vignetteRoundness, 1e-5f)
+        assertEquals(0.5f, nonFinite.vignetteFeather, 1e-5f)
+    }
+
+    @Test
+    fun cinematicLookCodecRoundTripsVignetteAndDecodesLegacyPresetsToDisabledDefaults() {
+        val withVignette = CinematicLookSettings(
+            vignetteEnabled = true,
+            vignetteMidPoint = 0.35f,
+            vignetteRoundness = 0.8f,
+            vignetteFeather = 0.25f,
+        )
+        val roundTripped = CinematicLookCodec.decodeSettings(CinematicLookCodec.encodeSettings(withVignette))
+        assertEquals(withVignette, roundTripped)
+
+        // Legacy preset JSON without vignette keys must decode cleanly to disabled defaults.
+        val legacyJson = """{"lookFilter":"GOLDEN_FILM","toneMapper":"ACES","exposureEv":0.2,"dofEnabled":true}"""
+        val decodedLegacy = CinematicLookCodec.decodeSettings(legacyJson)
+        assertEquals(PhotoLookFilter.GOLDEN_FILM, decodedLegacy.lookFilter)
+        assertEquals(ToneMapperCurve.ACES, decodedLegacy.toneMapper)
+        assertTrue(decodedLegacy.dofEnabled)
+        assertFalse(decodedLegacy.vignetteEnabled)
+        assertEquals(0.5f, decodedLegacy.vignetteMidPoint, 1e-5f)
+        assertEquals(0.5f, decodedLegacy.vignetteRoundness, 1e-5f)
+        assertEquals(0.5f, decodedLegacy.vignetteFeather, 1e-5f)
+
+        // Out-of-range vignette values are clamped on decode.
+        val clamped = CinematicLookCodec.decodeSettings(
+            """{"vignetteEnabled":true,"vignetteMidPoint":2.0,"vignetteRoundness":-1.0,"vignetteFeather":0.01}""",
+        )
+        assertTrue(clamped.vignetteEnabled)
+        assertEquals(1.0f, clamped.vignetteMidPoint, 1e-5f)
+        assertEquals(0.0f, clamped.vignetteRoundness, 1e-5f)
+        assertEquals(0.05f, clamped.vignetteFeather, 1e-5f)
+    }
+
+    @Test
+    fun bloomAnamorphismLensFlareAndModernToneMappersRoundTripClampAndPreserveLegacyDefaults() {
+        for (curve in listOf(
+            ToneMapperCurve.AGX,
+            ToneMapperCurve.AGX_PUNCHY,
+            ToneMapperCurve.AGX_GOLDEN,
+            ToneMapperCurve.PBR_NEUTRAL,
+        )) {
+            val settings = CinematicLookSettings(
+                toneMapper = curve,
+                bloomAnamorphism = 2.25f,
+                bloomLensFlare = true,
+            )
+            val roundTripped = CinematicLookCodec.decodeSettings(CinematicLookCodec.encodeSettings(settings))
+            assertEquals(settings, roundTripped)
+            val resolved = CinematicLook.resolve(roundTripped)
+            assertEquals(curve, resolved.toneMapper)
+            assertTrue("Non-neutral tone mapper $curve must activate colorGradingActive", resolved.colorGradingActive)
+            assertEquals(2.25f, resolved.bloomAnamorphism, 1e-5f)
+            assertTrue(resolved.bloomLensFlare)
+        }
+
+        // Bloom anamorphism/lens flare alone must not flip colorGradingActive on default NEUTRAL look.
+        val bloomOptionsOnly = CinematicLook.resolve(
+            CinematicLookSettings(
+                bloomAnamorphism = 1.75f,
+                bloomLensFlare = true,
+            ),
+        )
+        assertFalse(bloomOptionsOnly.colorGradingActive)
+        assertEquals(1.75f, bloomOptionsOnly.bloomAnamorphism, 1e-5f)
+        assertTrue(bloomOptionsOnly.bloomLensFlare)
+
+        // Non-finite and out-of-range bloomAnamorphism values sanitize safely.
+        val nonFinite = CinematicLookSettings(bloomAnamorphism = Float.NaN).sanitized()
+        assertEquals(1.0f, nonFinite.bloomAnamorphism, 1e-5f)
+        val clampedLow = CinematicLookSettings(bloomAnamorphism = 0.01f).sanitized()
+        assertEquals(0.25f, clampedLow.bloomAnamorphism, 1e-5f)
+        val clampedHigh = CinematicLookSettings(bloomAnamorphism = 99.0f).sanitized()
+        assertEquals(4.0f, clampedHigh.bloomAnamorphism, 1e-5f)
+
+        // Legacy preset JSON without bloomAnamorphism / bloomLensFlare falls back to 1.0f and false.
+        val legacyJson = """{"lookFilter":"NEUTRAL","toneMapper":"ACES","exposureEv":0.1}"""
+        val decodedLegacy = CinematicLookCodec.decodeSettings(legacyJson)
+        assertEquals(1.0f, decodedLegacy.bloomAnamorphism, 1e-5f)
+        assertFalse(decodedLegacy.bloomLensFlare)
+
+        // Out-of-range and non-numeric JSON values clamp or fall back safely.
+        val decodedClamped = CinematicLookCodec.decodeSettings(
+            """{"bloomAnamorphism":10.5,"bloomLensFlare":true}""",
+        )
+        assertEquals(4.0f, decodedClamped.bloomAnamorphism, 1e-5f)
+        assertTrue(decodedClamped.bloomLensFlare)
+        val decodedInvalid = CinematicLookCodec.decodeSettings(
+            """{"bloomAnamorphism":"NaN","bloomLensFlare":false}""",
+        )
+        assertEquals(1.0f, decodedInvalid.bloomAnamorphism, 1e-5f)
+        assertFalse(decodedInvalid.bloomLensFlare)
+    }
+
+    @Test
+    fun dofFocusModeDefaultsToAutoSanitizesAndPreservesLegacyJsonPresets() {
+        // Default focus mode is AUTO when DoF is enabled.
+        val defaultDof = CinematicLookSettings(dofEnabled = true).sanitized()
+        assertEquals(DofFocusMode.AUTO, defaultDof.dofFocusMode)
+        val resolved = CinematicLook.resolve(defaultDof)
+        assertEquals(DofFocusMode.AUTO, resolved.dofFocusMode)
+
+        // All three focus modes round-trip through JSON codec and sanitize non-finite/out-of-range distances.
+        for (mode in DofFocusMode.entries) {
+            val s = CinematicLookSettings(
+                dofEnabled = true,
+                dofFocusMode = mode,
+                dofFocusDistanceMeters = 7.25f,
+            )
+            val decoded = CinematicLookCodec.decodeSettings(CinematicLookCodec.encodeSettings(s))
+            assertEquals(mode, decoded.dofFocusMode)
+            assertEquals(7.25f, decoded.dofFocusDistanceMeters, 1e-4f)
+        }
+
+        // Legacy saved settings/presets without dofFocusMode decode safely to AUTO while keeping saved distance.
+        val legacyJson = """{"dofEnabled":true,"dofFocusDistanceMeters":6.25,"dofApertureFStop":2.0}"""
+        val decodedLegacy = CinematicLookCodec.decodeSettings(legacyJson)
+        assertTrue(decodedLegacy.dofEnabled)
+        assertEquals(DofFocusMode.AUTO, decodedLegacy.dofFocusMode)
+        assertEquals(6.25f, decodedLegacy.dofFocusDistanceMeters, 1e-4f)
+
+        val legacyPresetJson = """[{"id":"legacy-1","name":"Portrait","settings":$legacyJson}]"""
+        val decodedPresets = CinematicLookCodec.decodePresets(legacyPresetJson)
+        assertEquals(1, decodedPresets.size)
+        assertEquals(DofFocusMode.AUTO, decodedPresets[0].settings.dofFocusMode)
+        assertEquals(6.25f, decodedPresets[0].settings.dofFocusDistanceMeters, 1e-4f)
+
+        // Unknown focus mode strings fall back safely to AUTO; non-finite distances sanitize to default.
+        val unknownMode = CinematicLookCodec.decodeSettings("""{"dofEnabled":true,"dofFocusMode":"FUTURE_MODE"}""")
+        assertEquals(DofFocusMode.AUTO, unknownMode.dofFocusMode)
+        val nonFinite = CinematicLookSettings(
+            dofEnabled = true,
+            dofFocusMode = DofFocusMode.MANUAL,
+            dofFocusDistanceMeters = Float.NaN,
+        ).sanitized()
+        assertEquals(DofFocusMode.MANUAL, nonFinite.dofFocusMode)
+        assertEquals(CinematicLook.DEFAULT_DOF_FOCUS_DISTANCE_METERS, nonFinite.dofFocusDistanceMeters, 1e-4f)
+    }
+
+    @Test
+    fun computeAutoFocusDistanceTracksTargetsAndClampsAcrossCameraModes() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val rig = CameraRig()
+
+        // Follow (ORBIT) mode tracks eye-to-orbit-pivot distance across zoom changes.
+        rig.mode = CameraMode.ORBIT
+        rig.distance = 3.4f
+        val orbitPose = rig.resolveMono(avatarPos)
+        assertEquals(3.4f, CinematicLook.computeAutoFocusDistanceMeters(orbitPose), 1e-3f)
+        rig.zoom(2.6f)
+        val zoomedPose = rig.resolveMono(avatarPos)
+        assertEquals(6.0f, CinematicLook.computeAutoFocusDistanceMeters(zoomedPose), 1e-3f)
+
+        // Free Orbit (FOCUS) mode tracks eye-to-focus-target distance.
+        val targetEntityPos = Vec3(135f, 130f, 27f)
+        rig.focusOn(CameraFocusTarget(fallbackPosition = targetEntityPos, localId = 42L), focusDistance = 5.2f)
+        val focusPose = rig.resolveMono(avatarPos)
+        assertEquals(5.2f, CinematicLook.computeAutoFocusDistanceMeters(focusPose), 1e-3f)
+
+        // Camera Pan (FREE_PAN) mode tracks eye-to-pan-pivot distance.
+        rig.enterCameraOnlyPan()
+        rig.distance = 8.5f
+        rig.pan(deltaRight = 2.0f, deltaUp = 1.0f)
+        val panPose = rig.resolveMono(avatarPos)
+        assertEquals(8.5f, CinematicLook.computeAutoFocusDistanceMeters(panPose), 1e-3f)
+
+        // Clamping to [0.5, 120] meters and degenerate/non-finite pose fallbacks.
+        val nearPose = CameraPose(eye = Vec3(0f, 0f, 0f), center = Vec3(0.1f, 0f, 0f))
+        assertEquals(CinematicLook.MIN_DOF_FOCUS_DISTANCE_METERS, CinematicLook.computeAutoFocusDistanceMeters(nearPose), 1e-4f)
+
+        val farPose = CameraPose(eye = Vec3(0f, 0f, 0f), center = Vec3(500f, 0f, 0f))
+        assertEquals(CinematicLook.MAX_DOF_FOCUS_DISTANCE_METERS, CinematicLook.computeAutoFocusDistanceMeters(farPose), 1e-4f)
+
+        val degeneratePose = CameraPose(eye = Vec3(10f, 10f, 10f), center = Vec3(10f, 10f, 10f))
+        assertEquals(4.5f, CinematicLook.computeAutoFocusDistanceMeters(degeneratePose, fallbackMeters = 4.5f), 1e-4f)
+
+        val nanPose = CameraPose(eye = Vec3(Float.NaN, 0f, 0f), center = Vec3(1f, 0f, 0f))
+        assertEquals(3.2f, CinematicLook.computeAutoFocusDistanceMeters(nanPose, fallbackMeters = 3.2f), 1e-4f)
+    }
+
+    @Test
+    fun resolveLiveDofFocusDistanceRespectsModesAndUpdateThreshold() {
+        val autoGrade = CinematicLook.resolve(
+            CinematicLookSettings(dofEnabled = true, dofFocusMode = DofFocusMode.AUTO, dofFocusDistanceMeters = 4.0f),
+        )
+        assertEquals(7.8f, CinematicLook.resolveLiveDofFocusDistanceMeters(autoGrade, 7.8f), 1e-4f)
+        assertEquals(4.0f, CinematicLook.resolveLiveDofFocusDistanceMeters(autoGrade, null), 1e-4f)
+
+        val lockedGrade = CinematicLook.resolve(
+            CinematicLookSettings(dofEnabled = true, dofFocusMode = DofFocusMode.LOCKED, dofFocusDistanceMeters = 3.4f),
+        )
+        assertEquals(3.4f, CinematicLook.resolveLiveDofFocusDistanceMeters(lockedGrade, 15.0f), 1e-4f)
+
+        val manualGrade = CinematicLook.resolve(
+            CinematicLookSettings(dofEnabled = true, dofFocusMode = DofFocusMode.MANUAL, dofFocusDistanceMeters = 9.5f),
+        )
+        assertEquals(9.5f, CinematicLook.resolveLiveDofFocusDistanceMeters(manualGrade, 2.0f), 1e-4f)
+
+        // Update threshold suppresses sub-threshold jitter and triggers on first/significant changes.
+        assertTrue(CinematicLook.shouldUpdateLiveDofFocusDistance(Float.NaN, 3.4f))
+        assertFalse(CinematicLook.shouldUpdateLiveDofFocusDistance(3.4f, 3.405f))
+        assertTrue(CinematicLook.shouldUpdateLiveDofFocusDistance(3.4f, 3.42f))
+        assertFalse(CinematicLook.shouldUpdateLiveDofFocusDistance(3.4f, Float.NaN))
+    }
+
+    @Test
+    fun cameraPassthroughBackdropSerializesAndDeserializesRoundTrip() {
+        val original = CinematicLookSettings(
+            isolateSelfOnly = true,
+            studioBackdrop = StudioBackdropMode.CAMERA_PASSTHROUGH,
+        )
+        assertTrue(original.studioBackdrop.isTransparentPassthrough)
+        assertTrue(original.studioBackdrop.overridesWorldSky)
+        assertFalse(StudioBackdropMode.WORLD.isTransparentPassthrough)
+        assertFalse(StudioBackdropMode.CHROMA_GREEN.isTransparentPassthrough)
+
+        val encoded = CinematicLookCodec.encodeSettings(original)
+        assertTrue(encoded.contains("CAMERA_PASSTHROUGH"))
+        val decoded = CinematicLookCodec.decodeSettings(encoded)
+        assertEquals(StudioBackdropMode.CAMERA_PASSTHROUGH, decoded.studioBackdrop)
+        assertTrue(decoded.isolateSelfOnly)
+    }
+
+    @Test
+    fun cameraRigPassthroughGesturesComposeWithGyroWithoutFightingImu() {
+        val rig = CameraRig()
+        rig.mode = CameraMode.ORBIT
+        rig.yaw = 0.2f
+        rig.pitch = 0.3f
+        rig.distance = 4.0f
+        rig.beginGyroViewfinder()
+
+        // Touch horizontal drag rotates yaw + gyroAnchorYaw and switches to decoupled FOCUS mode.
+        rig.adjustPassthroughFraming(deltaYawRad = 0.5f, deltaVerticalMeters = 0.35f)
+        assertEquals(CameraMode.FOCUS, rig.mode)
+        assertEquals(0.7f, rig.yaw, 1e-4f)
+        assertEquals(0.35f, rig.passthroughVerticalOffset, 1e-4f)
+
+        // Subsequent IMU gyro update layers smoothly on top of the new yaw anchor instead of snapping back.
+        rig.applyGyroViewfinderDelta(deltaYawRad = 0.15f, deltaPitchRad = 0.1f)
+        assertEquals(0.85f, rig.yaw, 1e-4f)
+
+        // Pinch-out enlarges subject (smaller distance) without entering MOUSELOOK.
+        rig.scalePassthroughSubject(pinchRatio = 2.0f)
+        assertEquals(CameraMode.FOCUS, rig.mode)
+        assertEquals(2.0f, rig.distance, 1e-4f)
+
+        // Extreme pinch stays within passthrough tabletop distance clamps.
+        rig.scalePassthroughSubject(pinchRatio = 10.0f)
+        assertTrue(rig.distance >= CameraRig.MIN_PASSTHROUGH_DISTANCE_METERS)
+        assertEquals(CameraMode.FOCUS, rig.mode)
+
+        // Vertical offset shifts resolved orbit anchor Z.
+        val avatar = Vec3(128f, 128f, 25f)
+        val shiftedPose = rig.resolveMono(avatar)
+        rig.recenterPassthroughFraming()
+        assertEquals(0f, rig.passthroughVerticalOffset, 1e-4f)
+        assertEquals(CameraRig.DEFAULT_PITCH, rig.pitch, 1e-4f)
+        assertEquals(0f, rig.rollDegrees, 1e-4f)
+        val recenteredPose = rig.resolveMono(avatar)
+        assertTrue(shiftedPose.center.z > recenteredPose.center.z + 0.3f)
     }
 }

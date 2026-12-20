@@ -3,6 +3,7 @@ package app.linkpoint.core
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.UrlConnectionHttp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -68,13 +69,22 @@ class UrlConnectionHttpDeadlineTest {
 
     @Test
     fun slowTlsHandshakeFailsWithSocketTimeoutWithinBudget(): Unit = runBlocking {
-        val timeoutMs = 300
+        // Budget is 1s with a 2x ceiling, not 300ms with 3x: scheduling/GC pauses
+        // on a loaded CI runner are absolute, not proportional to timeoutMs
+        // (Publish #622 overshot a 300ms budget by ~0.7s), so a larger budget
+        // with a tighter multiple keeps the relative assertion while giving the
+        // ceiling slack that can absorb one pause. The 3s server hold below
+        // still exceeds the ceiling, so passing proves the client timed out
+        // rather than the server closing first.
+        val timeoutMs = 1_000
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { listener ->
             val acceptJob = launch(Dispatchers.IO) {
                 try {
                     val sock = listener.accept()
                     // Hold the TCP socket open without replying to TLS ClientHello.
-                    Thread.sleep(3_000L)
+                    // Cancellable delay: the finally-cancel below stops the hold
+                    // immediately instead of leaving the IO thread asleep for 3s.
+                    delay(3_000L)
                     sock.close()
                 } catch (_: Throwable) {
                 }
@@ -89,9 +99,16 @@ class UrlConnectionHttpDeadlineTest {
                     // expected
                 }
                 val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                // Lower bound is load-proof (pauses only inflate elapsed) and
+                // proves the failure waited for the deadline instead of an
+                // unrelated instant error surfacing as a timeout.
+                assertTrue(
+                    "Stalled TLS handshake must wait for the deadline (elapsed=${elapsedMs}ms, budget=${timeoutMs}ms)",
+                    elapsedMs >= timeoutMs / 2L,
+                )
                 assertTrue(
                     "Stalled TLS handshake must fail within timeoutMs (elapsed=${elapsedMs}ms, budget=${timeoutMs}ms)",
-                    elapsedMs < timeoutMs * 3L,
+                    elapsedMs < timeoutMs * 2L,
                 )
             } finally {
                 acceptJob.cancel()
@@ -112,7 +129,7 @@ class UrlConnectionHttpDeadlineTest {
                         // Trickle 1 byte every 80ms (~2000ms total): per-read soTimeout alone would
                         // never fire, so only a monotonic deadline stops this within timeoutMs.
                         repeat(25) {
-                            Thread.sleep(80L)
+                            delay(80L)
                             out.write('a'.code)
                             out.flush()
                         }

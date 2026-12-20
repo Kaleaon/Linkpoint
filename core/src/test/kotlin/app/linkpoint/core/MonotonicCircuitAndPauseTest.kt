@@ -414,7 +414,7 @@ class MonotonicCircuitAndPauseTest {
     @Test
     fun setForegroundSchedulesAgentPauseAfter10sSlowsAgentUpdatesAndResumesWithIncrementedSerial(): Unit = runBlocking {
         FakeSim("PauseSim").use { sim ->
-            val fakeMono = AtomicLong(1_000L)
+            val fakeMono = FakeMonotonicClock(1_000L)
             val sc = scope()
             val session = ViewerSession(
                 http = noHttp,
@@ -431,6 +431,7 @@ class MonotonicCircuitAndPauseTest {
                 },
                 monotonicClock = fakeMono::get,
                 backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
                 foregroundIdleUpdateIntervalMs = 1_000L,
                 backgroundIdleUpdateIntervalMs = 2_000L,
                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
@@ -444,14 +445,16 @@ class MonotonicCircuitAndPauseTest {
                 // Backgrounding schedules pause for 10s; returning before 10s cancels it without sending AgentPause.
                 session.setForeground(false)
                 assertFalse(session.inForeground.value)
-                fakeMono.addAndGet(5_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(5_000L)
                 delay(120)
                 assertFalse(session.agentPaused.value)
                 assertEquals(0, sim.packets.count { it.first == Msg.AgentPause })
 
                 session.setForeground(true)
                 assertTrue(session.inForeground.value)
-                fakeMono.addAndGet(15_000L)
+                fakeMono.awaitNoWaiters()
+                fakeMono.advanceBy(15_000L)
                 delay(120)
                 assertFalse(session.agentPaused.value)
                 assertEquals(0, sim.packets.count { it.first == Msg.AgentPause })
@@ -459,12 +462,13 @@ class MonotonicCircuitAndPauseTest {
 
                 // Backgrounding for full 10s sends AgentPause once with SerialNum=1 and slows idle AgentUpdate to 2000ms.
                 session.setForeground(false)
-                fakeMono.addAndGet(9_999L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(9_999L)
                 delay(120)
                 assertFalse(session.agentPaused.value)
                 assertEquals(0, sim.packets.count { it.first == Msg.AgentPause })
 
-                fakeMono.addAndGet(1L) // reaches +10,000ms
+                fakeMono.advanceBy(1L) // reaches +10,000ms
                 val pauseBody = sim.awaitPacket(Msg.AgentPause)
                 assertTrue(session.agentPaused.value)
                 assertEquals(2_000L, session.idleAgentUpdateIntervalMs())
@@ -492,7 +496,8 @@ class MonotonicCircuitAndPauseTest {
 
                 // Background rebind preserves simulator pause parity; subsequent foreground return sends AgentResume with incremented serial.
                 session.setForeground(false)
-                fakeMono.addAndGet(10_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
                 val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
                 val _ = sim.awaitState(what = "2nd AgentPause") { f -> 3.takeIf { it in f.agentPauses } }
                 val resumeSerialsBeforeRebind = sim.agentResumes.distinct()
@@ -532,15 +537,91 @@ class MonotonicCircuitAndPauseTest {
     }
 
     @Test
-    fun backgroundPauseReducesObservedAgentUpdatePacketRate(): Unit = runBlocking {
-        FakeSim("CadenceSim").use { sim ->
-            val fakeMono = AtomicLong(1_000L)
+    fun backgroundPauseDelayIsSingleShotPerTransitionCleansUpOnCancelAndSkipsWhenZero(): Unit = runBlocking {
+        FakeSim("SingleShotPauseSim").use { sim ->
+            val fakeMono = FakeMonotonicClock(1_000L)
             val sc = scope()
             val session = ViewerSession(
                 http = noHttp,
                 scope = sc,
                 monotonicClock = fakeMono::get,
                 backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
+            )
+            try {
+                session.connect(login(sim.socket.localPort, sim.agent))
+                assertEquals(0, fakeMono.delayInvocations)
+
+                // First background transition invokes backgroundPauseDelay exactly once; foreground cancel cleans up waiter.
+                session.setForeground(false)
+                fakeMono.awaitWaiter()
+                assertEquals(listOf(10_000L), fakeMono.recordedDelays)
+                assertEquals(1, fakeMono.activeWaiters)
+
+                session.setForeground(true)
+                fakeMono.awaitNoWaiters()
+                assertEquals(0, fakeMono.activeWaiters)
+                assertFalse(session.agentPaused.value)
+                assertEquals(0, sim.packets.count { it.first == Msg.AgentPause })
+
+                // Second background transition invokes backgroundPauseDelay once more and pauses when clock advances.
+                session.setForeground(false)
+                fakeMono.awaitWaiter()
+                assertEquals(listOf(10_000L, 10_000L), fakeMono.recordedDelays)
+                fakeMono.advanceBy(10_000L)
+                val _ = sim.awaitPacket(Msg.AgentPause)
+                assertTrue(session.agentPaused.value)
+                fakeMono.awaitNoWaiters()
+                assertEquals(2, fakeMono.delayInvocations)
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+
+        // Zero-delay configuration must skip backgroundPauseDelay suspension and pause immediately.
+        FakeSim("ZeroDelayPauseSim").use { sim ->
+            val fakeMono = FakeMonotonicClock(1_000L)
+            val sc = scope()
+            val session = ViewerSession(
+                http = noHttp,
+                scope = sc,
+                monotonicClock = fakeMono::get,
+                backgroundPauseDelayMs = 0L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
+            )
+            try {
+                session.connect(login(sim.socket.localPort, sim.agent))
+                session.setForeground(false)
+                val _ = sim.awaitPacket(Msg.AgentPause)
+                assertTrue(session.agentPaused.value)
+                assertEquals(
+                    "backgroundPauseDelay must not be invoked when backgroundPauseDelayMs <= 0",
+                    0,
+                    fakeMono.delayInvocations,
+                )
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun backgroundPauseReducesObservedAgentUpdatePacketRate(): Unit = runBlocking {
+        FakeSim("CadenceSim").use { sim ->
+            val fakeMono = FakeMonotonicClock(1_000L)
+            val sc = scope()
+            val session = ViewerSession(
+                http = noHttp,
+                scope = sc,
+                monotonicClock = fakeMono::get,
+                backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
                 foregroundIdleUpdateIntervalMs = 100L,
                 backgroundIdleUpdateIntervalMs = 250L,
                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
@@ -552,7 +633,8 @@ class MonotonicCircuitAndPauseTest {
                 val foregroundCount = sim.agentUpdates.size
 
                 session.setForeground(false)
-                fakeMono.addAndGet(10_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
                 val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
 
                 sim.agentUpdates.clear()
@@ -574,7 +656,7 @@ class MonotonicCircuitAndPauseTest {
     fun unconfirmedSitOnGroundAndStandUpRespectMonotonicClockAndThrottleWhenBackgroundPaused(): Unit = runBlocking {
         FakeSim("SitClockSim").use { sim ->
             val fakeWall = AtomicLong(1_750_000_000_000L)
-            val fakeMono = AtomicLong(1_000L)
+            val fakeMono = FakeMonotonicClock(1_000L)
             val sc = scope()
             val session = ViewerSession(
                 http = noHttp,
@@ -582,6 +664,7 @@ class MonotonicCircuitAndPauseTest {
                 clock = fakeWall::get,
                 monotonicClock = fakeMono::get,
                 backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
                 foregroundIdleUpdateIntervalMs = 1_000L,
                 backgroundIdleUpdateIntervalMs = 2_000L,
                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
@@ -592,7 +675,8 @@ class MonotonicCircuitAndPauseTest {
 
                 // Pause in background first.
                 session.setForeground(false)
-                fakeMono.addAndGet(10_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
                 val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
                 assertEquals(2_000L, session.agentUpdateDelayMs())
 
@@ -606,18 +690,18 @@ class MonotonicCircuitAndPauseTest {
                 assertEquals(100L, session.agentUpdateDelayMs())
 
                 // After SIT_ON_GROUND_LATCH_MS (600ms) on monotonicClock(), agentUpdateDelayMs() must throttle back to paused interval.
-                fakeMono.addAndGet(600L)
+                fakeMono.advanceBy(600L)
                 assertEquals(2_000L, session.agentUpdateDelayMs())
 
                 // After SIT_TRANSITION_GRACE_MS (3,000ms) without simulator confirmation, followOwnAvatar() resets sitOnGroundLatchUntilMs to 0L.
-                fakeMono.addAndGet(2_400L)
+                fakeMono.advanceBy(2_400L)
                 session.followOwnAvatar()
                 assertEquals(0L, session.sitOnGroundLatchUntilMs)
 
                 // Unconfirmed standUp(): latch must also expire on monotonicClock() and return to paused interval.
                 assertTrue(session.standUp())
                 assertEquals(100L, session.agentUpdateDelayMs())
-                fakeMono.addAndGet(600L)
+                fakeMono.advanceBy(600L)
                 assertEquals(2_000L, session.agentUpdateDelayMs())
             } finally {
                 session.logout()
@@ -629,13 +713,14 @@ class MonotonicCircuitAndPauseTest {
     @Test
     fun returningFromReconnectingToConnectedWhileBackgroundedArmsBackgroundPauseTimer(): Unit = runBlocking {
         FakeSim("ReconnectPauseSim").use { sim ->
-            val fakeMono = AtomicLong(1_000L)
+            val fakeMono = FakeMonotonicClock(1_000L)
             val sc = scope()
             val session = ViewerSession(
                 http = noHttp,
                 scope = sc,
                 monotonicClock = fakeMono::get,
                 backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
                 reconnectProbeMs = 200L,
                 foregroundIdleUpdateIntervalMs = 1_000L,
                 backgroundIdleUpdateIntervalMs = 2_000L,
@@ -656,7 +741,7 @@ class MonotonicCircuitAndPauseTest {
                 // captures its deadline after the rebound socket's initial packet reaches FakeSim.
                 val clockDriver = sc.launch {
                     while (session.state.value != ConnectionState.RECONNECTING) {
-                        fakeMono.addAndGet(50L)
+                        fakeMono.advanceBy(50L)
                         delay(20)
                     }
                 }
@@ -684,7 +769,8 @@ class MonotonicCircuitAndPauseTest {
                 assertEquals(0, sim.packets.count { it.first == Msg.AgentPause })
 
                 // Advance monotonic clock by backgroundPauseDelayMs -> armed pauseTimerJob must send AgentPause.
-                fakeMono.addAndGet(10_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
                 val _ = sim.awaitPacket(Msg.AgentPause)
                 assertTrue(session.agentPaused.value)
                 assertEquals(2_000L, session.idleAgentUpdateIntervalMs())
@@ -698,13 +784,14 @@ class MonotonicCircuitAndPauseTest {
     @Test
     fun passiveHoverAndMouselookThrottleInForegroundAndBackgroundPauseWhileActiveInputStaysAt100Ms(): Unit = runBlocking {
         FakeSim("PassiveFlagsSim").use { sim ->
-            val fakeMono = AtomicLong(1_000L)
+            val fakeMono = FakeMonotonicClock(1_000L)
             val sc = scope()
             val session = ViewerSession(
                 http = noHttp,
                 scope = sc,
                 monotonicClock = fakeMono::get,
                 backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
                 foregroundIdleUpdateIntervalMs = 1_000L,
                 backgroundIdleUpdateIntervalMs = 2_000L,
                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
@@ -742,7 +829,8 @@ class MonotonicCircuitAndPauseTest {
 
                 // Background-paused hovering after haltMovement throttles to paused cadence (2,000ms).
                 session.setForeground(false)
-                fakeMono.addAndGet(10_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
                 val _ = session.agentPaused.awaitState(what = "agentPaused") { it }
                 assertEquals(2_000L, session.agentUpdateDelayMs())
 
@@ -885,13 +973,14 @@ class MonotonicCircuitAndPauseTest {
     @Test
     fun foregroundResumeImmediatelyWakesAgentUpdateLoopAndWatchdogFromBackgroundPause(): Unit = runBlocking {
         FakeSim("ImmediateWakeSim").use { sim ->
-            val fakeMono = AtomicLong(1_000L)
+            val fakeMono = FakeMonotonicClock(1_000L)
             val sc = scope()
             val session = ViewerSession(
                 http = noHttp,
                 scope = sc,
                 monotonicClock = fakeMono::get,
                 backgroundPauseDelayMs = 10_000L,
+                backgroundPauseDelay = fakeMono::awaitDelay,
                 endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                 logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
             )
@@ -901,7 +990,8 @@ class MonotonicCircuitAndPauseTest {
 
                 // Enter background pause with default 25s background intervals.
                 session.setForeground(false)
-                fakeMono.addAndGet(10_000L)
+                fakeMono.awaitWaiter()
+                fakeMono.advanceBy(10_000L)
                 val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
                 assertEquals(BackgroundPowerProfile.BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
                 assertEquals(BackgroundPowerProfile.BACKGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
@@ -932,7 +1022,7 @@ class MonotonicCircuitAndPauseTest {
     @Test
     fun backgroundPausedUnresponsiveSimulatorTriggersCircuitTimeoutWithinSilenceTimeout(): Unit = runBlocking {
         val sim = FakeSim("PausedTimeoutSim")
-        val fakeMono = AtomicLong(1_000L)
+        val fakeMono = FakeMonotonicClock(1_000L)
         val sc = scope()
         lateinit var activeCircuit: Circuit
         val session = ViewerSession(
@@ -951,6 +1041,7 @@ class MonotonicCircuitAndPauseTest {
             monotonicClock = fakeMono::get,
             silenceTimeoutMs = 60_000L,
             backgroundPauseDelayMs = 10_000L,
+            backgroundPauseDelay = fakeMono::awaitDelay,
             endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
             logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
         )
@@ -962,7 +1053,8 @@ class MonotonicCircuitAndPauseTest {
 
             // Enter background pause -> Circuit ping silence adapts to 25s and watchdog adapts to 25s.
             session.setForeground(false)
-            fakeMono.addAndGet(10_000L)
+            fakeMono.awaitWaiter()
+            fakeMono.advanceBy(10_000L)
             val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
             assertEquals(BackgroundPowerProfile.BACKGROUND_CIRCUIT_PING_SILENCE_MS, activeCircuit.currentPingSilenceMs)
             assertEquals(BackgroundPowerProfile.BACKGROUND_WATCHDOG_INTERVAL_MS, session.activeWatchdogIntervalMs())
@@ -1014,6 +1106,82 @@ class MonotonicCircuitAndPauseTest {
             val _ = session.state.awaitState(what = "DISCONNECTED state") { it == ConnectionState.DISCONNECTED }
         } finally {
             sim.close()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun circuitTelemetrySnapshotTracksUdpKbpsResendsLossesAndSlidingWindowDecay(): Unit = runBlocking {
+        val peer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val fakeMono = AtomicLong(10_000L)
+        val sc = scope()
+        val circuit = Circuit(
+            scope = sc,
+            remote = InetSocketAddress("127.0.0.1", peer.localPort),
+            resendIntervalMs = 100L,
+            maxResends = 2,
+            ackIntervalMs = 20L,
+            monotonicClock = fakeMono::get,
+            endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+        )
+        circuit.start()
+        try {
+            // Send a reliable packet without peer ACK.
+            circuit.send(Messages.agentPause(UUID.randomUUID(), UUID.randomUUID(), 1))
+            val _ = receiveMatching(peer, Msg.AgentPause)
+
+            val receivedByCircuit = CompletableDeferred<Received>()
+            val collector = sc.launch(start = CoroutineStart.UNDISPATCHED) {
+                circuit.messages.collect { pkt ->
+                    if (pkt.id == Msg.MoneyBalanceReply) {
+                        val _ = receivedByCircuit.complete(pkt)
+                    }
+                }
+            }
+            val inboundWire = PacketCodec.encode(1, 0, Msg.MoneyBalanceReply, byteArrayOf(1, 2, 3, 4))
+            peer.send(DatagramPacket(inboundWire, inboundWire.size, InetAddress.getByName("127.0.0.1"), circuit.localPort))
+            val _ = withTimeout(2_000L) { receivedByCircuit.await() }
+            collector.cancel()
+
+            // Drive 2 resends and then packet drop (loss) using deterministic fake monotonic clock.
+            fakeMono.addAndGet(150L)
+            circuit.wakeMaintenance()
+            val _ = receiveMatching(peer, Msg.AgentPause)
+
+            fakeMono.addAndGet(150L)
+            circuit.wakeMaintenance()
+            val _ = receiveMatching(peer, Msg.AgentPause)
+
+            fakeMono.addAndGet(150L)
+            circuit.wakeMaintenance()
+            // Wait deterministically for the resend maintenance pass to process the drop.
+            withTimeout(2_000L) {
+                while (circuit.packetsLost == 0L) {
+                    yield()
+                }
+            }
+
+            val activeSnap = circuit.telemetrySnapshot(fakeMono.get())
+            assertTrue("Expected positive outbound bytes, got ${activeSnap.bytesOut}", activeSnap.bytesOut > 0L)
+            assertTrue("Expected positive inbound bytes, got ${activeSnap.bytesIn}", activeSnap.bytesIn > 0L)
+            assertTrue("Expected positive outbound kbps, got ${activeSnap.udpOutKbps}", activeSnap.udpOutKbps > 0f)
+            assertTrue("Expected positive inbound kbps, got ${activeSnap.udpInKbps}", activeSnap.udpInKbps > 0f)
+            assertTrue("Expected >= 2 resends, got ${activeSnap.packetsResent}", activeSnap.packetsResent >= 2L)
+            assertTrue("Expected >= 1 lost packet, got ${activeSnap.packetsLost}", activeSnap.packetsLost >= 1L)
+            assertTrue("Expected positive lifetime packet loss ratio", activeSnap.packetLossRatio > 0f)
+            assertTrue("Expected positive window packet loss ratio", activeSnap.windowPacketLossRatio > 0f)
+
+            // Advance past the 10-second sliding window: window metrics decay to 0 while lifetime totals stay.
+            fakeMono.addAndGet(12_000L)
+            val decayedSnap = circuit.telemetrySnapshot(fakeMono.get())
+            assertEquals("Window kbps out must decay to 0 after 10s", 0f, decayedSnap.udpOutKbps, 0.001f)
+            assertEquals("Window kbps in must decay to 0 after 10s", 0f, decayedSnap.udpInKbps, 0.001f)
+            assertEquals("Window loss ratio must decay to 0 after 10s", 0f, decayedSnap.windowPacketLossRatio, 0.001f)
+            assertTrue("Lifetime packet loss must remain preserved", decayedSnap.packetsLost >= 1L)
+            assertTrue("Lifetime loss ratio must remain positive", decayedSnap.packetLossRatio > 0f)
+        } finally {
+            circuit.close()
+            peer.close()
             sc.cancel()
         }
     }

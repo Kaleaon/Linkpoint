@@ -1,8 +1,10 @@
 package app.linkpoint.viewer.world
 
 import android.os.Build
+import android.view.Display
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DevicePowerDisplayMonitorTest {
@@ -165,5 +167,57 @@ class DevicePowerDisplayMonitorTest {
         assertEquals(true, bridgeApi33.reportGameState(isLoading = false, interactive = true))
         assertEquals(false, bridgeApi33.reportGameState(isLoading = false, interactive = true))
         assertEquals(listOf(true to false, false to true), reported)
+    }
+
+    @Test
+    fun `PresentationDisplayTracker emits hot-plug add, change, and remove transitions while filtering default and invalid displays`() {
+        var connected = mutableListOf(
+            ExternalPresentationDisplay(
+                displayId = Display.DEFAULT_DISPLAY,
+                name = "Built-in Screen",
+                widthPx = 1080,
+                heightPx = 2400,
+                refreshRateHz = 120f,
+                isValid = true,
+            ),
+            ExternalPresentationDisplay(
+                displayId = 9,
+                name = "Stale Display",
+                widthPx = 1920,
+                heightPx = 1080,
+                refreshRateHz = 60f,
+                isValid = false,
+            ),
+        )
+        val tracker = PresentationDisplayTracker(queryPresentationDisplays = { connected.toList() })
+        assertTrue("Default and invalid displays must be filtered out", tracker.displays.value.isEmpty())
+
+        // Hot-plug USB-C monitor (displayId = 2)
+        val monitor = ExternalPresentationDisplay(
+            displayId = 2,
+            name = "USB-C Monitor",
+            widthPx = 1920,
+            heightPx = 1080,
+            refreshRateHz = 60f,
+        )
+        connected.add(monitor)
+        tracker.onDisplayAdded(2)
+        assertEquals(listOf(monitor), tracker.displays.value)
+
+        // Display mode change updates resolution & refresh rate
+        val monitor4k = monitor.copy(widthPx = 3840, heightPx = 2160, refreshRateHz = 120f)
+        connected = mutableListOf(monitor4k)
+        tracker.onDisplayChanged(2)
+        assertEquals(listOf(monitor4k), tracker.displays.value)
+        assertEquals("3840×2160", tracker.displays.value.single().resolutionLabel)
+
+        // Default display callbacks do not drop active presentation displays
+        tracker.onDisplayChanged(Display.DEFAULT_DISPLAY)
+        assertEquals(listOf(monitor4k), tracker.displays.value)
+
+        // Hot-unplug clears presentation display list
+        connected.clear()
+        tracker.onDisplayRemoved(2)
+        assertTrue(tracker.displays.value.isEmpty())
     }
 }

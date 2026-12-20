@@ -5,7 +5,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -58,7 +61,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class BuildStudioScriptActionsComposeRobolectricTest {
 
     @get:Rule
@@ -445,5 +448,59 @@ class BuildStudioScriptActionsComposeRobolectricTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun nullScriptRunStatusShowsCheckingOrUnknownAndDisablesRunToggleUntilResolved() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val objId = UUID.randomUUID()
+        val selected = SimObject(localId = 13L, fullId = objId)
+        val script = scriptItem(objId, "Pending Script")
+        val items = listOf(script)
+
+        var connected by mutableStateOf(true)
+        var statusMap by mutableStateOf<Map<Pair<UUID, UUID>, ScriptRunStatus>>(emptyMap())
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    BuildStudioContentsTab(
+                        host = app.host,
+                        selectedObject = selected,
+                        inspectInfo = ObjectInspectInfo(objectId = objId, name = "Status Test Prim"),
+                        items = items,
+                        loadState = TaskInventoryLoadState.Loaded(items),
+                        scriptStatusMap = statusMap,
+                        isConnected = connected,
+                        disconnectedMsg = "Disconnected",
+                    )
+                }
+            }
+        }
+
+        // Connected with null runStatus -> shows checking status and disables toggle (not an enabled Play button).
+        val _ = composeRule.onNodeWithText("LSL Script · Checking status…", substring = true).assertExists()
+        val _ = composeRule.onNodeWithTag("contents_script_toggle_running")
+            .assertIsNotEnabled()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .assertContentDescriptionEquals("Checking script status")
+
+        // Disconnected with null runStatus -> shows unknown status and keeps toggle disabled.
+        connected = false
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithText("LSL Script · Status unknown", substring = true).assertExists()
+        val _ = composeRule.onNodeWithTag("contents_script_toggle_running")
+            .assertIsNotEnabled()
+            .assertContentDescriptionEquals("Script status unknown")
+
+        // Once connected and runStatus resolves to stopped -> shows Stopped and enables Play button.
+        connected = true
+        statusMap = mapOf((objId to script.itemId) to ScriptRunStatus(objId, script.itemId, running = false, mono = true))
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithText("LSL Script · Stopped", substring = true).assertExists()
+        val _ = composeRule.onNodeWithTag("contents_script_toggle_running")
+            .assertIsEnabled()
+            .assertContentDescriptionEquals("Run script")
     }
 }

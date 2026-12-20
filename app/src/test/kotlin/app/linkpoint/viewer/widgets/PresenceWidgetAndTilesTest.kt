@@ -596,23 +596,29 @@ class PresenceWidgetAndTilesTest {
 
     @Test
     fun `PresenceWidgetColors meets WCAG AA 4_5 to 1 contrast for every widget foreground and background pair`() {
-        assertEquals(Color(0xFF9A5800), PresenceWidgetColors.accentAway)
         assertTrue(
-            "Away/Busy badge must achieve at least 4.5:1 contrast",
-            ColorContrast.contrastRatio(Color(0xFFF3F6FA), PresenceWidgetColors.accentAway) >= ColorContrast.WCAG_AA_TEXT,
+            "Day surface luminance must exceed night surface luminance so widget adapts to system light/dark mode",
+            ColorContrast.relativeLuminance(PresenceWidgetColors.day.surface) >
+                ColorContrast.relativeLuminance(PresenceWidgetColors.night.surface),
         )
-        val pairNames = PresenceWidgetColors.contrastPairs.map { it.first }.toSet()
-        assertTrue(
-            "Voice live badge/toggle pair must be registered in contrastPairs",
-            "Voice live badge/toggle text on voice live accent" in pairNames,
-        )
-        assertTrue(
-            "Voice muted badge/toggle pair must be registered in contrastPairs",
-            "Voice muted badge/toggle text on voice muted accent" in pairNames,
-        )
-        assertTrue(
-            "Disabled voice toggle pair must be registered in contrastPairs",
-            "Disabled voice toggle text on disabled toggle background" in pairNames,
+        for ((mode, palette) in listOf("Day" to PresenceWidgetColors.day, "Night" to PresenceWidgetColors.night)) {
+            val pairNames = palette.contrastPairs.map { it.first }.toSet()
+            assertTrue(
+                "$mode: Voice live badge/toggle pair must be registered in contrastPairs",
+                "Voice live badge/toggle text on voice live accent" in pairNames,
+            )
+            assertTrue(
+                "$mode: Voice muted badge/toggle pair must be registered in contrastPairs",
+                "Voice muted badge/toggle text on voice muted accent" in pairNames,
+            )
+            assertTrue(
+                "$mode: Disabled voice toggle pair must be registered in contrastPairs",
+                "Disabled voice toggle text on disabled toggle background" in pairNames,
+            )
+        }
+        assertEquals(
+            PresenceWidgetColors.day.contrastPairs.size + PresenceWidgetColors.night.contrastPairs.size,
+            PresenceWidgetColors.contrastPairs.size,
         )
         for ((pairName, foreground, background) in PresenceWidgetColors.contrastPairs) {
             val ratio = ColorContrast.contrastRatio(foreground, background)

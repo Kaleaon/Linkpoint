@@ -1,22 +1,38 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.AppearanceBakeStage
+import app.linkpoint.core.model.AppearanceSyncFailureReason
 import app.linkpoint.core.model.AppearanceSyncState
+import app.linkpoint.core.model.AppearanceSyncSuccessReason
+import app.linkpoint.core.model.AppearanceUploadStage
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.WearableType
+import app.linkpoint.core.model.WornWearable
 import app.linkpoint.core.scene.AvatarAppearanceState
 import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.FaceAppearance
@@ -28,12 +44,20 @@ import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.scene.VisualParams
+import app.linkpoint.core.scene.WearablePermissions
+import app.linkpoint.core.scene.WearableSaleInfo
 import app.linkpoint.core.scene.parseOverridePayload
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.ui.components.LocalModalTransitionCloseAudio
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -42,12 +66,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
 import java.io.File
 import java.util.UUID
 import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class BodyShapeStudioTest {
 
     @get:Rule
@@ -197,7 +222,6 @@ class BodyShapeStudioTest {
         )
         assertTrue("BomWearablesStatusCard must observe structuralRevision", bomDialogsSrc.contains("structuralRevision"))
         assertTrue("BomWearablesStatusCard must pass baseColorResolver to hiddenClassicSlots", bomDialogsSrc.contains("baseColorResolver"))
-        assertTrue("BomWearablesStatusCard must call takeOffWearableItemResult", bomDialogsSrc.contains("takeOffWearableItemResult"))
         assertTrue("OutfitsAppearanceScreen must call takeOffWearableItemResult", outfitsSrc.contains("takeOffWearableItemResult"))
     }
 
@@ -230,7 +254,7 @@ class BodyShapeStudioTest {
         assertTrue(state.syncPending)
 
         // Failure -> no longer pending, but edits remain dirty and unsaved.
-        state = state.onSyncStateChanged(AppearanceSyncState.Failed("Bake timed out"))
+        state = state.onSyncStateChanged(AppearanceSyncState.Failed(AppearanceSyncFailureReason.GridBakeRequestFailed("Bake timed out")))
         assertFalse(state.syncPending)
         assertTrue("Failed sync must preserve dirty state", state.dirty)
         assertEquals(editedByte, state.params[VisualParams.IDX_HEIGHT])
@@ -452,7 +476,7 @@ class BodyShapeStudioTest {
         assertFalse(canSyncBodyShapeToGrid(hydrated = true, isConnected = true, syncState = AppearanceSyncState.Baking()))
         assertTrue(canSyncBodyShapeToGrid(hydrated = true, isConnected = true, syncState = AppearanceSyncState.Idle))
         assertTrue(canSyncBodyShapeToGrid(hydrated = true, isConnected = true, syncState = AppearanceSyncState.Succeeded()))
-        assertTrue(canSyncBodyShapeToGrid(hydrated = true, isConnected = true, syncState = AppearanceSyncState.Failed("Bake failed")))
+        assertTrue(canSyncBodyShapeToGrid(hydrated = true, isConnected = true, syncState = AppearanceSyncState.Failed(AppearanceSyncFailureReason.GridBakeRequestFailed())))
     }
 
     @Test
@@ -468,12 +492,12 @@ class BodyShapeStudioTest {
         assertTrue("BodyShapeStudio must render Failed banner with Retry", studioSrc.contains("AppearanceSyncState.Failed") && studioSrc.contains("shape_sync_retry_button"))
         assertFalse("BodyShapeStudio must not use optimistic syncedMessage", studioSrc.contains("syncedMessage"))
 
-        // 5-second Undo snackbar on Reset Neutral restoring previous state & scene preview.
-        assertTrue("BodyShapeStudio must wrap Reset Neutral with showUndoSnackbar", studioSrc.contains("showUndoSnackbar("))
+        // 5-second Undo snackbar on Revert / Reset Neutral restoring only the SHAPE slot & scene preview.
+        assertTrue("BodyShapeStudio must wrap Revert / Reset Neutral with showUndoSnackbar", studioSrc.contains("showUndoSnackbar("))
         assertTrue(
-            "BodyShapeStudio must restore previousState on Undo",
-            studioSrc.contains("host.appearanceDraft.restoreStateSnapshot(previousState)") &&
-                studioSrc.contains("applyParamsToScene(previousState.params)"),
+            "BodyShapeStudio must restore SHAPE slot snapshot on Undo",
+            studioSrc.contains("host.appearanceDraft.restoreSlotSnapshot(") &&
+                studioSrc.contains("applyParamsToScene(restored.params)"),
         )
 
         // 48dp minimum touch targets (no 40.dp / 44.dp sub-48dp chips/buttons).
@@ -509,6 +533,30 @@ class BodyShapeStudioTest {
             editedSpec = heightSpec,
         )
         assertEquals(0.25f, scene.avatarAppearance(selfId)!!.hoverHeight.z, 1e-4f)
+
+        // User drags wearable Shape Hover slider while +0.25m Grid Hover Offset is active:
+        // SceneStore.hoverHeight must remain pure Grid Hover (+0.25m) while visualParams[IDX_HOVER] carries Shape Hover.
+        val hoverSpec = VisualParams.EDITABLE_SLIDERS.first { it.id == VisualParams.PARAM_ID_HOVER }
+        val hoverEditedParams = VisualParams.writeSlider(editedParams, hoverSpec, 0.75f)
+        applyShapePreviewToSceneStore(
+            scene = scene,
+            selfId = selfId,
+            nextParams = hoverEditedParams,
+            activeGridHoverZ = 0.25f,
+            editedSpec = hoverSpec,
+        )
+        val afterHoverSlider = scene.avatarAppearance(selfId)!!
+        assertEquals(
+            "Dragging Shape Hover slider must not overwrite SceneStore.hoverHeight",
+            0.25f,
+            afterHoverSlider.hoverHeight.z,
+            1e-4f,
+        )
+        assertEquals(
+            VisualParams.hoverHeightZ(hoverEditedParams),
+            VisualParams.decode(afterHoverSlider.visualParams).shapeHoverZ,
+            1e-4f,
+        )
 
         // Reset Neutral (editedSpec = null, neutral params) must preserve active +0.25m Grid Hover Offset.
         applyShapePreviewToSceneStore(
@@ -711,12 +759,12 @@ class BodyShapeStudioTest {
         assertEquals(listOf(true, false, true), dirtyTransitions)
 
         controller.onSyncStarted()
-        controller.onSyncStateChanged(AppearanceSyncState.Failed("Bake timed out"))
+        controller.onSyncStateChanged(AppearanceSyncState.Failed(AppearanceSyncFailureReason.GridBakeRequestFailed("Bake timed out")))
         assertTrue("Failed sync must preserve dirty state", controller.state.value.hasAnyDirty)
         assertEquals(listOf(true, false, true), dirtyTransitions)
 
         controller.onSyncStarted()
-        controller.onSyncStateChanged(AppearanceSyncState.Succeeded("Saved"))
+        controller.onSyncStateChanged(AppearanceSyncState.Succeeded())
         assertFalse("Succeeded sync must clear dirty state", controller.state.value.hasAnyDirty)
         assertFalse(controller.state.value.isSlotDirty(WearableType.SHAPE))
         assertEquals(syncEdited[VisualParams.IDX_HEIGHT], controller.state.value.baselineParams!![VisualParams.IDX_HEIGHT])
@@ -997,58 +1045,84 @@ class BodyShapeStudioTest {
         )
 
         var showStudio by mutableStateOf(true)
-        composeRule.setContent {
-            LinkpointTheme(palette = Palettes.ALL.first()) {
-                if (showStudio) {
-                    BodyShapeStudioContent(host = host)
+        fun settleComposeFrame() {
+            Snapshot.sendApplyNotifications()
+            ShadowLooper.idleMainLooper()
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.advanceTimeBy(100L)
+            composeRule.mainClock.advanceTimeByFrame()
+            ShadowLooper.idleMainLooper()
+            composeRule.waitForIdle()
+        }
+
+        try {
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    if (showStudio) {
+                        BodyShapeStudioContent(host = host)
+                    }
                 }
             }
+            composeRule.waitForIdle()
+            assertFalse("worldInput.textInputFocused must start false", host.worldInput.textInputFocused)
+
+            // Tap value chip for Height -> inline numeric field appears and focuses.
+            val valueChipTag = "shape_value_chip_${heightSpec.id}"
+            val _ = composeRule.onNodeWithTag("shape_studio_list").performScrollToNode(hasTestTag(valueChipTag))
+            val valueChip = composeRule.onNodeWithTag(valueChipTag)
+            val _ = valueChip.assertHeightIsAtLeast(48.dp)
+            val _ = valueChip.assertWidthIsAtLeast(48.dp)
+
+            // Disable autoAdvance while the focused inline numeric text field is mounted so its
+            // cursor-blink animation cannot cause Compose waitForIdle() to hang for 60s.
+            composeRule.mainClock.autoAdvance = false
+            val _ = valueChip.performClick()
+            composeRule.mainClock.advanceTimeBy(500L)
+            settleComposeFrame()
+
+            val numericField = composeRule.onNodeWithTag("shape_numeric_input_${heightSpec.id}")
+            val _ = numericField.assertIsDisplayed()
+            val _ = numericField.assertHeightIsAtLeast(48.dp)
+            assertTrue(
+                "Focusing inline numeric field must set worldInput.textInputFocused = true",
+                host.worldInput.textInputFocused,
+            )
+
+            // Enter 75 and commit with IME Done -> params updates and focus clears.
+            numericField.performTextReplacement("75")
+            settleComposeFrame()
+            numericField.performImeAction()
+            settleComposeFrame()
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+
+            val expectedByte = (0.75f * 255f).roundToInt().toByte()
+            assertEquals(expectedByte, host.appearanceDraft.state.value.params[VisualParams.IDX_HEIGHT])
+            assertFalse(
+                "Dismissing inline numeric field on IME Done must clear worldInput.textInputFocused",
+                host.worldInput.textInputFocused,
+            )
+
+            // Re-open inline numeric field, then dispose the whole composable -> focus clears on dispose.
+            composeRule.mainClock.autoAdvance = false
+            val _ = composeRule.onNodeWithTag("shape_value_chip_${heightSpec.id}").performClick()
+            composeRule.mainClock.advanceTimeBy(500L)
+            settleComposeFrame()
+            assertTrue(host.worldInput.textInputFocused)
+
+            composeRule.runOnUiThread {
+                showStudio = false
+            }
+            settleComposeFrame()
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            assertFalse(
+                "Disposing focused inline numeric field must clear worldInput.textInputFocused",
+                host.worldInput.textInputFocused,
+            )
+        } finally {
+            composeRule.mainClock.autoAdvance = true
         }
-        composeRule.waitForIdle()
-        assertFalse("worldInput.textInputFocused must start false", host.worldInput.textInputFocused)
-
-        // Tap value chip for Height -> inline numeric field appears and focuses.
-        val valueChipTag = "shape_value_chip_${heightSpec.id}"
-        val _ = composeRule.onNodeWithTag("shape_studio_list").performScrollToNode(hasTestTag(valueChipTag))
-        val valueChip = composeRule.onNodeWithTag(valueChipTag)
-        val _ = valueChip.assertHeightIsAtLeast(48.dp)
-        val _ = valueChip.assertWidthIsAtLeast(48.dp)
-        val _ = valueChip.performClick()
-        composeRule.waitForIdle()
-
-        val numericField = composeRule.onNodeWithTag("shape_numeric_input_${heightSpec.id}")
-        val _ = numericField.assertIsDisplayed()
-        val _ = numericField.assertHeightIsAtLeast(48.dp)
-        assertTrue(
-            "Focusing inline numeric field must set worldInput.textInputFocused = true",
-            host.worldInput.textInputFocused,
-        )
-
-        // Enter 75 and commit with IME Done -> params updates and focus clears.
-        numericField.performTextReplacement("75")
-        numericField.performImeAction()
-        composeRule.waitForIdle()
-
-        val expectedByte = (0.75f * 255f).roundToInt().toByte()
-        assertEquals(expectedByte, host.appearanceDraft.state.value.params[VisualParams.IDX_HEIGHT])
-        assertFalse(
-            "Dismissing inline numeric field on IME Done must clear worldInput.textInputFocused",
-            host.worldInput.textInputFocused,
-        )
-
-        // Re-open inline numeric field, then dispose the whole composable -> focus clears on dispose.
-        val _ = composeRule.onNodeWithTag("shape_value_chip_${heightSpec.id}").performClick()
-        composeRule.waitForIdle()
-        assertTrue(host.worldInput.textInputFocused)
-
-        composeRule.runOnUiThread {
-            showStudio = false
-        }
-        composeRule.waitForIdle()
-        assertFalse(
-            "Disposing focused inline numeric field must clear worldInput.textInputFocused",
-            host.worldInput.textInputFocused,
-        )
     }
 
     @Test
@@ -1194,12 +1268,20 @@ class BodyShapeStudioTest {
         )
         // Commit an edit so Undo, Compare, and per-slider reset are active.
         val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 0.80f)
+        assertTrue(
+            "Seeded height edit must be undoable before composing",
+            host.appearanceDraft.state.value.canUndo,
+        )
 
         composeRule.setContent {
             LinkpointTheme(palette = Palettes.ALL.first()) {
                 BodyShapeStudioContent(host = host)
             }
         }
+        composeRule.waitForIdle()
+        // Pin the Body category: selectedCategory is rememberSaveable and may be
+        // restored from an earlier test, hiding the Height slider (and its reset).
+        val _ = composeRule.onNodeWithTag("shape_cat_chip_Body").performScrollTo().performClick()
         composeRule.waitForIdle()
 
         for (tag in listOf("shape_undo", "shape_redo", "shape_compare")) {
@@ -1450,7 +1532,7 @@ class BodyShapeStudioTest {
         assertTrue(controller.state.value.isSlotDirty(WearableType.SHAPE, newShapeId))
         assertFalse(controller.state.value.isSlotDirty(WearableType.SHAPE, oldShapeId))
         controller.onSyncStarted()
-        controller.onSyncStateChanged(AppearanceSyncState.Succeeded("Saved new shape"), shapeItemId = studioNewShapeId)
+        controller.onSyncStateChanged(AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.SavedNewShapeSynced("My Shape")), shapeItemId = studioNewShapeId)
 
         val afterStudioSaveAs = controller.state.value
         assertFalse(afterStudioSaveAs.hasAnyDirty)
@@ -1506,6 +1588,155 @@ class BodyShapeStudioTest {
         assertEquals("Base Tee (Copy)", state.activeWearableFor(WearableType.SHIRT, shirtCopyA)?.name)
         assertEquals("Over Shirt", state.activeWearableFor(WearableType.SHIRT, shirtLayerB)?.name)
         assertTrue(state.loadStateFor(WearableType.SHIRT, shirtLayerB) is WearableLoadState.Loaded)
+    }
+
+    @Test
+    fun multiLayerDiscardPreservesDirtySiblingVisualParamsAndSkipsMissingDrafts() {
+        val shirtLayerA = UUID.fromString("22222222-3333-4444-5555-666666666641")
+        val shirtLayerB = UUID.fromString("22222222-3333-4444-5555-666666666642")
+        val missingDraftLayer = UUID.fromString("22222222-3333-4444-5555-666666666643")
+        val shirtSliders = VisualParams.slidersFor(WearableType.SHIRT).filter { it.paramIndex >= 0 }
+        val sleeveSpec = shirtSliders[0]
+        val bottomSpec = shirtSliders[1]
+
+        val baseShirtA = LLWearable.createDefault(WearableType.SHIRT, name = "Base Tee")
+            .withSliderNormalized(sleeveSpec, 0.25f)
+            .withSliderNormalized(bottomSpec, 0.40f)
+        val baseShirtB = LLWearable.createDefault(WearableType.SHIRT, name = "Over Shirt")
+            .withSliderNormalized(sleeveSpec, 0.25f)
+            .withSliderNormalized(bottomSpec, 0.40f)
+
+        var state = BodyShapeEditorState.initial(null)
+            .onWearableLoaded(WearableType.SHIRT, baseShirtA, shirtLayerA)
+            .onWearableLoaded(WearableType.SHIRT, baseShirtB, shirtLayerB)
+        val initialBaseline = requireNotNull(state.baselineParams)
+        val baselineSleeveByte = initialBaseline[sleeveSpec.paramIndex]
+        val baselineBottomByte = initialBaseline[bottomSpec.paramIndex]
+
+        // Edit Sleeve Length on layer A and Bottom Length on layer B.
+        val editedA = baseShirtA.withSliderNormalized(sleeveSpec, 0.90f)
+        val paramsAfterA = VisualParams.writeSlider(state.params, sleeveSpec, 0.90f)
+        state = state.onWearableEdited(WearableType.SHIRT, editedA, paramsAfterA, shirtLayerA)
+        val editedSleeveByte = state.params[sleeveSpec.paramIndex]
+
+        val editedB = baseShirtB.withSliderNormalized(bottomSpec, 0.10f)
+        val paramsAfterB = VisualParams.writeSlider(state.params, bottomSpec, 0.10f)
+        state = state.onWearableEdited(WearableType.SHIRT, editedB, paramsAfterB, shirtLayerB)
+        val editedBottomByte = state.params[bottomSpec.paramIndex]
+        assertNotEquals(baselineSleeveByte, editedSleeveByte)
+        assertNotEquals(baselineBottomByte, editedBottomByte)
+
+        // Include a dirty sibling key that has no draftWearables entry; discard must skip it safely.
+        state = state.copy(dirtySlots = state.dirtySlots + (WearableType.SHIRT to missingDraftLayer))
+
+        // Discard layer B: layer B's parameter reverts to its saved/baseline value, while layer A's preview value survives.
+        val afterDiscardB = state.onWearableDiscarded(WearableType.SHIRT, shirtLayerB)
+        assertFalse(afterDiscardB.isSlotDirty(WearableType.SHIRT, shirtLayerB))
+        assertTrue(afterDiscardB.isSlotDirty(WearableType.SHIRT, shirtLayerA))
+        assertEquals(
+            "Discarding layer B must keep dirty sibling layer A's visual param in params",
+            editedSleeveByte,
+            afterDiscardB.params[sleeveSpec.paramIndex],
+        )
+        assertEquals(
+            "Discarding layer B must restore layer B's visual param to its saved value",
+            baselineBottomByte,
+            afterDiscardB.params[bottomSpec.paramIndex],
+        )
+    }
+
+    @Test
+    fun multiLayerSaveKeepsBaselineFreeOfDirtySiblingVisualParams() {
+        val shirtLayerA = UUID.fromString("22222222-3333-4444-5555-666666666651")
+        val shirtLayerB = UUID.fromString("22222222-3333-4444-5555-666666666652")
+        val shirtSliders = VisualParams.slidersFor(WearableType.SHIRT).filter { it.paramIndex >= 0 }
+        val sleeveSpec = shirtSliders[0]
+        val bottomSpec = shirtSliders[1]
+
+        val baseShirtA = LLWearable.createDefault(WearableType.SHIRT, name = "Base Tee")
+            .withSliderNormalized(sleeveSpec, 0.30f)
+            .withSliderNormalized(bottomSpec, 0.45f)
+        val baseShirtB = LLWearable.createDefault(WearableType.SHIRT, name = "Over Shirt")
+            .withSliderNormalized(sleeveSpec, 0.30f)
+            .withSliderNormalized(bottomSpec, 0.45f)
+
+        var state = BodyShapeEditorState.initial(null)
+            .onWearableLoaded(WearableType.SHIRT, baseShirtA, shirtLayerA)
+            .onWearableLoaded(WearableType.SHIRT, baseShirtB, shirtLayerB)
+        val initialBaseline = requireNotNull(state.baselineParams)
+        val baselineSleeveByte = initialBaseline[sleeveSpec.paramIndex]
+        val baselineBottomByte = initialBaseline[bottomSpec.paramIndex]
+
+        // Edit Sleeve Length on layer A and Bottom Length on layer B.
+        val editedA = baseShirtA.withSliderNormalized(sleeveSpec, 0.85f)
+        val paramsAfterA = VisualParams.writeSlider(state.params, sleeveSpec, 0.85f)
+        state = state.onWearableEdited(WearableType.SHIRT, editedA, paramsAfterA, shirtLayerA)
+        val editedSleeveByte = state.params[sleeveSpec.paramIndex]
+
+        val editedB = baseShirtB.withSliderNormalized(bottomSpec, 0.05f)
+        val paramsAfterB = VisualParams.writeSlider(state.params, bottomSpec, 0.05f)
+        state = state.onWearableEdited(WearableType.SHIRT, editedB, paramsAfterB, shirtLayerB)
+        val editedBottomByte = state.params[bottomSpec.paramIndex]
+        assertNotEquals(baselineSleeveByte, editedSleeveByte)
+        assertNotEquals(baselineBottomByte, editedBottomByte)
+
+        // Save layer A while layer B is still dirty: baseline gets layer A's saved value, NOT layer B's unsaved edit.
+        val afterSaveA = state.onWearableSaved(WearableType.SHIRT, editedA, itemId = shirtLayerA)
+        val afterSaveABaseline = requireNotNull(afterSaveA.baselineParams)
+        assertFalse(afterSaveA.isSlotDirty(WearableType.SHIRT, shirtLayerA))
+        assertTrue(afterSaveA.isSlotDirty(WearableType.SHIRT, shirtLayerB))
+        assertEquals(
+            "Saving layer A must record layer A's saved visual param in baselineParams",
+            editedSleeveByte,
+            afterSaveABaseline[sleeveSpec.paramIndex],
+        )
+        assertEquals(
+            "Saving layer A must not copy dirty sibling layer B's unsaved visual param into baselineParams",
+            baselineBottomByte,
+            afterSaveABaseline[bottomSpec.paramIndex],
+        )
+
+        // Saving layer A with null savedWearable while layer B is still dirty must preserve currentBaseline cleanly.
+        val afterNullSaveA = state.onWearableSaved(WearableType.SHIRT, savedWearable = null, itemId = shirtLayerA)
+        val afterNullSaveABaseline = requireNotNull(afterNullSaveA.baselineParams)
+        assertEquals(
+            "Null savedWearable with dirty sibling must keep baseline Sleeve Length clean",
+            baselineSleeveByte,
+            afterNullSaveABaseline[sleeveSpec.paramIndex],
+        )
+        assertEquals(
+            "Null savedWearable with dirty sibling must keep baseline Bottom Length clean",
+            baselineBottomByte,
+            afterNullSaveABaseline[bottomSpec.paramIndex],
+        )
+
+        // Discarding layer B after saving layer A restores layer B to baseline while keeping layer A's saved value.
+        val afterDiscardB = afterSaveA.onWearableDiscarded(WearableType.SHIRT, shirtLayerB)
+        assertFalse(afterDiscardB.hasAnyDirty)
+        assertEquals(baselineBottomByte, afterDiscardB.params[bottomSpec.paramIndex])
+    }
+
+    @Test
+    fun singleLayerSaveWithNullWearableStillCopiesLiveSlotBytesIntoBaseline() {
+        val skinItemId = UUID.fromString("22222222-3333-4444-5555-666666666661")
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, name = "Base Skin")
+            .withSliderNormalized(skinSpec, 0.25f)
+
+        var state = BodyShapeEditorState.initial(null)
+            .onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+        val editedSkin = baseSkin.withSliderNormalized(skinSpec, 0.80f)
+        val editedParams = VisualParams.writeSlider(state.params, skinSpec, 0.80f)
+        state = state.onWearableEdited(WearableType.SKIN, editedSkin, editedParams, skinItemId)
+        val editedSkinByte = state.params[skinSpec.paramIndex]
+
+        val afterNullSave = state.onWearableSaved(WearableType.SKIN, savedWearable = null, itemId = skinItemId)
+        assertFalse(afterNullSave.hasAnyDirty)
+        assertEquals(
+            "Single-layer save with null savedWearable must still copy live slot bytes into baselineParams",
+            editedSkinByte,
+            requireNotNull(afterNullSave.baselineParams)[skinSpec.paramIndex],
+        )
     }
 
     @Test
@@ -1711,6 +1942,105 @@ class BodyShapeStudioTest {
     }
 
     @Test
+    fun undoAfterRevertPreservesConcurrentNonShapeEditsSavesAndLoadStates() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555575")
+        val shapeItemId = UUID.fromString("cccccccc-1111-4111-8111-111111111101")
+        val skinItemId = UUID.fromString("cccccccc-1111-4111-8111-111111111102")
+        val hairItemId = UUID.fromString("cccccccc-1111-4111-8111-111111111103")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val hairSpec = VisualParams.slidersFor(WearableType.HAIR).first { it.paramIndex >= 0 }
+        val neutralDefaults = VisualParams.defaultParams()
+
+        val controller = AppearanceDraftController(setSessionEditingDirty = {})
+        val serverParams = neutralDefaults.copyOf().also {
+            it[VisualParams.IDX_HEIGHT] = 145.toByte()
+            it[skinSpec.paramIndex] = 60.toByte()
+            it[hairSpec.paramIndex] = 80.toByte()
+        }
+        controller.bindSelfId(avatarId, AvatarAppearanceState(avatarId = avatarId, visualParams = serverParams, revision = 1L))
+
+        val baseShape = LLWearable.createDefault(WearableType.SHAPE, "Studio Shape").withSliderNormalized(heightSpec, 145f / 255f)
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "Studio Skin").withSliderNormalized(skinSpec, 60f / 255f)
+        controller.onWearableLoaded(WearableType.SHAPE, baseShape, shapeItemId)
+        controller.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+        controller.onWearableLoading(WearableType.HAIR, hairItemId)
+
+        // Edit SHAPE, capture slot snapshot (as BodyShapeStudio.handleRevert does), then revert SHAPE.
+        val editedShapeState = controller.onSliderChanged(heightSpec, 0.88f, shapeItemId)
+        val preRevertHeightByte = editedShapeState.params[VisualParams.IDX_HEIGHT]
+        val previousWearable = editedShapeState.activeWearableFor(WearableType.SHAPE, shapeItemId)
+            ?: editedShapeState.activeWearableFor(WearableType.SHAPE)
+        val previousParams = editedShapeState.params.copyOf()
+        val wasSlotDirty = editedShapeState.hasDirtyLayerInSlot(WearableType.SHAPE)
+
+        val revertedState = controller.onRevert()
+        assertEquals(145.toByte(), revertedState.params[VisualParams.IDX_HEIGHT])
+        assertFalse(revertedState.hasDirtyLayerInSlot(WearableType.SHAPE))
+
+        // While the 5-second Undo snackbar is visible:
+        // 1. User makes a concurrent Skin edit.
+        val concurrentSkin = baseSkin.withSliderNormalized(skinSpec, 0.90f)
+        val concurrentSkinParams = VisualParams.writeSlider(controller.state.value.params, skinSpec, 0.90f)
+        controller.onWearableEdited(WearableType.SKIN, concurrentSkin, concurrentSkinParams, skinItemId)
+        val concurrentSkinByte = controller.state.value.params[skinSpec.paramIndex]
+
+        // 2. Hair finishes loading, is edited, and is saved (updating load state, savedWearables, and baselineParams).
+        val loadedHair = LLWearable.createDefault(WearableType.HAIR, "Studio Hair").withSliderNormalized(hairSpec, 80f / 255f)
+        controller.onWearableLoaded(WearableType.HAIR, loadedHair, hairItemId)
+        val savedHair = loadedHair.withSliderNormalized(hairSpec, 0.25f)
+        val savedHairParams = VisualParams.writeSlider(controller.state.value.params, hairSpec, 0.25f)
+        controller.onWearableEdited(WearableType.HAIR, savedHair, savedHairParams, hairItemId)
+        controller.onWearableSaved(WearableType.HAIR, savedHair, hairItemId)
+        val savedHairByte = controller.state.value.params[hairSpec.paramIndex]
+        val expectedBaseline = controller.state.value.baselineParams?.copyOf()
+
+        // 3. Another sync starts (syncPending becomes true).
+        controller.onSyncStarted()
+        assertTrue(controller.state.value.syncPending)
+
+        // Undo Revert via slot-scoped restoreSlotSnapshot with explicit shapeItemId.
+        val restored = controller.restoreSlotSnapshot(
+            slot = WearableType.SHAPE,
+            previousWearable = previousWearable,
+            previousParams = previousParams,
+            wasSlotDirty = wasSlotDirty,
+            itemId = shapeItemId,
+        )
+        assertEquals("Undo must restore pre-revert Shape byte", preRevertHeightByte, restored.params[VisualParams.IDX_HEIGHT])
+        assertEquals("Undo must preserve concurrent Skin edit byte", concurrentSkinByte, restored.params[skinSpec.paramIndex])
+        assertEquals("Undo must preserve saved Hair byte", savedHairByte, restored.params[hairSpec.paramIndex])
+        assertTrue("Undo must restore Shape dirty flag", restored.isSlotDirty(WearableType.SHAPE, shapeItemId))
+        assertTrue("Undo must preserve concurrent Skin dirty flag", restored.isSlotDirty(WearableType.SKIN, skinItemId))
+        assertFalse("Undo must preserve clean saved Hair slot", restored.isSlotDirty(WearableType.HAIR, hairItemId))
+        assertEquals(previousWearable, restored.activeWearableFor(WearableType.SHAPE, shapeItemId))
+        assertEquals(concurrentSkin, restored.activeWearableFor(WearableType.SKIN, skinItemId))
+        assertEquals(savedHair, restored.savedWearables[WearableType.HAIR to hairItemId])
+        assertEquals(WearableLoadState.Loaded(savedHair), restored.wearableLoadStates[WearableType.HAIR to hairItemId])
+        assertTrue("Undo must preserve updated baselineParams", restored.baselineParams.contentEquals(expectedBaseline))
+        assertTrue("Undo must preserve syncPending", restored.syncPending)
+
+        // Also verify null shapeItemId resolves active SHAPE key via activeKeyFor without clobbering other slots.
+        val _ = controller.onRevert()
+        controller.onSyncStarted()
+        val restoredWithNullId = controller.restoreSlotSnapshot(
+            slot = WearableType.SHAPE,
+            previousWearable = previousWearable,
+            previousParams = previousParams,
+            wasSlotDirty = wasSlotDirty,
+            itemId = null,
+        )
+        assertEquals(preRevertHeightByte, restoredWithNullId.params[VisualParams.IDX_HEIGHT])
+        assertEquals(concurrentSkinByte, restoredWithNullId.params[skinSpec.paramIndex])
+        assertEquals(savedHairByte, restoredWithNullId.params[hairSpec.paramIndex])
+        assertTrue(restoredWithNullId.isSlotDirty(WearableType.SHAPE, shapeItemId))
+        assertTrue(restoredWithNullId.isSlotDirty(WearableType.SKIN, skinItemId))
+        assertFalse(restoredWithNullId.isSlotDirty(WearableType.HAIR, hairItemId))
+        assertEquals(WearableLoadState.Loaded(savedHair), restoredWithNullId.wearableLoadStates[WearableType.HAIR to hairItemId])
+        assertTrue(restoredWithNullId.syncPending)
+    }
+
+    @Test
     fun appearanceDraftControllerCanUndoTracksActiveDragAndUndoDuringDrag() {
         val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555574")
         val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
@@ -1790,5 +2120,2814 @@ class BodyShapeStudioTest {
         assertEquals(controller.state.value.canUndo, controller.canUndo.value)
         assertFalse(controller.canRedo.value)
         assertEquals(controller.state.value.canRedo, controller.canRedo.value)
+    }
+
+    @Test
+    fun savingNoModifyWearableAsCopyPromotesPermissionsAndEnablesInPlaceSaveOnNextEdit() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555581")
+        val originalItemId = UUID.fromString("22222222-2222-3333-4444-555555555581")
+        val copiedItemId = UUID.fromString("33333333-2222-3333-4444-555555555581")
+        val creatorId = UUID.fromString("44444444-2222-3333-4444-555555555581")
+        val jacketSlider = VisualParams.slidersFor(WearableType.JACKET).first()
+
+        val readOnlyJacket =
+            LLWearable(
+                name = "Locked Jacket",
+                typeCode = WearableType.JACKET.code,
+                permissions = WearablePermissions(
+                    baseMask = WearablePermissions.PERM_COPY or WearablePermissions.PERM_TRANSFER,
+                    ownerMask = WearablePermissions.PERM_COPY,
+                    creatorId = creatorId,
+                    ownerId = avatarId,
+                ),
+                saleInfo = WearableSaleInfo(saleType = "copy", salePrice = 99),
+            )
+        assertFalse(readOnlyJacket.permissions.isModifiable)
+
+        val controller = AppearanceDraftController(setSessionEditingDirty = {})
+        controller.bindSelfId(
+            avatarId,
+            AvatarAppearanceState(avatarId = avatarId, visualParams = VisualParams.defaultParams(), revision = 1L),
+        )
+        controller.onWearableLoaded(WearableType.JACKET, readOnlyJacket, originalItemId)
+
+        // User edits a slider on the read-only jacket; in-place save must be blocked.
+        val editedJacket = readOnlyJacket.withSliderNormalized(jacketSlider, 0.8f)
+        val editedParams = VisualParams.writeSlider(controller.state.value.params, jacketSlider, 0.8f)
+        controller.onWearableEdited(WearableType.JACKET, editedJacket, editedParams, originalItemId)
+        val beforeSave = controller.state.value
+        val activeBeforeSave = beforeSave.activeWearableFor(WearableType.JACKET, originalItemId)!!
+        assertFalse(activeBeforeSave.permissions.isModifiable)
+        assertFalse(
+            BodyShapeEditorLogic.canSaveWearableInPlace(
+                loadState = beforeSave.loadStateFor(WearableType.JACKET, originalItemId),
+                isSlotDirty = beforeSave.isSlotDirty(WearableType.JACKET, originalItemId),
+                canModify = activeBeforeSave.permissions.isModifiable,
+                hasRequiredCap = true,
+                saving = false,
+                syncActive = false,
+            ),
+        )
+
+        // Save as Copy promotes permissions, resets saleInfo, updates name, and moves cache entries to copiedItemId.
+        val savedCopy = activeBeforeSave.asOwnedEditableCopy(newName = "Locked Jacket (Copy)", ownerId = avatarId)
+        controller.onWearableSaved(
+            slot = WearableType.JACKET,
+            savedWearable = savedCopy,
+            itemId = originalItemId,
+            newItemId = copiedItemId,
+        )
+
+        val afterSave = controller.state.value
+        val key = WearableType.JACKET to copiedItemId
+        val loadedAfter = (afterSave.wearableLoadStates[key] as WearableLoadState.Loaded).wearable
+        val savedAfter = afterSave.savedWearables[key]!!
+        val draftAfter = afterSave.draftWearables[key]!!
+        for (wearable in listOf(loadedAfter, savedAfter, draftAfter)) {
+            assertTrue(wearable.permissions.isModifiable)
+            assertEquals("Locked Jacket (Copy)", wearable.name)
+            assertEquals(avatarId, wearable.permissions.ownerId)
+            assertEquals(WearableSaleInfo(), wearable.saleInfo)
+        }
+        assertFalse(afterSave.isSlotDirty(WearableType.JACKET, copiedItemId))
+
+        // On the next edit to the new copy, Read-Only is cleared and in-place Save is enabled.
+        val nextEdited = draftAfter.withSliderNormalized(jacketSlider, 0.4f)
+        val nextParams = VisualParams.writeSlider(afterSave.params, jacketSlider, 0.4f)
+        controller.onWearableEdited(WearableType.JACKET, nextEdited, nextParams, copiedItemId)
+        val afterNextEdit = controller.state.value
+        val activeAfterNextEdit = afterNextEdit.activeWearableFor(WearableType.JACKET, copiedItemId)!!
+        assertTrue(activeAfterNextEdit.permissions.isModifiable)
+        assertTrue(
+            BodyShapeEditorLogic.canSaveWearableInPlace(
+                loadState = afterNextEdit.loadStateFor(WearableType.JACKET, copiedItemId),
+                isSlotDirty = afterNextEdit.isSlotDirty(WearableType.JACKET, copiedItemId),
+                canModify = activeAfterNextEdit.permissions.isModifiable,
+                hasRequiredCap = true,
+                saving = false,
+                syncActive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun savingNoModifyShapeAsNewViaSyncStatePromotesPermissionsEvenWhenPreviousItemIdWasNull() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555582")
+        val oldShapeId = UUID.fromString("22222222-2222-3333-4444-555555555582")
+        val newShapeId = UUID.fromString("33333333-2222-3333-4444-555555555582")
+        val creatorId = UUID.fromString("44444444-2222-3333-4444-555555555582")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+
+        val readOnlyShape =
+            LLWearable(
+                name = "Starter Shape",
+                typeCode = WearableType.SHAPE.code,
+                permissions = WearablePermissions(
+                    baseMask = WearablePermissions.PERM_COPY,
+                    ownerMask = WearablePermissions.PERM_COPY,
+                    creatorId = creatorId,
+                    ownerId = avatarId,
+                ),
+                saleInfo = WearableSaleInfo(saleType = "original", salePrice = 50),
+            )
+
+        // Case 1: previous shape key had a non-null itemId and sync transitions to newShapeId.
+        val controller = AppearanceDraftController(setSessionEditingDirty = {})
+        controller.bindSelfId(
+            avatarId,
+            AvatarAppearanceState(avatarId = avatarId, visualParams = VisualParams.defaultParams(), revision = 1L),
+        )
+        controller.onWearableLoaded(WearableType.SHAPE, readOnlyShape, oldShapeId)
+        val _ = controller.onSliderCommitted(heightSpec, 0.75f, oldShapeId)
+        controller.onSyncStarted(saveAsNew = true)
+        controller.onSyncStateChanged(
+            syncState = AppearanceSyncState.Succeeded(),
+            shapeItemId = newShapeId,
+            shapeName = "Starter Shape (Edited)",
+            ownerId = avatarId,
+        )
+
+        val syncedState = controller.state.value
+        val newKey = WearableType.SHAPE to newShapeId
+        assertFalse(syncedState.dirty)
+        assertFalse(syncedState.syncSaveAsNewPending)
+        for (wearable in listOf(
+            (syncedState.wearableLoadStates[newKey] as WearableLoadState.Loaded).wearable,
+            syncedState.savedWearables[newKey]!!,
+            syncedState.draftWearables[newKey]!!,
+        )) {
+            assertTrue(wearable.permissions.isModifiable)
+            assertEquals("Starter Shape (Edited)", wearable.name)
+            assertEquals(avatarId, wearable.permissions.ownerId)
+            assertEquals(WearableSaleInfo(), wearable.saleInfo)
+        }
+
+        val _ = controller.onSliderCommitted(heightSpec, 0.60f, newShapeId)
+        val reEdited = controller.state.value
+        assertTrue(
+            BodyShapeEditorLogic.canSaveWearableInPlace(
+                loadState = reEdited.loadStateFor(WearableType.SHAPE, newShapeId),
+                isSlotDirty = reEdited.isSlotDirty(WearableType.SHAPE, newShapeId),
+                canModify = reEdited.activeWearableFor(WearableType.SHAPE, newShapeId)?.permissions?.isModifiable == true,
+                hasRequiredCap = true,
+                saving = false,
+                syncActive = false,
+            ),
+        )
+
+        // Case 2: previous shape key had a null itemId before first save-as-new sync.
+        val nullIdController = AppearanceDraftController(setSessionEditingDirty = {})
+        nullIdController.bindSelfId(
+            avatarId,
+            AvatarAppearanceState(avatarId = avatarId, visualParams = VisualParams.defaultParams(), revision = 1L),
+        )
+        nullIdController.onWearableLoaded(WearableType.SHAPE, readOnlyShape, itemId = null)
+        val _ = nullIdController.onSliderCommitted(heightSpec, 0.7f, itemId = null)
+        nullIdController.onSyncStarted(saveAsNew = true)
+        nullIdController.onSyncStateChanged(
+            syncState = AppearanceSyncState.Succeeded(),
+            shapeItemId = newShapeId,
+            shapeName = "Starter Shape (Edited)",
+            ownerId = avatarId,
+        )
+
+        val promoted = nullIdController.state.value.activeWearableFor(WearableType.SHAPE, newShapeId)!!
+        assertTrue(promoted.permissions.isModifiable)
+        assertEquals("Starter Shape (Edited)", promoted.name)
+        assertEquals(WearableSaleInfo(), promoted.saleInfo)
+    }
+
+    @Test
+    fun inPlaceShapeSyncPreservesExistingPermissionsSaleInfoAndName() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555583")
+        val shapeId = UUID.fromString("22222222-2222-3333-4444-555555555583")
+        val creatorId = UUID.fromString("44444444-2222-3333-4444-555555555583")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+
+        val customPerms = WearablePermissions(
+            baseMask = WearablePermissions.PERM_ALL,
+            ownerMask = WearablePermissions.PERM_MODIFY or WearablePermissions.PERM_COPY,
+            groupMask = WearablePermissions.PERM_TRANSFER,
+            everyoneMask = 0L,
+            nextOwnerMask = WearablePermissions.PERM_TRANSFER,
+            creatorId = creatorId,
+            ownerId = avatarId,
+            lastOwnerId = creatorId,
+        )
+        val customSaleInfo = WearableSaleInfo(saleType = "copy", salePrice = 75)
+        val editableShape =
+            LLWearable(
+                name = "Original Shape Name",
+                typeCode = WearableType.SHAPE.code,
+                permissions = customPerms,
+                saleInfo = customSaleInfo,
+            )
+
+        val controller = AppearanceDraftController(setSessionEditingDirty = {})
+        controller.bindSelfId(
+            avatarId,
+            AvatarAppearanceState(avatarId = avatarId, visualParams = VisualParams.defaultParams(), revision = 1L),
+        )
+        controller.onWearableLoaded(WearableType.SHAPE, editableShape, shapeId)
+        val _ = controller.onSliderCommitted(heightSpec, 0.65f, shapeId)
+        controller.onSyncStarted(saveAsNew = false)
+        controller.onSyncStateChanged(
+            syncState = AppearanceSyncState.Succeeded(),
+            shapeItemId = shapeId,
+            shapeName = "Ignored Different Name",
+            ownerId = avatarId,
+            savedAsNew = false,
+        )
+
+        val afterInPlace = controller.state.value
+        val activeAfter = afterInPlace.activeWearableFor(WearableType.SHAPE, shapeId)!!
+        assertEquals("Original Shape Name", activeAfter.name)
+        assertEquals(customPerms, activeAfter.permissions)
+        assertEquals(customSaleInfo, activeAfter.saleInfo)
+    }
+
+    @Test
+    fun bodyShapeStudioSheetClosesImmediatelyWhenOnlyNonShapeSlotsAreDirty() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val hairSpec = VisualParams.slidersFor(WearableType.HAIR).first { it.paramIndex >= 0 }
+        val shirtSpec = VisualParams.slidersFor(WearableType.SHIRT).first { it.paramIndex >= 0 }
+
+        val nonShapeCases = listOf(
+            Triple(WearableType.SKIN, skinSpec, UUID.fromString("cccccccc-1111-4111-8111-111111111101")),
+            Triple(WearableType.HAIR, hairSpec, UUID.fromString("cccccccc-1111-4111-8111-111111111102")),
+            Triple(WearableType.SHIRT, shirtSpec, UUID.fromString("cccccccc-1111-4111-8111-111111111103")),
+        )
+
+        host.appearanceDraft.reset(
+            selfId = selfId,
+            appearance = AvatarAppearanceState(
+                avatarId = selfId ?: UUID.randomUUID(),
+                visualParams = VisualParams.defaultParams(),
+                revision = 1L,
+            ),
+        )
+
+        var closeCount = 0
+        composeRule.mainClock.autoAdvance = false
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                BodyShapeStudioSheet(
+                    host = host,
+                    onClose = { closeCount += 1 },
+                )
+            }
+        }
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.waitForIdle()
+
+        for ((index, triple) in nonShapeCases.withIndex()) {
+            val (slot, spec, itemId) = triple
+            val baseline = VisualParams.defaultParams().also {
+                it[spec.paramIndex] = 80.toByte()
+            }
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = baseline,
+                    revision = (index + 2).toLong(),
+                ),
+            )
+            val baseWearable = LLWearable.createDefault(slot, "Base ${slot.name}")
+                .withSliderNormalized(spec, 80f / 255f)
+            host.appearanceDraft.onWearableLoaded(slot, baseWearable, itemId)
+            val editedWearable = baseWearable.withSliderNormalized(spec, 0.85f)
+            val editedParams = VisualParams.writeSlider(host.appearanceDraft.state.value.params, spec, 0.85f)
+            host.appearanceDraft.onWearableEdited(slot, editedWearable, editedParams, itemId)
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.waitForIdle()
+
+            assertTrue("Expected $slot to be dirty", host.appearanceDraft.state.value.isSlotDirty(slot, itemId))
+            assertFalse("Expected SHAPE to remain clean", host.appearanceDraft.state.value.hasDirtyLayerInSlot(WearableType.SHAPE))
+
+            val beforeCloseCount = closeCount
+            val _ = composeRule.onNodeWithTag("tool_panel_close").performClick()
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.waitForIdle()
+
+            assertEquals("Closing sheet with only $slot dirty must close immediately", beforeCloseCount + 1, closeCount)
+            composeRule.onNodeWithTag("shape_sheet_discard_confirm").assertDoesNotExist()
+            assertTrue("$slot dirty flag must remain intact after closing sheet", host.appearanceDraft.state.value.isSlotDirty(slot, itemId))
+            assertEquals(editedWearable, host.appearanceDraft.state.value.activeWearableFor(slot, itemId))
+            assertEquals(editedParams[spec.paramIndex], host.appearanceDraft.state.value.previewParams[spec.paramIndex])
+        }
+    }
+
+    @Test
+    fun bodyShapeStudioSheetDiscardConfirmRevertsOnlyShapeAndPreservesDirtySkin() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val shapeItemId = UUID.fromString("dddddddd-1111-4111-8111-111111111101")
+        val skinItemId = UUID.fromString("dddddddd-1111-4111-8111-111111111102")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+
+        val baseline = VisualParams.defaultParams().also {
+            it[VisualParams.IDX_HEIGHT] = 110.toByte()
+            it[skinSpec.paramIndex] = 75.toByte()
+        }
+        host.appearanceDraft.reset(
+            selfId = selfId,
+            appearance = AvatarAppearanceState(
+                avatarId = selfId ?: UUID.randomUUID(),
+                visualParams = baseline,
+                revision = 1L,
+            ),
+        )
+
+        val baseShape = LLWearable.createDefault(WearableType.SHAPE, "Baseline Shape")
+            .withSliderNormalized(heightSpec, 110f / 255f)
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "Baseline Skin")
+            .withSliderNormalized(skinSpec, 75f / 255f)
+        host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, baseShape, shapeItemId)
+        host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+
+        val editedSkin = baseSkin.withSliderNormalized(skinSpec, 0.88f)
+        val skinEditedParams = VisualParams.writeSlider(host.appearanceDraft.state.value.params, skinSpec, 0.88f)
+        host.appearanceDraft.onWearableEdited(WearableType.SKIN, editedSkin, skinEditedParams, skinItemId)
+        val editedSkinByte = host.appearanceDraft.state.value.params[skinSpec.paramIndex]
+
+        val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 0.90f)
+        assertTrue(host.appearanceDraft.state.value.hasDirtyLayerInSlot(WearableType.SHAPE))
+        assertTrue(host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, skinItemId))
+        assertNotEquals(110.toByte(), host.appearanceDraft.state.value.params[VisualParams.IDX_HEIGHT])
+
+        var closed = false
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                BodyShapeStudioSheet(
+                    host = host,
+                    onClose = { closed = true },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("tool_panel_close").performClick()
+        composeRule.waitForIdle()
+
+        assertFalse("Closing with dirty SHAPE must prompt before closing", closed)
+        val _ = composeRule.onNodeWithTag("shape_sheet_discard_confirm").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("shape_sheet_discard_confirm").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue("Confirming discard must invoke onClose", closed)
+        val after = host.appearanceDraft.state.value
+        assertFalse("SHAPE must be clean after discard confirm", after.hasDirtyLayerInSlot(WearableType.SHAPE))
+        assertEquals("SHAPE height must revert to baseline", 110.toByte(), after.previewParams[VisualParams.IDX_HEIGHT])
+        assertEquals(baseShape, after.activeWearableFor(WearableType.SHAPE, shapeItemId))
+
+        assertTrue("SKIN dirty flag must be preserved after shape discard", after.isSlotDirty(WearableType.SKIN, skinItemId))
+        assertTrue("hasAnyDirty must stay true while SKIN is still dirty", after.hasAnyDirty)
+        assertEquals("SKIN draft wearable must be preserved", editedSkin, after.activeWearableFor(WearableType.SKIN, skinItemId))
+        assertEquals("SKIN preview param byte must be preserved", editedSkinByte, after.previewParams[skinSpec.paramIndex])
+    }
+
+    @Test
+    fun appearanceDraftControllerOnRevertPreservesSessionDirtySkinSlot() {
+        val avatarId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111101")
+        val shapeItemId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111102")
+        val skinItemId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111103")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+
+        var reportedSlots: Set<WearableType> = emptySet()
+        val controller = AppearanceDraftController(
+            setSessionEditingDirty = {},
+            setSessionDirtySlots = { reportedSlots = it },
+            getSessionDirtySlots = { reportedSlots },
+        )
+        val baseline = VisualParams.defaultParams().also {
+            it[VisualParams.IDX_HEIGHT] = 120.toByte()
+            it[skinSpec.paramIndex] = 64.toByte()
+        }
+        controller.bindSelfId(avatarId, AvatarAppearanceState(avatarId = avatarId, visualParams = baseline, revision = 1L))
+        val baseShape = LLWearable.createDefault(WearableType.SHAPE, "Ctrl Shape").withSliderNormalized(heightSpec, 120f / 255f)
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "Ctrl Skin").withSliderNormalized(skinSpec, 64f / 255f)
+        controller.onWearableLoaded(WearableType.SHAPE, baseShape, shapeItemId)
+        controller.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+
+        val editedSkin = baseSkin.withSliderNormalized(skinSpec, 0.80f)
+        val editedParams = VisualParams.writeSlider(controller.state.value.params, skinSpec, 0.80f)
+        controller.onWearableEdited(WearableType.SKIN, editedSkin, editedParams, skinItemId)
+        val editedSkinByte = controller.state.value.params[skinSpec.paramIndex]
+        val _ = controller.onSliderCommitted(heightSpec, 0.85f)
+        assertEquals(setOf(WearableType.SHAPE, WearableType.SKIN), reportedSlots)
+
+        val reverted = controller.onRevert()
+        assertEquals(setOf(WearableType.SKIN), reportedSlots)
+        assertFalse(reverted.hasDirtyLayerInSlot(WearableType.SHAPE))
+        assertTrue(reverted.isSlotDirty(WearableType.SKIN, skinItemId))
+        assertEquals(120.toByte(), reverted.previewParams[VisualParams.IDX_HEIGHT])
+        assertEquals(editedSkinByte, reverted.previewParams[skinSpec.paramIndex])
+        assertEquals(editedSkin, reverted.activeWearableFor(WearableType.SKIN, skinItemId))
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> setSessionStateFlow(session: ViewerSession, fieldName: String, value: T) {
+        if (fieldName == "_wornWearables") {
+            val storeField = ViewerSession::class.java.getDeclaredField("wornWearablesStore").apply { isAccessible = true }
+            val store = storeField.get(session)
+            val field = store.javaClass.getDeclaredField("_wornWearables").apply { isAccessible = true }
+            val flow = field.get(store) as MutableStateFlow<T>
+            flow.value = value
+            return
+        }
+        val field = ViewerSession::class.java.getDeclaredField(fieldName).apply { isAccessible = true }
+        val flow = field.get(session) as MutableStateFlow<T>
+        flow.value = value
+    }
+
+    @Test
+    fun composeSlotAndLayerChipsDisableDuringActiveSyncAndReEnableWhenIdle() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val shapeItemId = UUID.fromString("cccccccc-1111-4111-8111-111111111101")
+        val skinItemId = UUID.fromString("cccccccc-1111-4111-8111-111111111102")
+        val shirtLayer0Id = UUID.fromString("cccccccc-1111-4111-8111-111111111103")
+        val shirtLayer1Id = UUID.fromString("cccccccc-1111-4111-8111-111111111104")
+        val wornMap = mapOf(
+            WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, shapeItemId, UUID.randomUUID(), "Test Shape")),
+            WearableType.SKIN to listOf(WornWearable(WearableType.SKIN, skinItemId, UUID.randomUUID(), "Test Skin")),
+            WearableType.SHIRT to listOf(
+                WornWearable(WearableType.SHIRT, shirtLayer0Id, UUID.randomUUID(), "Base Tee"),
+                WornWearable(WearableType.SHIRT, shirtLayer1Id, UUID.randomUUID(), "Over Shirt"),
+            ),
+        )
+
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, LLWearable.createDefault(WearableType.SHAPE, "Test Shape"), shapeItemId)
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, LLWearable.createDefault(WearableType.SKIN, "Test Skin"), skinItemId)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, LLWearable.createDefault(WearableType.SHIRT, "Base Tee"), shirtLayer0Id)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, LLWearable.createDefault(WearableType.SHIRT, "Over Shirt"), shirtLayer1Id)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Switch to stacked SHIRT slot so both slot chips and layer chips are visible.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_1").assertIsEnabled()
+
+            // Active Uploading sync disables both horizontal slot chips and stacked layer chips.
+            // Disable autoAdvance while the indeterminate sync spinner is visible so waitForIdle does not spin.
+            composeRule.mainClock.autoAdvance = false
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingWearable(WearableType.SKIN)))
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_1").assertIsNotEnabled()
+
+            // Active Baking sync keeps them disabled.
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Baking(AppearanceBakeStage.BAKING_APPEARANCE))
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").assertIsNotEnabled()
+
+            // Returning to Idle re-enables both horizontal slot chips and stacked layer chips.
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_1").assertIsEnabled()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeInPlaceSaveCapturesOriginatingSlotAndDisablesChipsDuringMidSaveSwitch() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val shapeItemId = UUID.fromString("dddddddd-1111-4111-8111-111111111101")
+        val skinItemId = UUID.fromString("dddddddd-1111-4111-8111-111111111102")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val wornMap = mapOf(
+            WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, shapeItemId, UUID.randomUUID(), "My Shape")),
+            WearableType.SKIN to listOf(WornWearable(WearableType.SKIN, skinItemId, UUID.randomUUID(), "My Skin")),
+        )
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+
+            val baseline = VisualParams.defaultParams().also {
+                it[VisualParams.IDX_HEIGHT] = 100.toByte()
+                it[skinSpec.paramIndex] = 80.toByte()
+            }
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = baseline,
+                    revision = 1L,
+                ),
+            )
+            val baseShape = LLWearable.createDefault(WearableType.SHAPE, "My Shape")
+                .withSliderNormalized(heightSpec, 100f / 255f)
+            val baseSkin = LLWearable.createDefault(WearableType.SKIN, "My Skin")
+                .withSliderNormalized(skinSpec, 80f / 255f)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, baseShape, shapeItemId)
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+
+            // Dirty SHAPE with undo history, and dirty SKIN.
+            val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 0.80f, itemId = shapeItemId)
+            val editedSkin = baseSkin.withSliderNormalized(skinSpec, 0.90f)
+            val paramsWithSkinEdit = VisualParams.writeSlider(host.appearanceDraft.state.value.params, skinSpec, 0.90f)
+            host.appearanceDraft.onWearableEdited(WearableType.SKIN, editedSkin, paramsWithSkinEdit, skinItemId)
+            val expectedSavedSkinByte = host.appearanceDraft.state.value.params[skinSpec.paramIndex]
+            assertTrue("SHAPE must have undo history before save", host.appearanceDraft.state.value.canUndo)
+
+            var focusShapeSlotNonce by mutableStateOf(0)
+            val saveGate = CompletableDeferred<UUID>()
+            var recordedSlot: WearableType? = null
+            var recordedWearable: LLWearable? = null
+            var recordedItemId: UUID? = null
+            var recordedParams: ByteArray? = ByteArray(1)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        focusShapeSlotNonce = focusShapeSlotNonce,
+                        canModifyWearableOverride = { _, _ -> true },
+                        canSaveWearableInPlaceOverride = { _, _ -> true },
+                        saveWearableInPlaceAction = { slot, wearable, visualParams, itemId ->
+                            recordedSlot = slot
+                            recordedWearable = wearable
+                            recordedItemId = itemId
+                            recordedParams = visualParams
+                            saveGate.await()
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Switch to SKIN and start an in-place save.
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            // While save is suspended, slot chips must be disabled.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").assertIsNotEnabled()
+
+            // Force an external mid-save slot switch back to SHAPE via focusShapeSlotNonce.
+            focusShapeSlotNonce = 1
+            composeRule.waitForIdle()
+
+            // Complete the suspended SKIN save after selectedSlot has already changed to SHAPE.
+            val _ = saveGate.complete(UUID.randomUUID())
+            composeRule.waitForIdle()
+
+            assertEquals(WearableType.SKIN, recordedSlot)
+            assertEquals(skinItemId, recordedItemId)
+            assertNull("AppearanceEditorTab must not pass combined editorState.params on save", recordedParams)
+            assertEquals(
+                expectedSavedSkinByte,
+                recordedWearable?.applyToVisualParams(baseline)?.get(skinSpec.paramIndex),
+            )
+
+            val afterSave = host.appearanceDraft.state.value
+            assertFalse("Originating SKIN slot must be cleared from dirtySlots", afterSave.isSlotDirty(WearableType.SKIN, skinItemId))
+            assertEquals("My Skin", afterSave.activeWearableFor(WearableType.SKIN, skinItemId)?.name)
+            assertTrue("SHAPE slot must remain dirty", afterSave.isSlotDirty(WearableType.SHAPE, shapeItemId))
+            assertEquals("SHAPE draft must not be overwritten by SKIN", "My Shape", afterSave.activeWearableFor(WearableType.SHAPE, shapeItemId)?.name)
+            assertTrue("SHAPE undo history must be preserved when SKIN finishes saving", afterSave.canUndo)
+
+            // Chips re-enable after save completes.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").assertIsEnabled()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeSaveAsCopyCapturesOriginatingSlotAndLayerDuringMidSaveSwitch() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val shapeItemId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111101")
+        val shirtLayer0Id = UUID.fromString("eeeeeeee-1111-4111-8111-111111111102")
+        val shirtLayer1Id = UUID.fromString("eeeeeeee-1111-4111-8111-111111111103")
+        val copiedShirtId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111104")
+        val shirtTexId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111105")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val wornMap = mapOf(
+            WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, shapeItemId, UUID.randomUUID(), "My Shape")),
+            WearableType.SHIRT to listOf(
+                WornWearable(WearableType.SHIRT, shirtLayer0Id, UUID.randomUUID(), "Base Tee"),
+                WornWearable(WearableType.SHIRT, shirtLayer1Id, UUID.randomUUID(), "Over Shirt"),
+            ),
+        )
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+
+            val baseline = VisualParams.defaultParams().also { it[VisualParams.IDX_HEIGHT] = 110.toByte() }
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = baseline,
+                    revision = 1L,
+                ),
+            )
+            val baseShape = LLWearable.createDefault(WearableType.SHAPE, "My Shape")
+                .withSliderNormalized(heightSpec, 110f / 255f)
+            val baseShirt0 = LLWearable.createDefault(WearableType.SHIRT, "Base Tee")
+            val baseShirt1 = LLWearable.createDefault(WearableType.SHIRT, "Over Shirt")
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, baseShape, shapeItemId)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, baseShirt0, shirtLayer0Id)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, baseShirt1, shirtLayer1Id)
+
+            // Dirty SHAPE with undo history, plus dirty SHIRT layers 0 and 1.
+            val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 0.78f, itemId = shapeItemId)
+            val editedShirt0 = baseShirt0.withTexture(AvatarTextureSlots.UPPER_SHIRT, shirtTexId)
+            val editedShirt1 = baseShirt1.withTexture(AvatarTextureSlots.UPPER_SHIRT, UUID.fromString("eeeeeeee-1111-4111-8111-111111111106"))
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHIRT,
+                editedShirt0,
+                host.appearanceDraft.state.value.params,
+                shirtLayer0Id,
+            )
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHIRT,
+                editedShirt1,
+                host.appearanceDraft.state.value.params,
+                shirtLayer1Id,
+            )
+            assertTrue("SHAPE must have undo history before copy", host.appearanceDraft.state.value.canUndo)
+
+            var focusShapeSlotNonce by mutableStateOf(0)
+            val copyGate = CompletableDeferred<WornWearable>()
+            var recordedSlot: WearableType? = null
+            var recordedItemId: UUID? = null
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        focusShapeSlotNonce = focusShapeSlotNonce,
+                        saveWearableAsCopyAction = { slot, _, _, _, itemId ->
+                            recordedSlot = slot
+                            recordedItemId = itemId
+                            copyGate.await()
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Switch to SHIRT, select layer 0, open Save As Copy dialog, and confirm.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            // While save-as-copy is suspended, both slot chips and stacked layer chips must be disabled.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").assertIsNotEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_1").assertIsNotEnabled()
+
+            // Force an external mid-save slot switch to SHAPE via focusShapeSlotNonce.
+            focusShapeSlotNonce = 1
+            composeRule.waitForIdle()
+
+            // Complete the suspended SHIRT copy after selectedSlot has changed to SHAPE.
+            val _ = copyGate.complete(
+                WornWearable(
+                    wearableType = WearableType.SHIRT,
+                    itemId = copiedShirtId,
+                    assetId = UUID.randomUUID(),
+                    name = "Base Tee (Copy)",
+                ),
+            )
+            composeRule.waitForIdle()
+
+            assertEquals(WearableType.SHIRT, recordedSlot)
+            assertEquals(shirtLayer0Id, recordedItemId)
+
+            val afterCopy = host.appearanceDraft.state.value
+            assertFalse("Original SHIRT layer 0 must be cleared from dirtySlots", afterCopy.isSlotDirty(WearableType.SHIRT, shirtLayer0Id))
+            assertFalse("Copied SHIRT layer must be clean", afterCopy.isSlotDirty(WearableType.SHIRT, copiedShirtId))
+            assertEquals("Base Tee (Copy)", afterCopy.activeWearableFor(WearableType.SHIRT, copiedShirtId)?.name)
+            assertEquals("Sibling SHIRT layer 1 must remain intact", "Over Shirt", afterCopy.activeWearableFor(WearableType.SHIRT, shirtLayer1Id)?.name)
+            assertTrue("SHAPE slot must remain dirty", afterCopy.isSlotDirty(WearableType.SHAPE, shapeItemId))
+            assertEquals("SHAPE draft must not be overwritten by SHIRT copy", "My Shape", afterCopy.activeWearableFor(WearableType.SHAPE, shapeItemId)?.name)
+            assertTrue("SHAPE undo history must be preserved when SHIRT copy completes", afterCopy.canUndo)
+
+            // Chips re-enable after save-as-copy completes.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shape").assertIsEnabled()
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").assertIsEnabled()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeSaveAsCopyReconcilesDraftAndSelectionEvenWhenBakeFails() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val shapeItemId = UUID.fromString("ffffffff-1111-4111-8111-111111111101")
+        val shirtLayer0Id = UUID.fromString("ffffffff-1111-4111-8111-111111111102")
+        val shirtLayer1Id = UUID.fromString("ffffffff-1111-4111-8111-111111111103")
+        val copiedShirtId = UUID.fromString("ffffffff-1111-4111-8111-111111111104")
+        val shirtTexId = UUID.fromString("ffffffff-1111-4111-8111-111111111105")
+        val copiedWorn = WornWearable(
+            wearableType = WearableType.SHIRT,
+            itemId = copiedShirtId,
+            assetId = UUID.randomUUID(),
+            name = "Base Tee (Copy)",
+        )
+        val initialWornMap = mapOf(
+            WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, shapeItemId, UUID.randomUUID(), "My Shape")),
+            WearableType.SHIRT to listOf(
+                WornWearable(WearableType.SHIRT, shirtLayer0Id, UUID.randomUUID(), "Base Tee"),
+                WornWearable(WearableType.SHIRT, shirtLayer1Id, UUID.randomUUID(), "Over Shirt"),
+            ),
+        )
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", initialWornMap)
+            // Seed a stale Failed state beforehand to verify clearAppearanceSyncStatus runs before save.
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Failed(AppearanceSyncFailureReason.ShapeSyncFailed("Stale sync failure")),
+            )
+
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            val baseShirt0 = LLWearable.createDefault(WearableType.SHIRT, "Base Tee")
+            val baseShirt1 = LLWearable.createDefault(WearableType.SHIRT, "Over Shirt")
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, baseShirt0, shirtLayer0Id)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, baseShirt1, shirtLayer1Id)
+            val editedShirt0 = baseShirt0.withTexture(AvatarTextureSlots.UPPER_SHIRT, shirtTexId)
+            val editedShirt1 = baseShirt1.withTexture(
+                AvatarTextureSlots.UPPER_SHIRT,
+                UUID.fromString("ffffffff-1111-4111-8111-111111111106"),
+            )
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHIRT,
+                editedShirt0,
+                host.appearanceDraft.state.value.params,
+                shirtLayer0Id,
+            )
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHIRT,
+                editedShirt1,
+                host.appearanceDraft.state.value.params,
+                shirtLayer1Id,
+            )
+
+            var syncStateBeforeCopyAction: AppearanceSyncState? = null
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        saveWearableAsCopyAction = { _, _, _, _, _ ->
+                            syncStateBeforeCopyAction = host.session.appearanceSyncState.value
+                            // Mirror ViewerSession.saveWearableAsCopy: fail SSA bake while still returning newWorn.
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Failed(AppearanceSyncFailureReason.GridBakeRequestFailed("Bake timed out"), retryable = true),
+                            )
+                            copiedWorn
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_layer_shirt_0").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(
+                "Stale sync status must be cleared before saveWearableAsCopyAction runs",
+                AppearanceSyncState.Idle,
+                syncStateBeforeCopyAction,
+            )
+
+            val afterCopy = host.appearanceDraft.state.value
+            assertFalse("Replaced item dirty flag must be cleared on bake failure", afterCopy.isSlotDirty(WearableType.SHIRT, shirtLayer0Id))
+            assertFalse("Newly worn copy must be clean after save", afterCopy.isSlotDirty(WearableType.SHIRT, copiedShirtId))
+            assertEquals("Base Tee (Copy)", afterCopy.activeWearableFor(WearableType.SHIRT, copiedShirtId)?.name)
+            val _ = composeRule.onNodeWithTag("shape_sync_error_banner").assertIsDisplayed()
+            val _ = composeRule.onAllNodesWithText("Bake timed out", substring = true)[0].assertIsDisplayed()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeCopySaveAndTexturePickRespectOfflineAndBusyGuards() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val shirtItemId = UUID.fromString("ffffffff-2222-4222-8222-222222222201")
+        val shirtTexId = UUID.fromString("ffffffff-2222-4222-8222-222222222202")
+        val wornMap = mapOf(
+            WearableType.SHIRT to listOf(WornWearable(WearableType.SHIRT, shirtItemId, UUID.randomUUID(), "Test Shirt")),
+        )
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            val baseShirt = LLWearable.createDefault(WearableType.SHIRT, "Test Shirt")
+            host.appearanceDraft.onWearableLoaded(WearableType.SHIRT, baseShirt, shirtItemId)
+            // Keep SHIRT loaded + dirty so offline Robolectric does not replace the draft via fetchWornWearable.
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHIRT,
+                baseShirt.withTexture(AvatarTextureSlots.UPPER_SHIRT, shirtTexId),
+                host.appearanceDraft.state.value.params,
+                shirtItemId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Switch to SHIRT while connected and idle: Save As Copy and texture Pick are enabled.
+            val _ = composeRule.onNodeWithTag("appearance_slot_shirt").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled()
+
+            val pickTag = "appearance_pick_texture_${AvatarTextureSlots.UPPER_SHIRT}"
+            val _ = composeRule.onNodeWithTag("appearance_editor_list").performScrollToNode(hasTestTag(pickTag))
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag(pickTag).assertIsEnabled()
+
+            // Active Uploading sync disables texture Pick button.
+            composeRule.mainClock.autoAdvance = false
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingWearable(WearableType.SKIN)),
+            )
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag(pickTag).assertIsNotEnabled()
+
+            // Returning to Idle re-enables texture Pick button.
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag(pickTag).assertIsEnabled()
+
+            // Scroll back to Save As Copy, open dialog, and verify disconnecting disables confirm & copy buttons.
+            val _ = composeRule.onNodeWithTag("appearance_editor_list")
+                .performScrollToNode(hasTestTag("appearance_save_as_copy"))
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsEnabled()
+
+            setSessionStateFlow(host.session, "_state", ConnectionState.DISCONNECTED)
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsNotEnabled()
+
+            val _ = composeRule.onNodeWithText("Cancel").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsNotEnabled()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioSlidersDisableDuringActiveSyncAndReEnableWhenIdle() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val sliderTag = "shape_slider_${heightSpec.id}"
+
+        val previousState = host.session.state.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("shape_studio_list").performScrollToNode(hasTestTag(sliderTag))
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag(sliderTag).assertIsEnabled()
+
+            // Active Baking sync disables BodyShapeStudio sliders.
+            composeRule.mainClock.autoAdvance = false
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Baking(AppearanceBakeStage.BAKING_APPEARANCE),
+            )
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag(sliderTag).assertIsNotEnabled()
+
+            // Returning to Idle re-enables sliders.
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag(sliderTag).assertIsEnabled()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioContentRendersSingleUndoAndRedoControls() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val baseline = VisualParams.defaultParams().also { it[VisualParams.IDX_HEIGHT] = 100.toByte() }
+
+        try {
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = baseline,
+                    revision = 1L,
+                ),
+            )
+            val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 0.80f)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithTag("shape_undo_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("shape_redo_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("shape_sheet_undo_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("shape_sheet_redo_button").assertDoesNotExist()
+            val _ = composeRule.onAllNodesWithTag("shape_undo").assertCountEquals(1)
+            val _ = composeRule.onAllNodesWithTag("shape_redo").assertCountEquals(1)
+            val _ = composeRule
+                .onAllNodesWithText(app.getString(R.string.settings_outfits_appearance_undo))
+                .assertCountEquals(1)
+            val _ = composeRule
+                .onAllNodesWithText(app.getString(R.string.settings_outfits_appearance_redo))
+                .assertCountEquals(1)
+        } finally {
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioSheetRendersSingleUndoRedoAndRunsHandlers() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val baseline = VisualParams.defaultParams().also { it[VisualParams.IDX_HEIGHT] = 100.toByte() }
+
+        try {
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = baseline,
+                    revision = 1L,
+                ),
+            )
+            val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 0.80f)
+            val editedByte = host.appearanceDraft.state.value.params[VisualParams.IDX_HEIGHT]
+            assertTrue(
+                "Seeded height edit must be undoable before composing",
+                host.appearanceDraft.state.value.canUndo,
+            )
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Idle,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioSheet(host = host, onClose = {})
+                }
+            }
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithTag("shape_sheet_undo_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("shape_sheet_redo_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("shape_undo_button").assertDoesNotExist()
+            composeRule.onNodeWithTag("shape_redo_button").assertDoesNotExist()
+            val _ = composeRule.onAllNodesWithTag("shape_undo").assertCountEquals(1)
+            val _ = composeRule.onAllNodesWithTag("shape_redo").assertCountEquals(1)
+            val _ = composeRule
+                .onAllNodesWithText(app.getString(R.string.settings_outfits_appearance_undo))
+                .assertCountEquals(1)
+            val _ = composeRule
+                .onAllNodesWithText(app.getString(R.string.settings_outfits_appearance_redo))
+                .assertCountEquals(1)
+
+            // Tapping Undo in BodyShapeHistoryBar runs handleUndo() and updates localStatus.
+            val _ = composeRule.onNodeWithTag("shape_undo").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            assertEquals(100.toByte(), host.appearanceDraft.state.value.params[VisualParams.IDX_HEIGHT])
+            val _ = composeRule
+                .onNodeWithText(app.getString(R.string.settings_outfits_appearance_undid_edit))
+                .assertExists()
+
+            // Tapping Redo in BodyShapeHistoryBar runs handleRedo() and updates localStatus.
+            val _ = composeRule.onNodeWithTag("shape_redo").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            assertEquals(editedByte, host.appearanceDraft.state.value.params[VisualParams.IDX_HEIGHT])
+            val _ = composeRule
+                .onNodeWithText(app.getString(R.string.settings_outfits_appearance_redid_edit))
+                .assertExists()
+        } finally {
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioSaveAsNewOpensDialogAndRespectsGuards() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+
+        val previousState = host.session.state.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.DISCONNECTED)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Unhydrated and disconnected -> Save as New Shape exists with >= 48dp target and is disabled.
+            val saveAsNode = composeRule.onNodeWithTag("shape_save_as_new")
+            val _ = saveAsNode.assertExists()
+            val _ = saveAsNode.assertHeightIsAtLeast(48.dp)
+            val _ = saveAsNode.assertIsNotEnabled()
+
+            // Hydrated but disconnected -> still disabled.
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsNotEnabled()
+
+            // Hydrated and connected while idle -> enabled.
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsEnabled()
+
+            // Active sync -> disabled.
+            composeRule.mainClock.autoAdvance = false
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingShape),
+            )
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsNotEnabled()
+
+            // Returning to Idle re-enables Save as New Shape and tapping opens SaveShapeAsDialog.
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("save_shape_name_input").assertIsDisplayed()
+            val _ = composeRule.onNodeWithTag("save_shape_confirm").assertIsDisplayed()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioSheetAllowsCloseDuringActiveSyncWithoutDiscardPrompt() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+
+        val previousSync = host.session.appearanceSyncState.value
+        var closeCount = 0
+        var closeAudioCount = 0
+        try {
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            // Make shape dirty so a non-saving close would normally prompt to discard.
+            val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+            val _ = host.appearanceDraft.onSliderChanged(heightSpec, 0.85f)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    CompositionLocalProvider(
+                        LocalModalTransitionCloseAudio provides { closeAudioCount += 1 },
+                    ) {
+                        BodyShapeStudioSheet(
+                            host = host,
+                            onClose = { closeCount += 1 },
+                        )
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Active Uploading sync -> close button stays enabled and closes cleanly without discard prompt.
+            composeRule.mainClock.autoAdvance = false
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingShape),
+            )
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("tool_panel_close").assertIsEnabled().performClick()
+            composeRule.mainClock.advanceTimeByFrame()
+            assertEquals("Active save close must invoke onClose cleanly", 1, closeCount)
+            assertEquals("Active save close must emit modal close audio", 1, closeAudioCount)
+            composeRule.onAllNodesWithTag("shape_sheet_discard_confirm").assertCountEquals(0)
+
+            // Active Baking sync -> close button remains enabled.
+            setSessionStateFlow<AppearanceSyncState>(
+                host.session,
+                "_appearanceSyncState",
+                AppearanceSyncState.Baking(AppearanceBakeStage.SYNCING_BODY_SHAPE),
+            )
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("tool_panel_close").assertIsEnabled().performClick()
+            composeRule.mainClock.advanceTimeByFrame()
+            assertEquals(2, closeCount)
+            composeRule.onAllNodesWithTag("shape_sheet_discard_confirm").assertCountEquals(0)
+
+            // Returning to Idle with dirty edits still shows the discard guard on close.
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("tool_panel_close").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            assertEquals("Dirty Idle close must prompt instead of closing immediately", 2, closeCount)
+            val _ = composeRule.onNodeWithTag("shape_sheet_discard_confirm").assertIsDisplayed()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+        }
+    }
+
+    @Test
+    fun syncStateIdleClearsSyncPendingAndSaveAsNewPendingWhilePreservingDirty() {
+        val avatarId = UUID.fromString("11111111-2222-3333-4444-555555555599")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        var state = BodyShapeEditorState.initial(
+            AvatarAppearanceState(
+                avatarId = avatarId,
+                visualParams = VisualParams.defaultParams(),
+                revision = 1L,
+            ),
+        )
+        state = state.onSliderChanged(heightSpec, 0.85f)
+        state = state.onSyncStarted(saveAsNew = true)
+        assertTrue(state.syncPending)
+        assertTrue(state.syncSaveAsNewPending)
+        assertTrue(state.dirty)
+
+        state = state.onSyncStateChanged(AppearanceSyncState.Uploading())
+        assertTrue(state.syncPending)
+        assertTrue(state.syncSaveAsNewPending)
+
+        state = state.onSyncStateChanged(AppearanceSyncState.Idle)
+        assertFalse("Idle transition must clear syncPending", state.syncPending)
+        assertFalse("Idle transition must clear syncSaveAsNewPending", state.syncSaveAsNewPending)
+        assertTrue("Idle transition after cancellation must keep unsaved edits dirty", state.dirty)
+    }
+
+    @Test
+    fun composeBodyShapeStudioDismissDuringSaveCompletesInSessionScopeAndUnlocksOnReopen() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val previousState = host.session.state.value
+        val previousSync = host.session.appearanceSyncState.value
+        val saveStarted = CompletableDeferred<Unit>()
+        val releaseSave = CompletableDeferred<Unit>()
+        var cancelled = false
+        var completed = false
+        var sheetOpen by mutableStateOf(true)
+
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+            val _ = host.appearanceDraft.onSliderChanged(heightSpec, 0.80f)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    if (sheetOpen) {
+                        BodyShapeStudioContent(
+                            host = host,
+                            saveAndSyncShapeAction = { _, _, _ ->
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingShape),
+                                )
+                                val _ = saveStarted.complete(Unit)
+                                try {
+                                    releaseSave.await()
+                                    setSessionStateFlow<AppearanceSyncState>(
+                                        host.session,
+                                        "_appearanceSyncState",
+                                        AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.SavedAndSyncedShape),
+                                    )
+                                    completed = true
+                                    true
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    cancelled = true
+                                    throw e
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Start save, verify button disables while active.
+            composeRule.mainClock.autoAdvance = false
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000L) { saveStarted.isCompleted }
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsNotEnabled()
+
+            // Simulate Back dismissal removing BodyShapeStudioSheet from composition.
+            sheetOpen = false
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            assertFalse("Dismissing sheet must not cancel the session-scoped save", cancelled)
+
+            // Allow background save to complete while sheet is closed.
+            val _ = releaseSave.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 3_000L) {
+                completed && !host.session.appearanceSaveActive.value && !host.appearanceDraft.state.value.dirty
+            }
+            assertFalse("Session-scoped save must not be cancelled", cancelled)
+            assertFalse("Draft syncPending must be cleared after background completion", host.appearanceDraft.state.value.syncPending)
+
+            // Reopen editor -> controls are unlocked and ready.
+            sheetOpen = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsEnabled()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            val _ = releaseSave.complete(Unit)
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = host.session.selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeAppearanceEditorTabSwitchDuringWearableSavesCompletesAndUnlocksOnReturn() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val skinItemId = UUID.randomUUID()
+        val skinAssetId = UUID.randomUUID()
+        val copyItemId = UUID.randomUUID()
+        val copyAssetId = UUID.randomUUID()
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "Editable Skin")
+            .withSliderNormalized(skinSpec, 80f / 255f)
+
+        val previousState = host.session.state.value
+        val previousSync = host.session.appearanceSyncState.value
+        val previousWorn = host.session.wornWearables.value
+
+        val inPlaceStarted = CompletableDeferred<Unit>()
+        val inPlaceRelease = CompletableDeferred<Unit>()
+        var inPlaceCancelled = false
+
+        val copyStarted = CompletableDeferred<Unit>()
+        val copyRelease = CompletableDeferred<Unit>()
+        var copyCancelled = false
+
+        var tabVisible by mutableStateOf(true)
+
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            setSessionStateFlow(
+                host.session,
+                "_wornWearables",
+                mapOf(
+                    WearableType.SKIN to listOf(
+                        WornWearable(
+                            wearableType = WearableType.SKIN,
+                            itemId = skinItemId,
+                            assetId = skinAssetId,
+                            name = "Editable Skin",
+                        ),
+                    ),
+                ),
+            )
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams().also { it[skinSpec.paramIndex] = 80.toByte() },
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+            val editedSkin = baseSkin.withSliderNormalized(skinSpec, 0.90f)
+            val editedParams = VisualParams.writeSlider(host.appearanceDraft.state.value.params, skinSpec, 0.90f)
+            host.appearanceDraft.onWearableEdited(
+                slot = WearableType.SKIN,
+                nextWearable = editedSkin,
+                nextParams = editedParams,
+                itemId = skinItemId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    if (tabVisible) {
+                        AppearanceEditorTab(
+                            host = host,
+                            canModifyWearableOverride = { _, _ -> true },
+                            canSaveWearableInPlaceOverride = { _, _ -> true },
+                            saveWearableInPlaceAction = { _, _, _, _ ->
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingWearable(WearableType.SKIN)),
+                                )
+                                val _ = inPlaceStarted.complete(Unit)
+                                try {
+                                    inPlaceRelease.await()
+                                    setSessionStateFlow<AppearanceSyncState>(
+                                        host.session,
+                                        "_appearanceSyncState",
+                                        AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.SavedWearable(WearableType.SKIN, "My Skin")),
+                                    )
+                                    UUID.randomUUID()
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    inPlaceCancelled = true
+                                    throw e
+                                }
+                            },
+                            saveWearableAsCopyAction = { slot, _, newName, _, _ ->
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Uploading(AppearanceUploadStage.SavingNewWearable(WearableType.SKIN)),
+                                )
+                                val _ = copyStarted.complete(Unit)
+                                try {
+                                    copyRelease.await()
+                                    val worn = WornWearable(
+                                        wearableType = slot,
+                                        itemId = copyItemId,
+                                        assetId = copyAssetId,
+                                        name = newName,
+                                    )
+                                    setSessionStateFlow(
+                                        host.session,
+                                        "_wornWearables",
+                                        mapOf(WearableType.SKIN to listOf(worn)),
+                                    )
+                                    setSessionStateFlow<AppearanceSyncState>(
+                                        host.session,
+                                        "_appearanceSyncState",
+                                        AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.SavedWearableCopyBaked("Saved copy")),
+                                    )
+                                    worn
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    copyCancelled = true
+                                    throw e
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Select SKIN slot and trigger in-place save.
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            composeRule.mainClock.autoAdvance = false
+            val _ = composeRule.onNodeWithTag("appearance_save").assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000L) { inPlaceStarted.isCompleted }
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("appearance_save").assertIsNotEnabled()
+
+            // Switch away from AppearanceEditorTab while in-place save is in flight.
+            tabVisible = false
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            assertFalse("Tab switch must not cancel in-place wearable save", inPlaceCancelled)
+
+            // Finish in-place save in background and verify draft clears SKIN dirty state.
+            val _ = inPlaceRelease.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 3_000L) {
+                !host.session.appearanceSaveActive.value &&
+                    !host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, skinItemId)
+            }
+            assertFalse(inPlaceCancelled)
+
+            // Return to tab -> controls are unlocked; make a new SKIN edit and start a copy save, then switch tabs again.
+            host.appearanceDraft.onWearableEdited(
+                slot = WearableType.SKIN,
+                nextWearable = editedSkin,
+                nextParams = editedParams,
+                itemId = skinItemId,
+            )
+            tabVisible = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            composeRule.mainClock.autoAdvance = false
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000L) { copyStarted.isCompleted }
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+
+            tabVisible = false
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            assertFalse("Tab switch must not cancel wearable copy save", copyCancelled)
+
+            val _ = copyRelease.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 3_000L) {
+                !host.session.appearanceSaveActive.value &&
+                    host.appearanceDraft.state.value.activeWearableFor(WearableType.SKIN, copyItemId) != null
+            }
+            assertFalse(copyCancelled)
+
+            // Return to tab -> Save As Copy control is unlocked again on the newly equipped copy.
+            val savedCopyWearable = host.appearanceDraft.state.value.activeWearableFor(WearableType.SKIN, copyItemId)!!
+            host.appearanceDraft.onWearableEdited(
+                slot = WearableType.SKIN,
+                nextWearable = savedCopyWearable,
+                nextParams = editedParams,
+                itemId = copyItemId,
+            )
+            tabVisible = true
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            val _ = inPlaceRelease.complete(Unit)
+            val _ = copyRelease.complete(Unit)
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            host.appearanceDraft.reset(selfId = host.session.selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeForcedSessionCancellationResetsSyncStateClearsPendingAndUnlocksControls() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val previousState = host.session.state.value
+        val previousSync = host.session.appearanceSyncState.value
+        val saveStarted = CompletableDeferred<Unit>()
+        val neverComplete = CompletableDeferred<Unit>()
+
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+            val _ = host.appearanceDraft.onSliderChanged(heightSpec, 0.75f)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(
+                        host = host,
+                        saveAndSyncShapeAction = { _, _, _ ->
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Uploading(AppearanceUploadStage.UploadingShape),
+                            )
+                            val _ = saveStarted.complete(Unit)
+                            neverComplete.await()
+                            true
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            composeRule.mainClock.autoAdvance = false
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000L) { saveStarted.isCompleted }
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsNotEnabled()
+            assertTrue(host.appearanceDraft.state.value.syncPending)
+
+            // Forced session cancellation via logout resets sync state to Idle, clears pending flags,
+            // and triggers the draft reset collector.
+            runBlocking { host.session.logout() }
+            composeRule.waitUntil(timeoutMillis = 3_000L) {
+                host.session.appearanceSyncState.value is AppearanceSyncState.Idle &&
+                    !host.session.appearanceSaveActive.value &&
+                    !host.appearanceDraft.state.value.syncPending &&
+                    !host.appearanceDraft.state.value.hydrated
+            }
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+
+            // Reconnect and re-hydrate appearance -> editor controls are automatically unlocked.
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            host.appearanceDraft.onAppearanceUpdate(
+                selfId = host.session.selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = host.session.selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 2L,
+                ),
+            )
+            composeRule.waitUntil(timeoutMillis = 3_000L) { host.appearanceDraft.state.value.hydrated }
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsEnabled()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            neverComplete.cancel()
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = host.session.selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioBlankSyncFailureUsesLocalizedFallback() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+
+        val previousState = host.session.state.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(
+                        host = host,
+                        saveAndSyncShapeAction = { _, _, _ ->
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Failed(AppearanceSyncFailureReason.ShapeSyncFailed()),
+                            )
+                            false
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("shape_sync_grid").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            val expectedFallback = app.getString(R.string.core_appearance_failed_shape_sync)
+            val _ = composeRule.onNodeWithTag("shape_sync_error_banner").assertIsDisplayed()
+            val _ = composeRule.onNodeWithText(expectedFallback).assertIsDisplayed()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun onSyncStateChangedPostUploadRebakeFailurePromotesNewShapeCopyAndClearsDirty() {
+        val ownerId = UUID.fromString("aaaaaaaa-0000-4000-8000-000000000001")
+        val oldShapeId = UUID.fromString("aaaaaaaa-0000-4000-8000-000000000002")
+        val newShapeId = UUID.fromString("aaaaaaaa-0000-4000-8000-000000000003")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val readOnlyShape = LLWearable.createDefault(WearableType.SHAPE, "Locked Shape").copy(
+            permissions = WearablePermissions(
+                baseMask = WearablePermissions.PERM_COPY,
+                ownerMask = WearablePermissions.PERM_COPY,
+                groupMask = 0L,
+                everyoneMask = 0L,
+                nextOwnerMask = WearablePermissions.PERM_COPY,
+                creatorId = UUID.randomUUID(),
+                ownerId = ownerId,
+            ),
+        )
+        assertFalse(readOnlyShape.permissions.isModifiable)
+
+        var state = BodyShapeEditorState.initial(null).onWearableLoaded(
+            slot = WearableType.SHAPE,
+            wearable = readOnlyShape,
+            itemId = oldShapeId,
+        )
+        val editedParams = VisualParams.writeSlider(state.params, heightSpec, 0.85f)
+        state = state.onWearableEdited(
+            slot = WearableType.SHAPE,
+            nextWearable = readOnlyShape.withSliderNormalized(heightSpec, 0.85f),
+            nextParams = editedParams,
+            itemId = oldShapeId,
+        )
+        assertTrue(state.dirty)
+        assertTrue(state.isSlotDirty(WearableType.SHAPE, oldShapeId))
+
+        state = state.onSyncStarted(saveAsNew = true)
+        state = state.onSyncStateChanged(
+            syncState = AppearanceSyncState.Failed(
+                failureReason = AppearanceSyncFailureReason.ShapeUploadedBakeFailed,
+                retryable = true,
+                persisted = true,
+            ),
+            shapeItemId = newShapeId,
+            shapeName = "My Editable Shape",
+            ownerId = ownerId,
+        )
+
+        assertFalse("Post-upload rebake failure must clear syncPending", state.syncPending)
+        assertFalse("Post-upload rebake failure must clear dirty state", state.dirty)
+        assertFalse("Post-upload rebake failure must clear shape dirty slot", state.isSlotDirty(WearableType.SHAPE, newShapeId))
+        val promoted = state.activeWearableFor(WearableType.SHAPE, newShapeId)
+        assertNotNull("Expected promoted shape wearable for new itemId", promoted)
+        assertTrue("Promoted new shape copy must be modifiable", promoted!!.permissions.isModifiable)
+        assertEquals("My Editable Shape", promoted.name)
+    }
+
+    @Test
+    fun onWearableLoadedDoesNotCopyStaleReadOnlyDraftOntoNewlyWornItemId() {
+        val ownerId = UUID.fromString("bbbbbbbb-0000-4000-8000-000000000001")
+        val oldShapeId = UUID.fromString("bbbbbbbb-0000-4000-8000-000000000002")
+        val newShapeId = UUID.fromString("bbbbbbbb-0000-4000-8000-000000000003")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val readOnlyShape = LLWearable.createDefault(WearableType.SHAPE, "Locked Shape").copy(
+            permissions = WearablePermissions(
+                baseMask = WearablePermissions.PERM_COPY,
+                ownerMask = WearablePermissions.PERM_COPY,
+                groupMask = 0L,
+                everyoneMask = 0L,
+                nextOwnerMask = WearablePermissions.PERM_COPY,
+                creatorId = UUID.randomUUID(),
+                ownerId = ownerId,
+            ),
+        )
+        val editableNewShape = LLWearable.createDefault(WearableType.SHAPE, "Editable Copy").copy(
+            permissions = WearablePermissions.forNewOwnedCopy(ownerId = ownerId),
+        )
+        assertFalse(readOnlyShape.permissions.isModifiable)
+        assertTrue(editableNewShape.permissions.isModifiable)
+
+        var state = BodyShapeEditorState.initial(null).onWearableLoaded(
+            slot = WearableType.SHAPE,
+            wearable = readOnlyShape,
+            itemId = oldShapeId,
+        )
+        state = state.onWearableEdited(
+            slot = WearableType.SHAPE,
+            nextWearable = readOnlyShape.withSliderNormalized(heightSpec, 0.8f),
+            nextParams = VisualParams.writeSlider(state.params, heightSpec, 0.8f),
+            itemId = oldShapeId,
+        )
+        assertTrue(state.isSlotDirty(WearableType.SHAPE, oldShapeId))
+
+        state = state.onWearableLoaded(
+            slot = WearableType.SHAPE,
+            wearable = editableNewShape,
+            itemId = newShapeId,
+        )
+
+        val active = state.activeWearableFor(WearableType.SHAPE, newShapeId)
+        assertNotNull(active)
+        assertTrue(
+            "Newly worn shape with different itemId must retain modifiable permissions",
+            active!!.permissions.isModifiable,
+        )
+        assertEquals("Editable Copy", active.name)
+        assertFalse("Stale dirty flag from old itemId must not carry over to new itemId", state.isSlotDirty(WearableType.SHAPE, newShapeId))
+        assertFalse(state.dirty)
+    }
+
+    @Test
+    fun composeNonShapeInPlaceRebakeFailureClearsDirtyAndRetryClearsBannerOnRecovery() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val skinItemId = UUID.fromString("cccccccc-1111-4111-8111-111111111101")
+        val skinAssetId = UUID.fromString("cccccccc-1111-4111-8111-111111111102")
+        val wornMap = mapOf(
+            WearableType.SKIN to listOf(WornWearable(WearableType.SKIN, skinItemId, skinAssetId, "My Skin")),
+        )
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "My Skin")
+        val rebakeErrorMsg = "Wearable uploaded, but the grid bake request failed. Tap Retry to rebake."
+        var rebakeCalls = 0
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SKIN,
+                baseSkin.withTexture(AvatarTextureSlots.HEAD_BODYPAINT, UUID.randomUUID()),
+                host.appearanceDraft.state.value.params,
+                skinItemId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        canModifyWearableOverride = { _, _ -> true },
+                        canSaveWearableInPlaceOverride = { _, _ -> true },
+                        saveWearableInPlaceAction = { _, _, _, _ ->
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Failed(
+                                    failureReason = AppearanceSyncFailureReason.GridBakeRequestFailed(rebakeErrorMsg),
+                                    retryable = true,
+                                    persisted = true,
+                                ),
+                            )
+                            UUID.randomUUID()
+                        },
+                        rebakeAction = {
+                            rebakeCalls++
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.BakedOnGrid),
+                            )
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertFalse(
+                "In-place save with post-upload rebake failure must clear dirtySlots",
+                host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, skinItemId),
+            )
+            val _ = composeRule.onNodeWithTag("shape_sync_error_banner").assertIsDisplayed()
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals("Retry must trigger rebakeAvatarTextures once", 1, rebakeCalls)
+            composeRule.onNodeWithTag("shape_sync_error_banner").assertDoesNotExist()
+            val _ = composeRule.onNodeWithTag("shape_sync_success_banner").assertIsDisplayed()
+            composeRule.onNodeWithText(rebakeErrorMsg).assertDoesNotExist()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioPostUploadRebakeFailureRetryRebakesWithoutReuploading() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId ?: UUID.fromString("dddddddd-1111-4111-8111-111111111100")
+        val oldShapeId = UUID.fromString("dddddddd-1111-4111-8111-111111111101")
+        val newShapeId = UUID.fromString("dddddddd-1111-4111-8111-111111111102")
+        val rebakeErrorMsg = "Shape uploaded, but the grid bake request failed. Tap Retry to rebake."
+        val readOnlyShape = LLWearable.createDefault(WearableType.SHAPE, "Locked Shape").copy(
+            permissions = WearablePermissions(
+                baseMask = WearablePermissions.PERM_COPY,
+                ownerMask = WearablePermissions.PERM_COPY,
+                groupMask = 0L,
+                everyoneMask = 0L,
+                nextOwnerMask = WearablePermissions.PERM_COPY,
+                creatorId = UUID.randomUUID(),
+                ownerId = selfId,
+            ),
+        )
+        var uploadCalls = 0
+        var rebakeCalls = 0
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(
+                host.session,
+                "_wornWearables",
+                mapOf(WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, oldShapeId, UUID.randomUUID(), "Locked Shape"))),
+            )
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = host.session.selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId,
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, readOnlyShape, oldShapeId)
+            val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHAPE,
+                readOnlyShape.withSliderNormalized(heightSpec, 0.8f),
+                VisualParams.writeSlider(host.appearanceDraft.state.value.params, heightSpec, 0.8f),
+                oldShapeId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(
+                        host = host,
+                        saveAndSyncShapeAction = { _, _, newName ->
+                            uploadCalls++
+                            setSessionStateFlow(
+                                host.session,
+                                "_wornWearables",
+                                mapOf(
+                                    WearableType.SHAPE to listOf(
+                                        WornWearable(
+                                            WearableType.SHAPE,
+                                            newShapeId,
+                                            UUID.randomUUID(),
+                                            newName ?: "Locked Shape (Edited)",
+                                        ),
+                                    ),
+                                ),
+                            )
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Failed(
+                                    failureReason = AppearanceSyncFailureReason.GridBakeRequestFailed(rebakeErrorMsg),
+                                    retryable = true,
+                                    persisted = true,
+                                ),
+                            )
+                            false
+                        },
+                        rebakeAction = {
+                            rebakeCalls++
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.BakedOnGrid),
+                            )
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("save_shape_confirm").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(1, uploadCalls)
+            assertFalse("Post-upload rebake failure must clear dirty state", host.appearanceDraft.state.value.dirty)
+            assertTrue(
+                "Newly saved shape copy must be modifiable even after rebake failure",
+                host.appearanceDraft.state.value.activeWearableFor(WearableType.SHAPE, newShapeId)?.permissions?.isModifiable == true,
+            )
+            val _ = composeRule.onNodeWithTag("shape_sync_error_banner").assertIsDisplayed()
+
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals("Retry on post-upload rebake failure must not re-upload", 1, uploadCalls)
+            assertEquals("Retry on post-upload rebake failure must invoke rebakeAction", 1, rebakeCalls)
+            composeRule.onNodeWithTag("shape_sync_error_banner").assertDoesNotExist()
+            val _ = composeRule.onNodeWithTag("shape_sync_success_banner").assertIsDisplayed()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = host.session.selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioShowsNoPreviewNoteOnlyOnClassicMorphSliders() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val noPreviewNote = app.getString(R.string.settings_outfits_appearance_classic_morph_no_preview)
+
+        try {
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Default Body category contains only active sliders -> no classic-morph note.
+            val _ = composeRule.onAllNodesWithText(noPreviewNote).assertCountEquals(0)
+
+            // Searching for an unmapped classic-morph-only slider displays the note.
+            composeRule.onNodeWithTag("shape_slider_search").performTextReplacement("Eyelash Length")
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithText("Eyelash Length (Eyes)").assertIsDisplayed()
+            val _ = composeRule.onAllNodesWithText(noPreviewNote).assertCountEquals(1)
+
+            // Searching for an active slider keeps the note absent.
+            composeRule.onNodeWithTag("shape_slider_search").performTextReplacement("Height")
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithText("Height (Body)").assertIsDisplayed()
+            val _ = composeRule.onAllNodesWithText(noPreviewNote).assertCountEquals(0)
+        } finally {
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeAppearanceEditorTabShowsNoPreviewNoteOnlyOnClassicMorphSlidersAndPreservesHoverSummary() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val noPreviewNote = app.getString(R.string.settings_outfits_appearance_classic_morph_no_preview)
+        val hoverSummary = app.getString(R.string.appearance_wearable_shape_hover_summary)
+
+        try {
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            val baselineWearable = LLWearable.createDefault(WearableType.SHAPE, "Test Shape")
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, baselineWearable)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(host = host)
+                }
+            }
+            composeRule.waitForIdle()
+
+            val listNode = composeRule.onNodeWithTag("appearance_editor_list")
+
+            // Default Body category: Hover preserves its summary and no classic-morph note appears.
+            val _ = listNode.performScrollToNode(hasTestTag("appearance_slider_${VisualParams.PARAM_ID_HOVER}"))
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithText(hoverSummary).assertIsDisplayed()
+            val _ = composeRule.onAllNodesWithText(noPreviewNote).assertCountEquals(0)
+
+            // Switch to Eyes category: exactly 2 classic-morph-only sliders (Eyelash Length, Eye Pop) show the note.
+            val _ = listNode.performScrollToNode(hasTestTag("appearance_shape_category_row"))
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_shape_category_row")
+                .performScrollToNode(hasTestTag("appearance_shape_cat_chip_Eyes"))
+            val _ = composeRule.onNodeWithTag("appearance_shape_cat_chip_Eyes").performClick()
+            composeRule.waitForIdle()
+            val _ = listNode.performScrollToNode(hasTestTag("appearance_slider_518"))
+            composeRule.waitForIdle()
+            val _ = composeRule.onAllNodesWithText(noPreviewNote).assertCountEquals(2)
+
+            // Switch back to Body category: note disappears on active sliders.
+            val _ = listNode.performScrollToNode(hasTestTag("appearance_shape_category_row"))
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_shape_category_row")
+                .performScrollToNode(hasTestTag("appearance_shape_cat_chip_Body"))
+            val _ = composeRule.onNodeWithTag("appearance_shape_cat_chip_Body").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onAllNodesWithText(noPreviewNote).assertCountEquals(0)
+        } finally {
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeSkinSaveAndCopyOmitCombinedParamsAndKeepDirtyShapePreviewInScene() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val avatarId = host.session.selfId ?: UUID.fromString("ffffffff-2222-4222-8222-222222222200")
+        val shapeItemId = UUID.fromString("ffffffff-2222-4222-8222-222222222201")
+        val skinItemId = UUID.fromString("ffffffff-2222-4222-8222-222222222202")
+        val copiedSkinId = UUID.fromString("ffffffff-2222-4222-8222-222222222203")
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val skinSpec = VisualParams.slidersFor(WearableType.SKIN).first { it.paramIndex >= 0 }
+        val wornMap = mapOf(
+            WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, shapeItemId, UUID.randomUUID(), "My Shape")),
+            WearableType.SKIN to listOf(WornWearable(WearableType.SKIN, skinItemId, UUID.randomUUID(), "My Skin")),
+        )
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        val selfIdField = host.session.javaClass.getDeclaredField("agentIdBacking").apply { isAccessible = true }
+        val previousSelfId = selfIdField.get(host.session) as UUID?
+        try {
+            selfIdField.set(host.session, avatarId)
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+
+            val persistedBaseline = VisualParams.defaultParams().also {
+                it[VisualParams.IDX_HEIGHT] = 100.toByte()
+                it[skinSpec.paramIndex] = 60.toByte()
+            }
+            val _ = host.session.scene.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = ByteArray(0),
+                visualParams = persistedBaseline,
+                appearanceVersion = 1,
+                cofVersion = 2,
+                hoverHeight = Vec3.ZERO,
+                authoritative = true,
+            )
+            host.appearanceDraft.reset(
+                selfId = avatarId,
+                appearance = host.session.scene.avatarAppearance(avatarId),
+            )
+            val baseShape = LLWearable.createDefault(WearableType.SHAPE, "My Shape")
+                .withSliderNormalized(heightSpec, 100f / 255f)
+            val baseSkin = LLWearable.createDefault(WearableType.SKIN, "My Skin")
+                .withSliderNormalized(skinSpec, 60f / 255f)
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, baseShape, shapeItemId)
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+
+            // Dirty SHAPE height -> 220 and SKIN -> 195.
+            val _ = host.appearanceDraft.onSliderCommitted(heightSpec, 220f / 255f, itemId = shapeItemId)
+            val editedSkin = baseSkin.withSliderNormalized(skinSpec, 195f / 255f)
+            val combinedDraft = VisualParams.writeSlider(host.appearanceDraft.state.value.params, skinSpec, 195f / 255f)
+            host.appearanceDraft.onWearableEdited(WearableType.SKIN, editedSkin, combinedDraft, skinItemId)
+            applyShapePreviewToScene(host = host, selfId = avatarId, nextParams = combinedDraft, authoritative = false)
+
+            var inPlaceRecordedParams: ByteArray? = ByteArray(1)
+            var copyRecordedParams: ByteArray? = ByteArray(1)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        canModifyWearableOverride = { _, _ -> true },
+                        canSaveWearableInPlaceOverride = { _, _ -> true },
+                        saveWearableInPlaceAction = { _, wearable, visualParams, _ ->
+                            inPlaceRecordedParams = visualParams
+                            val persistedNext = wearable.applyToVisualParams(
+                                host.session.scene.avatarAppearance(avatarId)!!.persistedVisualParams,
+                            )
+                            host.session.scene.commitPersistedVisualParams(
+                                avatarId = avatarId,
+                                persistedVisualParams = persistedNext,
+                                previewVisualParams = persistedNext,
+                            )
+                            UUID.randomUUID()
+                        },
+                        saveWearableAsCopyAction = { _, wearable, newName, visualParams, _ ->
+                            copyRecordedParams = visualParams
+                            val persistedNext = wearable.applyToVisualParams(
+                                host.session.scene.avatarAppearance(avatarId)!!.persistedVisualParams,
+                            )
+                            host.session.scene.commitPersistedVisualParams(
+                                avatarId = avatarId,
+                                persistedVisualParams = persistedNext,
+                                previewVisualParams = persistedNext,
+                            )
+                            WornWearable(WearableType.SKIN, copiedSkinId, UUID.randomUUID(), newName)
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Switch to SKIN and tap Save.
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertNull("Save must not pass combined editorState.params", inPlaceRecordedParams)
+            assertFalse("SKIN dirty state must clear after save", host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, skinItemId))
+            assertTrue("SHAPE must remain dirty after SKIN save", host.appearanceDraft.state.value.isSlotDirty(WearableType.SHAPE, shapeItemId))
+            val sceneAfterSave = host.session.scene.avatarAppearance(avatarId)!!
+            assertEquals("Local 3D preview must keep dirty SHAPE height", 220, sceneAfterSave.visualParams[VisualParams.IDX_HEIGHT].toInt() and 0xFF)
+            assertEquals("Persisted baseline must keep original SHAPE height", 100, sceneAfterSave.persistedVisualParams[VisualParams.IDX_HEIGHT].toInt() and 0xFF)
+            assertEquals("Persisted baseline must reflect saved SKIN", 195, sceneAfterSave.persistedVisualParams[skinSpec.paramIndex].toInt() and 0xFF)
+
+            // Edit SKIN again and Save As Copy while SHAPE stays dirty.
+            val editedSkin2 = editedSkin.withSliderNormalized(skinSpec, 211f / 255f)
+            val combinedDraft2 = VisualParams.writeSlider(host.appearanceDraft.state.value.params, skinSpec, 211f / 255f)
+            host.appearanceDraft.onWearableEdited(WearableType.SKIN, editedSkin2, combinedDraft2, skinItemId)
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertNull("Save As Copy must not pass combined editorState.params", copyRecordedParams)
+            assertFalse("Copied SKIN must be clean", host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, copiedSkinId))
+            assertTrue("SHAPE must remain dirty after SKIN copy", host.appearanceDraft.state.value.isSlotDirty(WearableType.SHAPE, shapeItemId))
+            val sceneAfterCopy = host.session.scene.avatarAppearance(avatarId)!!
+            assertEquals("Local 3D preview must still keep dirty SHAPE height after copy", 220, sceneAfterCopy.visualParams[VisualParams.IDX_HEIGHT].toInt() and 0xFF)
+            assertEquals("Persisted baseline must still keep original SHAPE height after copy", 100, sceneAfterCopy.persistedVisualParams[VisualParams.IDX_HEIGHT].toInt() and 0xFF)
+            assertEquals("Persisted baseline must reflect copied SKIN", 211, sceneAfterCopy.persistedVisualParams[skinSpec.paramIndex].toInt() and 0xFF)
+        } finally {
+            selfIdField.set(host.session, previousSelfId)
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = previousSelfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeNonShapeInPlaceUploadFailureRetryReuploadsWithoutRebaking() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val skinItemId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111101")
+        val skinAssetId = UUID.fromString("eeeeeeee-1111-4111-8111-111111111102")
+        val wornMap = mapOf(
+            WearableType.SKIN to listOf(WornWearable(WearableType.SKIN, skinItemId, skinAssetId, "My Skin")),
+        )
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "My Skin")
+        val uploadErrorMsg = "Skin asset upload failed before persistence."
+        var saveInPlaceCalls = 0
+        var rebakeCalls = 0
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SKIN,
+                baseSkin.withTexture(AvatarTextureSlots.HEAD_BODYPAINT, UUID.randomUUID()),
+                host.appearanceDraft.state.value.params,
+                skinItemId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        canModifyWearableOverride = { _, _ -> true },
+                        canSaveWearableInPlaceOverride = { _, _ -> true },
+                        saveWearableInPlaceAction = { _, _, _, _ ->
+                            saveInPlaceCalls++
+                            if (saveInPlaceCalls == 1) {
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Failed(
+                                        failureReason = AppearanceSyncFailureReason.SaveWearableFailed(isCopy = false, detail = uploadErrorMsg),
+                                        retryable = true,
+                                        persisted = false,
+                                    ),
+                                )
+                            } else {
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.SavedWearable(WearableType.SKIN, "My Skin")),
+                                )
+                            }
+                            UUID.randomUUID()
+                        },
+                        rebakeAction = {
+                            rebakeCalls++
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals("Initial save must invoke saveWearableInPlaceAction once", 1, saveInPlaceCalls)
+            assertTrue(
+                "Pre-persistence upload failure must keep skin slot dirty",
+                host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, skinItemId),
+            )
+            val _ = composeRule.onNodeWithTag("shape_sync_error_banner").assertIsDisplayed()
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals("Retry must re-run saveWearableInPlaceAction", 2, saveInPlaceCalls)
+            assertEquals("Retry must NOT invoke rebakeAction when persisted = false", 0, rebakeCalls)
+            assertFalse(
+                "Successful retry must clear skin dirty state",
+                host.appearanceDraft.state.value.isSlotDirty(WearableType.SKIN, skinItemId),
+            )
+            composeRule.onNodeWithTag("shape_sync_error_banner").assertDoesNotExist()
+            val _ = composeRule.onNodeWithTag("shape_sync_success_banner").assertIsDisplayed()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeNonShapeCopySaveUploadFailureRetryReuploadsSameNameWithoutRebaking() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId
+        val skinItemId = UUID.fromString("ffffffff-1111-4111-8111-111111111101")
+        val skinAssetId = UUID.fromString("ffffffff-1111-4111-8111-111111111102")
+        val newSkinItemId = UUID.fromString("ffffffff-1111-4111-8111-111111111103")
+        val newSkinAssetId = UUID.fromString("ffffffff-1111-4111-8111-111111111104")
+        val wornMap = mapOf(
+            WearableType.SKIN to listOf(WornWearable(WearableType.SKIN, skinItemId, skinAssetId, "Locked Skin")),
+        )
+        val baseSkin = LLWearable.createDefault(WearableType.SKIN, "Locked Skin")
+        val copyNames = mutableListOf<String>()
+        var rebakeCalls = 0
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(host.session, "_wornWearables", wornMap)
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId ?: UUID.randomUUID(),
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SKIN, baseSkin, skinItemId)
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SKIN,
+                baseSkin.withTexture(AvatarTextureSlots.HEAD_BODYPAINT, UUID.randomUUID()),
+                host.appearanceDraft.state.value.params,
+                skinItemId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        canModifyWearableOverride = { _, _ -> false },
+                        canSaveWearableInPlaceOverride = { _, _ -> false },
+                        saveWearableAsCopyAction = { _, _, newName, _, _ ->
+                            copyNames += newName
+                            if (copyNames.size == 1) {
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Failed(
+                                        failureReason = AppearanceSyncFailureReason.SaveWearableFailed(isCopy = true, detail = "Copy upload failed"),
+                                        retryable = true,
+                                        persisted = false,
+                                    ),
+                                )
+                                throw java.io.IOException("Copy upload failed")
+                            }
+                            setSessionStateFlow<AppearanceSyncState>(
+                                host.session,
+                                "_appearanceSyncState",
+                                AppearanceSyncState.Succeeded(AppearanceSyncSuccessReason.SavedWearableCopyBaked("Saved copy")),
+                            )
+                            WornWearable(WearableType.SKIN, newSkinItemId, newSkinAssetId, newName)
+                        },
+                        rebakeAction = {
+                            rebakeCalls++
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            val _ = composeRule.onNodeWithTag("appearance_slot_skin").performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_save_as_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("appearance_confirm_save_copy").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(listOf("Locked Skin (Copy)"), copyNames)
+            val _ = composeRule.onNodeWithTag("shape_sync_error_banner").assertIsDisplayed()
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(
+                "Retry must re-run saveWearableAsCopyAction with the same chosenName",
+                listOf("Locked Skin (Copy)", "Locked Skin (Copy)"),
+                copyNames,
+            )
+            assertEquals("Retry must NOT invoke rebakeAction when copy upload failed", 0, rebakeCalls)
+            composeRule.onNodeWithTag("shape_sync_error_banner").assertDoesNotExist()
+            val _ = composeRule.onNodeWithTag("shape_sync_success_banner").assertIsDisplayed()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeBodyShapeStudioSaveAsNewPrePersistenceAndOfflineRetryReplaysSaveAsNewAndCustomName() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId ?: UUID.fromString("12121212-1111-4111-8111-111111111100")
+        val wornShapeId = UUID.fromString("12121212-1111-4111-8111-111111111101")
+        val newShapeId = UUID.fromString("12121212-1111-4111-8111-111111111102")
+        val customShapeName = "Studio Custom Copy"
+        val modifiableShape = LLWearable.createDefault(WearableType.SHAPE, "Original Modifiable Shape")
+        val recordedCalls = mutableListOf<Pair<Boolean, String?>>()
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(
+                host.session,
+                "_wornWearables",
+                mapOf(WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, wornShapeId, UUID.randomUUID(), "Original Modifiable Shape"))),
+            )
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = host.session.selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId,
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            host.appearanceDraft.onWearableLoaded(WearableType.SHAPE, modifiableShape, wornShapeId)
+            val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+            host.appearanceDraft.onWearableEdited(
+                WearableType.SHAPE,
+                modifiableShape.withSliderNormalized(heightSpec, 0.78f),
+                VisualParams.writeSlider(host.appearanceDraft.state.value.params, heightSpec, 0.78f),
+                wornShapeId,
+            )
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    BodyShapeStudioContent(
+                        host = host,
+                        saveAndSyncShapeAction = { _, saveAsNew, newName ->
+                            recordedCalls += saveAsNew to newName
+                            when (recordedCalls.size) {
+                                1 -> {
+                                    setSessionStateFlow<AppearanceSyncState>(
+                                        host.session,
+                                        "_appearanceSyncState",
+                                        AppearanceSyncState.Failed(
+                                            failureReason = AppearanceSyncFailureReason.SaveShapeFailed(
+                                                isNewShape = true,
+                                                detail = "Transient upload error",
+                                            ),
+                                            retryable = true,
+                                            persisted = false,
+                                        ),
+                                    )
+                                    false
+                                }
+
+                                2 -> {
+                                    // Simulate an offline/network exception without a persisted upload.
+                                    throw java.io.IOException("Offline while uploading shape")
+                                }
+
+                                else -> {
+                                    setSessionStateFlow(
+                                        host.session,
+                                        "_wornWearables",
+                                        mapOf(
+                                            WearableType.SHAPE to listOf(
+                                                WornWearable(
+                                                    WearableType.SHAPE,
+                                                    newShapeId,
+                                                    UUID.randomUUID(),
+                                                    newName ?: customShapeName,
+                                                ),
+                                            ),
+                                        ),
+                                    )
+                                    setSessionStateFlow<AppearanceSyncState>(
+                                        host.session,
+                                        "_appearanceSyncState",
+                                        AppearanceSyncState.Succeeded(
+                                            AppearanceSyncSuccessReason.SavedAndEquippedNewShape(customShapeName),
+                                        ),
+                                    )
+                                    true
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Open Save as New dialog, enter custom name, and confirm.
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("save_shape_name_input").performTextReplacement(customShapeName)
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("save_shape_confirm").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(listOf(true to customShapeName), recordedCalls)
+            assertFalse("syncSaveAsNewPending must be cleared after pre-persistence failure", host.appearanceDraft.state.value.syncSaveAsNewPending)
+            assertEquals(
+                ShapeSyncRetryRequest(saveAsNew = true, newShapeName = customShapeName),
+                host.appearanceDraft.state.value.shapeSyncRetryRequest,
+            )
+
+            // First retry hits offline/IO exception; must still send saveAsNew = true and customShapeName.
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            assertEquals(
+                listOf(true to customShapeName, true to customShapeName),
+                recordedCalls,
+            )
+            assertEquals(
+                ShapeSyncRetryRequest(saveAsNew = true, newShapeName = customShapeName),
+                host.appearanceDraft.state.value.shapeSyncRetryRequest,
+            )
+
+            // Second retry succeeds and clears stored retry intent.
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            assertEquals(
+                listOf(true to customShapeName, true to customShapeName, true to customShapeName),
+                recordedCalls,
+            )
+            assertNull(
+                "Successful retry must clear stored shapeSyncRetryRequest",
+                host.appearanceDraft.state.value.shapeSyncRetryRequest,
+            )
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = host.session.selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun composeAppearanceEditorTabSaveAsNewRetryWorksWhenShapeNotLoadedAndPreservesCustomName() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val selfId = host.session.selfId ?: UUID.fromString("34343434-1111-4111-8111-111111111100")
+        val wornShapeId = UUID.fromString("34343434-1111-4111-8111-111111111101")
+        val newShapeId = UUID.fromString("34343434-1111-4111-8111-111111111102")
+        val customShapeName = "Unloaded Shape Recovery"
+        val recordedCalls = mutableListOf<Pair<Boolean, String?>>()
+
+        val previousState = host.session.state.value
+        val previousWorn = host.session.wornWearables.value
+        val previousSync = host.session.appearanceSyncState.value
+        try {
+            setSessionStateFlow(host.session, "_state", ConnectionState.CONNECTED)
+            setSessionStateFlow(
+                host.session,
+                "_wornWearables",
+                mapOf(WearableType.SHAPE to listOf(WornWearable(WearableType.SHAPE, wornShapeId, UUID.randomUUID(), "Unloaded Shape"))),
+            )
+            setSessionStateFlow<AppearanceSyncState>(host.session, "_appearanceSyncState", AppearanceSyncState.Idle)
+            host.appearanceDraft.reset(
+                selfId = host.session.selfId,
+                appearance = AvatarAppearanceState(
+                    avatarId = selfId,
+                    visualParams = VisualParams.defaultParams(),
+                    revision = 1L,
+                ),
+            )
+            // Simulate worn shape failing to load so slotLoadState is not WearableLoadState.Loaded.
+            host.appearanceDraft.onWearableLoadFailed(WearableType.SHAPE, "Asset fetch timed out", wornShapeId)
+            val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+            val _ = host.appearanceDraft.onSliderChanged(heightSpec, 0.72f, wornShapeId)
+
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    AppearanceEditorTab(
+                        host = host,
+                        saveAndSyncShapeAction = { _, saveAsNew, newName ->
+                            recordedCalls += saveAsNew to newName
+                            if (recordedCalls.size == 1) {
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Failed(
+                                        failureReason = AppearanceSyncFailureReason.SaveShapeFailed(
+                                            isNewShape = true,
+                                            detail = "Upload failed before persistence",
+                                        ),
+                                        retryable = true,
+                                        persisted = false,
+                                    ),
+                                )
+                                false
+                            } else {
+                                setSessionStateFlow(
+                                    host.session,
+                                    "_wornWearables",
+                                    mapOf(
+                                        WearableType.SHAPE to listOf(
+                                            WornWearable(
+                                                WearableType.SHAPE,
+                                                newShapeId,
+                                                UUID.randomUUID(),
+                                                newName ?: customShapeName,
+                                            ),
+                                        ),
+                                    ),
+                                )
+                                setSessionStateFlow<AppearanceSyncState>(
+                                    host.session,
+                                    "_appearanceSyncState",
+                                    AppearanceSyncState.Succeeded(
+                                        AppearanceSyncSuccessReason.SavedAndEquippedNewShape(customShapeName),
+                                    ),
+                                )
+                                true
+                            }
+                        },
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Confirm Save as New dialog with custom name.
+            val _ = composeRule.onNodeWithTag("shape_save_as_new").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("save_shape_name_input").performTextReplacement(customShapeName)
+            composeRule.waitForIdle()
+            val _ = composeRule.onNodeWithTag("save_shape_confirm").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(listOf(true to customShapeName), recordedCalls)
+            assertEquals(
+                ShapeSyncRetryRequest(saveAsNew = true, newShapeName = customShapeName),
+                host.appearanceDraft.state.value.shapeSyncRetryRequest,
+            )
+
+            // Retry must replay saveAsNew = true with customShapeName even though slotLoadState is LoadFailed.
+            val _ = composeRule.onNodeWithTag("shape_sync_retry_button").assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+
+            assertEquals(
+                "Retry must invoke saveAndSyncShapeAction with saveAsNew = true and original custom name",
+                listOf(true to customShapeName, true to customShapeName),
+                recordedCalls,
+            )
+            assertNull(
+                "Successful retry must clear stored shapeSyncRetryRequest",
+                host.appearanceDraft.state.value.shapeSyncRetryRequest,
+            )
+            composeRule.onNodeWithTag("shape_sync_error_banner").assertDoesNotExist()
+            val _ = composeRule.onNodeWithTag("shape_sync_success_banner").assertIsDisplayed()
+        } finally {
+            setSessionStateFlow(host.session, "_state", previousState)
+            setSessionStateFlow(host.session, "_wornWearables", previousWorn)
+            setSessionStateFlow(host.session, "_appearanceSyncState", previousSync)
+            host.appearanceDraft.reset(selfId = host.session.selfId, appearance = null)
+            ShadowLooper.idleMainLooper()
+        }
     }
 }

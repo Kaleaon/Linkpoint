@@ -594,7 +594,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = eye,
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.HIGH_END,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
@@ -627,7 +626,6 @@ class GlesWaterPrimRendererTest {
                 eepWater = Env.DEFAULT_WATER,
                 eye = eye,
                 drawDistanceMeters = 128f,
-                frustumCuller = null,
                 lodFactor = 1.5f,
                 deviceTier = DeviceTier.HIGH_END,
                 budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
@@ -714,7 +712,6 @@ class GlesWaterPrimRendererTest {
             eepWater = eep,
             eye = eye,
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.STANDARD,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
@@ -798,7 +795,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = Vec3(95f, 100f, 22f),
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.CONSTRAINED,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.BALANCED,
@@ -815,32 +811,32 @@ class GlesWaterPrimRendererTest {
     }
 
     @Test
-    fun syncCacheCullsDistantAndOffFrustumPrimsWhileKeepingHiddenIdsAndNearExemption() {
+    fun syncCacheRetainsInRangePrimsAndDisplacersWhileDistanceCullingBeyondDrawDistance() {
         val scene = SceneStore()
-        val distantId = UUID.randomUUID()
-        val behindFarId = UUID.randomUUID()
-        val behindNearId = UUID.randomUUID()
-        val visibleId = UUID.randomUUID()
+        val distantWaterId = UUID.randomUUID()
+        val distantDisplacerId = UUID.randomUUID()
+        val behindFarWaterId = UUID.randomUUID()
+        val behindFarDisplacerId = UUID.randomUUID()
+        val behindNearWaterId = UUID.randomUUID()
+        val visibleWaterId = UUID.randomUUID()
 
         // Camera at (100, 100, 22) looking toward +X (120, 100, 22).
         val eye = Vec3(100f, 100f, 22f)
-        val culler = FrustumCuller.fromCamera(
-            pose = CameraPose(eye = eye, center = Vec3(120f, 100f, 22f), up = Vec3(0f, 0f, 1f), fovYDegrees = 60f),
-            aspect = 16f / 9f,
-            near = 0.25f,
-            far = 128f,
-        )
 
-        scene.putForTest(SimObject(localId = 301L, fullId = distantId, position = Vec3(240f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
-        scene.putForTest(SimObject(localId = 302L, fullId = behindFarId, position = Vec3(60f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
-        scene.putForTest(SimObject(localId = 303L, fullId = behindNearId, position = Vec3(95f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
-        scene.putForTest(SimObject(localId = 304L, fullId = visibleId, position = Vec3(120f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 301L, fullId = distantWaterId, position = Vec3(240f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 302L, fullId = behindFarWaterId, position = Vec3(60f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 303L, fullId = behindNearWaterId, position = Vec3(95f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 304L, fullId = visibleWaterId, position = Vec3(120f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 305L, fullId = behindFarDisplacerId, position = Vec3(70f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+        scene.putForTest(SimObject(localId = 306L, fullId = distantDisplacerId, position = Vec3(250f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
 
         val waterPrims = mapOf(
-            distantId to WaterPrim.parseDescription(""),
-            behindFarId to WaterPrim.parseDescription(""),
-            behindNearId to WaterPrim.parseDescription(""),
-            visibleId to WaterPrim.parseDescription(""),
+            distantWaterId to WaterPrim.parseDescription(""),
+            distantDisplacerId to WaterPrim.parseDescription("d k2"),
+            behindFarWaterId to WaterPrim.parseDescription(""),
+            behindFarDisplacerId to WaterPrim.parseDescription("d k2"),
+            behindNearWaterId to WaterPrim.parseDescription(""),
+            visibleWaterId to WaterPrim.parseDescription(""),
         )
         val counters = CountingSyncCacheHarness(includeDisplacers = true, computeUnderwater = true)
         val updated = counters.cache.reconcile(
@@ -853,7 +849,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = eye,
             drawDistanceMeters = 64f,
-            frustumCuller = culler,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.STANDARD,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.FULL,
@@ -861,11 +856,191 @@ class GlesWaterPrimRendererTest {
             resolveAssetFaces = { _, _ -> null },
         ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
 
-        // Only visibleId and behindNearId (within camera proximity guard) should build meshes.
-        assertEquals(2, counters.parametricBuilds)
-        assertEquals(setOf(behindNearId, visibleId), updated.waterEntries.mapNotNull { it.plan.objectId }.toSet())
-        // All four non-displacer water prims stay hidden from regular prim rendering so culled prims never flash.
+        // All in-range water prims (including behindFarWaterId > 8m behind camera) and in-range
+        // displacers stay retained; only prims beyond drawDistanceMeters + radius are omitted.
+        assertEquals(4, counters.parametricBuilds)
+        assertEquals(
+            setOf(behindFarWaterId, behindNearWaterId, visibleWaterId),
+            updated.waterEntries.mapNotNull { it.plan.objectId }.toSet(),
+        )
+        assertEquals(1, updated.displacers.size)
+        // All four non-displacer water prims (including distantWaterId) stay hidden from regular
+        // prim rendering so out-of-range placeholder prims never flash.
         assertEquals(setOf(301L, 302L, 303L, 304L), updated.hiddenLocalIds)
+    }
+
+    @Test
+    fun glesPerFrameFrustumCullingSkipsOffScreenSurfacesAndWallsAndSurvives180DegreeCameraPan() {
+        val scene = SceneStore()
+        val waterId = UUID.randomUUID()
+        val displacerId = UUID.randomUUID()
+
+        // Water prim 40m in front (+X) and boat displacer 20m in front (+X), both > 8m away.
+        scene.putForTest(SimObject(localId = 501L, fullId = waterId, position = Vec3(140f, 100f, 20f), scale = Vec3(8f, 8f, 2f)))
+        scene.putForTest(SimObject(localId = 502L, fullId = displacerId, position = Vec3(120f, 100f, 20f), scale = Vec3(4f, 4f, 2f)))
+
+        val waterPrims = mapOf(
+            waterId to WaterPrim.parseDescription(""),
+            displacerId to WaterPrim.parseDescription("d k2"),
+        )
+        val eye = Vec3(100f, 100f, 22f)
+        val facingCuller = FrustumCuller.fromCamera(
+            pose = CameraPose(eye = eye, center = Vec3(120f, 100f, 22f), up = Vec3(0f, 0f, 1f), fovYDegrees = 60f),
+            aspect = 16f / 9f,
+            near = 0.25f,
+            far = 128f,
+        )
+        val awayCuller = FrustumCuller.fromCamera(
+            pose = CameraPose(eye = eye, center = Vec3(80f, 100f, 22f), up = Vec3(0f, 0f, 1f), fovYDegrees = 60f),
+            aspect = 16f / 9f,
+            near = 0.25f,
+            far = 128f,
+        )
+
+        val counters = CountingSyncCacheHarness(includeDisplacers = true, computeUnderwater = false)
+        val harness = FakeGpuHarness()
+        val renderer = harness.renderer()
+
+        // Initial reconcile under CONSERVE + Battery Saver (1000ms throttle).
+        val initial = counters.cache.reconcile(
+            nowMs = 1_000L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = eye,
+            drawDistanceMeters = 128f,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = true,
+            resolveAssetFaces = { _, _ -> null },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+
+        assertEquals(1, initial.waterEntries.size)
+        assertEquals(1, initial.displacers.size)
+        renderer.sync(toGlesEntries(initial), isEs3 = true)
+        assertEquals(2, harness.createdBuffers.size)
+        assertEquals(0, harness.destroyedBuffers.size)
+
+        val prim = renderer.activePrims.single()
+        val wallItems = ArrayList<GlesDrawItem<GlesMeshBuffer>>()
+
+        // Frame 1: Facing water prim -> both surface and walls are visible.
+        assertTrue(GlesWaterPrimRenderer.isSurfaceVisible(prim, facingCuller))
+        renderer.collectWallDrawItems(77, floatArrayOf(eye.x, eye.y, eye.z), wallItems, frustumCuller = facingCuller)
+        assertEquals(1, wallItems.size)
+
+        // Frame 2 (200ms later, still throttled): Camera pans 180 degrees away.
+        val throttledAway = counters.cache.reconcile(
+            nowMs = 1_200L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = eye,
+            drawDistanceMeters = 128f,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = true,
+            resolveAssetFaces = { _, _ -> null },
+        )
+        assertSame(SharedWaterPrimSyncCache.ReconcileResult.Throttled, throttledAway)
+        assertFalse(GlesWaterPrimRenderer.isSurfaceVisible(prim, awayCuller))
+        renderer.collectWallDrawItems(77, floatArrayOf(eye.x, eye.y, eye.z), wallItems, frustumCuller = awayCuller)
+        assertTrue(wallItems.isEmpty())
+
+        // Even after the 1000ms throttle expires while still facing away, sync retains the water
+        // prim and boat displacer with zero GPU buffer destroys or rebuilds.
+        val afterThrottle = counters.cache.reconcile(
+            nowMs = 2_100L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = eye,
+            drawDistanceMeters = 128f,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = true,
+            resolveAssetFaces = { _, _ -> null },
+        ) as SharedWaterPrimSyncCache.ReconcileResult.Updated
+        assertEquals(1, afterThrottle.waterEntries.size)
+        assertEquals(1, afterThrottle.displacers.size)
+        renderer.sync(toGlesEntries(afterThrottle), isEs3 = true)
+        assertEquals(2, harness.createdBuffers.size)
+        assertEquals(0, harness.destroyedBuffers.size)
+
+        // Frame 3 (50ms later, throttled): Camera pans 180 degrees back -> visible immediately.
+        val throttledBack = counters.cache.reconcile(
+            nowMs = 2_150L,
+            waterPrims = waterPrims,
+            scene = scene,
+            structuralVersion = scene.structuralVersion,
+            meshDecodeVersion = 0L,
+            sculptDecodeVersion = 0L,
+            eepWater = Env.DEFAULT_WATER,
+            eye = eye,
+            drawDistanceMeters = 128f,
+            lodFactor = 1.5f,
+            deviceTier = DeviceTier.CONSTRAINED,
+            budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            batterySaver = true,
+            resolveAssetFaces = { _, _ -> null },
+        )
+        assertSame(SharedWaterPrimSyncCache.ReconcileResult.Throttled, throttledBack)
+        assertTrue(GlesWaterPrimRenderer.isSurfaceVisible(prim, facingCuller))
+        renderer.collectWallDrawItems(77, floatArrayOf(eye.x, eye.y, eye.z), wallItems, frustumCuller = facingCuller)
+        assertEquals(1, wallItems.size)
+        assertEquals(0, harness.destroyedBuffers.size)
+    }
+
+    @Test
+    fun glesSurfaceFrustumCullingCentersZOnWaterLevelWithWaveMargin() {
+        val harness = FakeGpuHarness()
+        val renderer = harness.renderer()
+        val id = UUID.randomUUID()
+        // Box centered at z = 40 with scale.z = 2 -> waterLevel = 41, while footprint mesh vertices live at z = 0.
+        renderer.sync(listOf(boxEntry(id, pos = Vec3(140f, 100f, 40f), scale = Vec3(6f, 6f, 2f))), isEs3 = true)
+        val prim = renderer.activePrims.single()
+        assertEquals(41f, prim.waterLevel, 1e-4f)
+        assertEquals(0f, prim.surfaceBuffer.boundsCenter.z, 1e-4f)
+
+        // Camera at (100, 100, 41) looking toward (140, 100, 41) with narrow vertical FOV -> includes z=41, excludes z=0.
+        val atWaterLevel = FrustumCuller.fromCamera(
+            pose = CameraPose(
+                eye = Vec3(100f, 100f, 41f),
+                center = Vec3(140f, 100f, 41f),
+                up = Vec3(0f, 0f, 1f),
+                fovYDegrees = 20f,
+            ),
+            aspect = 16f / 9f,
+            near = 0.25f,
+            far = 128f,
+        )
+        assertTrue(GlesWaterPrimRenderer.isSurfaceVisible(prim, atWaterLevel))
+
+        // Camera looking horizontally at z=0 -> excludes z=41 even though raw mesh vertices live at z=0.
+        val atZeroZ = FrustumCuller.fromCamera(
+            pose = CameraPose(
+                eye = Vec3(100f, 100f, 0f),
+                center = Vec3(140f, 100f, 0f),
+                up = Vec3(0f, 0f, 1f),
+                fovYDegrees = 20f,
+            ),
+            aspect = 16f / 9f,
+            near = 0.25f,
+            far = 128f,
+        )
+        assertFalse(GlesWaterPrimRenderer.isSurfaceVisible(prim, atZeroZ))
     }
 
     @Test
@@ -929,7 +1104,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = Vec3(100f, 100f, 25f),
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.CONSTRAINED,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
@@ -951,7 +1125,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = Vec3(100f, 100f, 25f),
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.CONSTRAINED,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
@@ -971,7 +1144,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = Vec3(100f, 100f, 20f),
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.CONSTRAINED,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
@@ -995,7 +1167,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = Vec3(100f, 100f, 25f),
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.CONSTRAINED,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
@@ -1018,7 +1189,6 @@ class GlesWaterPrimRendererTest {
             eepWater = Env.DEFAULT_WATER,
             eye = Vec3(100f, 100f, 25f),
             drawDistanceMeters = 128f,
-            frustumCuller = null,
             lodFactor = 1.5f,
             deviceTier = DeviceTier.CONSTRAINED,
             budgetTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,

@@ -17,7 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Base64
+import kotlin.io.encoding.Base64
 import kotlin.math.abs
 
 class ColladaToGltfConverterTest {
@@ -185,7 +185,7 @@ class ColladaToGltfConverterTest {
             putFloat(1f)
             putFloat(0f)
         }.array()
-        val b64 = Base64.getEncoder().encodeToString(posBuf)
+        val b64 = Base64.Default.encode(posBuf)
         val gltfJson = """
             {
               "asset": { "version": "2.0" },
@@ -205,6 +205,40 @@ class ColladaToGltfConverterTest {
         val decoded = LlMesh.decode(ll)
         assertEquals(1, decoded.faces.size)
         assertEquals(3, decoded.faces[0].indices.size)
+    }
+
+    @Test
+    fun meshUploadEncoderParsesEmbeddedGltfJsonWithUnpaddedBase64Uri() {
+        // 38 bytes (36 bytes of 3 VEC3 floats + 2 trailing pad bytes) is not a multiple of 3,
+        // so standard Base64 requires '==' padding; stripping padding verifies optional-padding decode.
+        val posBuf = ByteBuffer.allocate(3 * 3 * 4 + 2).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putFloat(0f)
+            putFloat(0f)
+            putFloat(0f)
+            putFloat(1f)
+            putFloat(0f)
+            putFloat(0f)
+            putFloat(0f)
+            putFloat(1f)
+            putFloat(0f)
+        }.array()
+        val unpaddedB64 = Base64.Default.withPadding(Base64.PaddingOption.ABSENT).encode(posBuf)
+        assertFalse(unpaddedB64.endsWith("="))
+        val gltfJson = """
+            {
+              "asset": { "version": "2.0" },
+              "buffers": [{ "uri": "data:application/octet-stream;base64,$unpaddedB64", "byteLength": ${posBuf.size} }],
+              "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+              "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+              "meshes": [{ "name": "UnpaddedTri", "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val parsed = MeshUploadEncoder.parseModel(gltfJson, "unpadded.gltf")
+        assertEquals("unpadded", parsed.name)
+        assertEquals(1, parsed.submeshes.size)
+        assertEquals(3, parsed.totalVertices)
+        assertEquals(1, parsed.totalTriangles)
     }
 
     @Test

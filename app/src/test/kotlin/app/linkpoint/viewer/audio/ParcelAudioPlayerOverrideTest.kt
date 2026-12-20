@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.audio
 
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.MediaState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -236,6 +237,225 @@ class ParcelAudioPlayerOverrideTest {
             ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
                 dataSaverActive = false,
                 meteredOverrideActive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun allowsParcelStreamsPreservesReconnectingAndTearsDownDisconnected() {
+        assertTrue(ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.CONNECTED))
+        assertTrue(ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.RECONNECTING))
+        assertFalse(ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.DISCONNECTED))
+        assertFalse(ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.CONNECTING))
+        assertFalse(ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.LOGGING_OUT))
+
+        // During RECONNECTING, parcel music and audio media remain configured so handover reconnects work.
+        val reconnectingAllowed = ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.RECONNECTING)
+        val musicDuringReconnect = ParcelAudioPlaybackControlLogic.shouldPlayMusic(
+            allowMusicHere = reconnectingAllowed,
+            effectiveMusicOn = true,
+            effectiveMusicUrl = "https://parcel.example/music.mp3",
+            stoppedMusicUrl = null,
+        )
+        val mediaDuringReconnect = ParcelMediaOverrideLogic.shouldPlayMedia(
+            connected = reconnectingAllowed,
+            mediaOn = true,
+            hasAudioMedia = true,
+            simulatorState = MediaState.PLAYING,
+            override = MediaUserOverride.FOLLOW_SIMULATOR,
+        )
+        assertTrue(musicDuringReconnect)
+        assertTrue(mediaDuringReconnect)
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldKeepSessionActive(
+                musicConfigured = musicDuringReconnect,
+                mediaConfigured = mediaDuringReconnect,
+                masterMuted = false,
+            ),
+        )
+
+        // When RECONNECTING fails and enters DISCONNECTED, parcel streams tear down and continuity clears.
+        val disconnectedAllowed = ParcelAudioPlaybackControlLogic.allowsParcelStreams(ConnectionState.DISCONNECTED)
+        val musicAfterDisconnect = ParcelAudioPlaybackControlLogic.shouldPlayMusic(
+            allowMusicHere = disconnectedAllowed,
+            effectiveMusicOn = true,
+            effectiveMusicUrl = "https://parcel.example/music.mp3",
+            stoppedMusicUrl = null,
+        )
+        val mediaAfterDisconnect = ParcelMediaOverrideLogic.shouldPlayMedia(
+            connected = disconnectedAllowed,
+            mediaOn = true,
+            hasAudioMedia = true,
+            simulatorState = MediaState.PLAYING,
+            override = MediaUserOverride.FOLLOW_SIMULATOR,
+        )
+        assertFalse(musicAfterDisconnect)
+        assertFalse(mediaAfterDisconnect)
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldKeepSessionActive(
+                musicConfigured = musicAfterDisconnect,
+                mediaConfigured = mediaAfterDisconnect,
+                masterMuted = false,
+            ),
+        )
+    }
+
+    @Test
+    fun parcelAudioStateMediaContinuityActiveDecouplesFromTransientPauseAndError() {
+        // Transient pause or reconnect error drops isAnyStreamActive to false while continuity stays true.
+        val pausedState = ParcelAudioState(
+            music = StreamStatus.PAUSED,
+            mediaStatus = StreamStatus.IDLE,
+            mediaContinuityActive = true,
+        )
+        assertFalse(pausedState.isAnyStreamActive)
+        assertTrue(pausedState.mediaContinuityActive)
+
+        val errorReconnectState = ParcelAudioState(
+            music = StreamStatus.ERROR,
+            mediaStatus = StreamStatus.IDLE,
+            mediaContinuityActive = true,
+        )
+        assertFalse(errorReconnectState.isAnyStreamActive)
+        assertTrue(errorReconnectState.mediaContinuityActive)
+
+        // Explicit stop, mute, or disconnect clears both active playback and continuity.
+        val stoppedState = ParcelAudioState(
+            music = StreamStatus.IDLE,
+            mediaStatus = StreamStatus.IDLE,
+            mediaContinuityActive = false,
+        )
+        assertFalse(stoppedState.isAnyStreamActive)
+        assertFalse(stoppedState.mediaContinuityActive)
+    }
+
+    @Test
+    fun shouldRetainMediaContinuityAcrossFullAutoReconnectAndPreParcelConnected() {
+        // Active continuity before disconnect stays true across DISCONNECTED and CONNECTING while auto-reconnect is active.
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = true,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.DISCONNECTED,
+                hasParcelData = false,
+            ),
+        )
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = true,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.CONNECTING,
+                hasParcelData = false,
+            ),
+        )
+
+        // Once CONNECTED, continuity remains latched while awaiting the first ParcelProperties packet
+        // even after reconnectSnapshotActive and autoReconnectActive have flipped back to false.
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.CONNECTED,
+                hasParcelData = false,
+            ),
+        )
+
+        // When ParcelProperties arrives for a parcel without audio, continuity clears.
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.CONNECTED,
+                hasParcelData = true,
+            ),
+        )
+
+        // When ParcelProperties arrives with a music stream, continuity stays true.
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = true,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = false,
+                connectionState = ConnectionState.CONNECTED,
+                hasParcelData = true,
+            ),
+        )
+    }
+
+    @Test
+    fun shouldRetainMediaContinuityClearsOnMuteStopLogoutAbortAndWithoutPriorAudio() {
+        // Master mute always clears continuity even during auto-reconnect.
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = true,
+                wasContinuityActive = true,
+                reconnectContinuityActive = true,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.DISCONNECTED,
+                hasParcelData = false,
+            ),
+        )
+
+        // Explicit user stop (or never having active audio) does not retain continuity during auto-reconnect.
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = false,
+                reconnectContinuityActive = true,
+                awaitingPostReconnectParcel = false,
+                connectionState = ConnectionState.DISCONNECTED,
+                hasParcelData = false,
+            ),
+        )
+
+        // Explicit logout never retains continuity.
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = true,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.LOGGING_OUT,
+                hasParcelData = false,
+            ),
+        )
+
+        // Reconnect abort or exhaustion while DISCONNECTED clears continuity once reconnectContinuityActive drops.
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.DISCONNECTED,
+                hasParcelData = false,
             ),
         )
     }

@@ -14,6 +14,7 @@ import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.*
 import app.linkpoint.viewer.world.shared.BackgroundFramePrepWorker
+import app.linkpoint.viewer.world.shared.HudTapOutcome
 import app.linkpoint.viewer.world.shared.PriorityTextureLoadQueue
 import app.linkpoint.viewer.world.shared.SharedGeometryKey
 import app.linkpoint.viewer.world.shared.SharedHudControlCoordinator
@@ -512,6 +513,62 @@ class SharedWorldHelpersTest {
             )
             assertEquals(3_000_000L, coordinator.lastScheduleNanos)
             assertEquals(1, warmed)
+
+            // Disallowed -> run clears queued preloads and returns 0 without warming or scheduling
+            val queuedTex = UUID.randomUUID()
+            scene.putForTest(
+                SimObject(
+                    localId = 10L,
+                    fullId = UUID.randomUUID(),
+                    position = Vec3(-8f, 0f, 20f),
+                    textures = TextureEntry(
+                        default = FaceAppearance(queuedTex, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f),
+                        faces = emptyMap(),
+                    ),
+                ),
+            )
+            coordinator.scheduleAsync(
+                nowNanos = 4_000_000L,
+                allowed = true,
+                enabled = true,
+                pose = pose,
+                aspect = 1.5f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFull = { false },
+            )
+            assertTrue(worker.awaitPredictivePreloadIdleForTest(3_000L))
+
+            var warmReadyCalls = 0
+            var warmPreviewCalls = 0
+            val disallowedWarmed = coordinator.run(
+                nowNanos = 5_000_000L,
+                allowed = false,
+                enabled = true,
+                pose = pose,
+                aspect = 1.5f,
+                fovDegrees = 60f,
+                drawDistanceMeters = 96f,
+                batterySaver = false,
+                isResidentFull = { false },
+                warmReadyPrefetches = {
+                    warmReadyCalls++
+                    2
+                },
+                warmPreviewMip = {
+                    warmPreviewCalls++
+                    true
+                },
+                isResident = { false },
+            )
+            assertEquals(0, disallowedWarmed)
+            assertEquals(0, warmReadyCalls)
+            assertEquals(0, warmPreviewCalls)
+            assertEquals(4_000_000L, coordinator.lastScheduleNanos)
+            val remaining = ArrayList<BackgroundFramePrepWorker.QueuedPreload>()
+            assertEquals(0, worker.drainQueuedPreloadIds(remaining))
+            assertTrue(remaining.isEmpty())
         } finally {
             coordinator.clearAll()
             worker.shutdown()
@@ -597,7 +654,7 @@ class SharedWorldHelpersTest {
             // Pass 2 drains queued requests and passes hints to both recordPrefetchUsageHint and warmPreviewMipWithUsageHint.
             val warmed = coordinator.run(
                 nowNanos = 2_000_000L,
-                allowed = false,
+                allowed = true,
                 enabled = true,
                 pose = pose,
                 aspect = 1.5f,
@@ -792,7 +849,7 @@ class SharedWorldHelpersTest {
                 texCache.beginFrameBudget()
                 val _ = coordinator.run(
                     nowNanos = 2_000_000L + pass * 1_000_000L,
-                    allowed = false,
+                    allowed = true,
                     enabled = true,
                     pose = pose,
                     aspect = 1.0f,
@@ -891,7 +948,7 @@ class SharedWorldHelpersTest {
                 texCache.beginFrameBudget()
                 val _ = coordinator.run(
                     nowNanos = 2_000_000L + pass * 1_000_000L,
-                    allowed = false,
+                    allowed = true,
                     enabled = true,
                     pose = pose,
                     aspect = 1.0f,
@@ -993,7 +1050,7 @@ class SharedWorldHelpersTest {
             texCache.beginFrameBudget()
             val warmed = coordinator.run(
                 nowNanos = 2_000_000L,
-                allowed = false,
+                allowed = true,
                 enabled = true,
                 pose = pose,
                 aspect = 1.0f,
@@ -1019,7 +1076,7 @@ class SharedWorldHelpersTest {
 
     private fun testHudControls(
         scene: SceneStore,
-        onTap: (Float, Float, Int, Int) -> Boolean,
+        onTap: (Float, Float, Int, Int) -> HudTapOutcome,
     ): SharedHudControlCoordinator = SharedHudControlCoordinator(
         multiHudState = MultiHudState(),
         wornHudTracker = SharedWornHudTracker(scene) { null },
@@ -1076,7 +1133,7 @@ class SharedWorldHelpersTest {
         scene.putForTest(box)
         val pool = SharedRenderResourcePool()
         val support = SharedWorldPickingSupport(scene, pool, { 1f }, { _, _ -> null }, {}, { false }, { null })
-        var hudHitResult = true
+        var hudHitResult = HudTapOutcome.HANDLED
         val hudControls = testHudControls(scene) { _, _, _, _ -> hudHitResult }
         hudControls.setHudVisible(900L, true)
 
@@ -1121,7 +1178,7 @@ class SharedWorldHelpersTest {
             hudControls.hudEditLayoutMode = false
 
             // 4. HUD miss falls through to 3D ray picking and delivers PickHit with tap screen coordinates
-            hudHitResult = false
+            hudHitResult = HudTapOutcome.MISS
             assertTrue(coordinator.dispatchViewportTap(null, 500f, 500f, 1000, 1000) { it() })
             assertEquals(1, queued.size)
             queued.removeFirst().run()
@@ -1149,7 +1206,7 @@ class SharedWorldHelpersTest {
         scene.putForTest(rightBox)
         val pool = SharedRenderResourcePool()
         val support = SharedWorldPickingSupport(scene, pool, { 1f }, { _, _ -> null }, {}, { false }, { null })
-        val hudControls = testHudControls(scene) { _, _, _, _ -> false }
+        val hudControls = testHudControls(scene) { _, _, _, _ -> HudTapOutcome.MISS }
 
         val queued = ArrayDeque<Runnable>()
         val delivered = ArrayList<Long>()
@@ -1204,7 +1261,7 @@ class SharedWorldHelpersTest {
         scene.putForTest(rightObj)
         val pool = SharedRenderResourcePool()
         val support = SharedWorldPickingSupport(scene, pool, { 1f }, { _, _ -> null }, {}, { false }, { null })
-        val hudControls = testHudControls(scene) { _, _, _, _ -> false }
+        val hudControls = testHudControls(scene) { _, _, _, _ -> HudTapOutcome.MISS }
 
         val leftEye = CameraPose(Vec3(-10f, 0f, 0f), Vec3(-10f, 5f, 0f), Vec3(0f, 0f, 1f))
         val rightEye = CameraPose(Vec3(10f, 0f, 0f), Vec3(10f, 5f, 0f), Vec3(0f, 0f, 1f))
@@ -1257,7 +1314,7 @@ class SharedWorldHelpersTest {
         scene.putForTest(box)
         val pool = SharedRenderResourcePool()
         val support = SharedWorldPickingSupport(scene, pool, { 1f }, { _, _ -> null }, {}, { false }, { null })
-        val hudControls = testHudControls(scene) { _, _, _, _ -> false }
+        val hudControls = testHudControls(scene) { _, _, _, _ -> HudTapOutcome.MISS }
 
         var diagnosticMode = false
         val diagHits = ArrayList<List<DiagnosticPickHit>>()
@@ -1314,7 +1371,7 @@ class SharedWorldHelpersTest {
         scene.putForTest(box)
         val pool = SharedRenderResourcePool()
         val support = SharedWorldPickingSupport(scene, pool, { 1f }, { _, _ -> null }, {}, { false }, { null })
-        val hudControls = testHudControls(scene) { _, _, _, _ -> false }
+        val hudControls = testHudControls(scene) { _, _, _, _ -> HudTapOutcome.MISS }
 
         // 1. Queued pick suppressed after shutdown() even if executed manually
         val queued = ArrayDeque<Runnable>()

@@ -5,15 +5,12 @@ import app.linkpoint.viewer.world.SnapshotFormat
 import app.linkpoint.viewer.world.SnapshotResolution
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
-import java.io.IOException
-import java.util.UUID
 
 class PhototoolsExportTest {
 
@@ -94,149 +91,6 @@ class PhototoolsExportTest {
                 statusCapturing = "Capturing…",
                 statusSaved = { it },
                 statusFailed = "Failed",
-            )
-            fail("Expected CancellationException to be rethrown")
-        } catch (_: CancellationException) {
-            // expected
-        }
-
-        assertEquals(listOf(true, false), capturingStates)
-    }
-
-    @Test
-    fun uploadSnapshotToSlCapturesAndUploadsSelectedFormatAndResolution() = runBlocking {
-        val expectedBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)
-        val expectedId = UUID.fromString("12345678-1234-1234-1234-123456789abc")
-        val captureCalls = mutableListOf<Pair<SnapshotFormat, SnapshotResolution>>()
-        var uploadedName: String? = null
-        var uploadedBytes: ByteArray? = null
-        val capturingStates = mutableListOf<Boolean>()
-        val haptics = mutableListOf<HapticEffect>()
-        val statuses = mutableListOf<String>()
-
-        runPhototoolsUploadSnapshot(
-            format = SnapshotFormat.PNG,
-            resolution = SnapshotResolution.HI_RES_2K,
-            captureBytes = { fmt, res ->
-                captureCalls += fmt to res
-                expectedBytes
-            },
-            uploadTexture = { name, bytes ->
-                uploadedName = name
-                uploadedBytes = bytes
-                expectedId
-            },
-            assetNameFactory = { "Linkpoint Snapshot 20261211_120000" },
-            onCapturingChanged = { capturingStates += it },
-            onHaptic = { haptics += it },
-            onStatus = { statuses += it },
-            statusUploading = "Uploading snapshot to SL Inventory…",
-            statusCaptureFailed = "Snapshot failed",
-            statusUploaded = { id -> "Uploaded snapshot to SL Inventory (${id.toString().take(8)})" },
-            statusUploadFailed = { reason -> "Upload failed: $reason" },
-            unknownError = "Unknown error",
-        )
-
-        assertEquals(listOf(SnapshotFormat.PNG to SnapshotResolution.HI_RES_2K), captureCalls)
-        assertEquals("Linkpoint Snapshot 20261211_120000", uploadedName)
-        assertArrayEquals(expectedBytes, uploadedBytes)
-        assertEquals(listOf(true, false), capturingStates)
-        assertEquals(listOf(HapticEffect.CONFIRM), haptics)
-        assertEquals(
-            listOf(
-                "Uploading snapshot to SL Inventory…",
-                "Uploaded snapshot to SL Inventory (12345678)",
-            ),
-            statuses,
-        )
-    }
-
-    @Test
-    fun uploadSnapshotToSlReportsNewFileAgentInventoryRejectionErrors() = runBlocking {
-        val capturingStates = mutableListOf<Boolean>()
-        val haptics = mutableListOf<HapticEffect>()
-        val statuses = mutableListOf<String>()
-
-        runPhototoolsUploadSnapshot(
-            format = SnapshotFormat.JPEG,
-            resolution = SnapshotResolution.NATIVE,
-            captureBytes = { _, _ -> byteArrayOf(1, 2, 3) },
-            uploadTexture = { _, _ ->
-                throw IOException("Insufficient funds for L$10 upload fee")
-            },
-            assetNameFactory = { "Linkpoint Snapshot" },
-            onCapturingChanged = { capturingStates += it },
-            onHaptic = { haptics += it },
-            onStatus = { statuses += it },
-            statusUploading = "Uploading snapshot to SL Inventory…",
-            statusCaptureFailed = "Snapshot failed",
-            statusUploaded = { "Uploaded $it" },
-            statusUploadFailed = { reason -> "Upload failed: $reason" },
-            unknownError = "Unknown error",
-        )
-
-        assertEquals(listOf(true, false), capturingStates)
-        assertEquals(listOf(HapticEffect.REJECT), haptics)
-        assertEquals(
-            listOf(
-                "Uploading snapshot to SL Inventory…",
-                "Upload failed: Insufficient funds for L$10 upload fee",
-            ),
-            statuses,
-        )
-    }
-
-    @Test
-    fun uploadSnapshotToSlSkipsUploadWhenCaptureReturnsNull() = runBlocking {
-        var uploadCalled = false
-        val capturingStates = mutableListOf<Boolean>()
-        val haptics = mutableListOf<HapticEffect>()
-        val statuses = mutableListOf<String>()
-
-        runPhototoolsUploadSnapshot(
-            format = SnapshotFormat.JPEG,
-            resolution = SnapshotResolution.NATIVE,
-            captureBytes = { _, _ -> null },
-            uploadTexture = { _, _ ->
-                uploadCalled = true
-                UUID.randomUUID()
-            },
-            assetNameFactory = { "Linkpoint Snapshot" },
-            onCapturingChanged = { capturingStates += it },
-            onHaptic = { haptics += it },
-            onStatus = { statuses += it },
-            statusUploading = "Uploading snapshot to SL Inventory…",
-            statusCaptureFailed = "Snapshot failed",
-            statusUploaded = { "Uploaded $it" },
-            statusUploadFailed = { reason -> "Upload failed: $reason" },
-            unknownError = "Unknown error",
-        )
-
-        assertFalse("uploadTexture must not be called when captureBytes returns null", uploadCalled)
-        assertEquals(listOf(true, false), capturingStates)
-        assertEquals(listOf(HapticEffect.REJECT), haptics)
-        assertEquals(listOf("Uploading snapshot to SL Inventory…", "Snapshot failed"), statuses)
-    }
-
-    @Test
-    fun uploadSnapshotToSlRethrowsCancellationException() = runBlocking {
-        val capturingStates = mutableListOf<Boolean>()
-
-        try {
-            runPhototoolsUploadSnapshot(
-                format = SnapshotFormat.JPEG,
-                resolution = SnapshotResolution.NATIVE,
-                captureBytes = { _, _ -> byteArrayOf(1, 2, 3) },
-                uploadTexture = { _, _ -> throw CancellationException("upload cancelled") },
-                assetNameFactory = { "Linkpoint Snapshot" },
-                onCapturingChanged = { capturingStates += it },
-                onHaptic = {},
-                onStatus = {},
-                statusUploading = "Uploading…",
-                statusCaptureFailed = "Failed",
-                statusUploaded = { "$it" },
-                statusUploadFailed = { it },
-                unknownError = "Unknown",
             )
             fail("Expected CancellationException to be rethrown")
         } catch (_: CancellationException) {

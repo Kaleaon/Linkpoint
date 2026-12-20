@@ -540,4 +540,139 @@ class InventoryAsyncQueryAndFilterTest {
         assertFalse(browseVisible.isGlobalSearch)
         assertEquals(listOf("Scripts"), browseVisible.folders.map { it.name })
     }
+
+    @Test
+    fun allTabSearchWithCombinedAssetTypesPermissionsAndCustomSortMatchesReferenceFilter() {
+        val state = buildRichInventory()
+        val clothingCopyFilter = InventoryFilterState(
+            tab = InventoryTab.ALL,
+            assetFilter = InventoryAssetFilter.CLOTHING,
+            permissionFilters = setOf(
+                InventoryPermissionFilter.COPYABLE,
+                InventoryPermissionFilter.TRANSFERABLE,
+            ),
+        )
+
+        // Overlapping assetFilter (CLOTHING = {5, 13}) + selectedAssetTypes ({5}) + permissions + NEWEST_FIRST
+        val newest = InventoryActionLogic.resolveVisibleEntries(
+            state = state,
+            currentFolderId = rootId,
+            query = "jacket",
+            filter = clothingCopyFilter,
+            selectedAssetTypes = setOf(5),
+            sortOrder = InventorySortOrder.NEWEST_FIRST,
+        )
+        val expectedNewest = state
+            .allLoadedItems(excludeTrash = true)
+            .filter { InventoryActionLogic.matchesFilters(state, it, "jacket", clothingCopyFilter, setOf(5)) }
+            .let { InventoryActionLogic.sortItemsByOrder(it, InventorySortOrder.NEWEST_FIRST) }
+        assertEquals(expectedNewest, newest.items)
+        assertEquals(listOf("Leather Jacket", "Evening Outfit Link", "Link Hop 2"), newest.items.map { it.name })
+
+        // NAME_ASC sort order parity
+        val nameAsc = InventoryActionLogic.resolveVisibleEntries(
+            state = state,
+            currentFolderId = rootId,
+            query = "jacket",
+            filter = clothingCopyFilter,
+            selectedAssetTypes = setOf(5),
+            sortOrder = InventorySortOrder.NAME_ASC,
+        )
+        val expectedNameAsc = state
+            .allLoadedItems(excludeTrash = true)
+            .filter { InventoryActionLogic.matchesFilters(state, it, "jacket", clothingCopyFilter, setOf(5)) }
+            .let { InventoryActionLogic.sortItemsByOrder(it, InventorySortOrder.NAME_ASC) }
+        assertEquals(expectedNameAsc, nameAsc.items)
+        assertEquals(listOf("Evening Outfit Link", "Leather Jacket", "Link Hop 2"), nameAsc.items.map { it.name })
+
+        // Disjoint assetFilter (CLOTHING = {5, 13}) + selectedAssetTypes ({6}) must return empty
+        val disjoint = InventoryActionLogic.resolveVisibleEntries(
+            state = state,
+            currentFolderId = rootId,
+            query = "jacket",
+            filter = clothingCopyFilter,
+            selectedAssetTypes = setOf(6),
+            sortOrder = InventorySortOrder.NAME_ASC,
+        )
+        assertTrue(disjoint.items.isEmpty())
+    }
+
+    @Test
+    fun allTabSearchEvaluatesQueryAndSortingOnlyOncePerMatchedItem() {
+        val creatorId = UUID(77, 1)
+        val objectsFolder = UUID(0, 3)
+        val matchedItem = InventoryItem(
+            id = UUID(77, 10),
+            parentId = objectsFolder,
+            name = "Plain Widget",
+            assetType = InventoryActionLogic.ASSET_OBJECT,
+            invType = InventoryActionLogic.ASSET_OBJECT,
+            description = "no match in name or desc",
+            assetId = UUID(77, 20),
+            creatorId = creatorId,
+            ownerMask = InventoryItem.PERM_COPY or InventoryItem.PERM_TRANSFER,
+            creationDate = 1_700_001_000,
+        )
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                objectsFolder to InventoryFolder(objectsFolder, rootId, "Objects", 6, 1),
+            ),
+            items = mapOf(objectsFolder to listOf(matchedItem)),
+            loaded = setOf(rootId, objectsFolder),
+        )
+
+        var creatorLookupCount = 0
+        val backing = mapOf(creatorId to "Sora Creator")
+        val countingKnownNames = object : Map<UUID, String> by backing {
+            override fun get(key: UUID): String? {
+                if (key == creatorId) creatorLookupCount++
+                return backing[key]
+            }
+        }
+
+        val filter = InventoryFilterState(
+            tab = InventoryTab.ALL,
+            assetFilter = InventoryAssetFilter.OBJECTS,
+            permissionFilters = setOf(InventoryPermissionFilter.COPYABLE),
+        )
+        var extraSortCount = 0
+        val result = InventoryActionLogic.resolveVisibleEntriesInternal(
+            state = state,
+            currentFolderId = rootId,
+            query = "Sora",
+            filter = filter,
+            selectedAssetTypes = setOf(InventoryActionLogic.ASSET_OBJECT),
+            sortOrder = InventorySortOrder.NEWEST_FIRST,
+            knownNames = countingKnownNames,
+            onSort = { extraSortCount++ },
+        )
+
+        assertEquals(listOf(matchedItem), result.items)
+        assertEquals(
+            "matchesSearchQuery must run once per matched item in InventoryTab.ALL, not twice",
+            1,
+            creatorLookupCount,
+        )
+        assertEquals(
+            "InventoryTab.ALL non-empty query must not re-sort the already-sorted searchItems result",
+            0,
+            extraSortCount,
+        )
+
+        // Sanity check: empty-query filter mode still uses sortedByOrder once
+        var emptyQuerySortCount = 0
+        val filteredWithoutQuery = InventoryActionLogic.resolveVisibleEntriesInternal(
+            state = state,
+            currentFolderId = rootId,
+            query = "",
+            filter = filter,
+            sortOrder = InventorySortOrder.NAME_ASC,
+            knownNames = countingKnownNames,
+            onSort = { emptyQuerySortCount++ },
+        )
+        assertEquals(listOf(matchedItem), filteredWithoutQuery.items)
+        assertEquals(1, emptyQuerySortCount)
+    }
 }

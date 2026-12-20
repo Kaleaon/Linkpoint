@@ -1,7 +1,11 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -75,6 +79,57 @@ class DisconnectedTouchGuardsComposeRobolectricTest {
         val _ = composeRule.onNodeWithTag("object_dialog_touch").performClick()
         composeRule.waitForIdle()
         val _ = composeRule.onNodeWithText(expectedMsg).assertExists()
+    }
+
+    @Test
+    fun objectDetailsDialogSitReportsReconnectingInsteadOfRlvaErrorWhenDisconnected() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        assertEquals(ConnectionState.DISCONNECTED, app.host.session.state.value)
+        val obj = testObject(505L)
+        app.host.session.scene.putForTest(obj)
+        val hit = testPickHit(obj)
+        val expectedMsg = app.getString(R.string.shell_reconnecting_action_unavailable)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ObjectDetailsDialog(
+                    host = app.host,
+                    hit = hit,
+                    onDismiss = {},
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("object_dialog_sit").performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithText(expectedMsg).assertExists()
+        composeRule.onNodeWithText("Sit blocked by RLVa").assertDoesNotExist()
+    }
+
+    @Test
+    fun objectDetailsDialogSitDisablesAndExposesRlvaLockedStateWhenSitRestricted() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        app.host.rlvaEnabled.value = true
+        app.host.session.setRlvaEnabled(true)
+        val _ = app.host.session.rlva.processCommand(UUID.randomUUID(), "TestRelay", "@sit=n")
+        val obj = testObject(506L)
+        app.host.session.scene.putForTest(obj)
+        val hit = testPickHit(obj)
+        val expectedLockedState = app.getString(R.string.world_rlva_locked_state)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ObjectDetailsDialog(
+                    host = app.host,
+                    hit = hit,
+                    onDismiss = {},
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("object_dialog_sit")
+            .assertIsNotEnabled()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expectedLockedState))
     }
 
     @Test

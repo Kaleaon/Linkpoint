@@ -67,6 +67,32 @@ class MapSearchTeleportProtocolTest {
     }
 
     @Test
+    fun regionHealthVerdictNeedsFreshHeldMapBlock() {
+        fun block(access: Int, name: String = "Ahern") = MapBlockInfo(1000, 1000, name, access = access, regionFlags = 0L, waterHeight = 20, agents = 5, mapImageId = Messages.NULL_UUID)
+        val now = 1_000_000L
+        // No held data, or no fetch timestamp: unknown, no badge.
+        assertEquals(MapTiles.RegionHealth.UNKNOWN, MapTiles.regionHealth(null, now, now))
+        assertEquals(MapTiles.RegionHealth.UNKNOWN, MapTiles.regionHealth(block(13), 0L, now))
+        // Fresh held data: online / offline verdicts, badge shown.
+        assertEquals(MapTiles.RegionHealth.ONLINE, MapTiles.regionHealth(block(13), now, now))
+        assertEquals(MapTiles.RegionHealth.OFFLINE, MapTiles.regionHealth(block(254), now, now))
+        assertTrue(MapTiles.showsDestinationBadge(MapTiles.RegionHealth.ONLINE))
+        assertTrue(MapTiles.showsDestinationBadge(MapTiles.RegionHealth.OFFLINE))
+        assertFalse(MapTiles.showsDestinationBadge(MapTiles.RegionHealth.UNKNOWN))
+        // Water/nonexistent is not an offline verdict.
+        assertEquals(MapTiles.RegionHealth.UNKNOWN, MapTiles.regionHealth(block(255, ""), now, now))
+        // Stale held data (>120 s) decays to unknown; boundary stays fresh.
+        assertEquals(
+            MapTiles.RegionHealth.ONLINE,
+            MapTiles.regionHealth(block(13), now - MapTiles.REGION_HEALTH_FRESHNESS_MS, now),
+        )
+        assertEquals(
+            MapTiles.RegionHealth.UNKNOWN,
+            MapTiles.regionHealth(block(13), now - MapTiles.REGION_HEALTH_FRESHNESS_MS - 1L, now),
+        )
+    }
+
+    @Test
     fun proceduralTerrainTileRendersAndEncodesValidPng() {
         val heights = FloatArray(256 * 256) { idx ->
             val x = idx % 256

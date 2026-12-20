@@ -97,7 +97,7 @@ class ViewportAccessibilityParityTest {
         val gles = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
         val screen = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt")
 
-        val overlayBlock = screen.substringAfter("val anyOverlayOpen =").substringBefore("val viewportHoldsFocus")
+        val overlayBlock = screen.substringAfter("val anyOverlayOpen: Boolean get() =").substringBefore("val viewportHoldsFocus")
         assertFalse(
             "WorldScreen.anyOverlayOpen must not block keyboard/gamepad input during diagnosticPickMode",
             overlayBlock.contains("diagnosticPickMode"),

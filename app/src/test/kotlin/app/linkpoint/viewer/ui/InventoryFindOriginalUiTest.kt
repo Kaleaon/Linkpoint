@@ -175,8 +175,10 @@ class InventoryFindOriginalUiTest {
 
     @Suppress("UNCHECKED_CAST")
     private fun setSessionWornWearables(session: ViewerSession, wearables: Map<WearableType, List<WornWearable>>) {
-        val field = ViewerSession::class.java.getDeclaredField("_wornWearables").apply { isAccessible = true }
-        (field.get(session) as MutableStateFlow<Map<WearableType, List<WornWearable>>>).value = wearables
+        val storeField = ViewerSession::class.java.getDeclaredField("wornWearablesStore").apply { isAccessible = true }
+        val store = storeField.get(session)
+        val field = store.javaClass.getDeclaredField("_wornWearables").apply { isAccessible = true }
+        (field.get(store) as MutableStateFlow<Map<WearableType, List<WornWearable>>>).value = wearables
     }
 
     private fun itemActionsDescription(name: String): String = AccessibleControlsDefaults.formatEntityActionLabel("Item actions", name)
@@ -315,6 +317,10 @@ class InventoryFindOriginalUiTest {
         host.reduceMotionEnabled.value = true
         host.pendingInventoryReveal.value = null
         host.pendingTabNavigation.value = null
+        // Saved outfits live on the Saved sub-view and worn/COF rows on the Worn
+        // sub-view since the Worn/Saved split; select explicitly instead of
+        // inheriting whatever sub-view a previous test left on the shared host.
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_OUTFITS, "saved")
         setSessionInventory(host.session, buildInventoryState())
         setSessionWornWearables(
             host.session,
@@ -346,13 +352,23 @@ class InventoryFindOriginalUiTest {
         assertEquals("INVENTORY", host.pendingTabNavigation.value?.second)
         assertEquals(savedOutfitJacketLink.id, host.pendingInventoryReveal.value?.itemId)
 
+        // Worn wearable and Current Outfit Folder rows are on the Worn sub-view.
+        composeRule.runOnUiThread {
+            host.subViews.select(ScreenSubViewRegistry.SCREEN_OUTFITS, "outfits")
+        }
+        composeRule.waitForIdle()
+
         // 2. Tap Find Original on worn wearable.
         composeRule.onNodeWithTag("worn_find_original_jacket_${originalJacket.id}").performClick()
         composeRule.waitForIdle()
         assertEquals(originalJacket.id, host.pendingInventoryReveal.value?.itemId)
 
-        // 3. Tap Find Original on worn attachment from Current Outfit Folder.
-        composeRule.onNodeWithTag("cof_find_original_${cofSwordLink.id}").performClick()
+        // 3. Open WornAttachmentActionSheet from Current Outfit Folder and tap Find Original.
+        composeRule.onNodeWithTag("cof_attachment_row_${cofSwordLink.id}").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("cof_find_original_${cofSwordLink.id}")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
         assertNotNull(host.pendingInventoryReveal.value)
         assertEquals(cofSwordLink.id, host.pendingInventoryReveal.value?.itemId)
@@ -382,5 +398,89 @@ class InventoryFindOriginalUiTest {
         assertNull(host.pendingInventoryReveal.value)
         composeRule.onNodeWithText("Denim Jacket").assertIsDisplayed()
         composeRule.onNodeWithTag("inventory_highlighted_row").assertIsDisplayed()
+    }
+
+    @Test
+    fun findOriginalAnimatesScrollToOffScreenOriginalWithPrecedingFolders() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.reduceMotionEnabled.value = false
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        val base = buildInventoryState()
+        val precedingFolders = (1..6).map { index ->
+            val suffix = index.toString().padStart(2, '0')
+            val id = UUID.fromString("00000000-0000-4000-8000-0000000005$suffix")
+            InventoryFolder(id, clothingId, "Subfolder $suffix", -1, 1)
+        }
+        val fillerItems = (1..60).map { index ->
+            val suffix = index.toString().padStart(2, '0')
+            InventoryItem(
+                id = UUID.fromString("10000000-0000-4000-8000-0000000005$suffix"),
+                parentId = clothingId,
+                name = "Filler Item $suffix",
+                assetType = InventoryActionLogic.ASSET_CLOTHING,
+                invType = 5,
+                description = "",
+                assetId = UUID.fromString("20000000-0000-4000-8000-0000000005$suffix"),
+            )
+        }
+        val offScreenOriginal = InventoryItem(
+            id = UUID.fromString("10000000-0000-4000-8000-000000000999"),
+            parentId = clothingId,
+            name = "Zz Offscreen Jacket",
+            assetType = InventoryActionLogic.ASSET_CLOTHING,
+            invType = 5,
+            description = "",
+            assetId = UUID.fromString("20000000-0000-4000-8000-000000000999"),
+        )
+        val offScreenLinkInRoot = InventoryItem(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000999"),
+            parentId = rootId,
+            name = "Offscreen Jacket Link",
+            assetType = InventoryActionLogic.ASSET_LINK,
+            invType = 0,
+            description = "",
+            assetId = offScreenOriginal.id,
+        )
+
+        val folders = base.folders + precedingFolders.associateBy { it.id }
+        val items = base.items + mapOf(
+            rootId to (base.items[rootId].orEmpty() + offScreenLinkInRoot),
+            clothingId to (fillerItems + offScreenOriginal),
+        )
+        setSessionInventory(
+            host.session,
+            base.copy(
+                folders = folders,
+                items = items,
+                loaded = folders.keys.toSet(),
+            ),
+        )
+
+        composeRule.setContent {
+            val snack = remember { SnackbarHostState() }
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                CompositionLocalProvider(LocalSnackbarHostState provides snack) {
+                    InventoryScreen(host = host)
+                    SnackbarHost(hostState = snack)
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithContentDescription(itemActionsDescription("Offscreen Jacket Link")).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_sheet_find_original")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+
+        // Animated scroll reveals the off-screen target row below preceding subfolders and highlights it.
+        composeRule.onNodeWithText("Zz Offscreen Jacket").assertIsDisplayed()
+        composeRule.onNode(hasTestTag("inventory_highlighted_row") and hasText("Zz Offscreen Jacket")).assertIsDisplayed()
+        // The first preceding subfolder was scrolled out of the viewport, confirming scrolling actually ran.
+        composeRule.onNodeWithText("Subfolder 01").assertDoesNotExist()
     }
 }

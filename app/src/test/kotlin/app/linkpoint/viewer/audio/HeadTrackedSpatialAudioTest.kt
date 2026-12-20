@@ -1,5 +1,7 @@
 package app.linkpoint.viewer.audio
 
+import android.content.ContextWrapper
+import android.os.Build
 import app.linkpoint.core.audio.ChannelSpatialState
 import app.linkpoint.core.audio.SoundFetcher
 import app.linkpoint.core.net.Http
@@ -211,6 +213,133 @@ class HeadTrackedSpatialAudioTest {
             assertEquals(listOf(3 to worldId), harness.spatialEngine.startedVoices.toList())
         } finally {
             harness.close()
+        }
+    }
+
+    @Test
+    fun `API 32 platform factories return UnsupportedSpatializerMonitor and NoOpSpatialAudioEngine while API 33 creates AndroidSpatialAudioEngine`() {
+        val monitor32 =
+            createPlatformSpatializerMonitor(
+                context = ContextWrapper(null),
+                sdkInt = Build.VERSION_CODES.S_V2,
+            )
+        try {
+            assertTrue(
+                "Expected UnsupportedSpatializerMonitor on API 32, got ${monitor32::class.simpleName}",
+                monitor32 is UnsupportedSpatializerMonitor,
+            )
+            assertFalse(monitor32.status.value.supportedByOs)
+            assertFalse(monitor32.status.value.isActive)
+        } finally {
+            monitor32.release()
+        }
+
+        val engineBudget = 4L * 1024L * 1024L
+        val engine32 =
+            createPlatformSpatialAudioEngine(
+                maxPcmCacheBytes = engineBudget,
+                sdkInt = Build.VERSION_CODES.S_V2,
+            )
+        try {
+            assertTrue(
+                "Expected NoOpSpatialAudioEngine on API 32, got ${engine32::class.simpleName}",
+                engine32 is NoOpSpatialAudioEngine,
+            )
+            assertEquals(0, engine32.maxVoices)
+        } finally {
+            engine32.release()
+        }
+
+        val engine33 =
+            createPlatformSpatialAudioEngine(
+                maxPcmCacheBytes = engineBudget,
+                sdkInt = Build.VERSION_CODES.TIRAMISU,
+            )
+        try {
+            assertTrue(
+                "Expected AndroidSpatialAudioEngine on API 33, got ${engine33::class.simpleName}",
+                engine33 is AndroidSpatialAudioEngine,
+            )
+            assertTrue("Expected positive maxVoices on API 33", engine33.maxVoices > 0)
+            assertEquals(engineBudget, (engine33 as AndroidSpatialAudioEngine).maxPcmCacheBytesLimit)
+        } finally {
+            engine33.release()
+        }
+    }
+
+    @Test
+    fun `AndroidSoundBackend allocates 100 percent of PCM cache budget to binaural playback on API 32`() {
+        val dir = Files.createTempDirectory("spatial-api32-budget-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val scheduler = SimpleCallbackScheduler()
+        val ioExecutor =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "SpatialApi32BudgetIo").apply { isDaemon = true }
+            }
+        val initialBudget = 12L * 1024L * 1024L
+        val resizedBudget = 18L * 1024L * 1024L
+        val monitor32 =
+            createPlatformSpatializerMonitor(
+                context = ContextWrapper(null),
+                sdkInt = Build.VERSION_CODES.S_V2,
+            )
+        val engine32 =
+            createPlatformSpatialAudioEngine(
+                maxPcmCacheBytes =
+                AndroidSoundBackend.partitionPcmCacheBudget(
+                    totalMaxPcmCacheBytes = initialBudget,
+                    hasSpatialEngine = true,
+                ).second,
+                sdkInt = Build.VERSION_CODES.S_V2,
+            )
+        val sounds =
+            SoundFetcher(
+                http =
+                object : Http {
+                    override suspend fun get(
+                        url: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse = HttpResponse(404, ByteArray(0))
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ): HttpResponse = HttpResponse(405, ByteArray(0))
+                },
+                scope = scope,
+                capability = { "https://example.invalid/asset" },
+            )
+        val backend =
+            AndroidSoundBackend(
+                dir = dir,
+                sounds = sounds,
+                poolFactory = { MinimalPoolHandle() },
+                playerFactory = { MinimalPlayerHandle() },
+                callbackScheduler = scheduler,
+                ioExecutor = ioExecutor,
+                shutdownIoExecutorOnRelease = true,
+                spatializerMonitor = monitor32,
+                spatialAudioEngine = engine32,
+                maxPcmCacheBytes = initialBudget,
+            )
+        try {
+            assertEquals(0, engine32.maxVoices)
+            assertEquals(initialBudget, backend.maxPcmCacheBytesLimit)
+
+            backend.updateCacheLimits(resizedBudget)
+            assertEquals(resizedBudget, backend.maxPcmCacheBytesLimit)
+        } finally {
+            backend.release()
+            val _ = runCatching { ioExecutor.awaitTermination(5, TimeUnit.SECONDS) }
+            scheduler.awaitTermination()
+            scope.cancel()
+            val _ = dir.deleteRecursively()
         }
     }
 

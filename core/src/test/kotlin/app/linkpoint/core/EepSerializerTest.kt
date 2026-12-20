@@ -137,6 +137,46 @@ class EepSerializerTest {
         }
     }
 
+    @Test fun applyEnvironmentToGridRejectsCleartextRemoteCapAndAllowsLoopback() = runBlocking {
+        var putCount = 0
+        val fakeHttp = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+            override suspend fun put(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse {
+                putCount++
+                return HttpResponse(200, ByteArray(0))
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val session = ViewerSession(fakeHttp, scope)
+            val stateField = ViewerSession::class.java.getDeclaredField("_state")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (stateField.get(session) as MutableStateFlow<ConnectionState>).value = ConnectionState.CONNECTED
+            val capsField = ViewerSession::class.java.getDeclaredField("_capabilities")
+            capsField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val caps = capsField.get(session) as MutableStateFlow<Map<String, String>>
+
+            caps.value = mapOf("ExtEnvironment" to "http://sim.example/cap/ExtEnvironment")
+            var rejected = false
+            try {
+                session.applyEnvironmentToGrid(sky = Env.DEFAULT_SKY, water = Env.DEFAULT_WATER)
+            } catch (e: IllegalArgumentException) {
+                rejected = true
+            }
+            assertTrue("cleartext remote cap must be refused", rejected)
+            assertEquals(0, putCount)
+
+            caps.value = mapOf("ExtEnvironment" to "http://127.0.0.1:9000/cap/ExtEnvironment")
+            session.applyEnvironmentToGrid(sky = Env.DEFAULT_SKY, water = Env.DEFAULT_WATER)
+            assertEquals(1, putCount)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     @Test fun setPreviewDayCycleUpdatesEnvironmentAndResetWorks() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {

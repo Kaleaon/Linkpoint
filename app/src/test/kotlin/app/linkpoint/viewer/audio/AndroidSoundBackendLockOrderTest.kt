@@ -20,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -712,7 +713,7 @@ class AndroidSoundBackendLockOrderTest {
             }
             assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
 
-            harness.backend.clearStagedSounds()
+            harness.backend.clearStagedSounds(awaitCompletion = false)
             // Start playing s2 before the queued clear task executes on ioExecutor.
             harness.backend.play(channel = 3, soundId = s2, left = 0.8f, right = 0.8f, loop = true)
 
@@ -763,7 +764,7 @@ class AndroidSoundBackendLockOrderTest {
             }
             assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
 
-            harness.backend.clearStagedSounds()
+            harness.backend.clearStagedSounds(awaitCompletion = false)
 
             // Concurrent reclaim must bail out without seeding pre-clear files back into stagedFiles.
             assertEquals(PurgeResult(0, 0L), harness.backend.reclaimStagedBytes(180L))
@@ -786,6 +787,296 @@ class AndroidSoundBackendLockOrderTest {
             assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), harness.backend.reclaimStagedBytes(180L))
             assertFalse("Newly staged s3.ogg must be reclaimable after clear completes", file3.exists())
         } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `clearStagedSounds blocks until staged files are deleted and stagedBytesUsed is zero immediately and after grid switch`() {
+        val harness = TestHarness()
+        val gridBDir = Files.createTempDirectory("android-sound-backend-clear-switch-b").toFile()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            val s3 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+            harness.seedSound(s3, longOggBytes(3))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue(file1.isFile)
+            assertTrue(file2.isFile)
+            assertEquals(360L, harness.backend.stagedBytesUsed())
+
+            // Hold IO executor so default clearStagedSounds() blocks until the gate opens.
+            val ioGate = CountDownLatch(1)
+            val ioEntered = CountDownLatch(1)
+            harness.ioExecutor.execute {
+                ioEntered.countDown()
+                val _ = ioGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
+
+            val clearFinished = CountDownLatch(1)
+            val clearThread = Thread {
+                harness.backend.clearStagedSounds()
+                clearFinished.countDown()
+            }
+            clearThread.start()
+
+            assertFalse(
+                "clearStagedSounds() must block while ioExecutor is still busy",
+                clearFinished.await(150, TimeUnit.MILLISECONDS),
+            )
+
+            ioGate.countDown()
+            assertTrue(
+                "clearStagedSounds() must complete once ioExecutor finishes deletion",
+                clearFinished.await(5, TimeUnit.SECONDS),
+            )
+            clearThread.join(5_000L)
+
+            // Without calling drainAll(), files are already deleted and stagedBytesUsed() is zero.
+            assertFalse("s1.ogg must already be deleted when clearStagedSounds returns", file1.exists())
+            assertFalse("s2.ogg must already be deleted when clearStagedSounds returns", file2.exists())
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+
+            // Re-stage s3, clear synchronously, and immediately switch cache directories.
+            harness.backend.play(channel = 3, soundId = s3, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 3)
+            harness.drainAll()
+            val file3 = File(harness.dir, "$s3.ogg")
+            assertTrue(file3.isFile)
+            assertEquals(180L, harness.backend.stagedBytesUsed())
+
+            harness.backend.clearStagedSounds()
+            harness.backend.resetForGridSwitch(newDir = gridBDir, clearOldDir = false)
+
+            assertFalse(
+                "Follow-up switchCacheDirectory must not abort staged sound deletion or leave orphaned .ogg files",
+                file3.exists(),
+            )
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+
+            harness.backend.resetForGridSwitch(newDir = harness.dir, clearOldDir = false)
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+        } finally {
+            harness.close()
+            gridBDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `clearStagedSounds called on ioExecutor thread runs inline without self-deadlock`() {
+        val harness = TestHarness()
+        try {
+            val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+            val payload = ByteArray(180) { idx -> if (idx < base.size) base[idx] else 7 }
+            val s1 = UUID.randomUUID()
+            harness.seedSound(s1, payload)
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            assertTrue(file1.isFile)
+            assertEquals(180L, harness.backend.stagedBytesUsed())
+
+            val done = CountDownLatch(1)
+            harness.ioExecutor.execute {
+                harness.backend.clearStagedSounds()
+                done.countDown()
+            }
+            assertTrue("clearStagedSounds() on ioExecutor must not self-deadlock", done.await(5, TimeUnit.SECONDS))
+            assertFalse("s1.ogg must be deleted inline on ioExecutor", file1.exists())
+            assertEquals(0L, harness.backend.stagedBytesUsed())
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `clearStagedSounds handles InterruptedException and RejectedExecutionException without leaving pendingClearGeneration set`() {
+        val harness = TestHarness()
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.drainAll()
+
+            // Hold IO executor so clearStagedSounds() blocks in future.get(), then interrupt caller.
+            val ioGate = CountDownLatch(1)
+            val ioEntered = CountDownLatch(1)
+            harness.ioExecutor.execute {
+                ioEntered.countDown()
+                val _ = ioGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioEntered.await(5, TimeUnit.SECONDS))
+
+            val interruptRestored = AtomicBoolean(false)
+            val callerStarted = CountDownLatch(1)
+            val callerFinished = CountDownLatch(1)
+            val callerThread = Thread {
+                callerStarted.countDown()
+                harness.backend.clearStagedSounds()
+                interruptRestored.set(Thread.currentThread().isInterrupted)
+                callerFinished.countDown()
+            }
+            callerThread.start()
+            assertTrue(callerStarted.await(5, TimeUnit.SECONDS))
+
+            // Interrupt without sleeping: if the caller has not reached
+            // future.get() yet, the pending interrupt makes get() throw
+            // immediately; either way it must return promptly.
+            callerThread.interrupt()
+            assertTrue(
+                "Interrupted clearStagedSounds() must return promptly",
+                callerFinished.await(5, TimeUnit.SECONDS),
+            )
+            callerThread.join(5_000L)
+            assertTrue("clearStagedSounds() must restore thread interrupt flag", interruptRestored.get())
+
+            ioGate.countDown()
+            harness.drainAll()
+
+            // pendingClearGeneration must not be stuck: newly staged s2 must be reclaimable.
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+            val file1 = File(harness.dir, "$s1.ogg")
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue(file1.isFile)
+            assertTrue(file2.isFile)
+            assertEquals(PurgeResult(filesRemoved = 2, bytesFreed = 360L), harness.backend.reclaimStagedBytes(360L))
+            assertFalse(file1.exists())
+            assertFalse(file2.exists())
+
+            // After ioExecutor shutdown / release, clearStagedSounds() must handle RejectedExecutionException cleanly.
+            harness.ioExecutor.shutdown()
+            harness.backend.clearStagedSounds()
+            harness.backend.release()
+            harness.backend.clearStagedSounds()
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `clearStagedSounds interrupted while clear task is already running keeps pendingClearGeneration set until task finishes`() {
+        val inFlightEntered = CountDownLatch(1)
+        val inFlightGate = CountDownLatch(1)
+        val pauseNextSubmit = AtomicBoolean(false)
+        val delegate =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "TestInFlightIoThread").apply { isDaemon = true }
+            }
+        val gatedIoExecutor =
+            object : ExecutorService by delegate {
+                override fun submit(task: Runnable): Future<*> {
+                    if (!pauseNextSubmit.compareAndSet(true, false)) {
+                        return delegate.submit(task)
+                    }
+                    val started = AtomicBoolean(false)
+                    val inner: Future<Any?> =
+                        delegate.submit(
+                            Runnable {
+                                started.set(true)
+                                inFlightEntered.countDown()
+                                val _ = inFlightGate.await(5, TimeUnit.SECONDS)
+                                task.run()
+                            },
+                            null,
+                        )
+                    return object : Future<Any?> by inner {
+                        override fun cancel(mayInterruptIfRunning: Boolean): Boolean = if (started.get()) false else inner.cancel(mayInterruptIfRunning)
+
+                        override fun isCancelled(): Boolean = if (started.get()) false else inner.isCancelled
+                    }
+                }
+            }
+        val harness = TestHarness(ioExecutor = gatedIoExecutor)
+        try {
+            fun longOggBytes(fill: Byte): ByteArray {
+                val base = fakeOggVorbis(sampleRate = 44_100, channels = 1, totalSamples = 44_100L * 10L)
+                return ByteArray(180) { idx -> if (idx < base.size) base[idx] else fill }
+            }
+
+            val s1 = UUID.randomUUID()
+            val s2 = UUID.randomUUID()
+            harness.seedSound(s1, longOggBytes(1))
+            harness.seedSound(s2, longOggBytes(2))
+
+            harness.backend.play(channel = 1, soundId = s1, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 1)
+            harness.drainAll()
+
+            val file1 = File(harness.dir, "$s1.ogg")
+            assertTrue(file1.isFile)
+
+            pauseNextSubmit.set(true)
+            val interruptRestored = AtomicBoolean(false)
+            val callerFinished = CountDownLatch(1)
+            val callerThread = Thread {
+                harness.backend.clearStagedSounds()
+                interruptRestored.set(Thread.currentThread().isInterrupted)
+                callerFinished.countDown()
+            }
+            callerThread.start()
+
+            assertTrue("Clear task must start executing on ioExecutor", inFlightEntered.await(5, TimeUnit.SECONDS))
+            // No sleep needed: a pending interrupt makes future.get()
+            // throw as soon as the caller reaches it.
+            callerThread.interrupt()
+            assertTrue("Interrupted clearStagedSounds() must return promptly", callerFinished.await(5, TimeUnit.SECONDS))
+            callerThread.join(5_000L)
+            assertTrue("clearStagedSounds() must restore thread interrupt flag", interruptRestored.get())
+
+            // Task is still running (future.cancel(false) returned false), so pendingClearGeneration must stay set.
+            assertEquals(PurgeResult(0, 0L), harness.backend.reclaimStagedBytes(180L))
+
+            inFlightGate.countDown()
+            harness.drainAll()
+            assertFalse("In-flight clear task must finish deleting pre-clear file", file1.exists())
+
+            // After the in-flight clear finishes, its finally block clears pendingClearGeneration so reclaim works again.
+            harness.backend.play(channel = 2, soundId = s2, left = 0.8f, right = 0.8f, loop = false)
+            harness.drainAll()
+            harness.backend.stop(channel = 2)
+            harness.drainAll()
+            val file2 = File(harness.dir, "$s2.ogg")
+            assertTrue(file2.isFile)
+            assertEquals(PurgeResult(filesRemoved = 1, bytesFreed = 180L), harness.backend.reclaimStagedBytes(180L))
+            assertFalse(file2.exists())
+        } finally {
+            inFlightGate.countDown()
             harness.close()
         }
     }
@@ -890,6 +1181,10 @@ class AndroidSoundBackendLockOrderTest {
 
     private class TestHarness(
         maxStagedBytes: Long = AndroidSoundBackend.DEFAULT_MAX_STAGED_BYTES,
+        val ioExecutor: ExecutorService =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "TestIoThread").apply { isDaemon = true }
+            },
     ) {
         val dir: File = Files.createTempDirectory("android-sound-backend-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -925,10 +1220,6 @@ class AndroidSoundBackendLockOrderTest {
         val pool = FakePoolHandle()
         val players = CopyOnWriteArrayList<FakePlayerHandle>()
         val scheduler = SingleThreadCallbackScheduler()
-        val ioExecutor: ExecutorService =
-            Executors.newSingleThreadExecutor { runnable ->
-                Thread(runnable, "TestIoThread").apply { isDaemon = true }
-            }
         val finishedChannels = CopyOnWriteArrayList<Int>()
         val backend =
             AndroidSoundBackend(

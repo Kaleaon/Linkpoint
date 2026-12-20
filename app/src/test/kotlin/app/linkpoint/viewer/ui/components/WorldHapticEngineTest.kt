@@ -118,6 +118,52 @@ class WorldHapticEngineTest {
     }
 
     @Test
+    fun gizmoEventsSynthesizeClickAndTickPrimitivesAndRespectCooldown() {
+        val selectPattern = WorldHapticEngine.synthesizePattern(WorldHapticEvent.GizmoAxisSelect, 1.0f)
+        val snapTickPattern = WorldHapticEngine.synthesizePattern(
+            WorldHapticEvent.GizmoSnapDetent(isZeroCrossing = false),
+            1.0f,
+        )
+        val zeroCrossingPattern = WorldHapticEngine.synthesizePattern(
+            WorldHapticEvent.GizmoSnapDetent(isZeroCrossing = true),
+            1.0f,
+        )
+
+        assertEquals(HapticPrimitive.CLICK, selectPattern.primitives.single().primitive)
+        assertEquals(HapticPrimitive.TICK, snapTickPattern.primitives.single().primitive)
+        assertEquals(HapticPrimitive.CLICK, zeroCrossingPattern.primitives.single().primitive)
+
+        val backend = FakeWorldHapticBackend()
+        var nowMs = 1_000L
+        val engine = WorldHapticEngine(
+            backend = backend,
+            settingsProvider = { WorldHapticSettings() },
+            clockMs = { nowMs },
+        )
+
+        assertEquals(
+            WorldHapticDispatchResult.PLAYED_PHONE_COMPOSITION,
+            engine.dispatch(WorldHapticEvent.GizmoAxisSelect),
+        )
+        assertEquals(
+            WorldHapticDispatchResult.PLAYED_PHONE_COMPOSITION,
+            engine.dispatch(WorldHapticEvent.GizmoSnapDetent(isZeroCrossing = false)),
+        )
+        // Within 35ms cooldown, second snap tick is throttled.
+        nowMs += 10L
+        assertEquals(
+            WorldHapticDispatchResult.THROTTLED_COOLDOWN,
+            engine.dispatch(WorldHapticEvent.GizmoSnapDetent(isZeroCrossing = false)),
+        )
+        // After cooldown elapses, zero-crossing detent plays.
+        nowMs += 30L
+        assertEquals(
+            WorldHapticDispatchResult.PLAYED_PHONE_COMPOSITION,
+            engine.dispatch(WorldHapticEvent.GizmoSnapDetent(isZeroCrossing = true)),
+        )
+    }
+
+    @Test
     fun collisionMagnitudeAndIntensityScaleMonotonically() {
         val lightBump = WorldHapticEngine.synthesizePattern(
             WorldHapticEvent.CollisionImpact(magnitude = 0.5f, type = MeanCollisionType.BUMP),

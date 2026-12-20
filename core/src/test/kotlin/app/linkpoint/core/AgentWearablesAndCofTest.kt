@@ -1,9 +1,14 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.inventory.InventoryRepository
+import app.linkpoint.core.inventory.UdpInventoryDataSource
+import app.linkpoint.core.inventory.UdpInventoryPacketSender
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.SessionNoticeReason
+import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
 import app.linkpoint.core.net.Http
@@ -28,6 +33,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +42,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -1468,6 +1476,278 @@ class AgentWearablesAndCofTest {
                 val overflow = InventoryItem(UUID.randomUUID(), rootId, "Overflow Tattoo", 5, 18, "", UUID.randomUUID(), flags = WearableType.TATTOO.code)
                 assertFalse("61st wearable must be rejected", session.wearItem(overflow, replace = false))
                 assertEquals(ViewerSession.MAX_WORN_WEARABLES, session.wornWearables.value.values.sumOf { it.size })
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun cofSyncAddItemsFailsAndInvokesOnSyncFailureOnUdpRejectionOrMissingRefreshedLink() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val shirt = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = rootId,
+            name = "UDP Test Shirt",
+            assetType = 5,
+            invType = 18,
+            description = "",
+            assetId = UUID.randomUUID(),
+            flags = WearableType.SHIRT.code,
+        )
+        val initialFolders = mapOf(
+            rootId to InventoryFolder(rootId, Messages.NULL_UUID, "My Inventory", 8, 1),
+            cofId to InventoryFolder(cofId, rootId, "Current Outfit", 46, 1),
+        )
+
+        fun buildCoordinator(
+            inventoryFlow: MutableStateFlow<InventoryState>,
+            linkResult: suspend () -> String?,
+            onRefresh: suspend (UUID) -> Unit,
+            failures: MutableList<Pair<String, Throwable?>>,
+        ): CofSyncCoordinator {
+            val sender = object : UdpInventoryPacketSender {
+                override fun createFolder(folderId: UUID, parentId: UUID, name: String, folderType: Int) {}
+                override fun updateFolder(folderId: UUID, parentId: UUID, name: String, folderType: Int) {}
+                override fun moveFolder(folderId: UUID, targetFolderId: UUID) {}
+                override fun removeFolder(folderId: UUID) {}
+                override fun purgeFolder(folderId: UUID) {}
+                override fun moveItem(itemId: UUID, targetFolderId: UUID, newName: String) {}
+                override fun removeItem(itemId: UUID) {}
+                override suspend fun linkItem(
+                    folderId: UUID,
+                    targetId: UUID,
+                    assetType: Int,
+                    invType: Int,
+                    name: String,
+                    description: String,
+                ): String? = linkResult()
+            }
+            val repo = InventoryRepository(
+                aisClient = null,
+                udpDataSource = UdpInventoryDataSource(packetSender = sender),
+            )
+            return CofSyncCoordinator(
+                currentCofId = { cofId },
+                inventoryFlow = inventoryFlow,
+                fetchFolder = onRefresh,
+                refreshFolder = onRefresh,
+                repositoryProvider = { repo },
+                onSyncFailure = { message, cause -> failures += message to cause },
+                canFetchCof = { true },
+            )
+        }
+
+        // 1) Explicit UDP rejection throws IOException -> syncAddItems returns false and invokes onSyncFailure.
+        run {
+            val inventoryFlow = MutableStateFlow(
+                InventoryState(
+                    rootId = rootId,
+                    folders = initialFolders,
+                    items = mapOf(rootId to listOf(shirt), cofId to emptyList()),
+                    loaded = setOf(rootId, cofId),
+                ),
+            )
+            val failures = mutableListOf<Pair<String, Throwable?>>()
+            val coordinator = buildCoordinator(
+                inventoryFlow = inventoryFlow,
+                linkResult = { throw IOException("Simulator rejected inventory link for ${shirt.id}") },
+                onRefresh = {},
+                failures = failures,
+            )
+
+            val ok = coordinator.syncAddItems(listOf(shirt))
+            assertFalse("syncAddItems must return false on UDP rejection", ok)
+            assertEquals(1, failures.size)
+            assertTrue("Expected IOException cause on UDP rejection", failures.single().second is IOException)
+            assertFalse("COF must be marked stale after UDP rejection", cofId in inventoryFlow.value.loaded)
+        }
+
+        // 2) Dropped UDP reply (null) + folder refresh returns empty COF -> syncAddItems returns false and invokes onSyncFailure.
+        run {
+            val inventoryFlow = MutableStateFlow(
+                InventoryState(
+                    rootId = rootId,
+                    folders = initialFolders,
+                    items = mapOf(rootId to listOf(shirt), cofId to emptyList()),
+                    loaded = setOf(rootId, cofId),
+                ),
+            )
+            val failures = mutableListOf<Pair<String, Throwable?>>()
+            val refreshCalls = AtomicInteger(0)
+            val coordinator = buildCoordinator(
+                inventoryFlow = inventoryFlow,
+                linkResult = { null },
+                onRefresh = { refreshCalls.incrementAndGet() },
+                failures = failures,
+            )
+
+            val ok = coordinator.syncAddItems(listOf(shirt))
+            assertFalse("syncAddItems must return false when unconfirmed UDP link is absent after COF refresh", ok)
+            assertEquals(1, refreshCalls.get())
+            assertEquals(1, failures.size)
+            assertTrue("Expected IOException cause when refreshed COF is missing link", failures.single().second is IOException)
+            assertFalse("COF must be marked stale when unconfirmed UDP link is missing", cofId in inventoryFlow.value.loaded)
+        }
+
+        // 3) Dropped UDP reply (null) + folder refresh returns the newly created link -> syncAddItems returns true.
+        run {
+            val inventoryFlow = MutableStateFlow(
+                InventoryState(
+                    rootId = rootId,
+                    folders = initialFolders,
+                    items = mapOf(rootId to listOf(shirt), cofId to emptyList()),
+                    loaded = setOf(rootId, cofId),
+                ),
+            )
+            val failures = mutableListOf<Pair<String, Throwable?>>()
+            val refreshCalls = AtomicInteger(0)
+            val reconciledLink = InventoryItem(
+                id = UUID.randomUUID(),
+                parentId = cofId,
+                name = shirt.name,
+                assetType = ViewerSession.AT_LINK,
+                invType = 18,
+                description = "",
+                assetId = shirt.id,
+                flags = shirt.flags,
+            )
+            val coordinator = buildCoordinator(
+                inventoryFlow = inventoryFlow,
+                linkResult = { null },
+                onRefresh = {
+                    refreshCalls.incrementAndGet()
+                    inventoryFlow.value = inventoryFlow.value.copy(
+                        items = inventoryFlow.value.items + (cofId to listOf(reconciledLink)),
+                    )
+                },
+                failures = failures,
+            )
+
+            val ok = coordinator.syncAddItems(listOf(shirt))
+            assertTrue("syncAddItems must return true when forced COF refresh confirms the UDP link", ok)
+            assertEquals(1, refreshCalls.get())
+            assertTrue("No sync failure should be reported when refreshed COF contains the link", failures.isEmpty())
+        }
+    }
+
+    @Test
+    fun sixtyWearableCapDoesNotOverCountReplacementsDuplicatesOrAttachmentsAndEmitsExpectedUserError() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val myOutfitsId = UUID.randomUUID()
+        val outfitId = UUID.randomUUID()
+
+        WearableFakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = ViewerSession(noopHttp(), scope, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            val notices = session.notices.recordIn(scope)
+            try {
+                session.connect(loginResult(sim, rootId, cofId, myOutfitsId, outfitId))
+                syncInitialWearables(sim, session)
+
+                val bodyParts = listOf(
+                    InventoryItem(UUID.randomUUID(), rootId, "Base Shape", 13, 18, "", UUID.randomUUID(), flags = WearableType.SHAPE.code),
+                    InventoryItem(UUID.randomUUID(), rootId, "Base Skin", 13, 18, "", UUID.randomUUID(), flags = WearableType.SKIN.code),
+                    InventoryItem(UUID.randomUUID(), rootId, "Base Hair", 13, 18, "", UUID.randomUUID(), flags = WearableType.HAIR.code),
+                    InventoryItem(UUID.randomUUID(), rootId, "Base Eyes", 13, 18, "", UUID.randomUUID(), flags = WearableType.EYES.code),
+                )
+                val initialTattoos = (1..(WearableType.MAX_WORN_WEARABLES - bodyParts.size)).map { idx ->
+                    InventoryItem(UUID.randomUUID(), rootId, "Tattoo $idx", 5, 18, "", UUID.randomUUID(), flags = WearableType.TATTOO.code)
+                }
+                val replacementShape = InventoryItem(UUID.randomUUID(), rootId, "Alt Shape", 13, 18, "", UUID.randomUUID(), flags = WearableType.SHAPE.code)
+                val overflowTattoo = InventoryItem(UUID.randomUUID(), rootId, "Overflow Tattoo", 5, 18, "", UUID.randomUUID(), flags = WearableType.TATTOO.code)
+                val singleReplacementUniversal = InventoryItem(UUID.randomUUID(), rootId, "Solo Universal", 5, 18, "", UUID.randomUUID(), flags = WearableType.UNIVERSAL.code)
+                val meshAttachment = InventoryItem(UUID.randomUUID(), rootId, "Mesh Hair", 6, 6, "", UUID.randomUUID(), flags = 0)
+
+                // Build a full replacement outfit with 60 wearables + 5 attachments + 3 gestures.
+                val swapBodyParts = listOf(
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Shape", 13, 18, "", UUID.randomUUID(), flags = WearableType.SHAPE.code),
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Skin", 13, 18, "", UUID.randomUUID(), flags = WearableType.SKIN.code),
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Hair", 13, 18, "", UUID.randomUUID(), flags = WearableType.HAIR.code),
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Eyes", 13, 18, "", UUID.randomUUID(), flags = WearableType.EYES.code),
+                )
+                val swapWearables = (1..(WearableType.MAX_WORN_WEARABLES - swapBodyParts.size)).map { idx ->
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Layer $idx", 5, 18, "", UUID.randomUUID(), flags = WearableType.UNIVERSAL.code)
+                }
+                val swapAttachments = (1..5).map { idx ->
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Attachment $idx", 6, 6, "", UUID.randomUUID(), flags = 0)
+                }
+                val swapGestures = (1..3).map { idx ->
+                    InventoryItem(UUID.randomUUID(), outfitId, "Swap Gesture $idx", ViewerSession.AT_GESTURE, 21, "", UUID.randomUUID(), flags = 0)
+                }
+
+                setInventoryItems(
+                    session,
+                    mapOf(
+                        cofId to emptyList(),
+                        rootId to (bodyParts + initialTattoos + replacementShape + overflowTattoo + singleReplacementUniversal + meshAttachment),
+                        outfitId to (swapBodyParts + swapWearables + swapAttachments + swapGestures),
+                    ),
+                )
+
+                for (item in bodyParts + initialTattoos) {
+                    assertTrue("Wearable ${item.name} must fit within 60-wearable cap", session.wearItem(item, replace = false))
+                }
+                assertEquals(WearableType.MAX_WORN_WEARABLES, session.wornWearables.value.values.sumOf { it.size })
+
+                // Re-wearing an already-worn wearable must not double-count or reject.
+                assertTrue("Re-wearing already-worn tattoo at cap must succeed", session.wearItem(initialTattoos.first(), replace = false))
+                assertEquals(WearableType.MAX_WORN_WEARABLES, session.wornWearables.value.values.sumOf { it.size })
+
+                // Replacing a single-layer wearable at cap must not over-count.
+                assertTrue("Replacing SHAPE at 60-wearable cap must succeed", session.wearItem(replacementShape, replace = false))
+                assertEquals(WearableType.MAX_WORN_WEARABLES, session.wornWearables.value.values.sumOf { it.size })
+                assertEquals(replacementShape.id, session.wornWearables.value[WearableType.SHAPE]?.single()?.itemId)
+
+                // Wearing an object attachment at cap must not be counted as a wearable.
+                assertTrue("Attaching an object at 60-wearable cap must succeed", session.wearItem(meshAttachment, replace = false))
+                assertTrue(
+                    "No MaxWornWearablesExceeded error should be emitted for valid cap operations",
+                    notices.value.filterIsInstance<ViewerNotice.Error>()
+                        .none { it.typedReason is SessionNoticeReason.MaxWornWearablesExceeded },
+                )
+
+                // Wearing a 61st distinct wearable must fail and emit typed MaxWornWearablesExceeded with expectedUserError = true.
+                assertFalse("61st distinct wearable must be rejected", session.wearItem(overflowTattoo, replace = false))
+                assertEquals(WearableType.MAX_WORN_WEARABLES, session.wornWearables.value.values.sumOf { it.size })
+                val capError = notices.awaitStateValue(what = "61st wearable rejection MaxWornWearablesExceeded notice") { list ->
+                    list.filterIsInstance<ViewerNotice.Error>()
+                        .lastOrNull { it.typedReason is SessionNoticeReason.MaxWornWearablesExceeded }
+                }
+                assertEquals(
+                    SessionNoticeReason.MaxWornWearablesExceeded(WearableType.MAX_WORN_WEARABLES),
+                    capError.typedReason,
+                )
+                assertTrue("MaxWornWearablesExceeded must be marked expectedUserError", capError.expectedUserError)
+                val capErrorsBeforeSwap = notices.value.filterIsInstance<ViewerNotice.Error>()
+                    .count { it.typedReason is SessionNoticeReason.MaxWornWearablesExceeded }
+
+                // Swapping to a full 60-wearable outfit that also contains attachments and gestures must succeed without cap error.
+                val swapResult = session.wearOutfitFolderResult(outfitId, replace = true)
+                assertTrue("Full 60-wearable outfit swap with attachments/gestures must succeed: $swapResult", swapResult.isSuccess)
+                assertEquals(WearableType.MAX_WORN_WEARABLES, session.wornWearables.value.values.sumOf { it.size })
+                assertEquals(
+                    "Outfit swap must not emit MaxWornWearablesExceeded",
+                    capErrorsBeforeSwap,
+                    notices.value.filterIsInstance<ViewerNotice.Error>()
+                        .count { it.typedReason is SessionNoticeReason.MaxWornWearablesExceeded },
+                )
+
+                // Replacing a stackable slot at cap must subtract the replaced layers before checking the limit.
+                assertTrue(
+                    "Replacing UNIVERSAL slot at 60-wearable cap must succeed",
+                    session.wearItem(singleReplacementUniversal, replace = true),
+                )
+                assertEquals(5, session.wornWearables.value.values.sumOf { it.size })
+                assertEquals(
+                    "Replacing stackable slot must not emit MaxWornWearablesExceeded",
+                    capErrorsBeforeSwap,
+                    notices.value.filterIsInstance<ViewerNotice.Error>()
+                        .count { it.typedReason is SessionNoticeReason.MaxWornWearablesExceeded },
+                )
             } finally {
                 session.logout()
                 scope.cancel()

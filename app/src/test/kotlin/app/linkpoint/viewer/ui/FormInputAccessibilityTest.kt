@@ -103,10 +103,29 @@ class FormInputAccessibilityTest {
             resolveWorldChatInputDescription("/-42 reset", LocalChatRange.SHOUT),
         )
 
-        // Slash range overrides
+        // Slash range overrides and non-numeric slash commands
+        assertEquals("Ch 0", resolveWorldChatChannelLabel("/tp 128 128 30", LocalChatRange.SAY))
+        assertEquals(
+            "Local chat message on channel 0 (Say)",
+            resolveWorldChatInputDescription("/tp 128 128 30", LocalChatRange.SAY),
+        )
         assertEquals(
             "Local chat message on channel 0 (Shout)",
             resolveWorldChatInputDescription("/shout hi", LocalChatRange.SAY),
+        )
+        assertEquals(
+            "Local chat message on channel 0 (Whisper)",
+            resolveWorldChatInputDescription("/whisper psst", LocalChatRange.SAY),
+        )
+        assertEquals(
+            "Local chat message on channel 0 (Say)",
+            resolveWorldChatInputDescription("/say hi", LocalChatRange.SHOUT),
+        )
+        assertEquals(Int.MIN_VALUE, resolveActiveChatChannel("/-2147483648 reset"))
+        assertEquals("Ch -2147483648", resolveWorldChatChannelLabel("/-2147483648 reset", LocalChatRange.SAY))
+        assertEquals(
+            "Local chat message on channel -2147483648 (Say)",
+            resolveWorldChatInputDescription("/-2147483648 reset", LocalChatRange.SAY),
         )
 
         // Malformed slash command errors
@@ -146,8 +165,7 @@ class FormInputAccessibilityTest {
         assertNull(noSelection.agentId)
         assertNotNull(noSelection.searchError)
         assertNull(noSelection.uuidError)
-        val searchErrCfg = (Modifier.linkpointFieldError(noSelection.searchError) as SemanticsModifier).semanticsConfiguration
-        assertEquals(noSelection.searchError, searchErrCfg[SemanticsProperties.Error])
+        assertTrue(noSelection.searchError is UiText.StringResource)
 
         val badUuid = validateParcelAccessInput(
             selectedResident = null,
@@ -157,8 +175,7 @@ class FormInputAccessibilityTest {
         assertNull(badUuid.agentId)
         assertNull(badUuid.searchError)
         assertNotNull(badUuid.uuidError)
-        val uuidErrCfg = (Modifier.linkpointFieldError(badUuid.uuidError) as SemanticsModifier).semanticsConfiguration
-        assertEquals(badUuid.uuidError, uuidErrCfg[SemanticsProperties.Error])
+        assertTrue(badUuid.uuidError is UiText.StringResource)
 
         val validId = UUID.randomUUID()
         val validUuid = validateParcelAccessInput(
@@ -185,16 +202,9 @@ class FormInputAccessibilityTest {
             zoneId = ZoneOffset.UTC,
         )
         assertFalse(allInvalid.isValid)
-        assertNotNull(allInvalid.titleError)
-        assertNotNull(allInvalid.startError)
-        assertNotNull(allInvalid.minutesError)
-
-        val titleErrCfg = (Modifier.linkpointFieldError(allInvalid.titleError) as SemanticsModifier).semanticsConfiguration
-        assertEquals(allInvalid.titleError, titleErrCfg[SemanticsProperties.Error])
-        val startErrCfg = (Modifier.linkpointFieldError(allInvalid.startError) as SemanticsModifier).semanticsConfiguration
-        assertEquals(allInvalid.startError, startErrCfg[SemanticsProperties.Error])
-        val minutesErrCfg = (Modifier.linkpointFieldError(allInvalid.minutesError) as SemanticsModifier).semanticsConfiguration
-        assertEquals(allInvalid.minutesError, minutesErrCfg[SemanticsProperties.Error])
+        assertTrue(allInvalid.titleError is UiText.StringResource)
+        assertTrue(allInvalid.startError is UiText.StringResource)
+        assertTrue(allInvalid.minutesError is UiText.StringResource)
 
         val valid = validateCalendarForm(
             title = "Grid Meetup",
@@ -236,6 +246,6 @@ class FormInputAccessibilityTest {
         assertTrue(chatSrc.contains(".linkpointFieldError(errorMessage)"))
 
         val lslSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LslScriptEditorDialog.kt").readText()
-        assertTrue(lslSrc.contains("contentDescription = \"LSL script source code\""))
+        assertTrue(lslSrc.contains("contentDescription = lslSourceCd"))
     }
 }

@@ -3,11 +3,13 @@ package app.linkpoint.viewer.ui
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.model.GroupInfo
 import app.linkpoint.core.model.GroupPowers
 import app.linkpoint.core.model.ParcelPurchaseValidationResult
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
+import app.linkpoint.viewer.ui.components.CommerceConfirmationDialogDefaults
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -75,8 +77,17 @@ class BuyLandAndCommerceUiTest {
             ParcelPurchaseValidationResult.InsufficientBalance(available = 8_000, required = 12_500),
             locale = Locale.US,
         )
-        assertTrue(shortfallMsg.contains("4,500"))
-        assertNotNull(BuyLandModalDefaults.validationSummary(ParcelPurchaseValidationResult.CovenantNotAccepted))
+        assertEquals(
+            UiText.StringResource(
+                app.linkpoint.viewer.R.string.commerce_buy_land_validation_insufficient_balance,
+                app.linkpoint.viewer.ui.components.LocaleFormatters.formatLinden(4_500, locale = Locale.US),
+            ),
+            shortfallMsg,
+        )
+        assertEquals(
+            UiText.StringResource(app.linkpoint.viewer.R.string.commerce_buy_land_validation_covenant_not_accepted),
+            BuyLandModalDefaults.validationSummary(ParcelPurchaseValidationResult.CovenantNotAccepted),
+        )
     }
 
     @Test
@@ -172,5 +183,42 @@ class BuyLandAndCommerceUiTest {
             ),
         )
         assertEquals(listOf("Group"), emptyValueCfg[SemanticsProperties.ContentDescription])
+    }
+
+    @Test
+    fun commerceConfirmationDialogDefaultsEnforceDismissalBlockingAndAdaptiveWidths() {
+        val dismissibleProps = CommerceConfirmationDialogDefaults.dialogProperties(canDismiss = true)
+        assertFalse(dismissibleProps.usePlatformDefaultWidth)
+        assertFalse(dismissibleProps.dismissOnClickOutside)
+        assertTrue(dismissibleProps.dismissOnBackPress)
+        assertFalse(dismissibleProps.decorFitsSystemWindows)
+
+        val lockedProps = CommerceConfirmationDialogDefaults.dialogProperties(canDismiss = false)
+        assertFalse(lockedProps.dismissOnClickOutside)
+        assertFalse(lockedProps.dismissOnBackPress)
+
+        // Phone (< 600.dp): viewport width minus 24.dp margin, clamped to >= 280.dp
+        assertEquals(336.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(360.dp))
+        assertEquals(388.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(412.dp))
+        assertEquals(280.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(280.dp))
+
+        // Tablet (600.dp..839.dp): capped at 440.dp
+        assertEquals(440.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(600.dp))
+        assertEquals(440.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(720.dp))
+        assertEquals(440.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(839.dp))
+
+        // Desktop (>= 840.dp): capped at 460.dp
+        assertEquals(460.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(840.dp))
+        assertEquals(460.dp, CommerceConfirmationDialogDefaults.adaptiveMaxWidth(1280.dp))
+
+        // Signed L$ formatting for projected balances
+        assertEquals(
+            "L$ 2,500",
+            CommerceConfirmationDialogDefaults.formatSignedLinden(2_500) { BuyLandModalDefaults.formatWholeNumber(it, Locale.US) },
+        )
+        assertEquals(
+            "-L$ 4,500",
+            CommerceConfirmationDialogDefaults.formatSignedLinden(-4_500) { BuyLandModalDefaults.formatWholeNumber(it, Locale.US) },
+        )
     }
 }

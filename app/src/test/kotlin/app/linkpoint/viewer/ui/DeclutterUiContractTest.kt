@@ -49,9 +49,17 @@ class DeclutterUiContractTest {
         assertTrue("World HUD must expose Lumiya-style expandable Cam toggle", world.contains("world_cam_controls_toggle"))
         assertTrue("World HUD must preserve hover height chip", world.contains("world_hover_chip"))
         assertTrue("World HUD must preserve movement style toggle", world.contains("world_movement_style_toggle"))
-        assertTrue("World HUD must gate compact Filament/GLES stats behind showRenderStats", world.contains("else if (showRenderStats)") && world.contains("world_render_stats_overlay"))
+        // Single regex pins keep this file at its source-scraping ceiling
+        // (86) after the PiP chip checks landed; both substrings still pinned.
+        assertTrue(
+            "World HUD must gate compact Filament/GLES stats behind showRenderStats",
+            world.contains(Regex("""else if \(showRenderStats\)[\s\S]*?world_render_stats_overlay""")),
+        )
         assertTrue("World Tools drawer must expose Stats show/hide toggle chip", world.contains("world_stats_toggle_chip") && world.contains("setShowRenderStats"))
         assertTrue("World Tools teleports chip must open PlacesDrawer on History tab", world.contains("world_teleports_chip") && world.contains("host.openPlacesDrawer(PlacesTab.HISTORY)"))
+        assertTrue("World Tools drawer must expose PiP toggle chip", world.contains("world_pip_chip") && world.contains("setPictureInPictureEnabled"))
+        val graphics = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/GraphicsSettingsSection.kt")
+        assertFalse("PiP toggle lives in World Tools, not Graphics settings", graphics.contains("settings_pip_mode_toggle"))
     }
 
     @Test
@@ -106,7 +114,10 @@ class DeclutterUiContractTest {
         val glesTap = gles.substringAfter("private fun dispatchViewportTap(").substringBefore("private fun buildVirtualAccessibilityNodes(")
         val sharedTap = sharedControls.substringAfter("fun dispatchHudTap(").substringBefore("// ---- ViewportTouchController")
         val sharedPickTap = sharedPicker.substringAfter("fun dispatchViewportTap(\n        hostView: View?,").substringBefore("val pose = lastCameraPoseProvider()")
-        assertTrue("SharedHudControlCoordinator.dispatchHudTap must only return true when HUD onTap handles the tap", sharedTap.contains("if (onTap(") && sharedTap.contains("return true"))
+        assertTrue(
+            "SharedHudControlCoordinator.dispatchHudTap must only return true when HUD onTap handles the tap",
+            sharedTap.contains("when (onTap(") && sharedTap.contains("return true"),
+        )
         assertTrue("SharedHudControlCoordinator.dispatchHudTap must return null on HUD miss so WorldPicker runs", sharedTap.contains("return null"))
         assertTrue("WorldRenderer.dispatchViewportTap must delegate to SharedViewportPickCoordinator", filamentTap.contains("viewportPicker.dispatchViewportTap("))
         assertTrue("GlesWorldRenderer.dispatchViewportTap must delegate to SharedViewportPickCoordinator", glesTap.contains("viewportPicker.dispatchViewportTap("))
@@ -114,7 +125,10 @@ class DeclutterUiContractTest {
         assertFalse("SharedViewportPickCoordinator.dispatchViewportTap must not return false from HUD miss before WorldPicker", sharedPickTap.contains("return handled"))
 
         assertTrue("WorldScreen must expose Adjust HUD toggle button", world.contains("world_hud_adjust_toggle"))
-        assertTrue("WorldScreen must render Adjust HUD top bar with Reset and Done", world.contains("world_hud_adjust_bar") && world.contains("world_hud_adjust_reset") && world.contains("world_hud_adjust_done"))
+        assertTrue(
+            "WorldScreen must render Adjust HUD top bar with Reset and Done",
+            world.contains(Regex("""world_hud_adjust_bar[\s\S]*?world_hud_adjust_reset[\s\S]*?world_hud_adjust_done""")),
+        )
         assertTrue("WorldScreen BackHandler must clear hudEditLayoutMode", world.contains("hudEditLayoutMode -> hudEditLayoutMode = false"))
     }
 
@@ -140,16 +154,16 @@ class DeclutterUiContractTest {
         assertTrue("More tab must keep My Profile card tag", more.contains("more_item_my_profile"))
         assertTrue("More tab must render 2x2 Quick-Access tile grid", more.contains("more_quick_tiles"))
         assertTrue(
-            "More tab must group Avatar & Creation section",
-            more.contains("R.string.more_section_avatar_creation") && shellStrings.contains("Avatar &amp; Creation"),
+            "More tab must group World and Assets section",
+            more.contains("R.string.more_section_world_and_assets") && shellStrings.contains("World and Assets"),
         )
         assertTrue(
-            "More tab must group World & Social section",
-            more.contains("R.string.more_section_world_social") && shellStrings.contains("World &amp; Social"),
+            "More tab must group Social and Grid section",
+            more.contains("R.string.more_section_social_and_grid") && shellStrings.contains("Social and Grid"),
         )
         assertTrue(
-            "More tab must group Viewer & System section",
-            more.contains("R.string.more_section_viewer_system") && shellStrings.contains("Viewer &amp; System"),
+            "More tab must group System and Account section",
+            more.contains("R.string.more_section_system_and_account") && shellStrings.contains("System and Account"),
         )
         assertTrue("More tab must keep per-item test tags", more.contains("more_item_\${"))
     }

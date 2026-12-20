@@ -3,6 +3,7 @@ package app.linkpoint.viewer.ui
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.ConfigurationInfo
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.activity.BackEventCompat
@@ -38,6 +39,7 @@ import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.world.FilamentInitStatus
 import app.linkpoint.viewer.world.FilamentRuntimeState
 import app.linkpoint.viewer.world.NativeGraphicsLoader
+import app.linkpoint.viewer.world.RenderBackendProbe
 import app.linkpoint.viewer.world.RenderEngineBackend
 import app.linkpoint.viewer.world.RenderFallbackReason
 import app.linkpoint.viewer.world.RenderMemoryTrimmable
@@ -58,9 +60,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class PlanetScreenTest {
 
     @get:Rule
@@ -220,6 +223,49 @@ class PlanetScreenTest {
         val _ = composeRule.onNodeWithTag("planet_leave_confirm").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         assertNull("Leave confirmation must clear world session on GLES 2.0", app.host.worldSession.value)
+    }
+
+    @Test
+    fun planetScreenColdCacheDoesNotInvokeEglProbeOnMainThread() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val mainThreadProbeCalls = AtomicInteger(0)
+        val totalProbeCalls = AtomicInteger(0)
+        RenderBackendProbe.resetGpuRendererCacheForTests()
+        app.host.prefs.cachedGpuRenderer = ""
+        app.host.prefs.cachedGpuRendererFingerprint = ""
+        RenderBackendProbe.gpuRendererEglProbeOverrideForTests = {
+            val _ = totalProbeCalls.incrementAndGet()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                val _ = mainThreadProbeCalls.incrementAndGet()
+            }
+            "PowerVR Rogue GE8320"
+        }
+        try {
+            val session = LocalWorldSession(
+                params = PlanetParams(seed = 88L, name = "Cold Cache World"),
+                displayName = "Explorer",
+            )
+            app.host.worldSession.value = session
+
+            composeRule.setContent {
+                LinkpointApp(app.host)
+            }
+            composeRule.waitForIdle()
+
+            assertEquals(
+                "PlanetScreen must never invoke synchronous EGL probing on the Android main thread",
+                0,
+                mainThreadProbeCalls.get(),
+            )
+            assertEquals(
+                "PlanetScreen must reuse ViewerHost shared capability instead of triggering a duplicate EGL probe",
+                0,
+                totalProbeCalls.get(),
+            )
+        } finally {
+            app.host.leaveWorld()
+            RenderBackendProbe.resetGpuRendererCacheForTests()
+        }
     }
 
     private class TestInputModeManager(

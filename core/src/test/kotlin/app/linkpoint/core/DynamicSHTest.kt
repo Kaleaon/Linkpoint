@@ -2,6 +2,7 @@ package app.linkpoint.core
 
 import app.linkpoint.core.env.DynamicSH
 import app.linkpoint.core.env.Env
+import app.linkpoint.core.env.EnvSample
 import app.linkpoint.core.env.Sky
 import app.linkpoint.core.scene.BOUNCE_LIGHT_OFF
 import app.linkpoint.core.scene.BOUNCE_LIGHT_STRONG
@@ -9,6 +10,9 @@ import app.linkpoint.core.scene.BOUNCE_LIGHT_TINT
 import app.linkpoint.core.scene.BounceLight
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 /**
@@ -408,6 +412,18 @@ class DynamicSHTest {
         assertTrue("daylight sample should be bright overhead", sample.shIrradiance[0] > 0.02)
     }
 
+    @Test fun fallbackSampleReturnsCachedInstanceAndShArray() {
+        val env = app.linkpoint.core.env.RegionEnvironment.FALLBACK
+        assertTrue("FALLBACK must remain estimated", env.estimated)
+        assertFalse("FALLBACK must not be marked fixed", env.isFixed)
+        val s1 = env.sample(0.0)
+        val s2 = env.sample(7200.0)
+        val s3 = env.sample(14399.5)
+        assertSame("FALLBACK.sample must return the same cached EnvSample instance", s1, s2)
+        assertSame("FALLBACK.sample must return the same cached EnvSample instance", s1, s3)
+        assertSame("FALLBACK.sample must reuse the same shIrradiance array", s1.shIrradiance, s2.shIrradiance)
+    }
+
     @Test fun injectBounceTintL0OnlyAndLinearized() {
         val sky = Env.DEFAULT_SKY
         val base = DynamicSH.computeSH(sky, Env.skyState(sky))
@@ -504,5 +520,170 @@ class DynamicSHTest {
         // A tint whose linearized delta (~0.010) exceeds SH_FINGERPRINT_QUANTUM moves the fingerprint.
         val aboveQuantumSh = DynamicSH.injectBounceTint(base, floatArrayOf(0.10f, 0.10f, 0.10f))
         assertNotEquals(baseFp, DynamicSH.fingerprint(aboveQuantumSh, intensity))
+    }
+
+    @Test fun projectCubemapMipUniformFieldProducesUnitL0AndPiIrradiance() {
+        for (size in intArrayOf(1, 2, 4)) {
+            val faces = Array(6) { FloatArray(size * size * 4) { 1f } }
+            val sh = DynamicSH.projectCubemapMip(faceSize = size, facesLinear = faces, stride = 4)
+            assertNotNull("Expected valid SH for size=$size", sh)
+            val coeffs = sh!!
+            assertEquals(DynamicSH.SH_COEFFS, coeffs.size)
+            assertEquals(1.0f, coeffs[0], 1e-4f)
+            assertEquals(1.0f, coeffs[1], 1e-4f)
+            assertEquals(1.0f, coeffs[2], 1e-4f)
+            for (i in 3 until DynamicSH.SH_COEFFS) {
+                assertTrue("Expected ~0 higher-band coeff[$i]=${coeffs[i]} for uniform size=$size", abs(coeffs[i]) < 1e-4f)
+            }
+            val irradiance = DynamicSH.irradianceAt(coeffs, doubleArrayOf(0.0, 0.0, 1.0))
+            assertEquals(Math.PI, irradiance[0], 1e-3)
+            assertEquals(Math.PI, irradiance[1], 1e-3)
+            assertEquals(Math.PI, irradiance[2], 1e-3)
+        }
+    }
+
+    @Test fun projectCubemapMipCapturesWarmIndoorCeilingAndDirectionalLobes() {
+        // Warm indoor ceiling (+Z face = face 4) vs dark floor (-Z face = face 5) and dim warm walls.
+        val size = 2
+        val faces = Array(6) { face ->
+            val rgb = when (face) {
+                4 -> floatArrayOf(1.2f, 0.8f, 0.3f)
+
+                // +Z warm ceiling lamp
+                5 -> floatArrayOf(0.05f, 0.04f, 0.03f)
+
+                // -Z dark floor
+                else -> floatArrayOf(0.25f, 0.18f, 0.10f) // warm walls
+            }
+            FloatArray(size * size * 4) { idx ->
+                when (idx % 4) {
+                    0 -> rgb[0]
+                    1 -> rgb[1]
+                    2 -> rgb[2]
+                    else -> 1f
+                }
+            }
+        }
+        val sh = DynamicSH.projectCubemapMip(faceSize = size, facesLinear = faces, stride = 4)!!
+        assertTrue(sh.all { it.isFinite() })
+        // Warm room has red > green > blue in L0.
+        assertTrue("Expected warm L0 R > G > B: (${sh[0]}, ${sh[1]}, ${sh[2]})", sh[0] > sh[1] && sh[1] > sh[2])
+        // +Z normal receives much more irradiance than -Z normal.
+        val upIrr = DynamicSH.irradianceAt(sh, doubleArrayOf(0.0, 0.0, 1.0))
+        val downIrr = DynamicSH.irradianceAt(sh, doubleArrayOf(0.0, 0.0, -1.0))
+        assertTrue("Expected +Z irradiance (${upIrr[0]}) > -Z irradiance (${downIrr[0]})", upIrr[0] > downIrr[0] * 2.0)
+
+        // RGBA8 helper produces matching finite 27-float SH for uniform 50% gray.
+        val rgba8Faces = Array(6) { ByteArray(2 * 2 * 4) { 128.toByte() } }
+        val sh8 = DynamicSH.projectCubemapMipRgba8(faceSize = 2, facesRgbaBytes = rgba8Faces)!!
+        assertEquals(128f / 255f, sh8[0], 1e-3f)
+        assertEquals(128f / 255f, sh8[1], 1e-3f)
+        assertEquals(128f / 255f, sh8[2], 1e-3f)
+    }
+
+    @Test fun projectCubemapMipSanitizesNonFiniteAndInvalidInputs() {
+        assertNull(DynamicSH.projectCubemapMip(faceSize = 0, facesLinear = Array(6) { FloatArray(4) }))
+        assertNull(DynamicSH.projectCubemapMip(faceSize = 2, facesLinear = Array(5) { FloatArray(16) }))
+        assertNull(DynamicSH.projectCubemapMip(faceSize = 2, facesLinear = Array(6) { FloatArray(4) }))
+
+        val malformed = Array(6) {
+            floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, -5f, 1f)
+        }
+        val sh = DynamicSH.projectCubemapMip(faceSize = 1, facesLinear = malformed, stride = 4)!!
+        assertTrue(sh.all { it.isFinite() })
+        assertEquals(0f, sh[0], 1e-6f)
+        assertEquals(0f, sh[1], 1e-6f)
+        assertEquals(0f, sh[2], 1e-6f)
+    }
+
+    @Test fun envSampleShIrradianceIsLazyAndCached() {
+        val sky = Env.DEFAULT_SKY
+        val state = Env.skyState(sky)
+        val expected = DynamicSH.computeSH(sky, state)
+        val computeCalls = AtomicInteger(0)
+
+        val sample = EnvSample(
+            sky = sky,
+            water = Env.DEFAULT_WATER,
+            state = state,
+            estimated = false,
+            computeSh = { s, st ->
+                computeCalls.incrementAndGet()
+                DynamicSH.computeSH(s, st)
+            },
+        )
+
+        // Constructing EnvSample and reading non-SH properties must not compute SH.
+        assertNotNull(sample.lightDirection)
+        assertNotNull(sample.lightColor)
+        assertNotNull(sample.ambientColor)
+        assertEquals("SH must not be computed before first shIrradiance read", 0, computeCalls.get())
+
+        // First read computes SH once and matches DynamicSH.computeSH(sky, state) identically.
+        val first = sample.shIrradiance
+        assertEquals("SH must be computed exactly once on first read", 1, computeCalls.get())
+        assertTrue("Lazy SH values must match DynamicSH.computeSH", expected.contentEquals(first))
+
+        // Subsequent reads reuse the exact same array reference without recomputing.
+        val second = sample.shIrradiance
+        val third = sample.shIrradiance
+        assertEquals("SH must not be recomputed on repeated reads", 1, computeCalls.get())
+        assertSame("Repeated reads must return the same FloatArray instance", first, second)
+        assertSame("Repeated reads must return the same FloatArray instance", first, third)
+    }
+
+    @Test fun envSampleShIrradianceDefaultMatchesDirectComputeSh() {
+        val sky = Env.DEFAULT_SKY
+        val state = Env.skyState(sky)
+        val expected = DynamicSH.computeSH(sky, state)
+        val sample = EnvSample(sky, Env.DEFAULT_WATER, state, estimated = false)
+
+        val actual = sample.shIrradiance
+        assertEquals(expected.size, actual.size)
+        for (i in expected.indices) {
+            assertEquals("Coefficient $i must be bit-identical", expected[i].toBits(), actual[i].toBits())
+        }
+        assertSame(actual, sample.shIrradiance)
+    }
+
+    @Test fun envSampleShIrradianceIsThreadSafe() {
+        val sky = Env.DEFAULT_SKY
+        val state = Env.skyState(sky)
+        val computeCalls = AtomicInteger(0)
+        val sample = EnvSample(
+            sky = sky,
+            water = Env.DEFAULT_WATER,
+            state = state,
+            estimated = false,
+            computeSh = { s, st ->
+                computeCalls.incrementAndGet()
+                DynamicSH.computeSH(s, st)
+            },
+        )
+
+        val threadCount = 8
+        val startLatch = CountDownLatch(1)
+        val results = arrayOfNulls<FloatArray>(threadCount)
+        val workers = List(threadCount) { idx ->
+            thread(start = true) {
+                startLatch.await()
+                results[idx] = sample.shIrradiance
+            }
+        }
+        startLatch.countDown()
+        workers.forEach { it.join() }
+
+        assertEquals("Concurrent reads must compute SH exactly once", 1, computeCalls.get())
+        val first = results[0]!!
+        for (idx in 1 until threadCount) {
+            assertSame("All threads must observe the same FloatArray reference", first, results[idx])
+        }
+    }
+
+    @Test fun fingerprintHandlesNaNLikeMathRound() {
+        val zeroSh = FloatArray(DynamicSH.SH_COEFFS) { 0f }
+        val nanSh = FloatArray(DynamicSH.SH_COEFFS) { if (it % 3 == 0) Float.NaN else 0f }
+        val expected = DynamicSH.fingerprint(zeroSh, 0f)
+        assertEquals(expected, DynamicSH.fingerprint(nanSh, Float.NaN))
     }
 }

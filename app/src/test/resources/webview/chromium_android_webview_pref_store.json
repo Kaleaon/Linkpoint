@@ -1,0 +1,44 @@
+{
+  "android_webview": {
+    "last_known_app_cache_quota": "104857600"
+  },
+  "net": {
+    "network_qualities": {}
+  },
+  "profile": {
+    "counter": 4,
+    "list": [
+      {
+        "name": "grid_aditi",
+        "path": "Profile 1"
+      },
+      {
+        "name": "grid_secondlife_beta",
+        "path": "Profile 2"
+      },
+      {
+        "name": "third_party_sdk",
+        "path": "Profile 3"
+      },
+      {
+        "name": "grid_kitely",
+        "path": "Profile 4"
+      }
+    ]
+  },
+  "uninstall_metrics": {
+    "installation_date2": "1734500000"
+  },
+  "user_experience_metrics": {
+    "low_entropy_source3": 1234,
+    "session_id": 1,
+    "stability": {
+      "launch_count": 3,
+      "page_load_count": 7,
+      "renderer_launch_count": 3
+    }
+  },
+  "variations_country": "us",
+  "variations_last_fetch_time": "13378900000000000",
+  "variations_seed_date": "13378900000000000"
+}

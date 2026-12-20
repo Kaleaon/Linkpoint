@@ -3,6 +3,8 @@
 Automated live tests against a REAL OpenSim, no manual steps.
 
     python3 tools/opensim/live.py                  # generated OAR: login, terrain, prims, mesh, sculpt, textures, particles
+    python3 tools/opensim/live.py --profile dense-pbr  # run a deterministic self-contained workload profile benchmark
+    python3 tools/opensim/live.py --all-profiles       # run all four canonical workload profiles sequentially
     python3 tools/opensim/live.py --include-probes # also run experimental simulator probes (e.g. MaterialIdsOpenSimLiveTest)
     python3 tools/opensim/live.py --big            # also downloads (cached) and loads a real-world OAR, then runs the big-content test
     python3 tools/opensim/live.py --prepare-big-oar  # download/verify the big real-world OAR and generate its .ids sidecar, then exit
@@ -18,7 +20,7 @@ loads it, runs the stable OpenSim live suites through Gradle, then stops OpenSim
 Needs: python3, java 17+, curl, unzip, .NET 8 runtime (`dotnet`) and libgdiplus
 (Debian/Ubuntu: apt-get install -y dotnet-sdk-8.0 libgdiplus).
 """
-import argparse, hashlib, os, re, shutil, ssl, stat, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
+import argparse, hashlib, json, os, re, shutil, ssl, stat, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CACHE = os.path.expanduser("~/.cache/linkpoint-opensim")
@@ -74,9 +76,16 @@ DEFAULT_CURL_SPEED_LIMIT = 32768
 DEFAULT_CURL_SPEED_TIME = 60
 DEFAULT_DOWNLOAD_MAX_TIME = 1800
 DEFAULT_CURL_MAX_TIME = DEFAULT_DOWNLOAD_MAX_TIME
+DEFAULT_PREFLIGHT_MAX_TIME = 30
 DOWNLOAD_ATTEMPTS_PER_URL = 2
 DOWNLOAD_RETRY_BACKOFF_SECONDS = 2.0
 NON_RETRYABLE_TLS_CURL_EXIT_CODES = frozenset({35, 51, 58, 59, 60, 77, 83, 90, 91})
+NON_RETRYABLE_HTTP_STATUS_CODES = frozenset({404, 410})
+BIG_OAR_FAILURE_REMEDIATION = (
+    f"Configure the OPENSIM_BIG_OAR_MIRROR_URLS repository variable (or environment variable) "
+    f"with a verified mirror URL hosting {BIG_OAR_FILENAME} (SHA-256 {DEFAULT_BIG_OAR_SHA256}), "
+    f"or publish the verified archive to GitHub Release tag '{DEFAULT_BIG_OAR_TAG}'."
+)
 
 def _env_positive_int(env, key, default):
     raw = (env.get(key) or "").strip()
@@ -111,8 +120,23 @@ def build_curl_download_flags(env=None):
         "--retry", "0",
     )
 
+def build_curl_preflight_flags(env=None):
+    source = os.environ if env is None else env
+    connect_timeout = _env_positive_int(source, "OPENSIM_CURL_CONNECT_TIMEOUT", DEFAULT_CURL_CONNECT_TIMEOUT)
+    max_time = min(_resolve_download_max_time(source), DEFAULT_PREFLIGHT_MAX_TIME)
+    return (
+        "-sS",
+        "-I",
+        "-L",
+        "--connect-timeout", str(connect_timeout),
+        "-m", str(max_time),
+        "-o", os.devnull,
+        "-w", "%{http_code}",
+    )
+
 DOWNLOAD_MAX_TIME = _resolve_download_max_time()
 CURL_DOWNLOAD_FLAGS = build_curl_download_flags()
+CURL_PREFLIGHT_FLAGS = build_curl_preflight_flags()
 LOGIN_PORT = int(os.environ.get("OPENSIM_LOGIN_PORT", "9002"))
 UDP_PORT = int(os.environ.get("OPENSIM_UDP_PORT", "9100"))
 NEIGHBOUR_UDP = int(os.environ.get("OPENSIM_NEIGHBOUR_UDP_PORT", "9101"))
@@ -128,6 +152,85 @@ STABLE_LIVE_TESTS = [
 PROBE_LIVE_TESTS = [
     "app.linkpoint.core.MaterialIdsOpenSimLiveTest",
 ]
+WORKLOAD_BENCHMARK_TEST = "app.linkpoint.core.OpenSimWorkloadBenchmarkTest"
+DEFAULT_WORKLOAD_SEED = 1337
+CANONICAL_WORKLOAD_PROFILES = (
+    "sparse-baseline",
+    "dense-pbr",
+    "crowded-avatars",
+    "teleport-churn",
+)
+
+def default_regions(udp_port=UDP_PORT, neighbour_udp=NEIGHBOUR_UDP):
+    return [
+        {
+            "name": REGION,
+            "uuid": "11111111-2222-3333-4444-aaaaaaaaaaaa",
+            "location": "1000,1000",
+            "udp_port": udp_port,
+            "region_index": 0,
+        },
+        {
+            "name": NEIGHBOUR,
+            "uuid": "11111111-2222-3333-4444-bbbbbbbbbbbb",
+            "location": "1001,1000",
+            "udp_port": neighbour_udp,
+            "region_index": 1,
+        },
+    ]
+
+def default_accounts():
+    return [
+        (USER, PASSWORD, "linky@example.com"),
+        (USER2, PASSWORD2, "friend@example.com"),
+    ]
+
+def resolve_profile_spec(profile_name, udp_port=UDP_PORT, neighbour_udp=NEIGHBOUR_UDP):
+    if profile_name not in CANONICAL_WORKLOAD_PROFILES:
+        sys.exit(
+            f"unknown workload profile {profile_name!r}; expected one of: {', '.join(CANONICAL_WORKLOAD_PROFILES)}"
+        )
+    if profile_name == "sparse-baseline":
+        return {
+            "name": profile_name,
+            "regions": [default_regions(udp_port, neighbour_udp)[0]],
+            "accounts": default_accounts(),
+        }
+    if profile_name == "dense-pbr":
+        return {
+            "name": profile_name,
+            "regions": [default_regions(udp_port, neighbour_udp)[0]],
+            "accounts": default_accounts(),
+        }
+    if profile_name == "crowded-avatars":
+        return {
+            "name": profile_name,
+            "regions": [default_regions(udp_port, neighbour_udp)[0]],
+            "accounts": [
+                (USER, PASSWORD, "linky@example.com"),
+                (USER2, PASSWORD2, "friend@example.com"),
+                ("Linky Crowd1", "testpass3", "crowd1@example.com"),
+                ("Linky Crowd2", "testpass4", "crowd2@example.com"),
+                ("Linky Crowd3", "testpass5", "crowd3@example.com"),
+                ("Linky Crowd4", "testpass6", "crowd4@example.com"),
+            ],
+        }
+    # teleport-churn: three adjacent regions with distinct texture sets
+    third_udp = max(udp_port, neighbour_udp) + 1
+    return {
+        "name": profile_name,
+        "regions": [
+            *default_regions(udp_port, neighbour_udp),
+            {
+                "name": "Churn Isle",
+                "uuid": "11111111-2222-3333-4444-cccccccccccc",
+                "location": "1002,1000",
+                "udp_port": third_udp,
+                "region_index": 2,
+            },
+        ],
+        "accounts": default_accounts(),
+    }
 
 def log(*a): print("[live]", *a, flush=True)
 
@@ -151,7 +254,38 @@ def _remove_if_exists(path):
         except OSError:
             pass
 
-def download(url, dest, expected_sha256):
+def preflight_url_status(url):
+    """Run a lightweight curl HEAD request and return the final HTTP status code, or None if inconclusive."""
+    if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+        return None
+    try:
+        res = subprocess.run(
+            ["curl", *CURL_PREFLIGHT_FLAGS, url],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    raw_code = (res.stdout or "").strip()
+    if re.fullmatch(r"\d{3}", raw_code):
+        code = int(raw_code)
+        if code > 0:
+            return code
+    return None
+
+def _format_download_failure(dest, url_list, errors, remediation=None):
+    if remediation is None and not os.path.basename(dest).startswith("opensim-"):
+        remediation = BIG_OAR_FAILURE_REMEDIATION
+    if len(errors) == 1:
+        base = errors[0]
+    else:
+        base = f"all download attempts failed for {dest} (checked {', '.join(url_list)}): " + "; ".join(errors)
+    if remediation:
+        return f"{base}. Remediation: {remediation}"
+    return base
+
+def download(url, dest, expected_sha256, remediation=None):
     if isinstance(url, str):
         url_list = [url.strip()] if url.strip() else []
     else:
@@ -179,6 +313,13 @@ def download(url, dest, expected_sha256):
     try:
         for candidate_url in url_list:
             _remove_if_exists(tmp)
+            if use_curl:
+                preflight_status = preflight_url_status(candidate_url)
+                if preflight_status in NON_RETRYABLE_HTTP_STATUS_CODES:
+                    err = f"preflight failed (non-retryable HTTP {preflight_status}): {candidate_url}"
+                    log(err)
+                    errors.append(err)
+                    continue
             allow_resume = True
             for attempt in range(1, attempts_per_url + 1):
                 resuming = use_curl and allow_resume and os.path.exists(tmp) and os.path.getsize(tmp) > 0
@@ -219,6 +360,11 @@ def download(url, dest, expected_sha256):
                             shutil.copyfileobj(r, f, 1 << 20)
                     except OSError as exc:
                         _remove_if_exists(tmp)
+                        if isinstance(exc, urllib.error.HTTPError) and exc.code in NON_RETRYABLE_HTTP_STATUS_CODES:
+                            err = f"download failed (non-retryable HTTP {exc.code}): {candidate_url}"
+                            log(err)
+                            errors.append(err)
+                            break
                         is_tls_error = isinstance(exc, ssl.SSLError) or (
                             isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError)
                         )
@@ -248,9 +394,7 @@ def download(url, dest, expected_sha256):
     except BaseException:
         _remove_if_exists(tmp)
         raise
-    if len(errors) == 1:
-        sys.exit(errors[0])
-    sys.exit(f"all download attempts failed for {dest}: " + "; ".join(errors))
+    sys.exit(_format_download_failure(dest, url_list, errors, remediation=remediation))
 
 def safe_extract_zip(zip_path, dest_dir):
     """Extract a ZIP archive into dest_dir after validating every entry against path traversal and symlinks."""
@@ -298,12 +442,19 @@ def _replace_ini(text, pattern, repl, label, count=0, flags=0):
         raise RuntimeError(f"OpenSim config template mismatch: expected pattern for {label} ({pattern!r})")
     return updated
 
-def validate_ports(login_port, udp_port, neighbour_udp):
+def validate_ports(login_port, udp_port, neighbour_udp, extra_udp_ports=()):
     for name, port in (("login port", login_port), ("UDP port", udp_port), ("neighbour UDP port", neighbour_udp)):
         if not (1 <= port <= 65535):
             sys.exit(f"invalid {name}: {port} (must be 1..65535)")
     if udp_port == neighbour_udp:
         sys.exit(f"UDP port and neighbour UDP port must differ (both {udp_port})")
+    seen_udp = {udp_port, neighbour_udp}
+    for port in extra_udp_ports:
+        if not (1 <= port <= 65535):
+            sys.exit(f"invalid region UDP port: {port} (must be 1..65535)")
+        if port in seen_udp:
+            sys.exit(f"duplicate region UDP port: {port}")
+        seen_udp.add(port)
 
 def resolve_test_selection(tests_arg, include_probes):
     if tests_arg:
@@ -316,12 +467,14 @@ def resolve_test_selection(tests_arg, include_probes):
     return selected, enable_material_probe
 
 class OpenSim:
-    def __init__(self, work=WORK, cache=CACHE, login_port=LOGIN_PORT, udp_port=UDP_PORT, neighbour_udp=NEIGHBOUR_UDP):
+    def __init__(self, work=WORK, cache=CACHE, login_port=LOGIN_PORT, udp_port=UDP_PORT, neighbour_udp=NEIGHBOUR_UDP, regions=None, accounts=None):
         self.work = work
         self.cache = cache
         self.login_port = login_port
         self.udp_port = udp_port
         self.neighbour_udp = neighbour_udp
+        self.regions = list(regions) if regions is not None else default_regions(udp_port, neighbour_udp)
+        self.accounts = list(accounts) if accounts is not None else default_accounts()
         self.bin = os.path.join(self.work, "opensim", "bin")
         self.logfile = os.path.join(self.work, "opensim.log")
         self.proc = None
@@ -371,11 +524,12 @@ class OpenSim:
             f.write(ini)
         with open(f"{b}/config-include/StandaloneCommon.ini", encoding="utf-8") as f:
             common = f.read()
+        primary_region = self.regions[0]["name"]
         # A default region is what gives new accounts a home ("Unable to set home for account" otherwise): teleport home needs one.
         common = _replace_ini(
             common,
             r'^\s*Region_Welcome_Area = .*$',
-            f'    Region_{REGION.replace(" ", "_")} = "DefaultRegion, DefaultHGRegion, FallbackRegion"',
+            f'    Region_{primary_region.replace(" ", "_")} = "DefaultRegion, DefaultHGRegion, FallbackRegion"',
             "Region_Welcome_Area",
             count=1,
             flags=re.M,
@@ -390,12 +544,14 @@ class OpenSim:
         with open(f"{b}/config-include/StandaloneCommon.ini", "w", encoding="utf-8") as f:
             f.write(common)
         os.makedirs(f"{b}/Regions", exist_ok=True)
+        region_blocks = []
+        for r in self.regions:
+            region_blocks.append(
+                f"[{r['name']}]\nRegionUUID = {r['uuid']}\nLocation = {r['location']}\nSizeX = 256\nSizeY = 256\n"
+                f"InternalAddress = 0.0.0.0\nInternalPort = {r['udp_port']}\nAllowAlternatePorts = False\nExternalHostName = 127.0.0.1\n"
+            )
         with open(f"{b}/Regions/Regions.ini", "w", encoding="utf-8") as f:
-            f.write(
-                f"[{REGION}]\nRegionUUID = 11111111-2222-3333-4444-aaaaaaaaaaaa\nLocation = 1000,1000\nSizeX = 256\nSizeY = 256\n"
-                f"InternalAddress = 0.0.0.0\nInternalPort = {self.udp_port}\nAllowAlternatePorts = False\nExternalHostName = 127.0.0.1\n\n"
-                f"[{NEIGHBOUR}]\nRegionUUID = 11111111-2222-3333-4444-bbbbbbbbbbbb\nLocation = 1001,1000\nSizeX = 256\nSizeY = 256\n"
-                f"InternalAddress = 0.0.0.0\nInternalPort = {self.neighbour_udp}\nAllowAlternatePorts = False\nExternalHostName = 127.0.0.1\n")
+            f.write("\n".join(region_blocks))
 
     def start(self):
         self._log_fp = open(self.logfile, "w", encoding="utf-8")
@@ -443,18 +599,19 @@ class OpenSim:
         sys.exit(f"timed out waiting for {what or pattern}; see {self.logfile}\n" + self.text()[-1500:])
 
     def boot(self):
-        self.start(); self.wait(r"Region \((?:%s|%s|root)\) # " % (re.escape(REGION), re.escape(NEIGHBOUR)), 300, "OpenSim console")
+        region_alt = "|".join(re.escape(r["name"]) for r in self.regions)
+        self.start(); self.wait(rf"Region \((?:{region_alt}|root)\) # ", 300, "OpenSim console")
         log("OpenSim is up")
-        self.send(f"create user {USER} {PASSWORD} linky@example.com"); self.wait(r"created successfully", 60, "account creation")
-        log("account created:", USER)
-        self.send(f"create user {USER2} {PASSWORD2} friend@example.com"); self.wait(r"created successfully", 60, "second account creation")
-        log("account created:", USER2)
+        for username, password, email in self.accounts:
+            self.send(f"create user {username} {password} {email}"); self.wait(r"created successfully", 60, f"account creation ({username})")
+            log("account created:", username)
 
-    def load_oar(self, path, merge):
+    def load_oar(self, path, merge, region=None):
+        target_region = region or self.regions[0]["name"]
         flags = "--merge --force-parcels" if merge else "--force-terrain --force-parcels"  # parcels carry the music/media settings
-        self.send(f'change region "{REGION}"'); self.send(f'load oar {flags} "{path}"')
-        self.wait(r"Successfully loaded archive", 900, "OAR load")
-        m = re.findall(r"Loaded (\d+) scene objects", self.text()); log("OAR loaded:", path, f"({m[-1]} objects)" if m else "")
+        self.send(f'change region "{target_region}"'); self.send(f'load oar {flags} "{path}"')
+        self.wait(r"Successfully loaded archive", 900, f"OAR load ({target_region})")
+        m = re.findall(r"Loaded (\d+) scene objects", self.text()); log("OAR loaded:", f"[{target_region}]", path, f"({m[-1]} objects)" if m else "")
         time.sleep(3)
 
     def stop(self):
@@ -512,7 +669,12 @@ def oar_asset_ids(path, verified=False):
 def prepare_big_oar(cache=None):
     """Download, SHA-256 verify, and build the .ids asset index for the big real-world OAR."""
     cache_dir = CACHE if cache is None else cache
-    oar_path = download(resolve_big_oar_urls(), os.path.join(cache_dir, BIG_OAR_FILENAME), expected_sha256=BIG_OAR_SHA256)
+    oar_path = download(
+        resolve_big_oar_urls(),
+        os.path.join(cache_dir, BIG_OAR_FILENAME),
+        expected_sha256=BIG_OAR_SHA256,
+        remediation=BIG_OAR_FAILURE_REMEDIATION,
+    )
     ids_path = oar_asset_ids(oar_path, verified=True)
     log(f"big OAR ready: {oar_path} (index {ids_path})")
     return oar_path, ids_path
@@ -524,6 +686,11 @@ def prefetch_big_oar(cache=None):
 def build_arg_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tests", action="append", help="Gradle --tests pattern to run; may be repeated (default: stable OpenSim live suites)")
+    ap.add_argument("--profile", choices=CANONICAL_WORKLOAD_PROFILES, help="run a deterministic self-contained OAR reference workload profile benchmark")
+    ap.add_argument("--all-profiles", action="store_true", help="run all four canonical OAR reference workload profiles sequentially")
+    ap.add_argument("--seed", type=int, default=DEFAULT_WORKLOAD_SEED, help=f"deterministic seed for workload OAR generation (default: {DEFAULT_WORKLOAD_SEED})")
+    ap.add_argument("--report-dir", default=None, help="directory for JSON workload benchmark reports (default: <work>/reports)")
+    ap.add_argument("--strict-budgets", action="store_true", help="enforce strict LiveLatencyBudgets (sets OPENSIM_BUDGET_MODE=strict for :core:liveTest)")
     ap.add_argument("--include-probes", action="store_true", help="include experimental simulator probes (such as MaterialIdsOpenSimLiveTest) and set OPENSIM_PROBE_MATERIALS=1")
     ap.add_argument("--no-tests", action="store_true", help="only boot and populate OpenSim (implies --keep), for poking at it by hand")
     ap.add_argument("--prepare-big-oar", action="store_true", help="download/verify the big real-world OAR and generate its .ids sidecar, then exit")
@@ -539,6 +706,103 @@ def build_arg_parser():
     ap.add_argument("--sculpts", default="100")
     return ap
 
+BUDGET_PASSTHROUGH_ENV_KEYS = (
+    "OPENSIM_BUDGET_MODE",
+    "OPENSIM_LATENCY_BUDGET_MODE",
+    "OPENSIM_STRICT_BUDGETS",
+)
+
+
+def apply_budget_env(env, strict_budgets=False, source_env=None):
+    """Apply budget mode environment variables to :core:liveTest, defaulting to strict unless overridden."""
+    src = os.environ if source_env is None else source_env
+    if strict_budgets:
+        env["OPENSIM_BUDGET_MODE"] = "strict"
+        env["OPENSIM_STRICT_BUDGETS"] = "1"
+        return env
+    for key in BUDGET_PASSTHROUGH_ENV_KEYS:
+        val = src.get(key)
+        if val is not None and str(val).strip():
+            env[key] = str(val).strip()
+    if not any(k in env for k in BUDGET_PASSTHROUGH_ENV_KEYS):
+        env["OPENSIM_BUDGET_MODE"] = "strict"
+    return env
+
+
+def run_workload_profile(profile_name, args, work_dir=None):
+    spec = resolve_profile_spec(profile_name, udp_port=args.udp_port, neighbour_udp=args.neighbour_udp_port)
+    extra_ports = [r["udp_port"] for r in spec["regions"][2:]]
+    validate_ports(args.login_port, args.udp_port, args.neighbour_udp_port, extra_udp_ports=extra_ports)
+    target_work = work_dir or WORK
+    shutil.rmtree(target_work, ignore_errors=True)
+    os.makedirs(target_work, exist_ok=True)
+    report_dir = args.report_dir or os.path.join(WORK, "reports")
+    os.makedirs(report_dir, exist_ok=True)
+    report_path = os.path.join(report_dir, f"{profile_name}.json")
+
+    region_oars = []
+    for r in spec["regions"]:
+        oar_path = os.path.join(target_work, f"linkpoint-{profile_name}-r{r['region_index']}.oar")
+        oar_args = f"--profile {profile_name} --seed {args.seed} --region-index {r['region_index']} --output {oar_path}"
+        if gradle("-q", ":mockgrid:runOar", f"--args={oar_args}") != 0:
+            sys.exit(f"could not build workload OAR for profile {profile_name} (region {r['name']})")
+        region_oars.append((r, oar_path))
+
+    sim = OpenSim(
+        work=target_work,
+        cache=CACHE,
+        login_port=args.login_port,
+        udp_port=args.udp_port,
+        neighbour_udp=args.neighbour_udp_port,
+        regions=spec["regions"],
+        accounts=spec["accounts"],
+    )
+    sim.configure()
+    rc = 1
+    primary_user, primary_pass, _ = spec["accounts"][0]
+    env = {
+        "OPENSIM_LOGIN_URL": f"http://127.0.0.1:{args.login_port}/",
+        "OPENSIM_USER": primary_user,
+        "OPENSIM_PASSWORD": primary_pass,
+        "OPENSIM_REGION": spec["regions"][0]["name"],
+        "OPENSIM_PROFILES": "1",
+        "OPENSIM_HOME": "1",
+        "OPENSIM_WORKLOAD_PROFILE": profile_name,
+        "OPENSIM_WORKLOAD_SEED": str(args.seed),
+        "OPENSIM_WORKLOAD_REPORT": report_path,
+        "OPENSIM_REGIONS": ",".join(r["name"] for r in spec["regions"]),
+        "OPENSIM_ACCOUNTS": ";".join(f"{u}:{p}" for u, p, _ in spec["accounts"]),
+    }
+    if len(spec["regions"]) > 1:
+        env["OPENSIM_NEIGHBOUR"] = spec["regions"][1]["name"]
+    if len(spec["accounts"]) > 1:
+        env["OPENSIM_USER2"] = spec["accounts"][1][0]
+        env["OPENSIM_PASSWORD2"] = spec["accounts"][1][1]
+    apply_budget_env(env, strict_budgets=getattr(args, "strict_budgets", False))
+
+    try:
+        sim.boot()
+        for r, oar_path in region_oars:
+            sim.load_oar(oar_path, merge=False, region=r["name"])
+        if args.no_tests:
+            rc = 0
+        else:
+            rc = gradle(":core:liveTest", "--rerun", "--tests", WORKLOAD_BENCHMARK_TEST, "-i", env=env)
+    finally:
+        if args.keep or args.no_tests:
+            log(f"leaving OpenSim running ({profile_name}): login http://127.0.0.1:{args.login_port}/  user '{primary_user}' / '{primary_pass}'  log {sim.logfile}")
+        else:
+            sim.stop()
+
+    report_data = None
+    if os.path.isfile(report_path):
+        with open(report_path, encoding="utf-8") as fh:
+            report_data = json.load(fh)
+        log(f"workload report ({profile_name}) -> {report_path}")
+        print(json.dumps(report_data, indent=2), flush=True)
+    log(f"PROFILE {profile_name}:", "PASS" if rc == 0 else "FAIL")
+    return rc, report_path, report_data
+
 def main(argv=None):
     a = build_arg_parser().parse_args(argv)
     if a.prepare_big_oar:
@@ -547,11 +811,41 @@ def main(argv=None):
     if a.prefetch_big_oar:
         prefetch_big_oar(cache=CACHE)
         return 0
+    if a.profile and a.all_profiles:
+        sys.exit("cannot combine --profile and --all-profiles")
     validate_ports(a.login_port, a.udp_port, a.neighbour_udp_port)
     need("dotnet", ".NET 8 runtime, e.g. apt-get install -y dotnet-sdk-8.0"); need("java", "JDK 17+")
     if sys.platform.startswith("linux"):
         if subprocess.run("PATH=$PATH:/usr/sbin ldconfig -p | grep -q gdiplus", shell=True).returncode != 0:
             sys.exit("missing libgdiplus (apt-get install -y libgdiplus); OpenSim cannot start without it")
+    if a.profile:
+        rc, _, _ = run_workload_profile(a.profile, a)
+        sys.exit(rc)
+    if a.all_profiles:
+        report_dir = a.report_dir or os.path.join(WORK, "reports")
+        os.makedirs(report_dir, exist_ok=True)
+        summary = {"seed": a.seed, "profiles": {}}
+        overall_rc = 0
+        for profile_name in CANONICAL_WORKLOAD_PROFILES:
+            rc, report_path, report_data = run_workload_profile(
+                profile_name,
+                a,
+                work_dir=os.path.join(WORK, f"profile-{profile_name}"),
+            )
+            summary["profiles"][profile_name] = {
+                "status": "PASS" if rc == 0 else "FAIL",
+                "report_path": report_path,
+                "metrics": report_data,
+            }
+            if rc != 0:
+                overall_rc = rc
+        summary_path = os.path.join(report_dir, "summary.json")
+        with open(summary_path, "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2)
+            fh.write("\n")
+        log(f"combined workload summary -> {summary_path}")
+        log("RESULT:", "PASS" if overall_rc == 0 else "FAIL")
+        sys.exit(overall_rc)
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
     gen = os.path.join(WORK, "linkpoint-test.oar")
     if gradle("-q", ":mockgrid:runOar", f"--args={gen}") != 0: sys.exit("could not build the test OAR")
@@ -571,13 +865,19 @@ def main(argv=None):
     }
     if enable_material_probe:
         env["OPENSIM_PROBE_MATERIALS"] = "1"
+    apply_budget_env(env, strict_budgets=getattr(a, "strict_budgets", False))
     try:
         sim.boot(); sim.load_oar(gen, merge=True)
         rc = 0 if a.no_tests else gradle(":core:liveTest", "--rerun", *[x for t in selected_tests for x in ("--tests", t)], "-i", env=env)  # prints LIVE lines
         big = a.oar
         big_verified = False
         if a.big and not big:
-            big = download(resolve_big_oar_urls(), os.path.join(CACHE, BIG_OAR_FILENAME), expected_sha256=BIG_OAR_SHA256)
+            big = download(
+                resolve_big_oar_urls(),
+                os.path.join(CACHE, BIG_OAR_FILENAME),
+                expected_sha256=BIG_OAR_SHA256,
+                remediation=BIG_OAR_FAILURE_REMEDIATION,
+            )
             big_verified = True
         if big and rc == 0:
             sim.load_oar(big, merge=False)

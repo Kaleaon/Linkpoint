@@ -144,6 +144,7 @@ class NavigationBoundsAndAreaSearchTest {
             val batch2 = (81..160).map { i -> Triple(2000 + i, 2000, "Region $i") }
             session.dispatchMessageForTest(encodeMapBlockReply(agentId, batch1))
             session.dispatchMessageForTest(encodeMapBlockReply(agentId, batch2))
+            session.flushPendingMapState()
 
             assertEquals(constrained.mapBlocksCacheCap, session.mapBlocks.value.size)
             assertTrue(
@@ -166,6 +167,7 @@ class NavigationBoundsAndAreaSearchTest {
                     encodeMapItemReply(agentId, MapItemType.PG_EVENT, 3000 + i, 3000, "Event $i"),
                 )
             }
+            session.flushPendingMapState()
             assertEquals(constrained.mapItemsCacheCap, session.mapItems.value.size)
             assertFalse(
                 "Oldest map item region must be evicted",

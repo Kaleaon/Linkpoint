@@ -122,7 +122,7 @@ class RezAndDeRezUiContractTest {
         )
 
         // Delete chip must toggle inline confirmation drawer instead of calling deleteObject immediately
-        val deleteChipStart = worldSrc.indexOf("label = \"Delete\"")
+        val deleteChipStart = worldSrc.indexOf("label = stringResource(R.string.world_places_action_delete)")
         assertTrue("Delete chip must exist in WorldActionSheet", deleteChipStart >= 0)
         val deleteChipEnd = worldSrc.indexOf("testTag(\"world_action_delete\")", deleteChipStart)
         assertTrue("world_action_delete tag must exist", deleteChipEnd > deleteChipStart)

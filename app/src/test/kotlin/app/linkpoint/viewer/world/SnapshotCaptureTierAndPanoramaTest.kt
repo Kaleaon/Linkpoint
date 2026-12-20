@@ -150,4 +150,124 @@ class SnapshotCaptureTierAndPanoramaTest {
             if (!bmp.isRecycled) bmp.recycle()
         }
     }
+
+    @Test
+    fun portraitPresetsAndCustomResolutionRespectDeviceTierBounds() {
+        assertEquals(
+            1080 to 1350,
+            SnapshotCapture.computeTargetDimensions(1920, 1080, SnapshotResolution.PORTRAIT_4_5, DeviceTier.CONSTRAINED),
+        )
+        assertEquals(
+            1080 to 1920,
+            SnapshotCapture.computeTargetDimensions(1920, 1080, SnapshotResolution.VERTICAL_9_16, DeviceTier.CONSTRAINED),
+        )
+        assertTrue(SnapshotCapture.allowedResolutions(DeviceTier.CONSTRAINED).contains(SnapshotResolution.PORTRAIT_4_5))
+        assertTrue(SnapshotCapture.allowedResolutions(DeviceTier.CONSTRAINED).contains(SnapshotResolution.VERTICAL_9_16))
+        assertTrue(SnapshotCapture.allowedResolutions(DeviceTier.CONSTRAINED).contains(SnapshotResolution.CUSTOM))
+
+        // Constrained tier clamps custom dimensions to [64, 1920]
+        assertEquals(
+            1920 to 1920,
+            SnapshotCapture.computeTargetDimensions(
+                srcWidth = 1280,
+                srcHeight = 720,
+                resolution = SnapshotResolution.CUSTOM,
+                deviceTier = DeviceTier.CONSTRAINED,
+                customSize = CustomSnapshotSize(width = 3840, height = 2400, lockAspectRatio = false),
+            ),
+        )
+        assertEquals(
+            64 to 64,
+            SnapshotCapture.computeTargetDimensions(
+                srcWidth = 1280,
+                srcHeight = 720,
+                resolution = SnapshotResolution.CUSTOM,
+                deviceTier = DeviceTier.CONSTRAINED,
+                customSize = CustomSnapshotSize(width = 0, height = -50, lockAspectRatio = false),
+            ),
+        )
+
+        // Standard and High-End tiers allow up to 4096 px per axis
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            assertEquals(
+                4096 to 2304,
+                SnapshotCapture.computeTargetDimensions(
+                    srcWidth = 1280,
+                    srcHeight = 720,
+                    resolution = SnapshotResolution.CUSTOM,
+                    deviceTier = tier,
+                    customSize = CustomSnapshotSize(width = 6000, height = 2304, lockAspectRatio = false),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun constrainCustomDimensionLocksAspectRatioSwapsOrientationAndScalesJ2k() {
+        val initial = CustomSnapshotSize(width = 1440, height = 1800, lockAspectRatio = true)
+
+        // Width edit with aspect lock keeps 4:5 ratio
+        val resizedW = SnapshotCapture.constrainCustomDimension(
+            current = initial,
+            editedWidth = 800,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        assertEquals(800, resizedW.width)
+        assertEquals(1000, resizedW.height)
+        assertTrue(resizedW.lockAspectRatio)
+
+        // Height edit with aspect lock keeps 4:5 ratio
+        val resizedH = SnapshotCapture.constrainCustomDimension(
+            current = initial,
+            editedHeight = 2000,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        assertEquals(1600, resizedH.width)
+        assertEquals(2000, resizedH.height)
+
+        // Constrained tier clamps locked edits to 1920 max
+        val clampedConstrained = SnapshotCapture.constrainCustomDimension(
+            current = initial,
+            editedWidth = 2400,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertEquals(1920, clampedConstrained.width)
+        assertEquals(1920, clampedConstrained.height)
+
+        // Unlocked edit changes only the edited axis
+        val unlocked = SnapshotCapture.constrainCustomDimension(
+            current = initial.copy(lockAspectRatio = false),
+            editedWidth = 1200,
+            deviceTier = DeviceTier.STANDARD,
+        )
+        assertEquals(1200, unlocked.width)
+        assertEquals(1800, unlocked.height)
+        assertFalse(unlocked.lockAspectRatio)
+
+        // Swap orientation transposes width and height
+        val swapped = SnapshotCapture.swapCustomOrientation(initial, DeviceTier.STANDARD)
+        assertEquals(1800, swapped.width)
+        assertEquals(1440, swapped.height)
+
+        // Power-of-two J2K upload dimensions preserve orientation within 1024
+        assertEquals(
+            1024 to 1024,
+            SnapshotCapture.computeJ2kUploadDimensions(
+                srcWidth = 1920,
+                srcHeight = 1080,
+                resolution = SnapshotResolution.CUSTOM,
+                deviceTier = DeviceTier.STANDARD,
+                customSize = initial,
+            ),
+        )
+        assertEquals(
+            512 to 1024,
+            SnapshotCapture.computeJ2kUploadDimensions(
+                srcWidth = 1920,
+                srcHeight = 1080,
+                resolution = SnapshotResolution.VERTICAL_9_16,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+    }
 }

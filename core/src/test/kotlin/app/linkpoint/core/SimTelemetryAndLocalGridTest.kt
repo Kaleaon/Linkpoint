@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -26,6 +27,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
+import java.time.Instant
+import java.util.TimeZone
 import java.util.zip.GZIPOutputStream
 
 class SimTelemetryAndLocalGridTest {
@@ -57,6 +60,84 @@ class SimTelemetryAndLocalGridTest {
         assertEquals(45.0f, decoded.stats[SimStatId.PHYSICS_FPS] ?: 0f, 0.001f)
         assertEquals(12f, decoded.stats[SimStatId.AGENTS] ?: 0f, 0.001f)
         assertEquals(87f, decoded.stats[SimStatId.ACTIVE_SCRIPTS] ?: 0f, 0.001f)
+    }
+
+    @Test
+    fun `SimStats UDP packet encodes and decodes per-subsystem server times`() {
+        val outgoing = Messages.simStats(
+            regionX = 1000L,
+            regionY = 1001L,
+            regionFlags = 0L,
+            objectCapacity = 20_000L,
+            stats = mapOf(
+                SimStatId.FRAME_MS to 22.6f,
+                SimStatId.NET_TIME to 1.4f,
+                SimStatId.PHYSICS_TIME to 2.1f,
+                SimStatId.AGENT_TIME to 1.8f,
+                SimStatId.IMAGE_TIME to 0.9f,
+                SimStatId.SCRIPTS_TIME to 16.4f,
+            ),
+        )
+        val decoded = Messages.parse(outgoing.id, outgoing.body) as Incoming.SimStats
+        assertEquals(22.6f, decoded.stats[SimStatId.FRAME_MS] ?: 0f, 0.001f)
+        assertEquals(1.4f, decoded.stats[SimStatId.NET_TIME] ?: 0f, 0.001f)
+        assertEquals(2.1f, decoded.stats[SimStatId.PHYSICS_TIME] ?: 0f, 0.001f)
+        assertEquals(1.8f, decoded.stats[SimStatId.AGENT_TIME] ?: 0f, 0.001f)
+        assertEquals(0.9f, decoded.stats[SimStatId.IMAGE_TIME] ?: 0f, 0.001f)
+        assertEquals(16.4f, decoded.stats[SimStatId.SCRIPTS_TIME] ?: 0f, 0.001f)
+    }
+
+    @Test
+    fun `ViewerSession populates per-subsystem server times at 1 Hz throttle interval`() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val session = ViewerSession(UrlConnectionHttp(), scope)
+            assertTrue(
+                session.onSimStats(
+                    mapOf(
+                        SimStatId.SIM_FPS to 34.2f,
+                        SimStatId.TIME_DILATION to 0.84f,
+                        SimStatId.FRAME_MS to 22.6f,
+                        SimStatId.NET_TIME to 1.4f,
+                        SimStatId.PHYSICS_TIME to 2.1f,
+                        SimStatId.AGENT_TIME to 1.8f,
+                        SimStatId.IMAGE_TIME to 0.9f,
+                        SimStatId.SCRIPTS_TIME to 16.4f,
+                    ),
+                    nowMs = 1_000L,
+                ),
+            )
+            val first = session.simTelemetry.value
+            assertEquals(22.6f, first.frameTimeMs ?: 0f, 0.01f)
+            assertEquals(1.4f, first.netTimeMs ?: 0f, 0.01f)
+            assertEquals(2.1f, first.physicsTimeMs ?: 0f, 0.01f)
+            assertEquals(1.8f, first.agentTimeMs ?: 0f, 0.01f)
+            assertEquals(0.9f, first.imageTimeMs ?: 0f, 0.01f)
+            assertEquals(16.4f, first.scriptsTimeMs ?: 0f, 0.01f)
+
+            // Throttled inside 1s window
+            assertFalse(
+                session.onSimStats(
+                    mapOf(SimStatId.SCRIPTS_TIME to 1.0f),
+                    nowMs = 1_500L,
+                ),
+            )
+            assertEquals(16.4f, session.simTelemetry.value.scriptsTimeMs ?: 0f, 0.01f)
+
+            // Accepted at +1s; partial map updates scriptsTimeMs while preserving other server times
+            assertTrue(
+                session.onSimStats(
+                    mapOf(SimStatId.SCRIPTS_TIME to 9.5f),
+                    nowMs = 2_000L,
+                ),
+            )
+            val second = session.simTelemetry.value
+            assertEquals(9.5f, second.scriptsTimeMs ?: 0f, 0.01f)
+            assertEquals(2.1f, second.physicsTimeMs ?: 0f, 0.01f)
+            assertEquals(1.4f, second.netTimeMs ?: 0f, 0.01f)
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test
@@ -136,6 +217,26 @@ class SimTelemetryAndLocalGridTest {
         assertTrue(stale.contains("SIMSTATS·STALE (last-known)"))
         assertTrue(stale.contains("source: SimStats from Sandbox"))
         assertTrue(SimTelemetry().formatSnapshotWithFreshness(null, 1L).contains("NO SAMPLE"))
+    }
+
+    @Test
+    fun `SimTelemetry lastUpdateLabel formats epoch millis in system default timezone and returns null without sample`() {
+        assertNull(SimTelemetry(updatedAtMs = 0L).lastUpdateLabel())
+        assertNull(SimTelemetry(updatedAtMs = -1_000L).lastUpdateLabel())
+
+        val previousZone = TimeZone.getDefault()
+        try {
+            val epochMs = Instant.parse("2026-06-15T14:05:09Z").toEpochMilli()
+            val telemetry = SimTelemetry(simFps = 45f, updatedAtMs = epochMs)
+
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+            assertEquals("2026-06-15 14:05:09", telemetry.lastUpdateLabel())
+
+            TimeZone.setDefault(TimeZone.getTimeZone("GMT+02:00"))
+            assertEquals("2026-06-15 16:05:09", telemetry.lastUpdateLabel())
+        } finally {
+            TimeZone.setDefault(previousZone)
+        }
     }
 
     @Test

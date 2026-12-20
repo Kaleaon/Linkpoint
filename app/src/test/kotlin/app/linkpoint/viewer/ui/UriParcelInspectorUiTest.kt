@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.ParcelDirectoryInfo
@@ -30,7 +31,7 @@ import java.util.UUID
  * regionHandle teleport fallback, disabled states, and >= 48dp touch targets.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class UriParcelInspectorUiTest {
     @get:Rule
     val composeRule = createComposeRule()
@@ -75,6 +76,7 @@ class UriParcelInspectorUiTest {
         val _ =
             composeRule
                 .onNodeWithTag("uri_parcel_inspector_show_on_map")
+                .performScrollTo()
                 .assertIsDisplayed()
                 .assertIsEnabled()
                 .assertHeightIsAtLeast(48.dp)
@@ -105,6 +107,7 @@ class UriParcelInspectorUiTest {
         val _ =
             composeRule
                 .onNodeWithTag("uri_parcel_inspector_show_on_map")
+                .performScrollTo()
                 .assertIsDisplayed()
                 .assertIsNotEnabled()
                 .assertHeightIsAtLeast(48.dp)
@@ -141,6 +144,7 @@ class UriParcelInspectorUiTest {
         val _ =
             composeRule
                 .onNodeWithTag("uri_parcel_inspector_show_on_map")
+                .performScrollTo()
                 .assertIsDisplayed()
                 .assertIsNotEnabled()
         composeRule.onNodeWithTag("uri_parcel_inspector_teleport").assertDoesNotExist()

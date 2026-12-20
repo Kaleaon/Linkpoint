@@ -182,6 +182,15 @@ class ParcelObjectsAndScopedUpdateTest {
         )
         assertEquals(0L, ParcelUpdateFlags.LANDING and ParcelUpdateFlags.GENERAL)
 
+        // Access updates cover ParcelFlags, PassPrice, and PassHours only.
+        assertEquals(
+            ParcelUpdateFlags.PARCEL_FLAGS or ParcelUpdateFlags.PASS_PRICE or ParcelUpdateFlags.PASS_HOURS,
+            ParcelUpdateFlags.ACCESS,
+        )
+        assertEquals(0L, ParcelUpdateFlags.ACCESS and ParcelUpdateFlags.GENERAL)
+        assertEquals(0L, ParcelUpdateFlags.ACCESS and ParcelUpdateFlags.LANDING)
+        assertEquals(0L, ParcelUpdateFlags.ACCESS and ParcelUpdateFlags.SALE_PRICE)
+
         assertEquals(ParcelLandingType.NONE, ParcelLandingType.fromCode(0))
         assertEquals(ParcelLandingType.LANDING_POINT, ParcelLandingType.fromCode(1))
         assertEquals(ParcelLandingType.DIRECT, ParcelLandingType.fromCode(2))
@@ -198,6 +207,50 @@ class ParcelObjectsAndScopedUpdateTest {
         assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.LANDING)
         assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.SALE_PRICE)
         assertEquals(0L, ParcelUpdateFlags.PASS and ParcelUpdateFlags.AUTH_BUYER_ID)
+    }
+
+    @Test
+    fun parcelPropertiesUpdateEncodesScopedAccessFlagsAndTimedPassFields() {
+        val accessFlags =
+            ParcelFlags.USE_ACCESS_GROUP or
+                ParcelFlags.USE_PASS_LIST or
+                ParcelFlags.ALLOW_TERRAFORM or
+                ParcelFlags.ALLOW_GROUP_OBJECT_ENTRY or
+                ParcelFlags.SHOW_DIRECTORY
+        val msg =
+            Messages.parcelPropertiesUpdate(
+                agentId = agentId,
+                sessionId = sessionId,
+                localId = 19,
+                updateFlags = ParcelUpdateFlags.ACCESS,
+                parcelFlags = accessFlags,
+                salePrice = 0,
+                name = "Venue",
+                description = "Members and pass holders",
+                musicUrl = "",
+                mediaUrl = "",
+                groupId = groupB,
+                passPrice = 75,
+                passHours = 2.5f,
+            )
+
+        assertEquals(Msg.ParcelPropertiesUpdate, msg.id)
+        val r = WireReader(msg.body)
+        assertEquals(agentId, r.uuid())
+        assertEquals(sessionId, r.uuid())
+        assertEquals(19, r.s32())
+        assertEquals(ParcelUpdateFlags.ACCESS, r.u32())
+        assertEquals(accessFlags, r.u32())
+        assertEquals(0, r.s32()) // SalePrice
+        assertEquals("Venue", r.str1())
+        assertEquals("Members and pass holders", r.str1())
+        assertEquals("", r.str1()) // MusicURL
+        assertEquals("", r.str1()) // MediaURL
+        r.uuid() // MediaID
+        r.u8() // MediaAutoScale
+        assertEquals(groupB, r.uuid()) // GroupID
+        assertEquals(75, r.s32()) // PassPrice
+        assertEquals(2.5f, r.f32(), 0.0001f) // PassHours
     }
 
     @Test

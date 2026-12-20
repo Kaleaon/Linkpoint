@@ -1,12 +1,38 @@
 package app.linkpoint.viewer.theme
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.IconButtonColors
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.dp
-import org.json.JSONObject
+import app.linkpoint.viewer.ui.components.ChamferedCornerShape
+import app.linkpoint.viewer.ui.components.ChromeSurfaceDecorationKind
+import app.linkpoint.viewer.ui.components.ThemedSurfaceRole
+import app.linkpoint.viewer.ui.components.resolveChromeSurfaceDecorationKind
+import app.linkpoint.viewer.ui.components.resolveSheetShaderBottomCornerRadius
+import app.linkpoint.viewer.ui.components.resolveSkinSliderAlpha
+import app.linkpoint.viewer.ui.components.resolveThemedCardSurfacePolicy
+import app.linkpoint.viewer.ui.components.resolveThemedClickableSurfaceColors
+import app.linkpoint.viewer.ui.components.resolveThemedDropdownContainerStyle
+import app.linkpoint.viewer.ui.components.resolveThemedDropdownSurfacePolicy
+import app.linkpoint.viewer.ui.components.resolveThemedIconButtonContainerStyle
+import app.linkpoint.viewer.ui.components.resolveThemedSurfacePolicy
+import app.linkpoint.viewer.ui.components.resolveThemedTabRowStyle
+import app.linkpoint.viewer.ui.components.sheetTopShapeFor
+import app.linkpoint.viewer.ui.previewCardAppliesBackdropInsideSurfaceClip
+import app.linkpoint.viewer.ui.previewCardContainerColor
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -39,16 +65,20 @@ class LookTokenAndControlContractTest {
 
     private fun readAppSource(relPath: String): String = File(resolveAppDir(), relPath).readText()
 
-    private fun loadSkinContractsSurfaceTreatments(): Map<NavChrome, SurfaceTreatment> {
+    private fun loadSkinContractsRoot(): JsonObject {
         val file = File(resolveAppDir(), "src/main/design-tokens/skin-contracts.v1.json")
         assertTrue("Expected checked-in skin-contracts.v1.json at ${file.path}", file.isFile)
-        val root = JSONObject(Files.readString(file.toPath(), Charsets.UTF_8))
-        val navChromeArray = root.getJSONArray("navChrome")
+        return Json.parseToJsonElement(Files.readString(file.toPath(), Charsets.UTF_8)).jsonObject
+    }
+
+    private fun loadSkinContractsSurfaceTreatments(): Map<NavChrome, SurfaceTreatment> {
+        val root = loadSkinContractsRoot()
+        val navChromeArray = root.getValue("navChrome").jsonArray
         val result = linkedMapOf<NavChrome, SurfaceTreatment>()
-        for (i in 0 until navChromeArray.length()) {
-            val entry = navChromeArray.getJSONObject(i)
-            val chrome = NavChrome.valueOf(entry.getString("name"))
-            val treatment = SurfaceTreatment.valueOf(entry.getString("surfaceTreatment"))
+        for (elem in navChromeArray) {
+            val entry = elem.jsonObject
+            val chrome = NavChrome.valueOf(entry.getValue("name").jsonPrimitive.content)
+            val treatment = SurfaceTreatment.valueOf(entry.getValue("surfaceTreatment").jsonPrimitive.content)
             val previous = result.put(chrome, treatment)
             assertNull("Duplicate navChrome entry '$chrome' in skin-contracts.v1.json", previous)
         }
@@ -58,13 +88,13 @@ class LookTokenAndControlContractTest {
     private fun loadCanonicalShadowPolicies(): Map<String, ShadowPolicy> {
         val file = File(resolveAppDir(), "src/main/design-tokens/canonical-tokens.json")
         assertTrue("Expected checked-in canonical-tokens.json at ${file.path}", file.isFile)
-        val root = JSONObject(Files.readString(file.toPath(), Charsets.UTF_8))
-        val layouts = root.getJSONArray("layouts")
+        val root = Json.parseToJsonElement(Files.readString(file.toPath(), Charsets.UTF_8)).jsonObject
+        val layouts = root.getValue("layouts").jsonArray
         val result = linkedMapOf<String, ShadowPolicy>()
-        for (i in 0 until layouts.length()) {
-            val entry = layouts.getJSONObject(i)
-            val key = entry.getString("androidKey")
-            val policy = ShadowPolicy.valueOf(entry.getString("shadowPolicy"))
+        for (elem in layouts) {
+            val entry = elem.jsonObject
+            val key = entry.getValue("androidKey").jsonPrimitive.content
+            val policy = ShadowPolicy.valueOf(entry.getValue("shadowPolicy").jsonPrimitive.content)
             result[key] = policy
         }
         return result
@@ -84,7 +114,7 @@ class LookTokenAndControlContractTest {
         assertEquals(SegStyle.FILL, LayoutPacks.TERMINAL.look.seg)
         assertTrue(LayoutPacks.TERMINAL.look.chips)
 
-        assertEquals(CardStyle.BOX, LayoutPacks.PIP_BOY.look.card)
+        assertEquals(CardStyle.CRT, LayoutPacks.PIP_BOY.look.card)
         assertEquals(HeadStyle.STACK, LayoutPacks.PIP_BOY.look.head)
         assertEquals(SegStyle.FILL, LayoutPacks.PIP_BOY.look.seg)
 
@@ -140,11 +170,80 @@ class LookTokenAndControlContractTest {
         assertTrue(LayoutPacks.isCanonical("retro_os"))
         assertTrue(LayoutPacks.isCanonical("retro-os"))
         assertTrue(LayoutPacks.isCanonical("win95"))
-        assertEquals(HeadStyle.STACK, LayoutPacks.WIN95.look.head)
-        assertEquals(CardStyle.BOX, LayoutPacks.WIN95.look.card)
+        assertEquals(HeadStyle.TITLEBAR, LayoutPacks.WIN95.look.head)
+        assertEquals(CardStyle.BEVEL, LayoutPacks.WIN95.look.card)
         assertEquals(SegStyle.FILL, LayoutPacks.WIN95.look.seg)
         assertTrue(LayoutPacks.WIN95.look.chips)
         assertEquals(8.dp, LayoutPacks.WIN95.look.gap)
+    }
+
+    @Test
+    fun sharpBevelWin95PreservesZeroDpCornersAndElevationWhileSkeuomorphStaysRounded() {
+        val win95 = LayoutPacks.WIN95
+        val skeuomorph = LayoutPacks.SKEUOMORPH
+        val pipBoy = LayoutPacks.PIP_BOY
+
+        assertTrue("Win95 must trigger isSharpBevel", LookResolver.isSharpBevel(win95))
+        assertFalse("Skeuomorph must not trigger isSharpBevel", LookResolver.isSharpBevel(skeuomorph))
+        assertFalse("Pip-Boy CRT must not trigger isSharpBevel", LookResolver.isSharpBevel(pipBoy))
+
+        // Win95 sharp bevel: RectangleShape across all shapes and 0.dp elevation
+        assertEquals(RectangleShape, LookResolver.buttonShapeFor(win95))
+        assertEquals(RectangleShape, LookResolver.badgeShapeFor(win95))
+        assertEquals(RectangleShape, LookResolver.cardShapeFor(win95))
+        assertEquals(RectangleShape, LookResolver.panelShapeFor(win95))
+        assertEquals(RectangleShape, LookResolver.inputShapeFor(win95))
+        assertEquals(RectangleShape, LookResolver.trackShapeFor(win95))
+
+        // Skeuomorph rounded bevel: RoundedCornerShape preserved across all shapes
+        assertTrue(LookResolver.buttonShapeFor(skeuomorph) is RoundedCornerShape)
+        assertTrue(LookResolver.badgeShapeFor(skeuomorph) is RoundedCornerShape)
+        assertTrue(LookResolver.cardShapeFor(skeuomorph) is RoundedCornerShape)
+        assertTrue(LookResolver.panelShapeFor(skeuomorph) is RoundedCornerShape)
+        assertTrue(LookResolver.inputShapeFor(skeuomorph) is RoundedCornerShape)
+        assertTrue(LookResolver.trackShapeFor(skeuomorph) is RoundedCornerShape)
+
+        // Pip-Boy CRT: crisp 2dp RoundedCornerShape across shapes
+        assertTrue(LookResolver.buttonShapeFor(pipBoy) is RoundedCornerShape)
+        assertTrue(LookResolver.badgeShapeFor(pipBoy) is RoundedCornerShape)
+        assertTrue(LookResolver.cardShapeFor(pipBoy) is RoundedCornerShape)
+        assertTrue(LookResolver.panelShapeFor(pipBoy) is RoundedCornerShape)
+        assertTrue(LookResolver.inputShapeFor(pipBoy) is RoundedCornerShape)
+        assertTrue(LookResolver.trackShapeFor(pipBoy) is RoundedCornerShape)
+
+        for (palette in Palettes.ALL) {
+            val win95Cs = buildLinkpointColorScheme(palette, win95)
+            val win95Extra = buildLinkpointExtraColors(palette, win95)
+            val win95Look = LookResolver.resolve(win95, win95Cs, win95Extra)
+            assertEquals("Win95 cardElevation must be 0.dp for ${palette.key}", 0.dp, win95Look.cardElevation)
+            assertEquals(RectangleShape, win95Look.cardShape)
+            assertEquals(RectangleShape, win95Look.panelShape)
+            assertEquals(RectangleShape, win95Look.buttonShape)
+            assertEquals(RectangleShape, win95Look.badgeShape)
+            assertEquals(RectangleShape, win95Look.inputShape)
+            assertEquals(RectangleShape, win95Look.tileShape)
+            assertEquals(RectangleShape, win95Look.feedShape)
+            val (win95HeaderFg, win95HeaderBg) = LookResolver.headerColorsFor(win95, win95Cs.primary, win95Cs, win95Extra)
+            assertEquals("Win95 TITLEBAR header bg must use opaque accent", win95Cs.primary.copy(alpha = 1f), win95HeaderBg)
+            assertTrue(
+                "Win95 TITLEBAR header contrast must meet WCAG AA for ${palette.key}",
+                ColorContrast.contrastRatio(win95HeaderFg, win95HeaderBg) >= ColorContrast.WCAG_AA_TEXT,
+            )
+
+            val skeuoCs = buildLinkpointColorScheme(palette, skeuomorph)
+            val skeuoExtra = buildLinkpointExtraColors(palette, skeuomorph)
+            val skeuoLook = LookResolver.resolve(skeuomorph, skeuoCs, skeuoExtra)
+            assertEquals("Skeuomorph cardElevation must remain 2.dp for ${palette.key}", 2.dp, skeuoLook.cardElevation)
+            assertTrue(skeuoLook.cardShape is RoundedCornerShape)
+            assertTrue(skeuoLook.tileShape is RoundedCornerShape)
+            assertTrue(skeuoLook.feedShape is RoundedCornerShape)
+
+            val pipBoyCs = buildLinkpointColorScheme(palette, pipBoy)
+            val pipBoyExtra = buildLinkpointExtraColors(palette, pipBoy)
+            val pipBoyLook = LookResolver.resolve(pipBoy, pipBoyCs, pipBoyExtra)
+            assertEquals("Pip-Boy CRT cardElevation must be 0.dp for ${palette.key}", 0.dp, pipBoyLook.cardElevation)
+            assertNotNull("Pip-Boy CRT must resolve cardBorder for ${palette.key}", pipBoyLook.cardBorder)
+        }
     }
 
     @Test
@@ -157,7 +256,7 @@ class LookTokenAndControlContractTest {
         )
 
         val canonicalShadowPolicies = loadCanonicalShadowPolicies()
-        assertEquals(14, canonicalShadowPolicies.size)
+        assertEquals(21, canonicalShadowPolicies.size)
 
         val expectedNoneKeys = setOf(
             LayoutPacks.BRUTALIST.key,
@@ -214,12 +313,118 @@ class LookTokenAndControlContractTest {
             )
         }
 
-        // Explicit checks for the 5 previously drifted SurfaceTreatment skins
+        // Explicit checks for the reconciled SurfaceTreatment skins
+        assertEquals(SurfaceTreatment.FROSTED, LookResolver.surfaceTreatmentFor(LayoutPacks.POLISHED))
         assertEquals(SurfaceTreatment.FROSTED, LookResolver.surfaceTreatmentFor(LayoutPacks.ORBITAL))
         assertEquals(SurfaceTreatment.FROSTED, LookResolver.surfaceTreatmentFor(LayoutPacks.PSP_XMB))
         assertEquals(SurfaceTreatment.GLOSS, LookResolver.surfaceTreatmentFor(LayoutPacks.MAC_AQUA))
         assertEquals(SurfaceTreatment.BEVEL, LookResolver.surfaceTreatmentFor(LayoutPacks.WIN95))
         assertEquals(SurfaceTreatment.BEVEL, LookResolver.surfaceTreatmentFor(LayoutPacks.WINAMP))
+    }
+
+    @Test
+    fun skinContractsAreSelfConsistentAcrossNavChromeSurfaceTreatmentsAndChromeEnums() {
+        val root = loadSkinContractsRoot()
+
+        // 1. Parse surfaceTreatments -> webCardLooks and verify unambiguous ownership
+        val surfaceTreatmentsArray = root.getValue("surfaceTreatments").jsonArray
+        val looksByTreatment = linkedMapOf<SurfaceTreatment, Set<String>>()
+        val treatmentByLook = linkedMapOf<String, SurfaceTreatment>()
+        for (stElem in surfaceTreatmentsArray) {
+            val stObj = stElem.jsonObject
+            val treatment = SurfaceTreatment.valueOf(stObj.getValue("name").jsonPrimitive.content)
+            val webCardLooksArray = stObj.getValue("webCardLooks").jsonArray
+            val looks = linkedSetOf<String>()
+            for (lookElem in webCardLooksArray) {
+                val cardLook = lookElem.jsonPrimitive.content
+                assertTrue(
+                    "Duplicate webCardLook '$cardLook' inside surfaceTreatments[$treatment]",
+                    looks.add(cardLook),
+                )
+                val previousTreatment = treatmentByLook.put(cardLook, treatment)
+                assertNull(
+                    "Ambiguous webCardLook '$cardLook' mapped to both $previousTreatment and $treatment",
+                    previousTreatment,
+                )
+            }
+            val previousSet = looksByTreatment.put(treatment, looks)
+            assertNull("Duplicate surfaceTreatment '$treatment' in skin-contracts.v1.json", previousSet)
+        }
+        assertEquals(
+            "surfaceTreatments must cover every SurfaceTreatment enum entry",
+            SurfaceTreatment.entries.toSet(),
+            looksByTreatment.keys,
+        )
+
+        // 2. Verify every navChrome entry's webCardLook belongs to its declared surfaceTreatment
+        //    and matches LayoutPack.look.card
+        val packByNavChrome = LayoutPacks.ALL.associateBy { it.navChrome }
+        assertEquals(
+            "Expected 1:1 mapping between LayoutPacks.ALL and NavChrome.entries",
+            NavChrome.entries.toSet(),
+            packByNavChrome.keys,
+        )
+        val navChromeArray = root.getValue("navChrome").jsonArray
+        val seenNavChromes = linkedSetOf<NavChrome>()
+        for (navElem in navChromeArray) {
+            val entry = navElem.jsonObject
+            val navChrome = NavChrome.valueOf(entry.getValue("name").jsonPrimitive.content)
+            val declaredTreatment = SurfaceTreatment.valueOf(entry.getValue("surfaceTreatment").jsonPrimitive.content)
+            val webCardLook = entry.getValue("webCardLook").jsonPrimitive.content
+            assertTrue("Duplicate navChrome entry '$navChrome' in skin-contracts.v1.json", seenNavChromes.add(navChrome))
+
+            val allowedLooks = looksByTreatment.getValue(declaredTreatment)
+            val isCanonicalMacAquaSoftCardGlossChrome =
+                navChrome == NavChrome.MAC_AQUA &&
+                    declaredTreatment == SurfaceTreatment.GLOSS &&
+                    webCardLook == "soft"
+            assertTrue(
+                "navChrome '$navChrome' declares webCardLook='$webCardLook' which is not in " +
+                    "surfaceTreatments[$declaredTreatment].webCardLooks=$allowedLooks",
+                webCardLook in allowedLooks || isCanonicalMacAquaSoftCardGlossChrome,
+            )
+
+            val pack = packByNavChrome.getValue(navChrome)
+            val packCardLook = pack.look.card.name.lowercase()
+            assertEquals(
+                "navChrome '$navChrome' (${pack.key}) webCardLook must match LayoutPack.look.card",
+                packCardLook,
+                webCardLook,
+            )
+            assertEquals(
+                "LookResolver.surfaceTreatmentFor(${pack.key}) must match skin-contracts.v1.json",
+                declaredTreatment,
+                LookResolver.surfaceTreatmentFor(pack),
+            )
+        }
+        assertEquals(NavChrome.entries.toSet(), seenNavChromes)
+
+        // 3. Verify chromeEnums cover every Kotlin SliderTrackStyle, LoginHeaderStyle, and PreviewCardChrome entry
+        val chromeEnums = root.getValue("chromeEnums").jsonObject
+        fun parseEnumNames(key: String): Set<String> {
+            val array = chromeEnums.getValue(key).jsonArray
+            val names = linkedSetOf<String>()
+            for (elem in array) {
+                val name = elem.jsonObject.getValue("name").jsonPrimitive.content
+                assertTrue("Duplicate $key entry '$name' in skin-contracts.v1.json", names.add(name))
+            }
+            return names
+        }
+        assertEquals(
+            "skin-contracts.v1.json chromeEnums.SliderTrackStyle must match Kotlin SliderTrackStyle.entries",
+            SliderTrackStyle.entries.map { it.name }.toSet(),
+            parseEnumNames("SliderTrackStyle"),
+        )
+        assertEquals(
+            "skin-contracts.v1.json chromeEnums.LoginHeaderStyle must match Kotlin LoginHeaderStyle.entries",
+            LoginHeaderStyle.entries.map { it.name }.toSet(),
+            parseEnumNames("LoginHeaderStyle"),
+        )
+        assertEquals(
+            "skin-contracts.v1.json chromeEnums.PreviewCardChrome must match Kotlin PreviewCardChrome.entries",
+            PreviewCardChrome.entries.map { it.name }.toSet(),
+            parseEnumNames("PreviewCardChrome"),
+        )
     }
 
     @Test
@@ -329,24 +534,30 @@ class LookTokenAndControlContractTest {
             "PrimaryScrollableTabRow",
             "SecondaryScrollableTabRow",
             "TabRow",
+            "DropdownMenu",
+            "Tab",
         )
         val importPattern = Regex("""^\s*import\s+androidx\.compose\.material3\.(${forbiddenWidgets.joinToString("|")})\s*$""", RegexOption.MULTILINE)
         val callPattern = Regex("""(?<![A-Za-z0-9_.])(${forbiddenWidgets.joinToString("|")})\s*\(""")
         val allowedComponentWrapperFiles = setOf(
             "components${File.separator}ThemedControls.kt",
             "components${File.separator}SkinNativeControls.kt",
-            "components${File.separator}ConfirmDestructiveDialog.kt",
         )
 
+        val matchedWrapperFiles = mutableSetOf<String>()
         val violations = mutableListOf<String>()
         uiDir.walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
-            .filterNot { it.relativeTo(uiDir).path in allowedComponentWrapperFiles }
             .forEach { file ->
                 val rel = file.relativeTo(uiDir).path
+                val isAllowedWrapper = rel in allowedComponentWrapperFiles
                 val src = file.readText()
                 importPattern.findAll(src).forEach { match ->
-                    violations += "$rel: forbidden M3 import '${match.groupValues[1]}'"
+                    if (isAllowedWrapper) {
+                        matchedWrapperFiles += rel
+                    } else {
+                        violations += "$rel: forbidden M3 import '${match.groupValues[1]}'"
+                    }
                 }
                 // Strip single-line comments before checking call sites
                 val codeOnly = src.lines().joinToString("\n") { line ->
@@ -354,14 +565,220 @@ class LookTokenAndControlContractTest {
                     if (idx >= 0) line.substring(0, idx) else line
                 }
                 callPattern.findAll(codeOnly).forEach { match ->
-                    violations += "$rel: forbidden raw M3 call '${match.groupValues[1]}('"
+                    if (isAllowedWrapper) {
+                        matchedWrapperFiles += rel
+                    } else {
+                        violations += "$rel: forbidden raw M3 call '${match.groupValues[1]}('"
+                    }
                 }
             }
+
+        for (allowedRel in allowedComponentWrapperFiles) {
+            if (allowedRel !in matchedWrapperFiles) {
+                violations += "$allowedRel: stale allowedComponentWrapperFiles entry " +
+                    "(0 forbidden Material 3 imports or calls; remove from allowlist)"
+            }
+        }
 
         assertTrue(
             "Screen files must use themed control wrappers instead of raw Material 3 controls:\n${violations.take(25).joinToString("\n")}",
             violations.isEmpty(),
         )
+    }
+
+    @Test
+    fun screenFilesHaveZeroRawInteractiveSurfaceCallSites() {
+        // Verify parser detects raw interactive Surface calls while ignoring non-interactive containers and comments.
+        val syntheticViolations = findRawInteractiveSurfaceViolations(
+            relPath = "Synthetic.kt",
+            source = """
+                // Surface(onClick = {})
+                /* Surface(selected = true, onClick = {}) */
+                Surface(
+                    shape = look.panelShape,
+                    border = BorderStroke(1.dp, cs.outlineVariant),
+                    modifier = Modifier.clickable(onClick = {}),
+                ) {}
+                Surface(
+                    border = BorderStroke(1.dp, cs.outlineVariant),
+                    onClick = {},
+                ) {}
+                Surface(selected = true, onClick = {}) {}
+                Surface(checked = false, onCheckedChange = {}) {}
+            """.trimIndent(),
+        )
+        assertEquals(
+            "Expected synthetic sample to report exactly 3 raw interactive Surface violations",
+            3,
+            syntheticViolations.size,
+        )
+
+        val uiDir = File(resolveAppDir(), "src/main/kotlin/app/linkpoint/viewer/ui")
+        val allowedWrapperFile = "components${File.separator}ThemedControls.kt"
+        var allowedWrapperHitCount = 0
+        val violations = mutableListOf<String>()
+        uiDir.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .forEach { file ->
+                val rel = file.relativeTo(uiDir).path
+                val fileViolations = findRawInteractiveSurfaceViolations(rel, file.readText())
+                if (rel == allowedWrapperFile) {
+                    allowedWrapperHitCount += fileViolations.size
+                } else {
+                    violations += fileViolations
+                }
+            }
+
+        if (allowedWrapperHitCount == 0) {
+            violations += "$allowedWrapperFile: stale allowedWrapperFile entry " +
+                "(0 raw interactive Surface calls; remove exemption)"
+        }
+
+        assertTrue(
+            "Screen files must use ThemedClickableSurface instead of raw interactive Material 3 Surface:\n" +
+                violations.take(25).joinToString("\n"),
+            violations.isEmpty(),
+        )
+    }
+
+    private fun findRawInteractiveSurfaceViolations(relPath: String, source: String): List<String> {
+        val codeOnly = stripCommentsAndStringBodies(source)
+        val surfaceCallPattern = Regex("""(?<![A-Za-z0-9_.])Surface\s*\(""")
+        val interactiveArgPattern = Regex("""\b(onClick|selected|checked|onCheckedChange)\s*=""")
+        val violations = mutableListOf<String>()
+        var searchIndex = 0
+        while (searchIndex < codeOnly.length) {
+            val match = surfaceCallPattern.find(codeOnly, searchIndex) ?: break
+            val argsStart = match.range.last + 1
+            val topLevelArgs = StringBuilder()
+            var parenDepth = 1
+            var braceDepth = 0
+            var bracketDepth = 0
+            var i = argsStart
+            while (i < codeOnly.length && parenDepth > 0) {
+                val c = codeOnly[i]
+                when (c) {
+                    '(' -> parenDepth++
+
+                    ')' -> parenDepth--
+
+                    '{' -> braceDepth++
+
+                    '}' -> if (braceDepth > 0) braceDepth--
+
+                    '[' -> bracketDepth++
+
+                    ']' -> if (bracketDepth > 0) bracketDepth--
+
+                    else -> if (parenDepth == 1 && braceDepth == 0 && bracketDepth == 0) {
+                        topLevelArgs.append(c)
+                    }
+                }
+                i++
+            }
+            val interactiveMatch = interactiveArgPattern.find(topLevelArgs)
+            if (interactiveMatch != null) {
+                val lineNumber = 1 + codeOnly.take(match.range.first).count { it == '\n' }
+                violations += "$relPath:$lineNumber: raw interactive Surface(${interactiveMatch.groupValues[1]} = ...)"
+            }
+            searchIndex = argsStart
+        }
+        return violations
+    }
+
+    private fun stripCommentsAndStringBodies(source: String): String {
+        val out = StringBuilder(source.length)
+        var i = 0
+        val n = source.length
+        while (i < n) {
+            val c = source[i]
+            val next = if (i + 1 < n) source[i + 1] else '\u0000'
+            when {
+                c == '/' && next == '/' -> {
+                    i += 2
+                    while (i < n && source[i] != '\n') {
+                        i++
+                    }
+                }
+
+                c == '/' && next == '*' -> {
+                    var depth = 1
+                    i += 2
+                    while (i < n && depth > 0) {
+                        val cur = source[i]
+                        val nxt = if (i + 1 < n) source[i + 1] else '\u0000'
+                        when {
+                            cur == '/' && nxt == '*' -> {
+                                depth++
+                                i += 2
+                            }
+
+                            cur == '*' && nxt == '/' -> {
+                                depth--
+                                i += 2
+                            }
+
+                            else -> {
+                                if (cur == '\n') out.append('\n')
+                                i++
+                            }
+                        }
+                    }
+                }
+
+                c == '"' && i + 2 < n && source[i + 1] == '"' && source[i + 2] == '"' -> {
+                    out.append("\"\"")
+                    i += 3
+                    while (i < n) {
+                        if (source[i] == '"' && i + 2 < n && source[i + 1] == '"' && source[i + 2] == '"') {
+                            i += 3
+                            break
+                        }
+                        if (source[i] == '\n') out.append('\n')
+                        i++
+                    }
+                }
+
+                c == '"' -> {
+                    out.append("\"\"")
+                    i++
+                    while (i < n) {
+                        val cur = source[i]
+                        if (cur == '\\' && i + 1 < n) {
+                            i += 2
+                        } else if (cur == '"') {
+                            i++
+                            break
+                        } else {
+                            if (cur == '\n') out.append('\n')
+                            i++
+                        }
+                    }
+                }
+
+                c == '\'' -> {
+                    out.append("''")
+                    i++
+                    while (i < n) {
+                        val cur = source[i]
+                        if (cur == '\\' && i + 1 < n) {
+                            i += 2
+                        } else if (cur == '\'') {
+                            i++
+                            break
+                        } else {
+                            i++
+                        }
+                    }
+                }
+
+                else -> {
+                    out.append(c)
+                    i++
+                }
+            }
+        }
+        return out.toString()
     }
 
     @Test
@@ -605,7 +1022,7 @@ class LookTokenAndControlContractTest {
         assertEquals(SurfaceTreatment.BEVEL, resolvedByKey.getValue(LayoutPacks.SKEUOMORPH.key).surfaceTreatment)
         assertEquals(SurfaceTreatment.GLOSS, resolvedByKey.getValue(LayoutPacks.FRUTIGER_AERO.key).surfaceTreatment)
         assertEquals(SurfaceTreatment.FROSTED, resolvedByKey.getValue(LayoutPacks.LIQUID_GLASS.key).surfaceTreatment)
-        assertEquals(SurfaceTreatment.STANDARD, resolvedByKey.getValue(LayoutPacks.POLISHED.key).surfaceTreatment)
+        assertEquals(SurfaceTreatment.FROSTED, resolvedByKey.getValue(LayoutPacks.POLISHED.key).surfaceTreatment)
     }
 
     @Test
@@ -646,13 +1063,26 @@ class LookTokenAndControlContractTest {
             }
         }
 
-        // List spacing must directly preserve pack density from layout.look.gap
-        assertEquals(0.dp, LookResolver.listSpacingFor(LayoutPacks.RULE_RAIL))
-        assertEquals(0.dp, LookResolver.listSpacingFor(LayoutPacks.PRESS))
-        assertEquals(2.dp, LookResolver.listSpacingFor(LayoutPacks.METRO))
-        assertEquals(4.dp, LookResolver.listSpacingFor(LayoutPacks.BRUTALIST))
-        assertEquals(4.dp, LookResolver.listSpacingFor(LayoutPacks.CYBERPUNK))
-        assertEquals(16.dp, LookResolver.listSpacingFor(LayoutPacks.SWISS))
+        // List spacing must unify with ResolvedDensityTokens.listSpacing and scale monotonically with DensityProfile
+        assertEquals(6.dp, LookResolver.listSpacingFor(LayoutPacks.CYBERPUNK))
+        assertEquals(10.dp, LookResolver.listSpacingFor(LayoutPacks.TERMINAL))
+        assertEquals(14.dp, LookResolver.listSpacingFor(LayoutPacks.M3_EXPRESSIVE))
+        assertEquals(14.dp, LookResolver.listSpacingFor(LayoutPacks.SWISS))
+        for (pack in LayoutPacks.ALL) {
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val resolved = LookResolver.resolve(pack, scheme, extra)
+            assertEquals(
+                "${pack.key} listSpacing must match densityTokens.listSpacing",
+                resolved.densityTokens.listSpacing,
+                resolved.listSpacing,
+            )
+            assertEquals(
+                "${pack.key} listSpacingFor must match densityTokens.listSpacing",
+                resolved.densityTokens.listSpacing,
+                LookResolver.listSpacingFor(pack),
+            )
+        }
     }
 
     @Test
@@ -768,11 +1198,588 @@ class LookTokenAndControlContractTest {
             rawSurfacePattern.containsMatchIn(readAppSource(migratedFiles[1])),
         )
         val destSrc = readAppSource(migratedFiles[2])
+        // The All counter and the three severity counters share
+        // GridConsoleSeverityToggleChip, which applies look.badgeShape
+        // once for all four call sites. One findAll distinguishes both
+        // counts via capture groups: group 1 is the chip's single
+        // badgeShape use, group 2 is every chip occurrence (four call
+        // sites plus the composable definition).
+        val severityCounts = Regex("""(shape\s*=\s*look\.badgeShape)|(GridConsoleSeverityToggleChip\()""")
+            .findAll(destSrc)
+            .fold(0 to 0) { (badgeShapes, chipOccurrences), match ->
+                if (match.groupValues[1].isNotEmpty()) {
+                    (badgeShapes + 1) to chipOccurrences
+                } else {
+                    badgeShapes to (chipOccurrences + 1)
+                }
+            }
         assertEquals(
-            "Grid Console severity counters must use look.badgeShape",
-            3,
-            Regex("""shape\s*=\s*look\.badgeShape""").findAll(destSrc).count(),
+            "Grid Console counter chips must use look.badgeShape once for All plus three severity counters",
+            1 to 4,
+            severityCounts.first to (severityCounts.second - 1),
         )
+    }
+
+    @Test
+    fun chromeSurfaceDecorationCoversAll21PacksAndSurfaceTreatments() {
+        for (pack in LayoutPacks.ALL) {
+            val expected = when (LookResolver.surfaceTreatmentFor(pack)) {
+                SurfaceTreatment.FROSTED -> ChromeSurfaceDecorationKind.FROSTED
+                SurfaceTreatment.GLOSS -> ChromeSurfaceDecorationKind.GLOSS
+                SurfaceTreatment.BEVEL -> ChromeSurfaceDecorationKind.BEVEL
+                SurfaceTreatment.STANDARD -> ChromeSurfaceDecorationKind.STANDARD
+            }
+            assertEquals(
+                "${pack.key} chrome surface decoration must match LookResolver.surfaceTreatmentFor",
+                expected,
+                resolveChromeSurfaceDecorationKind(pack),
+            )
+            if (expected == ChromeSurfaceDecorationKind.FROSTED) {
+                assertEquals(
+                    "${pack.key} frosted decoration must yield to containerColorOverride",
+                    ChromeSurfaceDecorationKind.STANDARD,
+                    resolveChromeSurfaceDecorationKind(pack, hasContainerColorOverride = true),
+                )
+            }
+        }
+
+        // Explicit verification of the reconciled packs plus PIP_BOY
+        assertEquals(ChromeSurfaceDecorationKind.FROSTED, resolveChromeSurfaceDecorationKind(LayoutPacks.POLISHED))
+        assertEquals(ChromeSurfaceDecorationKind.FROSTED, resolveChromeSurfaceDecorationKind(LayoutPacks.ORBITAL))
+        assertEquals(ChromeSurfaceDecorationKind.FROSTED, resolveChromeSurfaceDecorationKind(LayoutPacks.PSP_XMB))
+        assertEquals(ChromeSurfaceDecorationKind.GLOSS, resolveChromeSurfaceDecorationKind(LayoutPacks.MAC_AQUA))
+        assertEquals(ChromeSurfaceDecorationKind.GLOSS, resolveChromeSurfaceDecorationKind(LayoutPacks.FRUTIGER_AERO))
+        assertEquals(ChromeSurfaceDecorationKind.BEVEL, resolveChromeSurfaceDecorationKind(LayoutPacks.SKEUOMORPH))
+        assertEquals(ChromeSurfaceDecorationKind.BEVEL, resolveChromeSurfaceDecorationKind(LayoutPacks.WINAMP))
+        assertEquals(ChromeSurfaceDecorationKind.STANDARD, resolveChromeSurfaceDecorationKind(LayoutPacks.PIP_BOY))
+    }
+
+    @Test
+    fun themedTabRowStyleResolvesLookTokensAndWcagContrastAcrossAllPalettesAndPacks() {
+        for (palette in Palettes.ALL) {
+            for (layout in LayoutPacks.ALL) {
+                val tag = "${palette.key} × ${layout.key}"
+                val scheme = buildLinkpointColorScheme(palette, layout)
+                val extra = buildLinkpointExtraColors(palette, layout)
+                val resolved = LookResolver.resolve(layout, scheme, extra)
+                val tabRowStyle = resolveThemedTabRowStyle(resolved)
+
+                assertEquals("$tag tab containerColor must use sectionSurface", resolved.sectionSurface, tabRowStyle.containerColor)
+                assertEquals("$tag tab indicatorShape must use navIndicatorShape", resolved.navIndicatorShape, tabRowStyle.indicatorShape)
+                assertEquals("$tag tab dividerThickness must use controlBorderWidth", resolved.controlBorderWidth, tabRowStyle.dividerThickness)
+                assertMinContrast("$tag tab selected content", tabRowStyle.contentColor, tabRowStyle.containerColor, ColorContrast.WCAG_AA_TEXT)
+                assertMinContrast("$tag tab unselected content", tabRowStyle.unselectedContentColor, tabRowStyle.containerColor, ColorContrast.WCAG_AA_TEXT)
+                assertMinContrast("$tag tab divider", tabRowStyle.dividerColor, tabRowStyle.containerColor, ColorContrast.WCAG_AA_CHROME)
+            }
+        }
+    }
+
+    @Test
+    fun densityTokensAndCheckboxShapesScaleAndMatchAcrossAll21Packs() {
+        val compact = LookResolver.densityTokensFor(DensityProfile.COMPACT)
+        val standard = LookResolver.densityTokensFor(DensityProfile.STANDARD)
+        val comfortable = LookResolver.densityTokensFor(DensityProfile.COMFORTABLE)
+
+        assertEquals(6.dp, compact.rowVerticalPadding)
+        assertEquals(10.dp, standard.rowVerticalPadding)
+        assertEquals(14.dp, comfortable.rowVerticalPadding)
+        assertEquals(6.dp, compact.textButtonHorizontalPadding)
+        assertEquals(8.dp, standard.textButtonHorizontalPadding)
+        assertEquals(10.dp, comfortable.textButtonHorizontalPadding)
+        assertTrue(
+            "Compact textButtonHorizontalPadding must be smaller than controlHorizontalPadding",
+            compact.textButtonHorizontalPadding < compact.controlHorizontalPadding,
+        )
+        assertTrue(
+            "Standard textButtonHorizontalPadding must be smaller than controlHorizontalPadding",
+            standard.textButtonHorizontalPadding < standard.controlHorizontalPadding,
+        )
+        assertTrue(
+            "Comfortable textButtonHorizontalPadding must be smaller than controlHorizontalPadding",
+            comfortable.textButtonHorizontalPadding < comfortable.controlHorizontalPadding,
+        )
+        assertEquals(48.dp, compact.minTouchTarget)
+        assertEquals(48.dp, standard.minTouchTarget)
+        assertEquals(48.dp, comfortable.minTouchTarget)
+
+        val palette = Palettes.ALL.first()
+        for (pack in LayoutPacks.ALL) {
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val resolved = LookResolver.resolve(pack, scheme, extra)
+            assertEquals(LookResolver.densityTokensFor(pack), resolved.densityTokens)
+            assertEquals(resolved.densityTokens.listSpacing, resolved.listSpacing)
+            assertEquals(LookResolver.checkboxShapeFor(pack), resolved.checkboxShape)
+            assertTrue("${pack.key} touch target floor must be >= 48.dp", resolved.densityTokens.minTouchTarget >= 48.dp)
+        }
+    }
+
+    @Test
+    fun themedClickableSurfaceDimsContainerContentAndBorderWhenDisabled() {
+        val enabledBorder = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF336699))
+        val enabledColors = resolveThemedClickableSurfaceColors(
+            enabled = true,
+            color = Color(0xFF222222),
+            contentColor = Color(0xFFEEEEEE),
+            border = enabledBorder,
+        )
+        assertEquals(Color(0xFF222222), enabledColors.containerColor)
+        assertEquals(Color(0xFFEEEEEE), enabledColors.contentColor)
+        assertEquals(enabledBorder, enabledColors.border)
+
+        val disabledColors = resolveThemedClickableSurfaceColors(
+            enabled = false,
+            color = Color(0xFF222222),
+            contentColor = Color(0xFFEEEEEE),
+            border = enabledBorder,
+        )
+        assertTrue(
+            "Disabled container alpha should be dimmed below enabled alpha",
+            disabledColors.containerColor.alpha < enabledColors.containerColor.alpha,
+        )
+        assertTrue(
+            "Disabled content alpha should be dimmed below enabled alpha",
+            disabledColors.contentColor.alpha < enabledColors.contentColor.alpha,
+        )
+        val disabledBorderColor = (disabledColors.border?.brush as? androidx.compose.ui.graphics.SolidColor)?.value
+        assertNotNull("Disabled border should remain a SolidColor stroke", disabledBorderColor)
+        assertTrue(
+            "Disabled border alpha should be dimmed below enabled alpha",
+            (disabledBorderColor?.alpha ?: 1f) < 1f,
+        )
+
+        val transparentDisabled = resolveThemedClickableSurfaceColors(
+            enabled = false,
+            color = Color.Transparent,
+            contentColor = Color(0xFFEEEEEE),
+            border = null,
+        )
+        assertEquals(Color.Transparent, transparentDisabled.containerColor)
+        assertNull(transparentDisabled.border)
+    }
+
+    @Test
+    fun liveDesignPreviewCardUsesTransparentFillForAllShaderBackedChrome() {
+        val opaqueSurface = Color(0xFF223344)
+        val shaderBacked = setOf(
+            PreviewCardChrome.LIQUID_GLASS,
+            PreviewCardChrome.FRUTIGER_AERO_GLOSS,
+            PreviewCardChrome.MAC_AQUA_PINSTRIPE,
+        )
+        for (chrome in PreviewCardChrome.entries) {
+            val resolvedColor = previewCardContainerColor(chrome, opaqueSurface)
+            if (chrome in shaderBacked) {
+                assertEquals(
+                    "$chrome must resolve Color.Transparent so shader backdrop is visible",
+                    Color.Transparent,
+                    resolvedColor,
+                )
+            } else {
+                assertEquals(
+                    "$chrome must preserve cardSurface",
+                    opaqueSurface,
+                    resolvedColor,
+                )
+            }
+        }
+
+        val palette = Palettes.ALL.first()
+        for (pack in listOf(LayoutPacks.LIQUID_GLASS, LayoutPacks.FRUTIGER_AERO, LayoutPacks.MAC_AQUA)) {
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val look = LookResolver.resolve(pack, scheme, extra)
+            assertEquals(
+                "${pack.key} LiveDesignPreviewCard must use Color.Transparent",
+                Color.Transparent,
+                previewCardContainerColor(look.previewCardChrome, look.cardSurface),
+            )
+        }
+    }
+
+    @Test
+    fun themedCardSurfacePolicyZerosShadowPreservesCallerBorderAndEnforcesFrostedRimContrast() {
+        for (palette in Palettes.ALL) {
+            for (pack in LayoutPacks.ALL) {
+                val tag = "${palette.key} × ${pack.key}"
+                val scheme = buildLinkpointColorScheme(palette, pack)
+                val extra = buildLinkpointExtraColors(palette, pack)
+                val look = LookResolver.resolve(pack, scheme, extra)
+                val callerBorder = BorderStroke(2.dp, scheme.primary)
+
+                val defaultPolicy = resolveThemedCardSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = true,
+                    shadowElevation = 6.dp,
+                )
+                val explicitBorderPolicy = resolveThemedCardSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = true,
+                    border = callerBorder,
+                    shadowElevation = 6.dp,
+                )
+
+                val expectsShader = look.cardSurface != Color.Transparent &&
+                    (look.surfaceTreatment == SurfaceTreatment.FROSTED || look.surfaceTreatment == SurfaceTreatment.GLOSS)
+
+                assertEquals("$tag useShaderBackdrop", expectsShader, defaultPolicy.useShaderBackdrop)
+
+                if (expectsShader) {
+                    assertEquals("$tag shader card surfaceColor must be transparent", Color.Transparent, defaultPolicy.surfaceColor)
+                    assertEquals("$tag shader card must zero shadowElevation", 0.dp, defaultPolicy.shadowElevation)
+                    assertEquals("$tag shader card must zero tonalElevation", 0.dp, defaultPolicy.tonalElevation)
+                    assertNull("$tag shader card with no caller border must not double-draw default border", defaultPolicy.surfaceBorder)
+                    assertEquals("$tag shader card must preserve explicit caller border", callerBorder, explicitBorderPolicy.surfaceBorder)
+                    assertEquals("$tag shader card with caller border must still zero shadowElevation", 0.dp, explicitBorderPolicy.shadowElevation)
+                } else {
+                    assertEquals("$tag non-shader card preserves shadowElevation", 6.dp, defaultPolicy.shadowElevation)
+                    assertEquals("$tag non-shader card preserves caller border", callerBorder, explicitBorderPolicy.surfaceBorder)
+                }
+
+                // Frosted rim border color passed to liquidGlassSurface must meet WCAG 2.2 AA chrome contrast (>= 3.0:1)
+                val contrastRef = if (look.cardSurface == Color.Transparent) scheme.surface else look.cardSurface.copy(alpha = 1f)
+                assertMinContrast(
+                    "$tag ThemedCard frostedRimBorderColor vs cardSurface",
+                    defaultPolicy.frostedRimBorderColor,
+                    contrastRef,
+                    ColorContrast.WCAG_AA_CHROME,
+                )
+
+                // LocalGlassEffectsEnabled = false fallback must never leave a missing background
+                val fallbackPolicy = resolveThemedCardSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = false,
+                    shadowElevation = 4.dp,
+                )
+                assertFalse("$tag glassEnabled=false must disable useShaderBackdrop", fallbackPolicy.useShaderBackdrop)
+                if (look.surfaceTreatment == SurfaceTreatment.FROSTED && look.cardSurface != Color.Transparent) {
+                    assertEquals("$tag frosted fallback must be opaque", 1f, fallbackPolicy.surfaceColor.alpha, 0.001f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sharedSurfaceBackdropPolicyUnifiesThemedSurfaceAndDropdownMenusAcrossAllPalettesAndPacks() {
+        for (palette in Palettes.ALL) {
+            for (pack in LayoutPacks.ALL) {
+                val tag = "${palette.key} × ${pack.key}"
+                val scheme = buildLinkpointColorScheme(palette, pack)
+                val extra = buildLinkpointExtraColors(palette, pack)
+                val look = LookResolver.resolve(pack, scheme, extra)
+                val callerBorder = BorderStroke(2.dp, scheme.primary)
+                val isShaderTreatment = look.surfaceTreatment == SurfaceTreatment.FROSTED ||
+                    look.surfaceTreatment == SurfaceTreatment.GLOSS
+
+                // 1. ThemedSurface across roles
+                for (role in ThemedSurfaceRole.entries) {
+                    val (style, surfacePolicy) = resolveThemedSurfacePolicy(
+                        look = look,
+                        colorScheme = scheme,
+                        glassEnabled = true,
+                        role = role,
+                        shadowElevation = 6.dp,
+                    )
+                    val (_, explicitSurfacePolicy) = resolveThemedSurfacePolicy(
+                        look = look,
+                        colorScheme = scheme,
+                        glassEnabled = true,
+                        role = role,
+                        border = callerBorder,
+                        shadowElevation = 6.dp,
+                    )
+                    val expectsShader = style.containerColor != Color.Transparent &&
+                        style.containerColor.alpha >= 0.7f &&
+                        isShaderTreatment
+                    assertEquals("$tag ThemedSurface($role) useShaderBackdrop", expectsShader, surfacePolicy.useShaderBackdrop)
+                    if (expectsShader) {
+                        assertEquals("$tag ThemedSurface($role) surfaceColor must be transparent", Color.Transparent, surfacePolicy.surfaceColor)
+                        assertEquals("$tag ThemedSurface($role) tonalElevation must be 0.dp", 0.dp, surfacePolicy.tonalElevation)
+                        assertEquals("$tag ThemedSurface($role) shadowElevation must be 0.dp", 0.dp, surfacePolicy.shadowElevation)
+                        assertNull("$tag ThemedSurface($role) must omit default border on shader", surfacePolicy.surfaceBorder)
+                        assertEquals("$tag ThemedSurface($role) must preserve caller border", callerBorder, explicitSurfacePolicy.surfaceBorder)
+                        assertEquals("$tag ThemedSurface($role) caller border must still zero shadow", 0.dp, explicitSurfacePolicy.shadowElevation)
+                    } else {
+                        val expectedShadow = if (look.shadowPolicy == ShadowPolicy.NONE) 0.dp else 6.dp
+                        assertEquals("$tag ThemedSurface($role) non-shader shadow obeys ShadowPolicy", expectedShadow, surfacePolicy.shadowElevation)
+                        assertEquals("$tag ThemedSurface($role) non-shader preserves caller border", callerBorder, explicitSurfacePolicy.surfaceBorder)
+                    }
+                    val surfaceContrastRef = if (style.containerColor == Color.Transparent) {
+                        scheme.surface
+                    } else {
+                        style.containerColor.copy(alpha = 1f)
+                    }
+                    assertMinContrast(
+                        "$tag ThemedSurface($role) frostedRimBorderColor",
+                        surfacePolicy.frostedRimBorderColor,
+                        surfaceContrastRef,
+                        ColorContrast.WCAG_AA_CHROME,
+                    )
+
+                    val (_, fallbackSurfacePolicy) = resolveThemedSurfacePolicy(
+                        look = look,
+                        colorScheme = scheme,
+                        glassEnabled = false,
+                        role = role,
+                        shadowElevation = 4.dp,
+                    )
+                    assertFalse("$tag ThemedSurface($role) glassEnabled=false disables shader", fallbackSurfacePolicy.useShaderBackdrop)
+                    if (look.surfaceTreatment == SurfaceTreatment.FROSTED &&
+                        style.containerColor != Color.Transparent &&
+                        style.containerColor.alpha >= 0.7f
+                    ) {
+                        assertEquals("$tag ThemedSurface($role) frosted fallback must be opaque", 1f, fallbackSurfacePolicy.surfaceColor.alpha, 0.001f)
+                    }
+                }
+
+                // Low-alpha tinted ThemedSurface must not activate shader backdrop or force opaque alpha
+                val tintedColor = scheme.primary.copy(alpha = 0.12f)
+                val (_, tintedPolicy) = resolveThemedSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = true,
+                    containerColor = tintedColor,
+                )
+                assertFalse("$tag low-alpha ThemedSurface must not activate shader backdrop", tintedPolicy.useShaderBackdrop)
+                assertEquals("$tag low-alpha ThemedSurface must preserve tint alpha", tintedColor, tintedPolicy.surfaceColor)
+
+                // 2. ThemedDropdownMenu & ThemedExposedDropdownMenu
+                val (dropdownStyle, dropdownPolicy) = resolveThemedDropdownSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = true,
+                    tonalElevation = 3.dp,
+                    shadowElevation = 8.dp,
+                )
+                val (_, explicitDropdownPolicy) = resolveThemedDropdownSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = true,
+                    border = callerBorder,
+                    useDefaultBorder = false,
+                    tonalElevation = 3.dp,
+                    shadowElevation = 8.dp,
+                )
+                val expectsDropdownShader = dropdownStyle.containerColor != Color.Transparent && isShaderTreatment
+                assertEquals("$tag Dropdown useShaderBackdrop", expectsDropdownShader, dropdownPolicy.useShaderBackdrop)
+                if (expectsDropdownShader) {
+                    assertEquals("$tag Dropdown shader surfaceColor must be transparent", Color.Transparent, dropdownPolicy.surfaceColor)
+                    assertEquals("$tag Dropdown shader tonalElevation must be 0.dp", 0.dp, dropdownPolicy.tonalElevation)
+                    assertEquals("$tag Dropdown shader shadowElevation must be 0.dp", 0.dp, dropdownPolicy.shadowElevation)
+                    assertNull("$tag Dropdown shader must omit default M3 border", dropdownPolicy.surfaceBorder)
+                    assertEquals("$tag Dropdown shader must preserve explicit caller border", callerBorder, explicitDropdownPolicy.surfaceBorder)
+                    assertEquals("$tag Dropdown shader with caller border must zero shadow", 0.dp, explicitDropdownPolicy.shadowElevation)
+                } else {
+                    assertEquals("$tag Dropdown non-shader preserves shadow", 8.dp, dropdownPolicy.shadowElevation)
+                    assertEquals("$tag Dropdown non-shader preserves default border", dropdownStyle.border, dropdownPolicy.surfaceBorder)
+                    assertEquals("$tag Dropdown non-shader preserves caller border", callerBorder, explicitDropdownPolicy.surfaceBorder)
+                }
+                val dropdownContrastRef = if (dropdownStyle.containerColor == Color.Transparent) {
+                    scheme.surface
+                } else {
+                    dropdownStyle.containerColor.copy(alpha = 1f)
+                }
+                assertMinContrast(
+                    "$tag Dropdown frostedRimBorderColor",
+                    dropdownPolicy.frostedRimBorderColor,
+                    dropdownContrastRef,
+                    ColorContrast.WCAG_AA_CHROME,
+                )
+
+                val (_, fallbackDropdownPolicy) = resolveThemedDropdownSurfacePolicy(
+                    look = look,
+                    colorScheme = scheme,
+                    glassEnabled = false,
+                    shadowElevation = 8.dp,
+                )
+                assertFalse("$tag Dropdown glassEnabled=false disables shader", fallbackDropdownPolicy.useShaderBackdrop)
+                if (look.surfaceTreatment == SurfaceTreatment.FROSTED && dropdownStyle.containerColor != Color.Transparent) {
+                    assertEquals("$tag Dropdown frosted fallback must be opaque", 1f, fallbackDropdownPolicy.surfaceColor.alpha, 0.001f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun bottomSheetShaderCornersStayFlatAndMacAquaPreviewClipsInsideSurfaceShape() {
+        val shaderPacks = listOf(
+            LayoutPacks.POLISHED,
+            LayoutPacks.LIQUID_GLASS,
+            LayoutPacks.MAC_AQUA,
+            LayoutPacks.ORBITAL,
+            LayoutPacks.PSP_XMB,
+            LayoutPacks.FRUTIGER_AERO,
+        )
+        assertEquals(
+            "Expected all six FROSTED and GLOSS packs",
+            setOf(
+                NavChrome.BOTTOM_DOCK,
+                NavChrome.LIQUID_GLASS,
+                NavChrome.MAC_AQUA,
+                NavChrome.ORBITAL_HUD,
+                NavChrome.PSP_XMB,
+                NavChrome.FRUTIGER_AERO,
+            ),
+            shaderPacks.map { it.navChrome }.toSet(),
+        )
+
+        for (pack in LayoutPacks.ALL) {
+            val topShape = sheetTopShapeFor(pack)
+            assertEquals(
+                "${pack.key} bottom sheet shader bottomCornerRadius must be 0.dp for flat bottom edges",
+                0.dp,
+                resolveSheetShaderBottomCornerRadius(pack, topShape),
+            )
+        }
+        for (pack in shaderPacks) {
+            val modalShape = RoundedCornerShape(pack.cornerLarge)
+            assertEquals(
+                "${pack.key} centered modal shape must preserve rounded bottomCornerRadius",
+                pack.cornerLarge,
+                resolveSheetShaderBottomCornerRadius(pack, modalShape),
+            )
+        }
+
+        // LiveDesignPreviewCard must clip MAC_AQUA pinstripes inside Surface's rounded previewShape
+        assertTrue(
+            "MAC_AQUA_PINSTRIPE must render inside Surface clip bounds",
+            previewCardAppliesBackdropInsideSurfaceClip(PreviewCardChrome.MAC_AQUA_PINSTRIPE),
+        )
+        assertEquals(
+            "MAC_AQUA must resolve PreviewCardChrome.MAC_AQUA_PINSTRIPE",
+            PreviewCardChrome.MAC_AQUA_PINSTRIPE,
+            LookResolver.previewCardChromeFor(LayoutPacks.MAC_AQUA),
+        )
+        assertTrue(
+            "MAC_AQUA previewShape must be RoundedCornerShape",
+            LookResolver.cardShapeFor(LayoutPacks.MAC_AQUA) is RoundedCornerShape,
+        )
+    }
+
+    @Test
+    fun sliderTrackStyleMapsStargateArtDecoAndPressToPackNativeStyles() {
+        assertEquals(SliderTrackStyle.CHAMFERED, LookResolver.sliderTrackStyleFor(LayoutPacks.STARGATE))
+        assertEquals(SliderTrackStyle.SHARP, LookResolver.sliderTrackStyleFor(LayoutPacks.RULE_RAIL))
+        assertEquals(SliderTrackStyle.HAIRLINE, LookResolver.sliderTrackStyleFor(LayoutPacks.PRESS))
+
+        val palette = Palettes.ALL.first()
+        for (pack in LayoutPacks.ALL) {
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val resolved = LookResolver.resolve(pack, scheme, extra)
+            assertEquals(LookResolver.sliderTrackStyleFor(pack), resolved.sliderTrackStyle)
+            assertEquals(resolved.sliderTrackStyle, resolved.controlProfile.sliderTrackStyle)
+        }
+    }
+
+    @Test
+    fun dropdownContainerStyleResolvesElevatedShadowLcarsContrastBorderAndSurfaceTreatmentAcrossAll21Packs() {
+        var elevatedCount = 0
+        for (pack in LayoutPacks.ALL) {
+            if (pack.shadowPolicy == ShadowPolicy.ELEVATED) elevatedCount++
+            for (palette in listOf(Palettes.ALL.first(), Palettes.byKey("neon_cyber"), Palettes.byKey("lcars_amber"))) {
+                val tag = "${palette.key} × ${pack.key}"
+                val scheme = buildLinkpointColorScheme(palette, pack)
+                val extra = buildLinkpointExtraColors(palette, pack)
+                val look = LookResolver.resolve(pack, scheme, extra)
+                val style = resolveThemedDropdownContainerStyle(look)
+
+                assertEquals("$tag surfaceTreatment must match look", look.surfaceTreatment, style.surfaceTreatment)
+                assertEquals("$tag showCrtBrackets must match CardStyle.CRT", pack.look.card == CardStyle.CRT, style.showCrtBrackets)
+
+                if (look.elevatedChrome) {
+                    assertTrue(
+                        "$tag elevated dropdown must have non-zero shadowElevation (was ${style.shadowElevation})",
+                        style.shadowElevation > 0.dp,
+                    )
+                } else {
+                    assertEquals("$tag non-elevated dropdown must have 0.dp shadowElevation", 0.dp, style.shadowElevation)
+                }
+
+                if (pack.look.card == CardStyle.CAP) {
+                    assertNotNull("$tag LCARS dropdown must resolve contrast-verified fallback border", style.border)
+                    val borderColor = (style.border?.brush as? SolidColor)?.value
+                    assertNotNull("$tag LCARS fallback border must use SolidColor", borderColor)
+                    assertMinContrast(
+                        "$tag LCARS dropdown fallback border vs panelSurface",
+                        borderColor!!,
+                        style.containerColor,
+                        ColorContrast.WCAG_AA_CHROME,
+                    )
+                }
+            }
+        }
+        assertEquals("Expected 17 ShadowPolicy.ELEVATED packs", 17, elevatedCount)
+    }
+
+    @Test
+    fun motionResolverHandlesReducedProfileAndPreservesReducedEffectiveProfileWhenCollapsed() {
+        val directReduced = MotionResolver.resolve(MotionProfile.REDUCED)
+        assertEquals(MotionProfile.REDUCED, directReduced.requestedProfile)
+        assertEquals(MotionProfile.REDUCED, directReduced.effectiveProfile)
+        assertTrue(directReduced.isMotionCollapsed)
+        assertFalse(directReduced.isExpressiveActive)
+        assertFalse(directReduced.isSpringSettle)
+        assertEquals(0, directReduced.settleDurationMs)
+        assertEquals(0, directReduced.pressDurationMs)
+        assertEquals(0, directReduced.reflowDurationMs)
+        assertEquals(0, directReduced.toggleSlideDurationMs)
+        assertEquals(snap<Float>(), directReduced.settleSpec<Float>())
+        assertEquals(EnterTransition.None, directReduced.expandEnterTransition())
+        assertEquals(ExitTransition.None, directReduced.shrinkExitTransition())
+
+        for (profile in MotionProfile.entries) {
+            val collapsed = MotionResolver.collapsedFor(profile)
+            assertEquals(profile, collapsed.requestedProfile)
+            assertEquals(MotionProfile.REDUCED, collapsed.effectiveProfile)
+            assertTrue(collapsed.isMotionCollapsed)
+            assertEquals(0, collapsed.settleDurationMs)
+
+            val viaReducedFlag = MotionResolver.resolve(profile, reducedMotion = true)
+            assertEquals(MotionProfile.REDUCED, viaReducedFlag.effectiveProfile)
+            assertTrue(viaReducedFlag.isMotionCollapsed)
+
+            val viaPowerSuspended = MotionResolver.resolve(profile, powerOrThermalSuspended = true)
+            assertEquals(MotionProfile.REDUCED, viaPowerSuspended.effectiveProfile)
+            assertTrue(viaPowerSuspended.isMotionCollapsed)
+        }
+    }
+
+    @Test
+    fun skinSliderAlphaAndThemedIconButtonContainerStyleMatchPackContracts() {
+        assertEquals(1f, resolveSkinSliderAlpha(enabled = true), 0.0001f)
+        assertEquals(0.45f, resolveSkinSliderAlpha(enabled = false), 0.0001f)
+        assertEquals(ChamferedCornerShape(8.dp), ChamferedCornerShape(8.dp))
+
+        val palette = Palettes.ALL.first()
+        val transparentColors = IconButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = Color(0xFFEEEEEE),
+            disabledContainerColor = Color.Transparent,
+            disabledContentColor = Color(0x61EEEEEE),
+        )
+        for (pack in listOf(LayoutPacks.WIN95, LayoutPacks.STARGATE, LayoutPacks.CYBERPUNK, LayoutPacks.M3_EXPRESSIVE)) {
+            val scheme = buildLinkpointColorScheme(palette, pack)
+            val extra = buildLinkpointExtraColors(palette, pack)
+            val look = LookResolver.resolve(pack, scheme, extra)
+            val activeStyle = resolveThemedIconButtonContainerStyle(
+                look = look,
+                enabled = true,
+                activeContainer = true,
+                baseColors = transparentColors,
+                defaultColors = transparentColors,
+                hasCustomColors = false,
+                secondaryContainer = scheme.secondaryContainer,
+                onSecondaryContainer = scheme.onSecondaryContainer,
+                primary = scheme.primary,
+            )
+            assertEquals("${pack.key} active icon button must clip/fill with look.buttonShape", look.buttonShape, activeStyle.shape)
+            assertEquals(scheme.secondaryContainer, activeStyle.containerColor)
+            assertEquals(scheme.onSecondaryContainer, activeStyle.contentColor)
+            assertEquals(scheme.primary, activeStyle.borderColor)
+        }
     }
 
     private fun assertMinContrast(

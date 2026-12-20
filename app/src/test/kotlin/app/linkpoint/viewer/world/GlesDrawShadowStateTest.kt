@@ -1,11 +1,14 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.TextureTransform
+import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.world.gles.GlesDrawItem
 import app.linkpoint.viewer.world.gles.GlesDrawShadowState
 import app.linkpoint.viewer.world.gles.GlesProgram
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
+import app.linkpoint.viewer.world.gles.buildGlesSunShadowLightView
+import app.linkpoint.viewer.world.gles.isTerrainChunkInGlesSunShadowVolume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,6 +16,7 @@ import org.junit.Test
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Pure-Kotlin unit tests and 1,500-item mixed draw-list regression benchmark for
@@ -49,9 +53,16 @@ class GlesDrawShadowStateTest {
                 "uUvTransform",
                 "uUvRot",
                 "uTexFlipY",
+                "uColorTexLinear",
                 "uAlphaCutoff",
                 "uGlow",
                 "uFullbright",
+                "uOrthoProj",
+                "uTex",
+                "uSilhouetteColor",
+                "uFillColor",
+                "uSilhouetteParams",
+                "uRevealParams",
             )
         val attribNames = listOf("aPosition", "aNormal", "aUv", "aJoints", "aWeights")
 
@@ -113,9 +124,12 @@ class GlesDrawShadowStateTest {
         assertEquals(24, prog.uUvTransformLoc)
         assertEquals(25, prog.uUvRotLoc)
         assertEquals(26, prog.uTexFlipYLoc)
-        assertEquals(27, prog.uAlphaCutoffLoc)
-        assertEquals(28, prog.uGlowLoc)
-        assertEquals(29, prog.uFullbrightLoc)
+        assertEquals(27, prog.uColorTexLinearLoc)
+        assertEquals(28, prog.uAlphaCutoffLoc)
+        assertEquals(29, prog.uGlowLoc)
+        assertEquals(30, prog.uFullbrightLoc)
+        assertEquals(31, prog.uOrthoProjLoc)
+        assertEquals(32, prog.uTexLoc)
         assertEquals(100, prog.aPositionLoc)
         assertEquals(101, prog.aNormalLoc)
         assertEquals(102, prog.aUvLoc)
@@ -125,6 +139,7 @@ class GlesDrawShadowStateTest {
         // destroy() with handle == 0 resets all cached locations without touching GLES20.
         prog.destroy()
         assertEquals(-1, prog.uModelLoc)
+        assertEquals(-1, prog.uColorTexLinearLoc)
         assertEquals(-1, prog.uPbrParamsLoc)
         assertEquals(-1, prog.uNormalScaleLoc)
         assertEquals(-1, prog.uOcclusionStrengthLoc)
@@ -134,6 +149,8 @@ class GlesDrawShadowStateTest {
         assertEquals(-1, prog.uSpecColorLoc)
         assertEquals(-1, prog.uSpecExpLoc)
         assertEquals(-1, prog.uEnvIntensityLoc)
+        assertEquals(-1, prog.uOrthoProjLoc)
+        assertEquals(-1, prog.uTexLoc)
         assertEquals(-1, prog.aPositionLoc)
         assertEquals(-1, prog.aWeightsLoc)
     }
@@ -444,6 +461,64 @@ class GlesDrawShadowStateTest {
         assertEquals("Only the first of 50 identical items should upload the 20 uniforms", 20, identicalRun.uniformUploads)
     }
 
+    @Test
+    fun terrainChunkSunShadowVolumeCullsChunksOutsideShadowBoxAndRetainsIntersectingChunks() {
+        val lightView = FloatArray(16)
+        // Overhead sun centered on the region midpoint (128, 128, 25).
+        buildGlesSunShadowLightView(
+            focusX = 128f,
+            focusY = 128f,
+            focusZ = 25f,
+            dirX = 0f,
+            dirY = 0f,
+            dirZ = 1f,
+            shadowSize = 1024,
+            outLightView = lightView,
+        )
+        val halfFlat = Vec3(16f, 16f, 1e-4f)
+
+        // Chunk directly under focus is inside the +/-48m shadow volume.
+        assertTrue(isTerrainChunkInGlesSunShadowVolume(Vec3(112f, 112f, 22f), halfFlat, lightView))
+        assertTrue(isTerrainChunkInGlesSunShadowVolume(Vec3(144f, 144f, 22f), halfFlat, lightView))
+
+        // Far corner chunks are completely outside the +/-48m shadow volume.
+        assertFalse(isTerrainChunkInGlesSunShadowVolume(Vec3(16f, 16f, 22f), halfFlat, lightView))
+        assertFalse(isTerrainChunkInGlesSunShadowVolume(Vec3(240f, 240f, 22f), halfFlat, lightView))
+
+        var retainedCount = 0
+        for (cy in 0 until TerrainChunkGrid.CHUNKS_PER_EDGE) {
+            for (cx in 0 until TerrainChunkGrid.CHUNKS_PER_EDGE) {
+                val center = Vec3(cx * 32f + 16f, cy * 32f + 16f, 22f)
+                if (isTerrainChunkInGlesSunShadowVolume(center, halfFlat, lightView)) {
+                    retainedCount++
+                }
+            }
+        }
+        assertTrue(
+            "Expected sun shadow volume culling to retain 9..20 of 64 chunks, retained $retainedCount",
+            retainedCount in 9..20,
+        )
+
+        // Grazing sun angle still retains flat chunk at focus.
+        val grazingDirLen = sqrt(0.95f * 0.95f + 0.1f * 0.1f)
+        buildGlesSunShadowLightView(
+            focusX = 128f,
+            focusY = 128f,
+            focusZ = 22f,
+            dirX = 0.95f / grazingDirLen,
+            dirY = 0f,
+            dirZ = 0.1f / grazingDirLen,
+            shadowSize = 1024,
+            outLightView = lightView,
+        )
+        assertTrue(isTerrainChunkInGlesSunShadowVolume(Vec3(112f, 112f, 22f), halfFlat, lightView))
+
+        // Non-finite bounds and undersized lightView conservatively return true.
+        assertTrue(isTerrainChunkInGlesSunShadowVolume(Vec3(Float.NaN, 128f, 22f), halfFlat, lightView))
+        assertTrue(isTerrainChunkInGlesSunShadowVolume(Vec3(16f, 16f, 22f), Vec3(Float.NaN, 16f, 1f), lightView))
+        assertTrue(isTerrainChunkInGlesSunShadowVolume(Vec3(16f, 16f, 22f), halfFlat, FloatArray(4)))
+    }
+
     private data class DrawLoopMetrics(
         val mapLookups: Int,
         val uniformUploads: Int,
@@ -707,5 +782,70 @@ class GlesDrawShadowStateTest {
         if (state.shouldRestoreTextureUnit0()) activeTextureCalls++
 
         return DrawLoopMetrics(0, uniformUploads, activeTextureCalls, sink)
+    }
+
+    @Test
+    fun boneUboTrackingReuploadsWhenCountChangesForSameArrayAndPersistsAcrossProgramReset() {
+        val state = GlesDrawShadowState()
+        val bonesA = FloatArray(56 * 16)
+        val bonesB = FloatArray(56 * 16)
+
+        state.beginPass(initialCullEnabled = true)
+
+        // First upload succeeds; identical (ref, count) is skipped.
+        assertTrue(state.shouldUploadBoneUbo(bonesA, 16))
+        assertFalse(state.shouldUploadBoneUbo(bonesA, 16))
+
+        // Per-program reset() does not invalidate pass-level UBO binding.
+        state.reset()
+        assertFalse(state.shouldUploadBoneUbo(bonesA, 16))
+
+        // Changing bone count for the SAME FloatArray reference must trigger re-upload.
+        assertTrue(state.shouldUploadBoneUbo(bonesA, 32))
+        assertFalse(state.shouldUploadBoneUbo(bonesA, 32))
+
+        // Changing FloatArray reference with the same count must trigger re-upload.
+        assertTrue(state.shouldUploadBoneUbo(bonesB, 32))
+        assertFalse(state.shouldUploadBoneUbo(bonesB, 32))
+
+        // Non-positive counts never upload.
+        assertFalse(state.shouldUploadBoneUbo(bonesA, 0))
+
+        // Starting a new pass invalidates UBO shadow state.
+        state.beginPass(initialCullEnabled = true)
+        assertTrue(state.shouldUploadBoneUbo(bonesB, 32))
+    }
+
+    @Test
+    fun cullFaceTrackingRestoresPassEntryStateAfterDoubleSidedItem() {
+        val state = GlesDrawShadowState()
+
+        // Opaque pass enters with GL_CULL_FACE enabled.
+        state.beginPass(initialCullEnabled = true)
+        assertTrue(state.isCullFaceEnabled)
+
+        // Single-sided item keeps culling enabled without state change.
+        assertFalse(state.shouldChangeCullFace(wantCull = true))
+        assertFalse(state.shouldRestoreCullFace())
+
+        // Double-sided item disables culling; pass exit must restore GL_CULL_FACE.
+        assertTrue(state.shouldChangeCullFace(wantCull = false))
+        assertFalse(state.isCullFaceEnabled)
+        assertFalse(state.shouldChangeCullFace(wantCull = false))
+        assertTrue(state.shouldRestoreCullFace())
+        assertTrue(state.isCullFaceEnabled)
+        assertFalse(state.shouldRestoreCullFace())
+
+        // Opaque pass that flips double-sided then back to single-sided needs no exit restore.
+        state.beginPass(initialCullEnabled = true)
+        assertTrue(state.shouldChangeCullFace(wantCull = false))
+        assertTrue(state.shouldChangeCullFace(wantCull = true))
+        assertFalse(state.shouldRestoreCullFace())
+
+        // Transparent pass enters with GL_CULL_FACE disabled and stays disabled.
+        state.beginPass(initialCullEnabled = false)
+        assertFalse(state.isCullFaceEnabled)
+        assertFalse(state.shouldChangeCullFace(wantCull = false))
+        assertFalse(state.shouldRestoreCullFace())
     }
 }

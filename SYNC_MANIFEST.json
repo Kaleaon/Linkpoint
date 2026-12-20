@@ -1,0 +1,25 @@
+{
+  "branch": "tests-only",
+  "import_build_file_count": 992,
+  "included_prefixes": [
+    "app/src/test/",
+    "app/src/androidTest/",
+    "app/src/benchmarkTest/",
+    "core/src/test/",
+    "core/src/testFixtures/",
+    "core/src/liveTest/",
+    "core/src/benchmarkTest/",
+    "core/src/settingsTest/",
+    "wear/src/test/",
+    "wear/src/androidTest/",
+    "mockgrid/",
+    "test-vectors/",
+    "tools/opensim/",
+    "tools/j2k/"
+  ],
+  "schema_version": 1,
+  "source_ref": "refs/heads/main",
+  "source_sha": "e60ae91e0bfdc50ffc45e76e0809477e5bf833ad",
+  "tests_only_file_count": 1406,
+  "tests_only_total_files": 1407
+}

@@ -15,14 +15,18 @@ import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.Outgoing
+import app.linkpoint.core.net.UdpAssetUploader
 import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.LLWearable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1051,6 +1055,555 @@ class AgentWearablesAndCofSyncTest {
 
                 session.logout()
             } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun reversedAgentWearablesUpdateDuringRunGuardedMutationReconcilesWhenGuardDrains(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val stackOutfitFolderId = UUID.fromString("00000000-0000-4000-8000-000000000198")
+            val baseShirtLinkId = UUID.fromString("33333333-0000-4000-8000-000000000301")
+            val shirt2ItemId = UUID.fromString("11111111-0000-4000-8000-000000000302")
+            val shirt2AssetId = UUID.fromString("22222222-0000-4000-8000-000000000302")
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val httpSignal = TestSignal()
+            val patchStarted = CompletableDeferred<Unit>()
+            val allowPatchFinish = CompletableDeferred<Unit>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val login = buildLogin(sim).copy(
+                inventorySkeleton = skeleton() + InventoryFolder(stackOutfitFolderId, myOutfitsId, "Stack Outfit", -1, 1),
+            )
+            val session = ViewerSession(
+                buildHttp(
+                    includeAis = true,
+                    calls = calls,
+                    signal = httpSignal,
+                    cofItemsProvider = {
+                        listOf(
+                            mapOf(
+                                "item_id" to baseShirtLinkId,
+                                "parent_id" to cofId,
+                                "name" to "Base Shirt",
+                                "type" to 24,
+                                "inv_type" to 18,
+                                "flags" to WearableType.SHIRT.code,
+                                "desc" to "",
+                                "linked_id" to shirtItemId,
+                            ),
+                        )
+                    },
+                    extraFolderItemsProvider = { folderId ->
+                        if (folderId == stackOutfitFolderId) {
+                            listOf(
+                                mapOf(
+                                    "item_id" to shirt2ItemId,
+                                    "parent_id" to stackOutfitFolderId,
+                                    "name" to "Top Shirt",
+                                    "type" to 5,
+                                    "inv_type" to 18,
+                                    "flags" to WearableType.SHIRT.code,
+                                    "desc" to "",
+                                    "asset_id" to shirt2AssetId,
+                                ),
+                            )
+                        } else {
+                            null
+                        }
+                    },
+                    onAisPatch = { url, _ ->
+                        if (url.endsWith("/item/$baseShirtLinkId")) {
+                            val _ = patchStarted.complete(Unit)
+                            allowPatchFinish.await()
+                        }
+                    },
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(login)
+                val _ = session.capabilities.awaitStateValue(what = "InventoryAPIv3 cap") { it["InventoryAPIv3"] }
+
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 1L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "5 initial wearables") { it.size == 5 }
+                session.fetchInventoryFolder(cofId)
+                session.fetchInventoryFolder(stackOutfitFolderId)
+                val _ = session.inventory.awaitState(what = "COF and stack outfit loaded") { inv ->
+                    cofId in inv.loaded && stackOutfitFolderId in inv.loaded
+                }
+
+                // wearOutfitFolder(..., replace = false) runs through runGuardedWearableLayerOrderMutation.
+                val wearDeferred = scope.async { session.wearOutfitFolder(stackOutfitFolderId, replace = false) }
+                patchStarted.await()
+
+                // Deliver a reversed AgentWearablesUpdate while the guard token is held.
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 2L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirt2ItemId, shirt2AssetId, "Top Shirt"),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "raw reversed shirt order while guard held") { worn ->
+                    worn[WearableType.SHIRT]?.map { it.itemId } == listOf(shirt2ItemId, shirtItemId)
+                }
+
+                // Release the PATCH so runGuardedWearableLayerOrderMutation finishes and drains its guard token.
+                val _ = allowPatchFinish.complete(Unit)
+                assertTrue(wearDeferred.await())
+
+                // Without any additional AgentWearablesUpdate, COF reconciliation must restore bottom-to-top order.
+                assertEquals(
+                    listOf(shirtItemId, shirt2ItemId),
+                    session.wornWearables.value[WearableType.SHIRT].orEmpty().map { it.itemId },
+                )
+            } finally {
+                val _ = allowPatchFinish.complete(Unit)
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun reversedAgentWearablesUpdateDuringSaveWearableAsCopyReconcilesWhenGuardDrains(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val baseShirtLinkId = UUID.fromString("33333333-0000-4000-8000-000000000401")
+            val shirt2LinkId = UUID.fromString("33333333-0000-4000-8000-000000000402")
+            val shirt2ItemId = UUID.fromString("11111111-0000-4000-8000-000000000402")
+            val shirt2AssetId = UUID.fromString("22222222-0000-4000-8000-000000000402")
+            val copiedShirt2ItemId = UUID.fromString("11111111-0000-4000-8000-000000000403")
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val httpSignal = TestSignal()
+            val preSyncPatchStarted = CompletableDeferred<Unit>()
+            val allowPreSyncPatchFinish = CompletableDeferred<Unit>()
+            val postSyncPatchStarted = CompletableDeferred<Unit>()
+            val allowPostSyncPatchFinish = CompletableDeferred<Unit>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val login = buildLogin(sim).copy(secureSessionId = UUID.randomUUID().toString())
+            val secureId = UUID.fromString(login.secureSessionId)
+            val session = ViewerSession(
+                buildHttp(
+                    includeAis = true,
+                    calls = calls,
+                    signal = httpSignal,
+                    cofItemsProvider = {
+                        listOf(
+                            mapOf(
+                                "item_id" to baseShirtLinkId,
+                                "parent_id" to cofId,
+                                "name" to "Base Shirt",
+                                "type" to 24,
+                                "inv_type" to 18,
+                                "flags" to WearableType.SHIRT.code,
+                                "desc" to "",
+                                "linked_id" to shirtItemId,
+                            ),
+                            mapOf(
+                                "item_id" to shirt2LinkId,
+                                "parent_id" to cofId,
+                                "name" to "Top Shirt",
+                                "type" to 24,
+                                "inv_type" to 18,
+                                "flags" to WearableType.SHIRT.code,
+                                "desc" to "",
+                                "linked_id" to shirt2ItemId,
+                            ),
+                        )
+                    },
+                    extraFolderItemsProvider = { folderId ->
+                        if (folderId == clothingFolderId) {
+                            listOf(
+                                mapOf(
+                                    "item_id" to shirtItemId,
+                                    "parent_id" to clothingFolderId,
+                                    "name" to "Base Shirt",
+                                    "type" to 5,
+                                    "inv_type" to 18,
+                                    "flags" to WearableType.SHIRT.code,
+                                    "desc" to "",
+                                    "asset_id" to shirtAssetId,
+                                ),
+                                mapOf(
+                                    "item_id" to shirt2ItemId,
+                                    "parent_id" to clothingFolderId,
+                                    "name" to "Top Shirt",
+                                    "type" to 5,
+                                    "inv_type" to 18,
+                                    "flags" to WearableType.SHIRT.code,
+                                    "desc" to "",
+                                    "asset_id" to shirt2AssetId,
+                                ),
+                            )
+                        } else {
+                            null
+                        }
+                    },
+                    onAisPatch = { url, body ->
+                        if (url.endsWith("/item/$baseShirtLinkId")) {
+                            if (body?.contains("@400") == true) {
+                                val _ = preSyncPatchStarted.complete(Unit)
+                                allowPreSyncPatchFinish.await()
+                            } else if (body?.contains("@401") == true) {
+                                val _ = postSyncPatchStarted.complete(Unit)
+                                allowPostSyncPatchFinish.await()
+                            }
+                        }
+                    },
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(login)
+                val _ = session.capabilities.awaitStateValue(what = "InventoryAPIv3 cap") { it["InventoryAPIv3"] }
+
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 1L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                            WornWearable(WearableType.SHIRT, shirt2ItemId, shirt2AssetId, "Top Shirt"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "2 initial worn shirts") { worn ->
+                    worn[WearableType.SHIRT]?.map { it.itemId } == listOf(shirtItemId, shirt2ItemId)
+                }
+                session.fetchInventoryFolder(cofId)
+                session.fetchInventoryFolder(clothingFolderId)
+                val _ = session.inventory.awaitState(what = "COF and clothing loaded") { inv ->
+                    cofId in inv.loaded && clothingFolderId in inv.loaded
+                }
+
+                val copyResponder = scope.launch {
+                    val createBody = sim.awaitPacket(Msg.CreateInventoryItem)
+                    val created = parseCreateInventoryItem(createBody)
+                    sim.inject(
+                        encodeUpdateCreateInventoryItem(
+                            agentId = sim.agent,
+                            transactionId = created.transactionId,
+                            callbackId = created.callbackId,
+                            item = InventoryItem(
+                                id = copiedShirt2ItemId,
+                                parentId = created.folderId,
+                                name = created.name,
+                                assetType = created.assetType,
+                                invType = created.invType,
+                                description = created.description,
+                                assetId = null,
+                                flags = created.wearableType,
+                                creatorId = sim.agent,
+                                ownerId = sim.agent,
+                                baseMask = InventoryItem.PERM_ALL,
+                                ownerMask = InventoryItem.PERM_ALL,
+                                nextOwnerMask = created.nextOwnerMask,
+                            ),
+                        ),
+                    )
+                    val reqBody = sim.awaitPacket(Msg.AssetUploadRequest)
+                    val rr = WireReader(reqBody)
+                    val txId = rr.uuid()
+                    val assetType = rr.u8()
+                    val expectedAsset = UdpAssetUploader.deriveAssetId(txId, secureId)
+                    sim.inject(
+                        Outgoing(
+                            Msg.AssetUploadComplete,
+                            WireWriter().uuid(expectedAsset).u8(assetType).bool(true).toByteArray(),
+                            true,
+                        ),
+                    )
+                    val updBody = sim.awaitPacket(Msg.UpdateInventoryItem)
+                    val upd = parseUpdateInventoryItem(updBody)
+                    sim.inject(
+                        encodeUpdateCreateInventoryItem(
+                            agentId = sim.agent,
+                            transactionId = upd.headerTransactionId,
+                            callbackId = upd.callbackId,
+                            item = InventoryItem(
+                                id = upd.itemId,
+                                parentId = upd.parentId,
+                                name = upd.name,
+                                assetType = upd.assetType,
+                                invType = upd.invType,
+                                description = upd.description,
+                                assetId = expectedAsset,
+                                flags = upd.flags,
+                                creatorId = sim.agent,
+                                ownerId = sim.agent,
+                                baseMask = InventoryItem.PERM_ALL,
+                                ownerMask = InventoryItem.PERM_ALL,
+                            ),
+                        ),
+                    )
+                }
+
+                val saveDeferred = scope.async {
+                    session.saveWearableAsCopy(
+                        wearableType = WearableType.SHIRT,
+                        wearable = LLWearable.createDefault(WearableType.SHIRT, "Top Shirt"),
+                        newName = "Top Shirt Copy",
+                        itemId = shirt2ItemId,
+                    )
+                }
+
+                // Pause inside syncWearableCofLinks and inject a concurrent reorder so saveWearableAsCopy
+                // enters its post-sync syncWearableLayerOrder block for [copiedShirt2ItemId, shirtItemId].
+                preSyncPatchStarted.await()
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 2L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirt2ItemId, shirt2AssetId, "Top Shirt"),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "concurrent reorder during syncWearableCofLinks") { worn ->
+                    worn[WearableType.SHIRT]?.map { it.itemId } == listOf(shirt2ItemId, shirtItemId)
+                }
+                val _ = allowPreSyncPatchFinish.complete(Unit)
+
+                // Now paused inside saveWearableAsCopy's post-sync syncWearableLayerOrder while its guard token is held.
+                // Deliver a reversed AgentWearablesUpdate ([shirtItemId, copiedShirt2ItemId]).
+                postSyncPatchStarted.await()
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 3L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                            WornWearable(WearableType.SHIRT, copiedShirt2ItemId, shirt2AssetId, "Top Shirt Copy"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "raw reversed shirt order while saveWearableAsCopy guard held") { worn ->
+                    worn[WearableType.SHIRT]?.map { it.itemId } == listOf(shirtItemId, copiedShirt2ItemId)
+                }
+
+                // Release the post-sync PATCH so saveWearableAsCopy drains its guard token.
+                val _ = allowPostSyncPatchFinish.complete(Unit)
+                val savedCopy = saveDeferred.await()
+                copyResponder.join()
+                assertEquals(copiedShirt2ItemId, savedCopy.itemId)
+
+                // Without any additional AgentWearablesUpdate, COF reconciliation must restore [copiedShirt2ItemId, shirtItemId].
+                assertEquals(
+                    listOf(copiedShirt2ItemId, shirtItemId),
+                    session.wornWearables.value[WearableType.SHIRT].orEmpty().map { it.itemId },
+                )
+            } finally {
+                val _ = allowPreSyncPatchFinish.complete(Unit)
+                val _ = allowPostSyncPatchFinish.complete(Unit)
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun overlappingGuardTokensSuppressReconcileUntilFinalTokenDrains(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val baseShirtLinkId = UUID.fromString("33333333-0000-4000-8000-000000000501")
+            val basePantsLinkId = UUID.fromString("33333333-0000-4000-8000-000000000502")
+            val shirt2ItemId = UUID.fromString("11111111-0000-4000-8000-000000000502")
+            val shirt2AssetId = UUID.fromString("22222222-0000-4000-8000-000000000502")
+            val pants1ItemId = UUID.fromString("11111111-0000-4000-8000-000000000503")
+            val pants1AssetId = UUID.fromString("22222222-0000-4000-8000-000000000503")
+            val pants2ItemId = UUID.fromString("11111111-0000-4000-8000-000000000504")
+            val pants2AssetId = UUID.fromString("22222222-0000-4000-8000-000000000504")
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val httpSignal = TestSignal()
+            val shirtPatchStarted = CompletableDeferred<Unit>()
+            val allowShirtPatchFinish = CompletableDeferred<Unit>()
+            val pantsPatchStarted = CompletableDeferred<Unit>()
+            val allowPantsPatchFinish = CompletableDeferred<Unit>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(
+                    includeAis = true,
+                    calls = calls,
+                    signal = httpSignal,
+                    cofItemsProvider = {
+                        listOf(
+                            mapOf(
+                                "item_id" to baseShirtLinkId,
+                                "parent_id" to cofId,
+                                "name" to "Base Shirt",
+                                "type" to 24,
+                                "inv_type" to 18,
+                                "flags" to WearableType.SHIRT.code,
+                                "desc" to "",
+                                "linked_id" to shirtItemId,
+                            ),
+                            mapOf(
+                                "item_id" to basePantsLinkId,
+                                "parent_id" to cofId,
+                                "name" to "Base Pants",
+                                "type" to 24,
+                                "inv_type" to 18,
+                                "flags" to WearableType.PANTS.code,
+                                "desc" to "",
+                                "linked_id" to pants1ItemId,
+                            ),
+                        )
+                    },
+                    onAisPatch = { url, _ ->
+                        when {
+                            url.endsWith("/item/$baseShirtLinkId") -> {
+                                val _ = shirtPatchStarted.complete(Unit)
+                                allowShirtPatchFinish.await()
+                            }
+
+                            url.endsWith("/item/$basePantsLinkId") -> {
+                                val _ = pantsPatchStarted.complete(Unit)
+                                allowPantsPatchFinish.await()
+                            }
+                        }
+                    },
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitStateValue(what = "InventoryAPIv3 cap") { it["InventoryAPIv3"] }
+
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 1L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                            WornWearable(WearableType.PANTS, pants1ItemId, pants1AssetId, "Base Pants"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "6 initial wearables") { it.size == 6 }
+                session.fetchInventoryFolder(cofId)
+                val _ = session.inventory.awaitState(what = "COF loaded with base shirt and pants") { inv ->
+                    cofId in inv.loaded && inv.items[cofId].orEmpty().size == 2
+                }
+
+                val topShirt = InventoryItem(
+                    id = shirt2ItemId,
+                    parentId = clothingFolderId,
+                    name = "Top Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = shirt2AssetId,
+                    flags = WearableType.SHIRT.code,
+                )
+                val topPants = InventoryItem(
+                    id = pants2ItemId,
+                    parentId = clothingFolderId,
+                    name = "Top Pants",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = pants2AssetId,
+                    flags = WearableType.PANTS.code,
+                )
+
+                // Start mutation 1 (shirt stack) and wait until its guard token is held in-flight.
+                assertTrue(session.wearItem(topShirt, replace = false))
+                shirtPatchStarted.await()
+
+                // Enqueue mutation 2 (pants stack) while mutation 1 is still active so two guard tokens overlap.
+                assertTrue(session.wearItem(topPants, replace = false))
+
+                // Deliver a reversed AgentWearablesUpdate for both slots while both guard tokens are held.
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 2L,
+                        wearables = listOf(
+                            WornWearable(WearableType.SHAPE, shapeItemId, shapeAssetId),
+                            WornWearable(WearableType.SKIN, skinItemId, skinAssetId),
+                            WornWearable(WearableType.HAIR, hairItemId, hairAssetId),
+                            WornWearable(WearableType.EYES, eyesItemId, eyesAssetId),
+                            WornWearable(WearableType.SHIRT, shirt2ItemId, shirt2AssetId, "Top Shirt"),
+                            WornWearable(WearableType.SHIRT, shirtItemId, shirtAssetId, "Base Shirt"),
+                            WornWearable(WearableType.PANTS, pants2ItemId, pants2AssetId, "Top Pants"),
+                            WornWearable(WearableType.PANTS, pants1ItemId, pants1AssetId, "Base Pants"),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "raw reversed shirt and pants while overlapping guards held") { worn ->
+                    worn[WearableType.SHIRT]?.map { it.itemId } == listOf(shirt2ItemId, shirtItemId) &&
+                        worn[WearableType.PANTS]?.map { it.itemId } == listOf(pants2ItemId, pants1ItemId)
+                }
+
+                // Release mutation 1's PATCH; mutation 1 finishes and releases token 1, then mutation 2 begins.
+                val _ = allowShirtPatchFinish.complete(Unit)
+                pantsPatchStarted.await()
+
+                // Token 2 is still held, so COF reconciliation must remain suppressed even though shirt COF is normalized.
+                assertEquals(
+                    "Reconciliation must stay suppressed while overlapping guard token 2 is still held",
+                    listOf(shirt2ItemId, shirtItemId),
+                    session.wornWearables.value[WearableType.SHIRT].orEmpty().map { it.itemId },
+                )
+
+                // Release mutation 2's PATCH so the final guard token drains.
+                val _ = allowPantsPatchFinish.complete(Unit)
+
+                // Without any additional AgentWearablesUpdate, both slots must reconcile to COF order.
+                val _ = session.wornWearables.awaitState(what = "both shirt and pants reconciled after final guard drains") { worn ->
+                    worn[WearableType.SHIRT]?.map { it.itemId } == listOf(shirtItemId, shirt2ItemId) &&
+                        worn[WearableType.PANTS]?.map { it.itemId } == listOf(pants1ItemId, pants2ItemId)
+                }
+            } finally {
+                val _ = allowShirtPatchFinish.complete(Unit)
+                val _ = allowPantsPatchFinish.complete(Unit)
+                session.logout()
                 scope.cancel()
             }
         }

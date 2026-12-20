@@ -1,6 +1,9 @@
 package app.linkpoint.viewer.world
 
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import app.linkpoint.core.scene.CameraLookPreferences
 import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import org.junit.Assert.assertEquals
@@ -184,7 +187,7 @@ class ViewportTouchControllerTest {
     @Test
     fun twoFingerParallelDragEntersFreePanAndUpdatesFreeOffsetWithoutTurningYaw() {
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             distance = 10f
             yaw = 0.4f
         }
@@ -226,7 +229,7 @@ class ViewportTouchControllerTest {
     @Test
     fun pinchZoomWithSmallMidpointDriftPreservesOrbitAndEntersMouselook() {
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             distance = 2.0f
         }
         val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
@@ -253,7 +256,7 @@ class ViewportTouchControllerTest {
     @Test
     fun twoFingerPanInMouselookNeverEntersFreePan() {
         val rig = CameraRig().apply {
-            mode = CameraMode.MOUSELOOK
+            selectMode(CameraMode.MOUSELOOK)
             distance = CameraRig.MIN_DISTANCE
         }
         val controller = ViewportTouchController(cameraRig = rig, touchSlopPx = 16f)
@@ -278,7 +281,7 @@ class ViewportTouchControllerTest {
     @Test
     fun hudEditModeIsolatesTwoFingerPanFromCameraRig() {
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             distance = 8.0f
         }
         var pinchCalls = 0
@@ -310,7 +313,7 @@ class ViewportTouchControllerTest {
     @Test
     fun thirdPointerHandoffDoesNotJumpCameraFreeOffset() {
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             distance = 10f
             yaw = 0f
         }
@@ -350,7 +353,7 @@ class ViewportTouchControllerTest {
     @Test
     fun secondaryPointerHudGrabCancelsActiveViewportDragWithoutCameraJumpOrTap() {
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             distance = 10f
             yaw = 0.25f
         }
@@ -471,6 +474,77 @@ class ViewportTouchControllerTest {
     }
 
     @Test
+    fun stylusPrimarySideButtonOpensContextMenuWithoutOrbitingOrClicking() {
+        val rig = CameraRig().apply {
+            yaw = 0.25f
+            pitch = 0.10f
+            distance = 6.0f
+        }
+        val contextClicks = mutableListOf<Pair<Float, Float>>()
+        var fallbackTapCount = 0
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            onFallbackTap = { _, _, _ -> fallbackTapCount++ },
+            onStylusPrimaryButton = { _, x, y ->
+                contextClicks += x to y
+                true
+            },
+        )
+        val view = RecordingView()
+
+        // Press with TOOL_TYPE_STYLUS + BUTTON_STYLUS_PRIMARY, drag far past touch slop, then release.
+        controller.dispatchDown(
+            v = view,
+            pointerId = 0,
+            x = 320f,
+            y = 480f,
+            eventTimeMs = 1_000L,
+            toolType = MotionEvent.TOOL_TYPE_STYLUS,
+            buttonState = MotionEvent.BUTTON_STYLUS_PRIMARY,
+        )
+        controller.dispatchMove(view, viewHeight = 1000) { if (it == 0) 460f to 620f else null }
+        controller.dispatchUp(view, pointerId = 0, x = 460f, y = 620f, eventTimeMs = 1_060L)
+
+        assertEquals(listOf(320f to 480f), contextClicks)
+        assertEquals(0.25f, rig.yaw, 1e-5f)
+        assertEquals(0.10f, rig.pitch, 1e-5f)
+        assertEquals(6.0f, rig.distance, 1e-5f)
+        assertEquals(0, view.performClickCount)
+        assertEquals(0, fallbackTapCount)
+
+        // TOOL_TYPE_ERASER + BUTTON_STYLUS_PRIMARY also opens context menu without orbiting.
+        controller.dispatchDown(
+            v = view,
+            pointerId = 1,
+            x = 150f,
+            y = 220f,
+            eventTimeMs = 2_000L,
+            toolType = MotionEvent.TOOL_TYPE_ERASER,
+            buttonState = MotionEvent.BUTTON_STYLUS_PRIMARY,
+        )
+        controller.dispatchUp(view, pointerId = 1, x = 150f, y = 220f, eventTimeMs = 2_040L)
+        assertEquals(listOf(320f to 480f, 150f to 220f), contextClicks)
+        assertEquals(0, view.performClickCount)
+
+        // Normal stylus drag without side button still orbits camera normally.
+        controller.dispatchDown(
+            v = view,
+            pointerId = 2,
+            x = 300f,
+            y = 300f,
+            eventTimeMs = 3_000L,
+            toolType = MotionEvent.TOOL_TYPE_STYLUS,
+            buttonState = 0,
+        )
+        controller.dispatchMove(view, viewHeight = 1000) { if (it == 2) 340f to 300f else null }
+        controller.dispatchMove(view, viewHeight = 1000) { if (it == 2) 420f to 300f else null }
+        controller.dispatchUp(view, pointerId = 2, x = 420f, y = 300f, eventTimeMs = 3_120L)
+        assertTrue(rig.yaw != 0.25f)
+        assertEquals(2, contextClicks.size)
+    }
+
+    @Test
     fun doubleTapDefersAndSuppressesSingleTapPerformClick() {
         val rig = CameraRig()
         var fallbackTapCount = 0
@@ -583,5 +657,133 @@ class ViewportTouchControllerTest {
         assertEquals(1, hudGrabUpCount)
         assertTrue(scheduled.isEmpty())
         assertEquals(0, doubleTapCount)
+    }
+
+    @Test
+    fun gizmoGrabCapturesPointerIdAndFallsThroughToCameraOrbitOnMiss() {
+        val rig = CameraRig().apply { yaw = 0.25f }
+        var gizmoIntercept = true
+        val moveCoords = mutableListOf<Pair<Float, Float>>()
+        var lastToolType = -1
+        var grabUpCount = 0
+        var grabCancelCount = 0
+        val controller = ViewportTouchController(
+            cameraRig = rig,
+            touchSlopPx = 16f,
+            onGizmoGrabDown = { _, _, _, toolType ->
+                lastToolType = toolType
+                gizmoIntercept
+            },
+            onGizmoGrabMove = { _, x, y -> moveCoords += x to y },
+            onGizmoGrabUp = { _, _, _ -> grabUpCount++ },
+            onGizmoGrabCancel = { grabCancelCount++ },
+        )
+        val view = RecordingView()
+
+        // 1. Hit on gizmo claims pointer, forwards toolType & moves without mutating camera yaw, and ignores secondary pointer.
+        controller.dispatchDown(
+            v = view,
+            pointerId = 5,
+            x = 300f,
+            y = 400f,
+            eventTimeMs = 1_000L,
+            toolType = MotionEvent.TOOL_TYPE_STYLUS,
+        )
+        assertTrue(controller.isPointerGestureActive)
+        assertEquals(MotionEvent.TOOL_TYPE_STYLUS, lastToolType)
+        controller.dispatchPointerDown(view, pointerId = 6, x = 500f, y = 400f, eventTimeMs = 1_010L)
+        controller.dispatchMove(view, viewHeight = 1000) { pid ->
+            when (pid) {
+                5 -> 340f to 410f
+                6 -> 540f to 410f
+                else -> null
+            }
+        }
+        assertEquals(listOf(340f to 410f), moveCoords)
+        assertEquals(0.25f, rig.yaw, 1e-5f)
+
+        // Lifting non-owner pointer does not release gizmo grab; lifting owner releases it.
+        controller.dispatchPointerUp(view, pointerId = 6, x = 540f, y = 410f, eventTimeMs = 1_020L)
+        assertEquals(0, grabUpCount)
+        assertTrue(controller.isPointerGestureActive)
+        controller.dispatchUp(view, pointerId = 5, x = 340f, y = 410f, eventTimeMs = 1_030L)
+        assertEquals(1, grabUpCount)
+        assertFalse(controller.isPointerGestureActive)
+
+        // 2. Cancel during gizmo grab invokes onGizmoGrabCancel cleanly.
+        controller.dispatchDown(view, pointerId = 7, x = 300f, y = 400f, eventTimeMs = 2_000L)
+        controller.dispatchCancel()
+        assertEquals(1, grabCancelCount)
+        assertFalse(controller.isPointerGestureActive)
+
+        // 3. Miss on gizmo falls through to normal camera orbit.
+        gizmoIntercept = false
+        controller.dispatchDown(view, pointerId = 8, x = 100f, y = 100f, eventTimeMs = 3_000L)
+        controller.dispatchMove(view, viewHeight = 1000) { if (it == 8) 140f to 100f else null }
+        controller.dispatchMove(view, viewHeight = 1000) { if (it == 8) 200f to 100f else null }
+        controller.dispatchUp(view, pointerId = 8, x = 200f, y = 100f, eventTimeMs = 3_080L)
+        assertTrue("Missed gizmo drag must still orbit the camera", rig.yaw != 0.25f)
+        assertEquals(1, grabUpCount)
+    }
+
+    @Test
+    fun singleFingerTouchDragAndAltPrimaryMouseOrbitApplyLookPreferences() {
+        val baseTouchRig = CameraRig().apply {
+            yaw = 0f
+            pitch = 0.2f
+        }
+        val invertedTouchRig = CameraRig().apply {
+            yaw = 0f
+            pitch = 0.2f
+            lookPreferences = CameraLookPreferences(sensitivity = 2.0f, invertX = true, invertY = true)
+        }
+        val baseTouchController = ViewportTouchController(cameraRig = baseTouchRig, touchSlopPx = 8f)
+        val invertedTouchController = ViewportTouchController(cameraRig = invertedTouchRig, touchSlopPx = 8f)
+
+        for (controller in listOf(baseTouchController, invertedTouchController)) {
+            controller.handlePointerDown(pointerId = 0, x = 200f, y = 200f, eventTimeMs = 1_000L)
+            controller.handlePointersMove { pid -> if (pid == 0) 220f to 200f else null }
+            controller.handlePointersMove { pid -> if (pid == 0) 260f to 230f else null }
+        }
+
+        val baseYawDelta = baseTouchRig.yaw
+        val basePitchDelta = baseTouchRig.pitch - 0.2f
+        assertTrue(baseYawDelta != 0f)
+        assertTrue(basePitchDelta != 0f)
+        assertEquals(-baseYawDelta * 2.0f, invertedTouchRig.yaw, 1e-4f)
+        assertEquals(-basePitchDelta * 2.0f, invertedTouchRig.pitch - 0.2f, 1e-4f)
+
+        // Desktop Alt+Primary orbit must apply identical sensitivity and X/Y inversion.
+        val baseMouseRig = CameraRig().apply {
+            yaw = 0f
+            pitch = 0.2f
+        }
+        val invertedMouseRig = CameraRig().apply {
+            yaw = 0f
+            pitch = 0.2f
+            lookPreferences = CameraLookPreferences(sensitivity = 2.0f, invertX = true, invertY = true)
+        }
+        val baseMouseController = ViewportTouchController(cameraRig = baseMouseRig, touchSlopPx = 8f)
+        val invertedMouseController = ViewportTouchController(cameraRig = invertedMouseRig, touchSlopPx = 8f)
+
+        val view = RecordingView()
+        for (controller in listOf(baseMouseController, invertedMouseController)) {
+            assertTrue(
+                controller.dispatchMouseDown(
+                    v = view,
+                    pointerId = 0,
+                    x = 200f,
+                    y = 200f,
+                    buttonState = MotionEvent.BUTTON_PRIMARY,
+                    metaState = KeyEvent.META_ALT_ON,
+                ),
+            )
+            controller.dispatchMouseMove(x = 240f, y = 230f)
+        }
+
+        assertEquals(CameraMode.FOCUS, baseMouseRig.mode)
+        assertEquals(CameraMode.FOCUS, invertedMouseRig.mode)
+        assertEquals(-baseMouseRig.yaw * 2.0f, invertedMouseRig.yaw, 1e-4f)
+        assertEquals(-(baseMouseRig.pitch - 0.2f) * 2.0f, invertedMouseRig.pitch - 0.2f, 1e-4f)
     }
 }

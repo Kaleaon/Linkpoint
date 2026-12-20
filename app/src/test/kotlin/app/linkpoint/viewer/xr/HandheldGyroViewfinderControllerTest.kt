@@ -115,7 +115,7 @@ class HandheldGyroViewfinderControllerTest {
     @Test
     fun recenterZeroesCurrentPoseAndResetsFilterState() {
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             yaw = 1.0f
             pitch = 0.2f
             beginGyroViewfinder()

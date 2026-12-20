@@ -564,6 +564,7 @@ class AttachmentProtocolAndNameValueTest {
                 val oldExplicitLocalId = 301L
                 val oldDefaultLocalId = 302L
                 session.scene.putForTest(SimObject(localId = avatarLocalId, fullId = sim.agent, pcode = PCode.AVATAR))
+                settleInitialLoginTransition(sim, session)
                 session.scene.putForTest(
                     SimObject(
                         localId = oldExplicitLocalId,
@@ -669,6 +670,7 @@ class AttachmentProtocolAndNameValueTest {
                 val otherAvatarLocalId = 999L
                 val worldObjLocalId = 4501L
                 session.scene.putForTest(SimObject(localId = avatarLocalId, fullId = sim.agent, pcode = PCode.AVATAR))
+                settleInitialLoginTransition(sim, session)
                 session.scene.putForTest(SimObject(localId = otherAvatarLocalId, fullId = UUID.randomUUID(), pcode = PCode.AVATAR))
                 session.scene.putForTest(SimObject(localId = worldObjLocalId, fullId = worldObjFullId, parentId = 0L))
 
@@ -748,6 +750,7 @@ class AttachmentProtocolAndNameValueTest {
                 val worldChildLocalId = 4601L
 
                 session.scene.putForTest(SimObject(localId = avatarLocalId, fullId = sim.agent, pcode = PCode.AVATAR))
+                settleInitialLoginTransition(sim, session)
                 session.scene.putForTest(
                     SimObject(
                         localId = wornRootLocalId,
@@ -841,6 +844,7 @@ class AttachmentProtocolAndNameValueTest {
                 val scriptedLocalId = 501L
                 val otherAttachLocalId = 502L
                 session.scene.putForTest(SimObject(localId = avatarLocalId, fullId = sim.agent, pcode = PCode.AVATAR))
+                settleInitialLoginTransition(sim, session)
                 session.scene.putForTest(SimObject(localId = otherAvatarLocalId, fullId = UUID.randomUUID(), pcode = PCode.AVATAR))
                 session.scene.putForTest(
                     SimObject(
@@ -1300,6 +1304,26 @@ class AttachmentProtocolAndNameValueTest {
             timeoutMs: Int,
             maxResponseBytes: Int,
         ): HttpResponse = HttpResponse(404, ByteArray(0))
+    }
+
+    private suspend fun settleInitialLoginTransition(sim: AttachmentFakeSim, session: ViewerSession) {
+        val body = WireWriter()
+            .uuid(sim.agent)
+            .bool(false)
+            .bin2(ByteArray(0)) // TextureEntry
+            .u8(0) // VisualParam count
+            .u8(1) // AppearanceData count
+            .u8(1) // AppearanceVersion
+            .s32(1) // cofVersion
+            .u32(0L) // Flags
+            .u8(1) // AppearanceHover count
+            .vec3(0f, 0f, 0f)
+            .u8(0) // attachments count
+            .toByteArray()
+        sim.inject(Outgoing(Msg.AvatarAppearance, body, true))
+        val _ = session.attachmentStateReconciler.regionTransitionActive.awaitState(
+            what = "initial login transition finalized",
+        ) { !it }
     }
 
     private fun setInventoryItems(session: ViewerSession, items: Map<UUID, List<InventoryItem>>) {

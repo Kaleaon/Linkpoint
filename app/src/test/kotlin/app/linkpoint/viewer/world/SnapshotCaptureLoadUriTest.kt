@@ -28,6 +28,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileNotFoundException
+import kotlin.io.encoding.Base64
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = TestLinkpointApp::class)
@@ -117,6 +118,12 @@ class SnapshotCaptureLoadUriTest {
                 "Thumbnail data URI must be a JPEG data URI",
                 result.thumbnailDataUri.startsWith("data:image/jpeg;base64,"),
             )
+            val thumbB64 = result.thumbnailDataUri.substringAfter("base64,")
+            assertTrue("Thumbnail base64 must not contain line breaks", !thumbB64.contains('\n') && !thumbB64.contains('\r'))
+            val decodedThumbBytes = Base64.Mime.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(thumbB64)
+            val decodedThumbBmp = BitmapFactory.decodeByteArray(decodedThumbBytes, 0, decodedThumbBytes.size)
+            assertNotNull("Decoded thumbnail bytes must be a valid JPEG bitmap", decodedThumbBmp)
+            decodedThumbBmp?.recycle()
             assertEquals(2, provider.openCalls)
 
             val decoded = BitmapFactory.decodeByteArray(result.jpegBytes, 0, result.jpegBytes.size)

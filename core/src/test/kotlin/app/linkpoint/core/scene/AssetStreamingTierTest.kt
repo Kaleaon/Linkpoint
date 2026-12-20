@@ -594,4 +594,214 @@ class AssetStreamingTierTest {
             tightResponseScope.cancel()
         }
     }
+
+    @Test
+    fun updateTierLimitsDowngradesAllSixFetchersWithoutDeadlockingActiveRequests() = runBlocking {
+        val activeMeshDownloads = AtomicInteger(0)
+        val peakMeshDownloads = AtomicInteger(0)
+        val startedInitial = CountDownLatch(3)
+        val releaseInitial = CompletableDeferred<Unit>()
+        val startedAfterDowngrade = CountDownLatch(2)
+        val releaseAfterDowngrade = CompletableDeferred<Unit>()
+        val meshBytes = twoLodMeshAsset()
+        val initialIds = List(3) { UUID.randomUUID() }.toSet()
+        val postDowngradeIds = List(4) { UUID.randomUUID() }
+        val recordedMaxBytes = CopyOnWriteArrayList<Int>()
+
+        val http = StubHttp(
+            onGet = { url, maxResponseBytes ->
+                recordedMaxBytes += maxResponseBytes
+                val inFlight = activeMeshDownloads.incrementAndGet()
+                peakMeshDownloads.accumulateAndGet(inFlight, ::maxOf)
+                try {
+                    val isInitial = initialIds.any { it.toString() in url }
+                    if (isInitial) {
+                        startedInitial.countDown()
+                        releaseInitial.await()
+                    } else {
+                        startedAfterDowngrade.countDown()
+                        releaseAfterDowngrade.await()
+                    }
+                    HttpResponse(200, meshBytes)
+                } finally {
+                    activeMeshDownloads.decrementAndGet()
+                }
+            },
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val cap = { "https://sim.example/cap" }
+            val mesh = MeshFetcher.forStreamingTier(AssetStreamingTier.STANDARD, http, scope, cap)
+            val sculpt = SculptFetcher.forStreamingTier(AssetStreamingTier.STANDARD, http, scope, cap)
+            val material = MaterialFetcher.forStreamingTier(AssetStreamingTier.STANDARD, http, scope, cap)
+            val legacy = LegacyMaterialFetcher.forStreamingTier(AssetStreamingTier.STANDARD, http, scope, cap)
+            val anim = AnimFetcher.forStreamingTier(AssetStreamingTier.STANDARD, http, scope, cap)
+            val sound = SoundFetcher.forStreamingTier(AssetStreamingTier.STANDARD, http, scope, cap)
+
+            // Start 3 concurrent normal mesh downloads under STANDARD (6 permits).
+            val initialJobs = initialIds.map { id -> mesh.request(id)!! }
+            assertTrue("initial 3 mesh downloads must enter http.get", startedInitial.await(5, TimeUnit.SECONDS))
+
+            // Downgrade all six fetchers while requests are actively in flight.
+            mesh.updateTierLimits(AssetStreamingTier.CONSTRAINED)
+            sculpt.updateTierLimits(AssetStreamingTier.CONSTRAINED)
+            material.updateTierLimits(AssetStreamingTier.CONSTRAINED)
+            legacy.updateTierLimits(AssetStreamingTier.CONSTRAINED)
+            anim.updateTierLimits(AssetStreamingTier.CONSTRAINED)
+            sound.updateTierLimits(AssetStreamingTier.CONSTRAINED)
+
+            assertEquals(AssetStreamingTier.CONSTRAINED.meshMaxConcurrent, mesh.maxConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.meshMaxPriorityConcurrent, mesh.maxPriorityConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.meshMaxDecodeConcurrent, mesh.maxDecodeConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.meshMaxPriorityDecodeConcurrent, mesh.maxPriorityDecodeConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.meshMaxResponseBytes, mesh.maxResponseBytes)
+            assertEquals(AssetStreamingTier.CONSTRAINED.meshMaxInflatedBytes, mesh.maxInflatedBytes)
+
+            assertEquals(AssetStreamingTier.CONSTRAINED.sculptMaxConcurrent, sculpt.maxConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.sculptMaxPriorityConcurrent, sculpt.maxPriorityConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.sculptMaxResponseBytes, sculpt.maxResponseBytes)
+            assertEquals(AssetStreamingTier.CONSTRAINED.sculptMaxSourcePixels, sculpt.maxSourcePixels)
+
+            assertEquals(AssetStreamingTier.CONSTRAINED.materialMaxConcurrent, material.maxConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.materialMaxPriorityConcurrent, material.maxPriorityConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.materialMaxResponseBytes, material.maxResponseBytes)
+
+            assertEquals(AssetStreamingTier.CONSTRAINED.legacyMaterialMaxConcurrent, legacy.maxConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.legacyMaterialMaxBatchSize, legacy.maxBatchSize)
+            assertEquals(AssetStreamingTier.CONSTRAINED.legacyMaterialMaxResponseBytes, legacy.maxResponseBytes)
+
+            assertEquals(AssetStreamingTier.CONSTRAINED.animMaxConcurrent, anim.maxConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.animMaxPriorityConcurrent, anim.maxPriorityConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.animMaxResponseBytes, anim.maxResponseBytes)
+
+            assertEquals(AssetStreamingTier.CONSTRAINED.soundMaxConcurrent, sound.maxConcurrent)
+            assertEquals(AssetStreamingTier.CONSTRAINED.soundMaxBytesPerSound, sound.maxBytesPerSound)
+
+            // In-flight requests must finish cleanly without cancellation or deadlock.
+            releaseInitial.complete(Unit)
+            for (job in initialJobs) {
+                assertTrue("in-flight mesh download must succeed after downgrade", withTimeout(5_000) { job.await() }.isSuccess)
+            }
+
+            // Subsequent downloads must respect the lowered CONSTRAINED concurrency cap (2) and 16 MiB response cap.
+            peakMeshDownloads.set(0)
+            recordedMaxBytes.clear()
+            val postJobs = postDowngradeIds.map { id -> mesh.request(id)!! }
+            assertTrue("2 post-downgrade mesh downloads must enter http.get", startedAfterDowngrade.await(5, TimeUnit.SECONDS))
+            assertEquals("CONSTRAINED cap must bound active downloads to 2", 2, activeMeshDownloads.get())
+            releaseAfterDowngrade.complete(Unit)
+            for (job in postJobs) {
+                assertTrue("post-downgrade mesh download must succeed", withTimeout(5_000) { job.await() }.isSuccess)
+            }
+            assertTrue("Peak concurrency after downgrade must stay <= 2 (was ${peakMeshDownloads.get()})", peakMeshDownloads.get() <= 2)
+            assertTrue(
+                "Post-downgrade mesh requests must pass 16 MiB maxResponseBytes",
+                recordedMaxBytes.isNotEmpty() && recordedMaxBytes.all { it == AssetStreamingTier.CONSTRAINED.meshMaxResponseBytes },
+            )
+
+            // Upgrading back to STANDARD restores full limits.
+            mesh.updateTierLimits(AssetStreamingTier.STANDARD)
+            assertEquals(AssetStreamingTier.STANDARD.meshMaxConcurrent, mesh.maxConcurrent)
+            assertEquals(AssetStreamingTier.STANDARD.meshMaxInflatedBytes, mesh.maxInflatedBytes)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun updateCacheLimitsEvictsOldestEntriesAcrossLegacyMaterialsAnimationsAndSounds() = runBlocking {
+        val animBytes = AnimDecoder.encode(
+            KeyframeAnim(
+                version = 1,
+                subVersion = 0,
+                basePriority = 3,
+                duration = 1.0f,
+                emoteName = "",
+                loopInPoint = 0f,
+                loopOutPoint = 1.0f,
+                loop = false,
+                easeInDuration = 0.1f,
+                easeOutDuration = 0.1f,
+                handPose = 0,
+                joints = emptyList(),
+            ),
+        )
+        // Minimal valid Ogg Vorbis identification header + eos page for OggInfo.parse.
+        val oggPage = buildMinimalOggVorbisBytes()
+        val legacyResponse = "<llsd><array></array></llsd>".toByteArray(Charsets.UTF_8)
+
+        val http = StubHttp(
+            onGet = { url, _ ->
+                when {
+                    "animation_id=" in url -> HttpResponse(200, animBytes)
+                    "sound_id=" in url -> HttpResponse(200, oggPage)
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            },
+            onPost = { _, _ -> HttpResponse(200, legacyResponse) },
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val cap = { "https://sim.example/cap" }
+            val legacy = LegacyMaterialFetcher(http, scope, cap, maxEntries = 10, batchDelayMs = 0L)
+            val legacyIds = List(4) { UUID.randomUUID() }
+            for (id in legacyIds) legacy.request(id)
+            withTimeout(5_000) {
+                while (legacy.cachedCount < 4) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(4, legacy.cachedCount)
+            legacy.updateCacheLimits(maxEntries = 2)
+            assertEquals(2, legacy.maxEntries)
+            assertEquals(2, legacy.cachedCount)
+
+            val anim = AnimFetcher(http, scope, cap, maxCachedBytes = 1024L * 1024L)
+            val animIds = List(3) { UUID.randomUUID() }
+            for (id in animIds) {
+                assertTrue(withTimeout(5_000) { anim.request(id)!!.await() }.isSuccess)
+            }
+            assertNotNull(anim.peek(animIds[0]))
+            anim.updateCacheLimits(maxCachedBytes = 1L)
+            assertEquals(1L, anim.maxCachedBytes)
+            assertNull("Evicted animation must no longer be cached", anim.peek(animIds[0]))
+
+            val sound = SoundFetcher(http, scope, cap, maxCacheBytes = 1024L * 1024L)
+            val soundIds = List(3) { UUID.randomUUID() }
+            for (id in soundIds) {
+                assertTrue(withTimeout(5_000) { sound.fetch(id) }.isSuccess)
+            }
+            assertNotNull(sound.peek(soundIds[0]))
+            sound.updateCacheLimits(maxCacheBytes = 1L)
+            assertEquals(1L, sound.maxCacheBytes)
+            assertNull("Evicted sound must no longer be cached", sound.peek(soundIds[0]))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun buildMinimalOggVorbisBytes(): ByteArray {
+        val vorbisId = ByteArray(30)
+        vorbisId[0] = 1
+        "vorbis".toByteArray(Charsets.US_ASCII).copyInto(vorbisId, 1)
+        // channels = 1 at offset 11, sampleRate = 44100 (LE) at offset 12..15
+        vorbisId[11] = 1
+        vorbisId[12] = (44100 and 0xFF).toByte()
+        vorbisId[13] = ((44100 ushr 8) and 0xFF).toByte()
+        vorbisId[14] = ((44100 ushr 16) and 0xFF).toByte()
+        vorbisId[15] = ((44100 ushr 24) and 0xFF).toByte()
+        val page = ByteArray(27 + 1 + vorbisId.size)
+        "OggS".toByteArray(Charsets.US_ASCII).copyInto(page, 0)
+        page[4] = 0 // version
+        page[5] = 0x06 // BOS | EOS
+        // granulePos = 44100 (1 second) at offset 6..13
+        page[6] = (44100 and 0xFF).toByte()
+        page[7] = ((44100 ushr 8) and 0xFF).toByte()
+        page[26] = 1 // 1 segment
+        page[27] = vorbisId.size.toByte()
+        vorbisId.copyInto(page, 28)
+        return page
+    }
 }

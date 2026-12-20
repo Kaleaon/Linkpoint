@@ -112,6 +112,31 @@ class WorldRadialPieMenuTest {
     }
 
     @Test
+    fun resolveRadialPieSlicesKeepsTouchAndSitBlockedStatesDistinct() {
+        val byAction = resolveRadialPieSlices(
+            isAvatar = false,
+            hasTargetId = true,
+            isSelfAvatar = false,
+            hasOwnerProfileId = true,
+            canPerformWorldInventoryActions = true,
+            isMuted = false,
+            touchBlockedByRlva = true,
+            sitBlockedByRlva = true,
+            touchRlvaBlockedState = "Touch blocked by RLVa (max 1.5 m)",
+            sitRlvaBlockedState = "Sit blocked by RLVa (max 2.5 m)",
+        ).associateBy { it.action }
+
+        assertEquals(
+            "Touch blocked by RLVa (max 1.5 m)",
+            byAction.getValue(RadialPieAction.TOUCH).stateDescription,
+        )
+        assertEquals(
+            "Sit blocked by RLVa (max 2.5 m)",
+            byAction.getValue(RadialPieAction.SIT).stateDescription,
+        )
+    }
+
+    @Test
     fun resolveRadialPieSlicesDisablesObjectOnlySlicesOnAvatarsWithoutRemovingWedges() {
         val otherAvatarSlices = resolveRadialPieSlices(
             isAvatar = true,
@@ -174,5 +199,36 @@ class WorldRadialPieMenuTest {
     fun resolveWorldPickPresentationRespectsRadialPiePreference() {
         assertEquals(WorldPickPresentation.RADIAL_PIE, resolveWorldPickPresentation(radialPieMenuEnabled = true))
         assertEquals(WorldPickPresentation.ACTION_SHEET, resolveWorldPickPresentation(radialPieMenuEnabled = false))
+    }
+
+    @Test
+    fun computeRadialPieGeometryScalesWithFontScaleAndClampsToViewport() {
+        val g10 = computeRadialPieGeometry(viewportWidthDp = 400f, viewportHeightDp = 800f, fontScale = 1.0f)
+        val g15 = computeRadialPieGeometry(viewportWidthDp = 400f, viewportHeightDp = 800f, fontScale = 1.5f)
+        val g20 = computeRadialPieGeometry(viewportWidthDp = 400f, viewportHeightDp = 800f, fontScale = 2.0f)
+
+        assertEquals(1.0f, g10.scaleFactor, 0.001f)
+        assertEquals(216f, g10.ringDiameterDp.value, 0.01f)
+        assertEquals(90f, g10.hubDiameterDp.value, 0.01f)
+        assertEquals(52f, g10.sliceTargetDp.value, 0.01f)
+
+        assertTrue("1.5x geometry must scale above 1.0x", g15.ringDiameterDp > g10.ringDiameterDp)
+        assertTrue("1.5x slice targets must scale above 1.0x", g15.sliceTargetDp > g10.sliceTargetDp)
+        assertTrue("1.5x hub must scale above 1.0x", g15.hubDiameterDp > g10.hubDiameterDp)
+        assertTrue("2.0x ring must clamp inside 400dp viewport with 8dp edge pads", g20.ringDiameterDp.value <= 384f)
+
+        val compact20 = computeRadialPieGeometry(viewportWidthDp = 320f, viewportHeightDp = 640f, fontScale = 2.0f)
+        assertTrue("2.0x ring must clamp inside 320dp viewport with 8dp edge pads", compact20.ringDiameterDp.value <= 304f)
+        assertTrue("Compact 2.0x slice target must still scale above base 52dp", compact20.sliceTargetDp.value > 52f)
+    }
+
+    @Test
+    fun computeClampedPillLeftPxCentersMeasuredPillAndClampsToEdges() {
+        // Centered around x = 200 with 220px wide pill -> left = 90px
+        assertEquals(90f, computeClampedPillLeftPx(centerXPx = 200f, pillWidthPx = 220f, viewportWidthPx = 400f, edgePadPx = 8f), 0.01f)
+        // Near left edge clamps to edgePadPx = 8
+        assertEquals(8f, computeClampedPillLeftPx(centerXPx = 50f, pillWidthPx = 220f, viewportWidthPx = 400f, edgePadPx = 8f), 0.01f)
+        // Near right edge clamps to 400 - 220 - 8 = 172
+        assertEquals(172f, computeClampedPillLeftPx(centerXPx = 380f, pillWidthPx = 220f, viewportWidthPx = 400f, edgePadPx = 8f), 0.01f)
     }
 }

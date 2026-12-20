@@ -1,9 +1,11 @@
 package app.linkpoint.viewer.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.UUID
 
 /**
  * Contract tests for the dedicated Avatar Health recovery sheet, World Tools entry chip,
@@ -26,7 +28,7 @@ class AvatarHealthUiContractTest {
         assertTrue(
             "World Tools menu must include Avatar Health chip",
             worldScreen.contains("world_avatar_health_chip") &&
-                worldScreen.contains("activeTool = ActiveWorldTool.AVATAR_HEALTH"),
+                worldScreen.contains("onClick = { onSelectTool(ActiveWorldTool.AVATAR_HEALTH) }"),
         )
         assertTrue(
             "WorldScreen modal sheet must render AvatarHealthSheet",
@@ -80,5 +82,31 @@ class AvatarHealthUiContractTest {
         val gles = readAppSource("src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt")
         assertTrue("Filament WorldRenderer must implement resetAvatarSkeleton", filament.contains("override fun resetAvatarSkeleton("))
         assertTrue("GLES GlesWorldRenderer must implement resetAvatarSkeleton", gles.contains("override fun resetAvatarSkeleton("))
+    }
+
+    @Test
+    fun avatarHealthDetachGuardBlocksOfflineSessionBusyAndActiveFolderSwap() {
+        val activeFolderId = UUID.fromString("00000000-0000-4000-8000-000000000801")
+        val idleBusy = InventoryActionLogic.isOutfitMutationBusy(
+            isSessionOutfitMutationBusy = false,
+            activeOutfitOperationFolderId = null,
+        )
+        val sessionBusy = InventoryActionLogic.isOutfitMutationBusy(
+            isSessionOutfitMutationBusy = true,
+            activeOutfitOperationFolderId = null,
+        )
+        val folderBusy = InventoryActionLogic.isOutfitMutationBusy(
+            isSessionOutfitMutationBusy = false,
+            activeOutfitOperationFolderId = activeFolderId,
+        )
+
+        assertFalse(idleBusy)
+        assertTrue(sessionBusy)
+        assertTrue(folderBusy)
+
+        assertTrue(InventoryActionLogic.canMutateOutfit(isConnected = true, isOutfitMutationBusy = idleBusy))
+        assertFalse(InventoryActionLogic.canMutateOutfit(isConnected = false, isOutfitMutationBusy = idleBusy))
+        assertFalse(InventoryActionLogic.canMutateOutfit(isConnected = true, isOutfitMutationBusy = sessionBusy))
+        assertFalse(InventoryActionLogic.canMutateOutfit(isConnected = true, isOutfitMutationBusy = folderBusy))
     }
 }

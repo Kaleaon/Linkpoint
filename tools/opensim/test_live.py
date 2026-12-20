@@ -1,10 +1,13 @@
 import hashlib
+import http.server
 import importlib.util
 import os
 import ssl
 import stat
+import subprocess
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.error
 import zipfile
@@ -682,6 +685,231 @@ class DownloadVerificationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(SystemExit):
                     mod.prepare_big_oar(cache=tmp)
+
+    def test_preflight_404_and_410_fail_fast_and_failover_to_mirror(self):
+        payload = b"verified mirror payload after preflight failover"
+        digest = sha256_bytes(payload)
+        for status_code in (404, 410):
+            with self.subTest(status_code=status_code):
+                urls = [
+                    f"https://missing-{status_code}.invalid/OAR-Furniture_Vault(1X1).tgz",
+                    "https://mirror-ok.invalid/OAR-Furniture_Vault(1X1).tgz",
+                ]
+                with tempfile.TemporaryDirectory() as tmp:
+                    dest = os.path.join(tmp, live.BIG_OAR_FILENAME)
+                    preflight_urls = []
+                    download_urls = []
+
+                    def fake_run(cmd, **kwargs):
+                        url = cmd[-1]
+                        preflight_urls.append(url)
+                        code = str(status_code) if url == urls[0] else "200"
+                        return subprocess.CompletedProcess(cmd, 0, stdout=code, stderr="")
+
+                    def fake_curl(cmd):
+                        url = cmd[-1]
+                        download_urls.append(url)
+                        out_path = cmd[cmd.index("-o") + 1]
+                        with open(out_path, "wb") as f:
+                            f.write(payload)
+                        return 0
+
+                    with mock.patch.object(live.shutil, "which", return_value="/usr/bin/curl"), \
+                         mock.patch.object(live.subprocess, "run", side_effect=fake_run), \
+                         mock.patch.object(live.subprocess, "call", side_effect=fake_curl), \
+                         mock.patch.object(live.time, "sleep") as mock_sleep, \
+                         mock.patch.object(live, "log") as mock_log:
+                        result = live.download(urls, dest, digest)
+
+                    self.assertEqual(result, dest)
+                    self.assertEqual(preflight_urls, urls)
+                    self.assertEqual(download_urls, [urls[1]])
+                    mock_sleep.assert_not_called()
+                    with open(dest, "rb") as f:
+                        self.assertEqual(f.read(), payload)
+                    logged = " ".join(" ".join(map(str, call.args)) for call in mock_log.call_args_list)
+                    self.assertIn(f"non-retryable HTTP {status_code}", logged)
+                    self.assertIn(urls[0], logged)
+
+    def test_preflight_405_method_not_allowed_falls_through_to_download(self):
+        payload = b"head rejected but get succeeded"
+        digest = sha256_bytes(payload)
+        url = "https://get-only.invalid/OAR-Furniture_Vault(1X1).tgz"
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, live.BIG_OAR_FILENAME)
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout="405", stderr="")
+
+            def fake_curl(cmd):
+                out_path = cmd[cmd.index("-o") + 1]
+                with open(out_path, "wb") as f:
+                    f.write(payload)
+                return 0
+
+            with mock.patch.object(live.shutil, "which", return_value="/usr/bin/curl"), \
+                 mock.patch.object(live.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(live.subprocess, "call", side_effect=fake_curl) as mock_call:
+                result = live.download(url, dest, digest)
+
+            self.assertEqual(result, dest)
+            self.assertEqual(mock_call.call_count, 1)
+
+    def test_urllib_404_and_410_fail_fast_and_failover_to_mirror(self):
+        payload = b"verified urllib mirror payload"
+        digest = sha256_bytes(payload)
+        for status_code in (404, 410):
+            with self.subTest(status_code=status_code):
+                urls = [
+                    f"https://missing-{status_code}.invalid/oar.tgz",
+                    "https://mirror-ok.invalid/oar.tgz",
+                ]
+                with tempfile.TemporaryDirectory() as tmp:
+                    dest = os.path.join(tmp, live.BIG_OAR_FILENAME)
+                    seen_urls = []
+
+                    class FakeResponse:
+                        def __init__(self, data):
+                            self._pos = 0
+                            self._data = data
+
+                        def read(self, n=-1):
+                            if self._pos >= len(self._data):
+                                return b""
+                            if n < 0:
+                                chunk = self._data[self._pos:]
+                                self._pos = len(self._data)
+                                return chunk
+                            chunk = self._data[self._pos:self._pos + n]
+                            self._pos += len(chunk)
+                            return chunk
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            return False
+
+                    def fake_urlopen(url, timeout=None):
+                        seen_urls.append(url)
+                        if url == urls[0]:
+                            raise urllib.error.HTTPError(url, status_code, "Missing", hdrs=None, fp=None)
+                        return FakeResponse(payload)
+
+                    with mock.patch.object(live.shutil, "which", return_value=None), \
+                         mock.patch.object(live.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                         mock.patch.object(live.time, "sleep") as mock_sleep:
+                        result = live.download(urls, dest, digest)
+
+                    self.assertEqual(result, dest)
+                    self.assertEqual(seen_urls, urls)
+                    mock_sleep.assert_not_called()
+                    with open(dest, "rb") as f:
+                        self.assertEqual(f.read(), payload)
+
+    def test_all_urls_failing_preflight_emits_actionable_error_with_statuses_and_var_name(self):
+        expected_digest = sha256_bytes(b"expected oar")
+        urls = [
+            "https://mirror1.invalid/OAR-Furniture_Vault(1X1).tgz",
+            "https://github.invalid/Kaleaon/Linkpoint-Android/releases/download/opensim-oar-furniture-vault-497ff7cb/OAR-Furniture_Vault(1X1).tgz",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, live.BIG_OAR_FILENAME)
+
+            def fake_run(cmd, **kwargs):
+                url = cmd[-1]
+                code = "410" if url == urls[0] else "404"
+                return subprocess.CompletedProcess(cmd, 0, stdout=code, stderr="")
+
+            with mock.patch.object(live.shutil, "which", return_value="/usr/bin/curl"), \
+                 mock.patch.object(live.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(live.subprocess, "call") as mock_call, \
+                 mock.patch.object(live.time, "sleep") as mock_sleep:
+                with self.assertRaises(SystemExit) as ctx:
+                    live.download(urls, dest, expected_digest)
+
+            msg = str(ctx.exception)
+            mock_call.assert_not_called()
+            mock_sleep.assert_not_called()
+            self.assertIn(urls[0], msg)
+            self.assertIn(urls[1], msg)
+            self.assertIn("HTTP 410", msg)
+            self.assertIn("HTTP 404", msg)
+            self.assertIn("OPENSIM_BIG_OAR_MIRROR_URLS", msg)
+
+    def test_real_http_server_404_preflight_skips_retries_and_fails_over(self):
+        if not live.shutil.which("curl"):
+            self.skipTest("curl is required for local HTTP server preflight test")
+
+        payload = b"real-http-mirror-oar-payload"
+        digest = sha256_bytes(payload)
+        requests_log = []
+
+        class OarHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                requests_log.append(("HEAD", self.path))
+                if self.path == "/missing.tgz":
+                    self.send_response(404)
+                    self.end_headers()
+                elif self.path == "/mirror.tgz":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                else:
+                    self.send_response(410)
+                    self.end_headers()
+
+            def do_GET(self):
+                requests_log.append(("GET", self.path))
+                if self.path == "/mirror.tgz":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OarHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            missing_url = f"{base}/missing.tgz"
+            mirror_url = f"{base}/mirror.tgz"
+
+            # 1) 404 primary skips GET/retry and fails over to 200 mirror.
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = os.path.join(tmp, live.BIG_OAR_FILENAME)
+                result = live.download([missing_url, mirror_url], dest, digest)
+                self.assertEqual(result, dest)
+                with open(dest, "rb") as f:
+                    self.assertEqual(f.read(), payload)
+
+            self.assertEqual(
+                requests_log,
+                [("HEAD", "/missing.tgz"), ("HEAD", "/mirror.tgz"), ("GET", "/mirror.tgz")],
+            )
+
+            # 2) Deliberate 404-only URL skips retry and prints HTTP 404 + OPENSIM_BIG_OAR_MIRROR_URLS.
+            requests_log.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = os.path.join(tmp, live.BIG_OAR_FILENAME)
+                with self.assertRaises(SystemExit) as ctx:
+                    live.download([missing_url], dest, digest)
+
+            msg = str(ctx.exception)
+            self.assertEqual(requests_log, [("HEAD", "/missing.tgz")])
+            self.assertIn(missing_url, msg)
+            self.assertIn("HTTP 404", msg)
+            self.assertIn("OPENSIM_BIG_OAR_MIRROR_URLS", msg)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 class SafeZipExtractionTests(unittest.TestCase):

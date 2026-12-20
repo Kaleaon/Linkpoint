@@ -1,6 +1,11 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
@@ -9,6 +14,7 @@ import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -25,6 +31,9 @@ import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -112,8 +121,16 @@ class InventoryHeaderAndFilterSheetUiTest {
         composeRule.onNodeWithText("My Favorite Outfits").performClick()
         composeRule.waitForIdle()
 
-        // Header shows folder title, Multi-select, and overflow menu; creation controls are not inline.
+        // Header shows folder title, Multi-select, Layout toggle, direct New Folder, and overflow menu.
         composeRule.onNodeWithTag("inventory_multi_select_toggle")
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithTag("inventory_layout_mode_toggle")
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithTag("inventory_toolbar_new_folder")
             .assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
@@ -237,5 +254,180 @@ class InventoryHeaderAndFilterSheetUiTest {
         composeRule.onNodeWithTag("inventory_recent_window_last_7d").assertIsDisplayed()
         composeRule.onNodeWithTag("inventory_sort_toggle").assertExists()
         composeRule.onNodeWithTag("inventory_filters_button").assertExists()
+    }
+
+    @Test
+    fun layoutModeToggleSwitchesBetweenListAndGridAndPersistsAcrossReopen() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.prefs.inventoryLayoutMode = InventoryLayoutMode.LIST.prefValue
+        setSessionInventory(host.session, sampleState())
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        var compositionKey by mutableIntStateOf(0)
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                key(compositionKey) {
+                    InventoryScreen(host = host)
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_content_list").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_content_grid").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_layout_mode_toggle")
+            .assertContentDescriptionEquals("Switch to grid view")
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(InventoryLayoutMode.GRID.prefValue, host.prefs.inventoryLayoutMode)
+        composeRule.onNodeWithTag("inventory_content_grid").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_content_list").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_layout_mode_toggle")
+            .assertContentDescriptionEquals("Switch to list view")
+        composeRule.onNodeWithTag("inventory_grid_folder_$folderId").assertIsDisplayed()
+
+        // Re-open InventoryScreen from scratch and confirm saved GRID preference is restored.
+        composeRule.runOnIdle { compositionKey++ }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_content_grid").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_content_list").assertDoesNotExist()
+
+        // Toggle back to LIST and confirm persistence.
+        composeRule.onNodeWithTag("inventory_layout_mode_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEquals(InventoryLayoutMode.LIST.prefValue, host.prefs.inventoryLayoutMode)
+        composeRule.onNodeWithTag("inventory_content_list").assertIsDisplayed()
+    }
+
+    @Test
+    fun gridModeSupportsFolderNavigationAndMultiSelect() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.prefs.inventoryLayoutMode = InventoryLayoutMode.GRID.prefValue
+        setSessionInventory(host.session, sampleState())
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Tap folder card in grid mode to navigate into subfolder.
+        composeRule.onNodeWithTag("inventory_grid_folder_$folderId").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_grid_item_${clothingItem.id}").assertIsDisplayed()
+
+        // Enter multi-select and toggle item card selection.
+        composeRule.onNodeWithTag("inventory_multi_select_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_multi_select_toolbar").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_grid_item_${clothingItem.id}").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_bulk_action_bar").assertIsDisplayed()
+    }
+
+    @Test
+    fun quickRecentsStripTapsWithoutLeavingFolderCollapsesAndHidesOnOtherTabs() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.prefs.inventoryLayoutMode = InventoryLayoutMode.LIST.prefValue
+        host.prefs.inventoryRecentsStripCollapsed = false
+        val nowSec = (System.currentTimeMillis() / 1000L).toInt()
+        val recentClothingItem = clothingItem.copy(creationDate = nowSec - 60)
+        val recentState = sampleState().copy(
+            items = linkedMapOf(
+                folderId to listOf(recentClothingItem, scriptItem),
+                trashId to listOf(trashedScriptItem),
+            ),
+        )
+        setSessionInventory(host.session, recentState)
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Strip is visible on ALL tab with non-empty recent items.
+        composeRule.onNodeWithTag("inventory_quick_recents_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_quick_recents_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_quick_recent_tile_${clothingItem.id}")
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(62.dp)
+
+        // Navigate into subfolder, tap a recent tile, verify primary tap runs without leaving folder.
+        composeRule.onNodeWithText("My Favorite Outfits").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_quick_recent_tile_${clothingItem.id}").performClick()
+        composeRule.waitForIdle()
+        // Clothing primary tap opens the item action sheet while keeping the current folder context.
+        assertTrue(composeRule.onAllNodesWithText("My Favorite Outfits").fetchSemanticsNodes().isNotEmpty())
+
+        // Collapse and expand the strip and verify preference persistence.
+        composeRule.onNodeWithTag("inventory_quick_recents_toggle").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertTrue(host.prefs.inventoryRecentsStripCollapsed)
+        composeRule.onNodeWithTag("inventory_quick_recents_row").assertDoesNotExist()
+
+        composeRule.onNodeWithTag("inventory_quick_recents_toggle").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertFalse(host.prefs.inventoryRecentsStripCollapsed)
+        composeRule.onNodeWithTag("inventory_quick_recents_row").assertIsDisplayed()
+
+        // Strip is hidden on RECENT, WORN, INBOX, and LIBRARY tabs.
+        for (subView in listOf("recent", "worn", "inbox", "library")) {
+            composeRule.runOnIdle {
+                host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, subView)
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("inventory_quick_recents_strip").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun directToolbarNewFolderOpensDialogDirectlyAndHidesInReadOnlyContexts() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        host.prefs.inventoryLayoutMode = InventoryLayoutMode.LIST.prefValue
+        setSessionInventory(host.session, sampleState())
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Tap direct New Folder toolbar button -> opens New Folder dialog directly without create sheet.
+        composeRule.onNodeWithTag("inventory_toolbar_new_folder")
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_create_menu_sheet").assertDoesNotExist()
+        composeRule.onNodeWithText("New Folder").assertIsDisplayed()
+        composeRule.onNodeWithText("Cancel").performClick()
+        composeRule.waitForIdle()
+
+        // Navigate to Trash -> direct New Folder button is hidden.
+        composeRule.onNodeWithText("Trash").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_toolbar_new_folder").assertDoesNotExist()
+
+        // Switch to Library -> direct New Folder button is hidden.
+        composeRule.runOnIdle {
+            host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "library")
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inventory_toolbar_new_folder").assertDoesNotExist()
     }
 }

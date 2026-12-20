@@ -40,7 +40,9 @@ class EditHistoryStackTest {
         assertEquals(3, stack.undoCount)
 
         assertEquals(2, stack.undo())
+        assertEquals(3, stack.nextRedo)
         assertEquals(1, stack.undo())
+        assertEquals(2, stack.nextRedo)
         assertTrue(stack.canUndo)
         assertTrue(stack.canRedo)
         assertEquals(1, stack.undoCount)
@@ -48,11 +50,13 @@ class EditHistoryStackTest {
 
         // Redo restores forward branch.
         assertEquals(2, stack.redo())
+        assertEquals(3, stack.nextRedo)
         assertEquals(1, stack.redoCount)
 
         // Pushing a new edit truncates the remaining redo branch (3).
         stack.push(99)
         assertFalse("New edit must truncate redo branch", stack.canRedo)
+        assertNull(stack.nextRedo)
         assertEquals(0, stack.redoCount)
         assertEquals(99, stack.current)
         assertEquals(2, stack.undo())
@@ -90,6 +94,63 @@ class EditHistoryStackTest {
         assertFalse(stack.canUndo)
         assertFalse(stack.canRedo)
         assertNull(stack.current)
+    }
+
+    @Test
+    fun recordTransitionSeedsDivergentBeforeSnapshotOnNonEmptyStack() {
+        val stack = EditHistoryStack<String>(maxCapacity = 10)
+        stack.recordTransition("A", "B")
+        assertEquals("B", stack.current)
+        assertEquals(1, stack.undoCount)
+
+        // Consecutive non-divergent transition pushes only `after`.
+        stack.recordTransition("B", "C")
+        assertEquals("C", stack.current)
+        assertEquals(2, stack.undoCount)
+
+        // Out-of-history mutation changes state from "C" to "C_mirrored", then next edit goes to "D".
+        stack.recordTransition("C_mirrored", "D")
+        assertEquals("D", stack.current)
+        assertEquals(4, stack.undoCount)
+
+        // First undo restores divergent `before` ("C_mirrored").
+        assertEquals("C_mirrored", stack.undo())
+        // Second undo restores the prior snapshot ("C").
+        assertEquals("C", stack.undo())
+        assertEquals("B", stack.undo())
+        assertEquals("A", stack.undo())
+        assertFalse(stack.canUndo)
+
+        // Redo walks forward through all states including both "C" and "C_mirrored".
+        assertEquals("B", stack.redo())
+        assertEquals("C", stack.redo())
+        assertEquals("C_mirrored", stack.redo())
+        assertEquals("D", stack.redo())
+        assertFalse(stack.canRedo)
+    }
+
+    @Test
+    fun recordTransitionDivergentTruncatesRedoBranchAndRespectsCapacity() {
+        val stack = EditHistoryStack<String>(maxCapacity = 3)
+        stack.recordTransition("A", "B")
+        stack.recordTransition("B", "C")
+        assertEquals("B", stack.undo())
+        assertTrue(stack.canRedo)
+
+        // Divergent transition truncates redo branch ("C") and seeds "B_alt" before "D".
+        stack.recordTransition("B_alt", "D")
+        assertFalse("Divergent transition must truncate redo branch", stack.canRedo)
+        assertEquals("D", stack.current)
+        assertEquals(3, stack.undoCount)
+
+        // On a full stack (maxCapacity = 3, entries = [A, B, B_alt, D]), another divergent
+        // transition pushes 2 snapshots and evicts oldest entries to keep undoCount <= maxCapacity.
+        stack.recordTransition("D_alt", "E")
+        assertEquals(3, stack.undoCount)
+        assertEquals("D_alt", stack.undo())
+        assertEquals("D", stack.undo())
+        assertEquals("B_alt", stack.undo())
+        assertFalse("Oldest entries must be evicted to preserve maxCapacity", stack.canUndo)
     }
 
     @Test
@@ -203,7 +264,9 @@ class EditHistoryStackTest {
 
         // Failed sync must NOT clear history.
         controller.onSyncStarted()
-        controller.onSyncStateChanged(AppearanceSyncState.Failed("Timeout"))
+        controller.onSyncStateChanged(
+            AppearanceSyncState.Failed(app.linkpoint.core.model.AppearanceSyncFailureReason.GridBakeRequestFailed("Timeout")),
+        )
         assertTrue("Failed grid sync must preserve undo history", controller.canUndo.value)
 
         // Successful grid sync clears history.

@@ -5,6 +5,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
+import app.linkpoint.core.model.ConnectionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -320,6 +321,58 @@ class ParcelAudioMediaSessionTest {
                 musicConfigured = true,
                 mediaConfigured = false,
                 masterMuted = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `reconnect continuity retains FGS media state across reconnect until parcel arrives or reconnect ends`() {
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = true,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.DISCONNECTED,
+                hasParcelData = false,
+            ),
+        )
+        assertTrue(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.CONNECTED,
+                hasParcelData = false,
+            ),
+        )
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = true,
+                connectionState = ConnectionState.CONNECTED,
+                hasParcelData = true,
+            ),
+        )
+        assertFalse(
+            ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+                musicConfigured = false,
+                mediaConfigured = false,
+                masterMuted = false,
+                wasContinuityActive = true,
+                reconnectContinuityActive = false,
+                awaitingPostReconnectParcel = false,
+                connectionState = ConnectionState.DISCONNECTED,
+                hasParcelData = false,
             ),
         )
     }

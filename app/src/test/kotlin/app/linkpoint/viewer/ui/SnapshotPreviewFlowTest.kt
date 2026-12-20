@@ -90,6 +90,8 @@ class SnapshotPreviewFlowTest {
     fun j2kUploadDimensionsClampToPowerOfTwoWithin1024() {
         assertEquals(1024 to 512, SnapshotCapture.computeJ2kUploadDimensions(1920, 1080, SnapshotResolution.HD_1080P))
         assertEquals(1024 to 1024, SnapshotCapture.computeJ2kUploadDimensions(1920, 1080, SnapshotResolution.SQUARE_1080))
+        assertEquals(1024 to 1024, SnapshotCapture.computeJ2kUploadDimensions(1920, 1080, SnapshotResolution.PORTRAIT_4_5))
+        assertEquals(512 to 1024, SnapshotCapture.computeJ2kUploadDimensions(1920, 1080, SnapshotResolution.VERTICAL_9_16))
         assertEquals(1024 to 1024, SnapshotCapture.computeJ2kUploadDimensions(1920, 1080, SnapshotResolution.HI_RES_2K))
         assertEquals(512 to 1024, SnapshotCapture.computeJ2kUploadDimensions(1080, 2400, SnapshotResolution.NATIVE))
     }

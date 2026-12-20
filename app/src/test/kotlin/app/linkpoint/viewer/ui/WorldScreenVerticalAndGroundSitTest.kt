@@ -124,4 +124,71 @@ class WorldScreenVerticalAndGroundSitTest {
             sheetSrc.substring(dialogStandIdx, dialogSitIdx).contains("else if (targetId != null)"),
         )
     }
+
+    @Test
+    fun flyChipGatingSyncsWithConnectionStateAndRlvaFlyLock() {
+        // Connected and allowed -> enabled, not locked
+        assertTrue(isFlyChipEnabled(isConnected = true, isFlying = false, rlvaCanFly = true))
+        assertFalse(isFlyChipRlvaLocked(isFlying = false, rlvaCanFly = true))
+
+        // Connected, grounded, and @fly=n -> disabled and RLVa-locked
+        assertFalse(isFlyChipEnabled(isConnected = true, isFlying = false, rlvaCanFly = false))
+        assertTrue(isFlyChipRlvaLocked(isFlying = false, rlvaCanFly = false))
+
+        // Connected, already flying, and @fly=n applied mid-flight -> stays enabled so user can land
+        assertTrue(isFlyChipEnabled(isConnected = true, isFlying = true, rlvaCanFly = false))
+        assertFalse(isFlyChipRlvaLocked(isFlying = true, rlvaCanFly = false))
+
+        // Disconnected -> always disabled regardless of flight or RLVa state
+        assertFalse(isFlyChipEnabled(isConnected = false, isFlying = false, rlvaCanFly = true))
+        assertFalse(isFlyChipEnabled(isConnected = false, isFlying = true, rlvaCanFly = true))
+        assertFalse(isFlyChipEnabled(isConnected = false, isFlying = true, rlvaCanFly = false))
+    }
+
+    @Test
+    fun standUpButtonGatingSyncsWithConnectionStateAndRlvaUnsitLock() {
+        assertTrue(isStandUpButtonEnabled(isConnected = true, rlvaCanUnsit = true))
+        assertFalse(isStandUpButtonEnabled(isConnected = true, rlvaCanUnsit = false))
+        assertFalse(isStandUpButtonEnabled(isConnected = false, rlvaCanUnsit = true))
+        assertFalse(isStandUpButtonEnabled(isConnected = false, rlvaCanUnsit = false))
+    }
+
+    @Test
+    fun sitChipGatingSyncsWithConnectionStateAndRlvaLocks() {
+        // Connected and allowed (standing or seated on an object) -> enabled, not locked
+        assertTrue(isSitChipEnabled(isConnected = true, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true))
+        assertFalse(isSitChipRlvaLocked(isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true))
+        assertTrue(isSitChipEnabled(isConnected = true, isSeated = true, rlvaCanSitGround = true, rlvaCanUnsit = true))
+        assertFalse(isSitChipRlvaLocked(isSeated = true, rlvaCanSitGround = true, rlvaCanUnsit = true))
+
+        // Connected, standing, and @unsit=n -> stays enabled and unlocked (ground sit does not require unsitting)
+        assertTrue(isSitChipEnabled(isConnected = true, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = false))
+        assertFalse(isSitChipRlvaLocked(isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = false))
+
+        // Connected, seated, and @unsit=n -> disabled and RLVa-locked
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = true, rlvaCanSitGround = true, rlvaCanUnsit = false))
+        assertTrue(isSitChipRlvaLocked(isSeated = true, rlvaCanSitGround = true, rlvaCanUnsit = false))
+
+        // Connected and @sit=n/@sitground=n -> disabled and RLVa-locked regardless of seated/unsit state
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = false, rlvaCanSitGround = false, rlvaCanUnsit = true))
+        assertTrue(isSitChipRlvaLocked(isSeated = false, rlvaCanSitGround = false, rlvaCanUnsit = true))
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = true, rlvaCanSitGround = false, rlvaCanUnsit = true))
+        assertTrue(isSitChipRlvaLocked(isSeated = true, rlvaCanSitGround = false, rlvaCanUnsit = true))
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = true, rlvaCanSitGround = false, rlvaCanUnsit = false))
+        assertTrue(isSitChipRlvaLocked(isSeated = true, rlvaCanSitGround = false, rlvaCanUnsit = false))
+
+        // Disconnected -> always disabled regardless of seated or RLVa state
+        assertFalse(isSitChipEnabled(isConnected = false, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true))
+        assertFalse(isSitChipEnabled(isConnected = false, isSeated = true, rlvaCanSitGround = true, rlvaCanUnsit = true))
+        assertFalse(isSitChipEnabled(isConnected = false, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = false))
+        assertFalse(isSitChipEnabled(isConnected = false, isSeated = true, rlvaCanSitGround = true, rlvaCanUnsit = false))
+        assertFalse(isSitChipEnabled(isConnected = false, isSeated = false, rlvaCanSitGround = false, rlvaCanUnsit = true))
+
+        // Airborne (flying, falling, or jumping) -> disabled, without RLVa lock state when RLVa allows ground sit
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true, isFlying = true))
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true, isFalling = true))
+        assertFalse(isSitChipEnabled(isConnected = true, isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true, isJumping = true))
+        assertFalse(isSitChipRlvaLocked(isSeated = false, rlvaCanSitGround = true, rlvaCanUnsit = true))
+        assertTrue(isSitChipRlvaLocked(isSeated = false, rlvaCanSitGround = false, rlvaCanUnsit = true))
+    }
 }

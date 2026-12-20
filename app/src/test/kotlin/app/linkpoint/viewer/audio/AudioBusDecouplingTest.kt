@@ -4,6 +4,7 @@ import app.linkpoint.core.BackgroundPowerProfile
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.voice.VoiceSessionState
 import app.linkpoint.viewer.ConnectionNotificationInfo
+import app.linkpoint.viewer.ViewerService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,7 +111,7 @@ class AudioBusDecouplingTest {
     @Test
     fun localUiSoundsHasNoStereoTestEntryOrPanSynthesis() {
         val names = UiSoundEffect.entries.map { it.name }
-        assertFalse("UiSoundEffect must not contain STEREO_TEST", names.contains("STEREO_TEST"))
+        assertFalse("UiSoundEffect must not contain STEREO_TEST", "STEREO_TEST" in names)
 
         val src = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/audio/LocalUiSounds.kt").readText()
         assertFalse("LocalUiSounds must not reference STEREO_TEST", src.contains("STEREO_TEST"))
@@ -130,7 +131,9 @@ class AudioBusDecouplingTest {
             assertNull(SoundController.playStereoPanTest(soundDisabled, scope) { val _ = invocations.incrementAndGet() })
             assertNull(SoundController.playStereoPanTest(zeroVolume, scope) { val _ = invocations.incrementAndGet() })
 
-            Thread.sleep(100L)
+            // Each call returned null before any launch (the effective-volume gate
+            // precedes scope.launch in playStereoPanTest), so no job exists that
+            // could invoke playback later; no negative-window sleep is needed.
             assertEquals(0, invocations.get())
         } finally {
             scope.cancel()
@@ -200,24 +203,44 @@ class AudioBusDecouplingTest {
         val uiSection = src.substringAfter("item(key = \"local_ui_sounds\")")
             .substringBefore("item(key = \"parcel_media\")")
 
+        // The stereo test chip lives in SpatialAndRadarControlsSection, which is
+        // invoked only from inside local_3d_sounds; follow the extraction instead
+        // of requiring the chip inline in the section slice.
+        val spatialSection = src.substringAfter("private fun SpatialAndRadarControlsSection(")
+            .substringBefore("fun SoundScreen(")
         assertTrue(
-            "sound_test_stereo must render inside local_3d_sounds",
-            threeDSection.contains("testTag(\"sound_test_stereo\")"),
+            "local_3d_sounds must render SpatialAndRadarControlsSection",
+            threeDSection.contains("SpatialAndRadarControlsSection("),
         )
+        assertEquals(
+            "SpatialAndRadarControlsSection must be invoked exactly once (inside local_3d_sounds)",
+            1,
+            src.split("SpatialAndRadarControlsSection(").size - 2,
+        )
+        val missingSpatialMarkers = listOf(
+            "testTag(\"sound_test_stereo\")",
+            "host.soundController.playStereoPanTest()",
+        ).filterNot { spatialSection.contains(it) }
         assertTrue(
-            "sound_test_stereo must call host.soundController.playStereoPanTest()",
-            threeDSection.contains("host.soundController.playStereoPanTest()"),
+            "sound_test_stereo inside local_3d_sounds must render and call playStereoPanTest(); " +
+                "missing: $missingSpatialMarkers",
+            missingSpatialMarkers.isEmpty(),
         )
         assertFalse(
             "sound_test_stereo must not render inside local_ui_sounds",
             uiSection.contains("sound_test_stereo"),
         )
+        val missingUiMarkers = listOf(
+            "enabled = cfg.uiSoundsOn",
+            "testTag(\"sound_ui_slider\")",
+            "testTag(\"sound_test_im\")",
+            "testTag(\"sound_test_tp\")",
+        ).filterNot { uiSection.contains(it) }
         assertTrue(
-            "sound_ui_slider must stay enabled whenever cfg.uiSoundsOn is true",
-            uiSection.contains("enabled = cfg.uiSoundsOn") && uiSection.contains("testTag(\"sound_ui_slider\")"),
+            "local_ui_sounds must keep sound_ui_slider enabled on cfg.uiSoundsOn and keep " +
+                "sound_test_im/sound_test_tp; missing: $missingUiMarkers",
+            missingUiMarkers.isEmpty(),
         )
-        assertTrue("sound_test_im must remain in local_ui_sounds", uiSection.contains("testTag(\"sound_test_im\")"))
-        assertTrue("sound_test_tp must remain in local_ui_sounds", uiSection.contains("testTag(\"sound_test_tp\")"))
     }
 
     @Test
@@ -230,13 +253,16 @@ class AudioBusDecouplingTest {
             mediaActive = true,
         )
         val content = mutedInfo.formatContentText()
-        assertTrue("Expected World audio muted in '$content'", content.contains("World audio muted"))
-        assertFalse("Music playing should be hidden while world audio is muted", content.contains("Music playing"))
+        assertTrue("Expected World audio muted in '$content'", "World audio muted" in content)
+        assertFalse("Music playing should be hidden while world audio is muted", "Music playing" in content)
 
+        assertEquals(
+            "app.linkpoint.viewer.action.TOGGLE_MASTER_MUTE",
+            ViewerService.ACTION_TOGGLE_MASTER_MUTE,
+        )
         val serviceSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ViewerService.kt").readText()
         assertTrue(serviceSrc.contains("R.string.service_action_unmute_audio"))
         assertTrue(serviceSrc.contains("R.string.service_action_mute_audio"))
-        assertTrue(serviceSrc.contains("ACTION_TOGGLE_MASTER_MUTE"))
 
         val shellStringsXml = resolveAppFile("src/main/res/values/strings_shell.xml").readText()
         assertTrue(shellStringsXml.contains("""<string name="service_action_unmute_audio">Unmute world audio</string>"""))

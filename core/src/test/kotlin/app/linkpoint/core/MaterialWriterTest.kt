@@ -212,6 +212,7 @@ class MaterialWriterTest {
                 TextureSlot.BASE_COLOR to baseUuid,
                 TextureSlot.NORMAL to baseUuid,
                 TextureSlot.METALLIC_ROUGHNESS to mrUuid,
+                TextureSlot.OCCLUSION to mrUuid,
             ),
             transforms = mapOf(
                 TextureSlot.BASE_COLOR to TextureTransform(0.1f, 0.2f, 2f, 3f, 0.5f),
@@ -231,6 +232,7 @@ class MaterialWriterTest {
         assertTrue(back.doubleSided)
         assertEquals(baseUuid, back.textures[TextureSlot.BASE_COLOR])
         assertEquals(mrUuid, back.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(mrUuid, back.textures[TextureSlot.OCCLUSION])
         assertEquals(0.4f, back.normalScale, 0.001f)
         assertEquals(0.7f, back.occlusionStrength, 0.001f)
         assertEquals(3.5f, back.emissiveStrength, 0.001f)
@@ -260,6 +262,62 @@ class MaterialWriterTest {
         assertEquals(0f, back.occlusionStrength, 0f)
         assertEquals(1f, back.emissiveStrength, 0f)
         assertTrue(back.textures.isEmpty())
+    }
+
+    @Test fun toGltfJsonReusesMrIndexForPackedOrmAndEmitsSeparateOrStandaloneOcclusion() {
+        val occUuid = UUID.fromString("44444444-5555-6666-7777-888888888888")
+
+        // 1. Packed ORM shares a single textures[] / images[] entry and omits default strength 1.0.
+        val packed = GltfMaterial(
+            textures = mapOf(
+                TextureSlot.METALLIC_ROUGHNESS to mrUuid,
+                TextureSlot.OCCLUSION to mrUuid,
+            ),
+            occlusionStrength = 1f,
+        )
+        val packedJson = packed.toGltfJson()
+        val packedObj = Json.parseToJsonElement(packedJson).jsonObject
+        assertEquals(1, packedObj["textures"]!!.jsonArray.size)
+        assertEquals(1, packedObj["images"]!!.jsonArray.size)
+        val packedMat = packedObj["materials"]!!.jsonArray[0].jsonObject
+        val packedOcc = packedMat["occlusionTexture"]!!.jsonObject
+        assertEquals(
+            packedMat["pbrMetallicRoughness"]!!.jsonObject["metallicRoughnessTexture"]!!.jsonObject["index"],
+            packedOcc["index"],
+        )
+        assertFalse(packedOcc.containsKey("strength"))
+        val packedBack = GltfMaterial.parseGltf(packedJson)
+        assertEquals(mrUuid, packedBack.textures[TextureSlot.OCCLUSION])
+        assertEquals(1f, packedBack.occlusionStrength, 0f)
+
+        // 2. Separate occlusionTexture emits a second textures[] / images[] entry with its own transform & strength.
+        val occXf = TextureTransform(0.2f, 0.3f, 2f, 3f, 0.4f)
+        val separate = GltfMaterial(
+            textures = mapOf(
+                TextureSlot.METALLIC_ROUGHNESS to mrUuid,
+                TextureSlot.OCCLUSION to occUuid,
+            ),
+            transforms = mapOf(TextureSlot.OCCLUSION to occXf),
+            occlusionStrength = 0.6f,
+        )
+        val separateJson = separate.toGltfJson()
+        val separateObj = Json.parseToJsonElement(separateJson).jsonObject
+        assertEquals(2, separateObj["textures"]!!.jsonArray.size)
+        val separateBack = GltfMaterial.parseGltf(separateJson)
+        assertEquals(mrUuid, separateBack.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(occUuid, separateBack.textures[TextureSlot.OCCLUSION])
+        assertEquals(0.6f, separateBack.occlusionStrength, 0.001f)
+        assertEquals(occXf, separateBack.transforms[TextureSlot.OCCLUSION])
+
+        // 3. Standalone occlusionTexture without metallicRoughnessTexture round-trips cleanly.
+        val standalone = GltfMaterial(
+            textures = mapOf(TextureSlot.OCCLUSION to occUuid),
+            occlusionStrength = 0.45f,
+        )
+        val standaloneBack = GltfMaterial.parseGltf(standalone.toGltfJson())
+        assertNull(standaloneBack.textures[TextureSlot.METALLIC_ROUGHNESS])
+        assertEquals(occUuid, standaloneBack.textures[TextureSlot.OCCLUSION])
+        assertEquals(0.45f, standaloneBack.occlusionStrength, 0.001f)
     }
 
     @Test fun toGltfJsonRoundTripsOcclusionStrengthValuesWithMetallicRoughnessTexture() {

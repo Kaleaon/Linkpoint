@@ -4,6 +4,7 @@ import android.app.NotificationManager
 import android.media.AudioManager
 import app.linkpoint.viewer.data.Prefs
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -119,6 +120,7 @@ class NotificationTonePreviewControllerTest {
         val activeTokens = LinkedHashMap<Long, String?>()
         val stoppedTokens = mutableListOf<Long>()
         var onPlay: ((Long, String?) -> Unit)? = null
+        var onStop: ((Long) -> Unit)? = null
 
         override fun play(
             token: Long,
@@ -139,6 +141,7 @@ class NotificationTonePreviewControllerTest {
             if (activeTokens.remove(token) != null) {
                 stopCalls++
                 currentlyPlaying = activeTokens.isNotEmpty()
+                onStop?.invoke(token)
             }
         }
 
@@ -404,6 +407,69 @@ class NotificationTonePreviewControllerTest {
         assertFalse(controller.isPreviewing.value)
         assertFalse(coordinator.isTonePreviewFocusActive)
         assertTrue(playerBridge.activeTokens.isEmpty())
+    }
+
+    @Test
+    fun previewRunsBridgePlayOffCallerThreadAndStopsCleanlyWhenCanceledMidStart() {
+        val policyBridge = FakePolicyBridge()
+        val focusBridge = FakeFocusBridge()
+        val coordinator = AppAudioFocusCoordinator(focusBridge)
+        val playerBridge = FakeTonePreviewBridge()
+        val playEntered = java.util.concurrent.CountDownLatch(1)
+        val allowPlayFinish = java.util.concurrent.CountDownLatch(1)
+        val stoppedAfterPlay = java.util.concurrent.CountDownLatch(1)
+        val playThreadName = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val callerThreadName = Thread.currentThread().name
+
+        playerBridge.onPlay = { _, _ ->
+            playThreadName.set(Thread.currentThread().name)
+            playEntered.countDown()
+            assertTrue(allowPlayFinish.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        }
+        playerBridge.onStop = { _ ->
+            stoppedAfterPlay.countDown()
+        }
+
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "tone-preview-io-test")
+        }
+        val ioDispatcher = executor.asCoroutineDispatcher()
+        val controllerScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + ioDispatcher)
+        try {
+            val controller = NotificationTonePreviewController(
+                scope = controllerScope,
+                policyGate = SystemAudioPolicyGate(policyBridge),
+                audioFocusCoordinator = coordinator,
+                isAppInForeground = { true },
+                isVoiceOrRingingActive = { false },
+                bridge = playerBridge,
+                ioDispatcher = ioDispatcher,
+            )
+
+            assertTrue(controller.preview("content://tone/async-cancel"))
+            assertTrue("bridge.play should start on IO dispatcher", playEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(
+                "bridge.play must execute off caller thread",
+                playThreadName.get() != null && playThreadName.get() != callerThreadName,
+            )
+
+            // Cancel while bridge.play is still in flight on IO.
+            controller.stop()
+            allowPlayFinish.countDown()
+
+            assertTrue(
+                "Canceled mid-start preview must stop ringtone immediately",
+                stoppedAfterPlay.await(5, java.util.concurrent.TimeUnit.SECONDS),
+            )
+            assertFalse(controller.isPreviewing.value)
+            assertFalse(coordinator.isTonePreviewFocusActive)
+            assertTrue("Canceled mid-start preview must stop ringtone immediately", playerBridge.activeTokens.isEmpty())
+            assertEquals(1, focusBridge.tonePreviewAbandonCount)
+        } finally {
+            controllerScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            ioDispatcher.close()
+            val _ = executor.shutdownNow()
+        }
     }
 
     @Test

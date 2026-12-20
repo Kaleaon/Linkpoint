@@ -7,17 +7,26 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -25,6 +34,7 @@ import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.NearbyAvatar
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.MiniMapAvatarPip
+import app.linkpoint.core.scene.MiniMapMarkColor
 import app.linkpoint.core.scene.MiniMapNavigation
 import app.linkpoint.core.scene.MiniMapState
 import app.linkpoint.core.scene.MiniMapZoom
@@ -49,7 +59,7 @@ import java.util.UUID
 import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class WorldMinimapAutopilotHudTest {
 
     @get:Rule
@@ -659,5 +669,274 @@ class WorldMinimapAutopilotHudTest {
         assertNull(state.trackedAvatarId)
         assertNull(host.miniMapState.value.trackedAvatarId)
         assertNull(host.activeBeacon.value)
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapOverflowMenuPanItemsStepRepeatedlyKeepMenuOpenAndMeet48dpTarget() {
+        var state by mutableStateOf(MiniMapState(visible = true, rotateWithCamera = false))
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = state,
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = emptyList(),
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                    onPan = { px, py -> state = state.copy(panOffsetX = px, panOffsetY = py) },
+                    onRecenter = { state = state.copy(panOffsetX = 0f, panOffsetY = 0f) },
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_button").performClick()
+        composeRule.waitForIdle()
+
+        val panTags = listOf(
+            "minimap_menu_pan_north",
+            "minimap_menu_pan_south",
+            "minimap_menu_pan_east",
+            "minimap_menu_pan_west",
+        )
+        for (tag in panTags) {
+            val _ = composeRule.onNodeWithTag(tag)
+                .performScrollTo()
+                .assertIsDisplayed()
+                .assertHeightIsAtLeast(48.dp)
+        }
+
+        // Tap Pan north twice without reopening the menu: 2 * (25% of 128m) = +64m Y.
+        val _ = composeRule.onNodeWithTag("minimap_menu_pan_north").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_overflow_menu").assertIsDisplayed()
+        assertEquals(0f, state.panOffsetX, 1e-3f)
+        assertEquals(32f, state.panOffsetY, 1e-3f)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_pan_north").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_overflow_menu").assertIsDisplayed()
+        assertEquals(0f, state.panOffsetX, 1e-3f)
+        assertEquals(64f, state.panOffsetY, 1e-3f)
+
+        // Step East, South, West in sequence while menu remains open.
+        val _ = composeRule.onNodeWithTag("minimap_menu_pan_east").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(32f, state.panOffsetX, 1e-3f)
+        assertEquals(64f, state.panOffsetY, 1e-3f)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_pan_south").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(32f, state.panOffsetX, 1e-3f)
+        assertEquals(32f, state.panOffsetY, 1e-3f)
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_pan_west").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(0f, state.panOffsetX, 1e-3f)
+        assertEquals(32f, state.panOffsetY, 1e-3f)
+        assertTrue(state.isPanned)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapCanvasSupportsTalkBackCustomPanActionsAndArrowKeyPanning() {
+        var state by mutableStateOf(MiniMapState(visible = true, rotateWithCamera = true))
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = state,
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = emptyList(),
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                    onPan = { px, py -> state = state.copy(panOffsetX = px, panOffsetY = py) },
+                )
+            }
+        }
+
+        // Camera-up facing East (yaw = 0): TalkBack "Pan north" moves screen-up (+32m X).
+        val canvas = composeRule.onNodeWithTag("minimap_canvas")
+        val actions = canvas.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val panNorth = actions.first { it.label == "Pan north" }
+        composeRule.runOnUiThread { val _ = panNorth.action() }
+        composeRule.waitForIdle()
+        assertEquals(32f, state.panOffsetX, 1e-3f)
+        assertEquals(0f, state.panOffsetY, 1e-3f)
+
+        // Arrow-key Right moves screen-right (-32m Y when facing East).
+        val _ = canvas.requestFocus()
+        composeRule.waitForIdle()
+        val _ = canvas.performKeyInput { pressKey(Key.DirectionRight) }
+        composeRule.waitForIdle()
+        assertEquals(32f, state.panOffsetX, 1e-3f)
+        assertEquals(-32f, state.panOffsetY, 1e-3f)
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapCalloutMarkChipExpandsSwatchesSelectsClearsAndOverflowClearsAllMarks() {
+        val friendId = UUID.fromString("11111111-2222-3333-4444-555555555555")
+        val otherId = UUID.fromString("66666666-7777-8888-9999-aaaaaaaaaaaa")
+        var markColors by mutableStateOf<Map<UUID, MiniMapMarkColor>>(emptyMap())
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = MiniMapState(visible = true, rotateWithCamera = false),
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = listOf(
+                        NearbyAvatar(id = friendId, name = "Aria Vance", x = 128, y = 128, z = 25, distance = 14.0),
+                    ),
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    friendIds = setOf(friendId),
+                    avatarMarkColors = markColors,
+                    onSetAvatarMarkColor = { id, color -> markColors = markColors + (id to color) },
+                    onClearAvatarMarkColor = { id -> markColors = markColors - id },
+                    onClearAllAvatarMarkColors = { markColors = emptyMap() },
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                )
+            }
+        }
+
+        // Open overflow menu when no marks exist -> "Clear all marks" must be disabled
+        val _ = composeRule.onNodeWithTag("minimap_menu_button").performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_menu_clear_all_marks")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+        // Dismiss overflow menu by clicking recenter
+        val _ = composeRule.onNodeWithTag("minimap_menu_recenter").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        // Select nearest pip via TalkBack custom action to open callout
+        val canvas = composeRule.onNodeWithTag("minimap_canvas")
+        val actions = canvas.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val inspectAction = actions.first { it.label.contains("Aria Vance") }
+        composeRule.runOnUiThread { val _ = inspectAction.action() }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("minimap_resident_callout").assertIsDisplayed()
+        composeRule.onNodeWithTag("minimap_mark_picker_strip").assertDoesNotExist()
+
+        // Tap Mark chip -> inline swatch strip expands with 48dp circular swatches + Clear
+        val _ = composeRule.onNodeWithTag("minimap_callout_mark_button")
+            .performScrollTo()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("minimap_mark_picker_strip").performScrollTo().assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("minimap_mark_clear_button").performScrollTo().assertIsNotEnabled()
+
+        val purpleSwatch = composeRule.onNodeWithTag("minimap_mark_swatch_purple")
+        val _ = purpleSwatch
+            .performScrollTo()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(MiniMapMarkColor.PURPLE, markColors[friendId])
+        val _ = composeRule.onNodeWithTag("minimap_mark_swatch_purple").assertIsSelected()
+        val _ = composeRule.onNodeWithTag("minimap_mark_clear_button").performScrollTo().assertIsEnabled()
+
+        // Tap Clear -> clears mark for this avatar
+        val _ = composeRule.onNodeWithTag("minimap_mark_clear_button").performClick()
+        composeRule.waitForIdle()
+        assertNull(markColors[friendId])
+        val _ = composeRule.onNodeWithTag("minimap_mark_clear_button").assertIsNotEnabled()
+
+        // Dismiss callout, mark two avatars, then clear all from overflow menu
+        val _ = composeRule.onNodeWithTag("minimap_callout_dismiss_button")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("minimap_resident_callout").assertDoesNotExist()
+        composeRule.runOnUiThread {
+            markColors = mapOf(friendId to MiniMapMarkColor.RED, otherId to MiniMapMarkColor.YELLOW)
+        }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("minimap_menu_button").performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_menu_clear_all_marks")
+            .performScrollTo()
+            .assertIsEnabled()
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(markColors.isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h844dp")
+    fun minimapCalloutAllowsMarkingByUuidUnderRlvaShownamesRestrictionWithoutLeakingName() {
+        val residentId = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        var markColors by mutableStateOf<Map<UUID, MiniMapMarkColor>>(emptyMap())
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                WorldMinimapOverlay(
+                    state = MiniMapState(visible = true, rotateWithCamera = false),
+                    selfPos = Vec3(128f, 128f, 25f),
+                    selfId = null,
+                    cameraYawRad = 0f,
+                    nearbyAvatars = listOf(
+                        NearbyAvatar(id = residentId, name = "Secret Agent", x = 128, y = 128, z = 25, distance = 14.0),
+                    ),
+                    rlvaCanShowMinimap = true,
+                    rlvaCanShowLocation = true,
+                    rlvaCanShowNames = false,
+                    avatarMarkColors = markColors,
+                    onSetAvatarMarkColor = { id, color -> markColors = markColors + (id to color) },
+                    onClearAvatarMarkColor = { id -> markColors = markColors - id },
+                    onTapWalk = { _, _ -> },
+                    onLongPressTeleport = { _, _ -> },
+                    onCycleZoom = {},
+                    onToggleRotate = {},
+                    onClose = {},
+                )
+            }
+        }
+
+        val canvas = composeRule.onNodeWithTag("minimap_canvas")
+        val actions = canvas.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val inspectAction = actions.first { it.label.startsWith("Inspect ") }
+        assertFalse(inspectAction.label.contains("Secret Agent"))
+        composeRule.runOnUiThread { val _ = inspectAction.action() }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Secret Agent", substring = true).assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("minimap_callout_mark_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("minimap_mark_picker_strip").performScrollTo().assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("minimap_mark_swatch_blue").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(MiniMapMarkColor.BLUE, markColors[residentId])
     }
 }

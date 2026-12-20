@@ -102,4 +102,186 @@ class BvhToAnimCompilerTest {
             BvhToAnimCompiler.compile(tooLongBvh)
         }
     }
+
+    @Test
+    fun poserBvhUsesSlBasisSubtractsFrameZeroHipHeightAndStripsUnmovedJoints() {
+        val poserBvh =
+            """
+            HIERARCHY
+            ROOT hips
+            {
+              OFFSET 0.0 40.0 0.0
+              CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+              JOINT waist
+              {
+                OFFSET 0.0 5.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                JOINT spine1
+                {
+                  OFFSET 0.0 5.0 0.0
+                  CHANNELS 3 Zrotation Xrotation Yrotation
+                  End Site
+                  {
+                    OFFSET 0.0 5.0 0.0
+                  }
+                }
+              }
+              JOINT lThigh
+              {
+                OFFSET 4.0 -2.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 -18.0 0.0
+                }
+              }
+              JOINT rThigh
+              {
+                OFFSET -4.0 -2.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 -18.0 0.0
+                }
+              }
+            }
+            MOTION
+            Frames: 3
+            Frame Time: 0.25
+            0.0 40.0 0.0  0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0   15.0 0.0 0.0
+            0.0 42.0 4.0  0.0 0.0 90.0  0.0 90.0 0.0  90.0 0.0 0.0  0.0 0.0 0.0   15.0 0.0 0.0
+            0.0 40.0 0.0  0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0   0.0 0.0 0.0   15.0 0.0 0.0
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val compiled = BvhToAnimCompiler.compileWithMetadata(poserBvh)
+        assertEquals(3, compiled.frameCount)
+
+        val decoded = AnimDecoder.decode(AnimDecoder.encode(compiled.anim))
+        assertEquals(listOf("mPelvis", "mTorso", "mChest"), decoded.joints.map { it.name })
+
+        // Frame 0 pelvis delta must be (0, 0, 0) rather than raw 40-inch (~1.016m) hip height.
+        val pelvis = decoded.joints[0]
+        assertEquals(0f, pelvis.positions[0].position.x, 1e-3f)
+        assertEquals(0f, pelvis.positions[0].position.y, 1e-3f)
+        assertEquals(0f, pelvis.positions[0].position.z, 1e-3f)
+        // Frame 1 delta: z_bvh=+4in -> x_sl=+0.1016m, y_bvh=+2in -> z_sl=+0.0508m.
+        assertEquals(4f * 0.0254f, pelvis.positions[1].position.x, 1e-3f)
+        assertEquals(0f, pelvis.positions[1].position.y, 1e-3f)
+        assertEquals(2f * 0.0254f, pelvis.positions[1].position.z, 1e-3f)
+        // Yaw (Yrotation=90 deg in BVH) maps to SL Z axis.
+        assertEquals(0f, pelvis.rotations[1].rotation.x, 1e-2f)
+        assertEquals(0f, pelvis.rotations[1].rotation.y, 1e-2f)
+        assertEquals(0.7071f, pelvis.rotations[1].rotation.z, 1e-2f)
+
+        // Pitch (Xrotation=90 deg in BVH) maps to SL Y axis.
+        val torso = decoded.joints[1]
+        assertEquals(0f, torso.rotations[1].rotation.x, 1e-2f)
+        assertEquals(0.7071f, torso.rotations[1].rotation.y, 1e-2f)
+        assertEquals(0f, torso.rotations[1].rotation.z, 1e-2f)
+
+        // Roll (Zrotation=90 deg in BVH) maps to SL X axis.
+        val chest = decoded.joints[2]
+        assertEquals(0.7071f, chest.rotations[1].rotation.x, 1e-2f)
+        assertEquals(0f, chest.rotations[1].rotation.y, 1e-2f)
+        assertEquals(0f, chest.rotations[1].rotation.z, 1e-2f)
+    }
+
+    @Test
+    fun omitsAllZeroRootPositionTrackAndUnmovedRootWhenOnlyLimbMoves() {
+        val waveBvh =
+            """
+            HIERARCHY
+            ROOT hips
+            {
+              OFFSET 0.0 40.0 0.0
+              CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+              JOINT rShldr
+              {
+                OFFSET -5.0 10.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET -10.0 0.0 0.0
+                }
+              }
+            }
+            MOTION
+            Frames: 3
+            Frame Time: 0.25
+            0.0 40.0 0.0  0.0 0.0 0.0  0.0 0.0 0.0
+            0.0 40.0 0.0  0.0 0.0 0.0  0.0 45.0 0.0
+            0.0 40.0 0.0  0.0 0.0 0.0  0.0 0.0 0.0
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val decoded = AnimDecoder.decode(BvhToAnimCompiler.compile(waveBvh))
+        assertEquals(listOf("mShoulderRight"), decoded.joints.map { it.name })
+    }
+
+    @Test
+    fun singleFramePoseKeepsNonIdentityRotationsAndFullyStaticBvhRetainsRoot() {
+        val singleFramePose =
+            """
+            HIERARCHY
+            ROOT hips
+            {
+              OFFSET 0.0 40.0 0.0
+              CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+              JOINT spine
+              {
+                OFFSET 0.0 5.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 5.0 0.0
+                }
+              }
+              JOINT lThigh
+              {
+                OFFSET 4.0 -2.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 -18.0 0.0
+                }
+              }
+            }
+            MOTION
+            Frames: 1
+            Frame Time: 0.1
+            0.0 40.0 0.0  0.0 0.0 0.0  0.0 90.0 0.0  0.0 0.0 0.0
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val poseDecoded = AnimDecoder.decode(BvhToAnimCompiler.compile(singleFramePose))
+        assertEquals(listOf("mTorso"), poseDecoded.joints.map { it.name })
+        assertEquals(0.7071f, poseDecoded.joints[0].rotations[0].rotation.y, 1e-2f)
+
+        val fullyStaticBvh =
+            """
+            HIERARCHY
+            ROOT hips
+            {
+              OFFSET 0.0 40.0 0.0
+              CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+              JOINT lThigh
+              {
+                OFFSET 4.0 -2.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                End Site
+                {
+                  OFFSET 0.0 -18.0 0.0
+                }
+              }
+            }
+            MOTION
+            Frames: 2
+            Frame Time: 0.5
+            0.0 40.0 0.0  0.0 0.0 0.0  0.0 0.0 0.0
+            0.0 40.0 0.0  0.0 0.0 0.0  0.0 0.0 0.0
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val staticDecoded = AnimDecoder.decode(BvhToAnimCompiler.compile(fullyStaticBvh))
+        assertEquals(listOf("mPelvis"), staticDecoded.joints.map { it.name })
+        assertEquals(2, staticDecoded.joints[0].rotations.size)
+        assertEquals(0, staticDecoded.joints[0].positions.size)
+    }
 }

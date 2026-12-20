@@ -4,7 +4,7 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.HttpResponse
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class CapsHostDeduplicationTest {
 
     @Test
-    fun fetchWithFeaturesDeduplicatesHostLookupsAcross35CapabilitiesAndRejectsInvalidUrls() = runBlocking {
+    fun fetchWithFeaturesDeduplicatesHostLookupsAcross35CapabilitiesAndRejectsInvalidUrls() = runTest {
         val lookupCount = AtomicInteger(0)
         val policy = EndpointPolicy.withResolver(allowsLocal = false) { host ->
             lookupCount.incrementAndGet()

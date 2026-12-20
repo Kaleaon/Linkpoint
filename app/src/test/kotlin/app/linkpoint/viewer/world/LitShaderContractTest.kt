@@ -1,6 +1,10 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.MatFileParser
+import app.linkpoint.core.scene.SpotProjector
+import app.linkpoint.core.scene.Vec3
+import com.google.android.filament.Material
+import com.google.android.filament.filamat.MaterialBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -45,6 +49,7 @@ class LitShaderContractTest {
         LitShaderSpec("prim_lit.mat", "materialParams.uUseNormalMap > 0.5", "materialParams_uNormalMap"),
         LitShaderSpec("prim_lit_mask.mat", "materialParams.uUseNormalMap > 0.5", "materialParams_uNormalMap"),
         LitShaderSpec("prim_lit_blend.mat", "materialParams.uUseNormalMap > 0.5", "materialParams_uNormalMap"),
+        LitShaderSpec("prim_lit_blend_2pass.mat", "materialParams.uUseNormalMap > 0.5", "materialParams_uNormalMap"),
     )
 
     private val primMaterials = listOf(
@@ -52,7 +57,17 @@ class LitShaderContractTest {
         "prim_lit_mask",
         "prim_lit_blend",
         "prim",
+        "prim_mask",
         "prim_blend",
+    )
+
+    private val ssrLitMaterials = setOf(
+        "prim_lit",
+        "prim_lit_mask",
+        "prim_lit_blend",
+        "prim_lit_blend_2pass",
+        "terrain",
+        "prim_mirror",
     )
 
     private fun materialsDir(): File {
@@ -67,12 +82,16 @@ class LitShaderContractTest {
     }
 
     private fun assetsMaterialsDir(): File {
-        val candidates = listOf(
+        val prop = System.getProperty("linkpoint.generated.materials.dir")
+        val candidates = listOfNotNull(
+            prop?.let { File(it) },
+            File("build/generated/assets/materials"),
+            File("app/build/generated/assets/materials"),
             File("src/main/assets/materials"),
             File("app/src/main/assets/materials"),
         )
         return candidates.firstOrNull { it.isDirectory }
-            ?: throw AssertionError("assets/materials dir not found; tried: ${candidates.joinToString()}")
+            ?: throw AssertionError("generated assets/materials dir not found; tried: ${candidates.joinToString()}")
     }
 
     private fun mat(name: String): String {
@@ -329,7 +348,7 @@ class LitShaderContractTest {
                 replacementRequiresShaderSrgbDecode = true,
             ),
         )
-        // Normal maps, metallic-roughness maps, and unlit materials are untouched during replacement.
+        // Normal maps and metallic-roughness maps are untouched during replacement.
         assertEquals(
             null,
             TextureRebindLogic.resolveRebindUseFlag(
@@ -348,8 +367,9 @@ class LitShaderContractTest {
                 replacementRequiresShaderSrgbDecode = true,
             ),
         )
+        // Unlit materials share the hardware sRGB / RGB565 uUseTexture and uUseEmissiveMap contract.
         assertEquals(
-            null,
+            2f,
             TextureRebindLogic.resolveRebindUseFlag(
                 hasReplacement = true,
                 isLitMaterial = false,
@@ -357,5 +377,296 @@ class LitShaderContractTest {
                 replacementRequiresShaderSrgbDecode = true,
             ),
         )
+        assertEquals(
+            1f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = false,
+                useFlagParam = "uUseTexture",
+                replacementRequiresShaderSrgbDecode = false,
+            ),
+        )
+        assertEquals(
+            2f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = false,
+                useFlagParam = "uUseEmissiveMap",
+                replacementRequiresShaderSrgbDecode = true,
+            ),
+        )
+        assertEquals(
+            1f,
+            TextureRebindLogic.resolveRebindUseFlag(
+                hasReplacement = true,
+                isLitMaterial = false,
+                useFlagParam = "uUseEmissiveMap",
+                replacementRequiresShaderSrgbDecode = false,
+            ),
+        )
+    }
+
+    @Test
+    fun allFiveLitMaterialsDeclareScreenspaceReflectionsInHeader() {
+        val dir = materialsDir()
+        val reflectionsPattern = Regex("""\breflections\s*:\s*screenspace\b""")
+        for (name in ssrLitMaterials) {
+            val matFile = File(dir, "$name.mat")
+            assertTrue("$name.mat missing under $dir", matFile.isFile)
+            val header = extractMaterialHeaderBlock(matFile.readText())
+            assertTrue(
+                "$name.mat: material { ... } header must declare 'reflections : screenspace'",
+                reflectionsPattern.containsMatchIn(header),
+            )
+            val parsed = MatFileParser.parse(mat("$name.mat"))
+            assertEquals(
+                "$name.mat: MatFileParser must parse reflections as screenspace",
+                "screenspace",
+                parsed.reflections,
+            )
+        }
+    }
+
+    @Test
+    fun litFilamatBinariesEncodeScreenSpaceReflectionsAndUnlitRemainDefault() {
+        val assetDir = assetsMaterialsDir()
+        val filamatFiles = assetDir.listFiles { file -> file.isFile && file.extension == "filamat" }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        assertTrue("Expected compiled .filamat assets under $assetDir", filamatFiles.isNotEmpty())
+
+        val seenLit = mutableSetOf<String>()
+        var unlitCount = 0
+        for (filamat in filamatFiles) {
+            val name = filamat.nameWithoutExtension
+            val chunks = parseFilamatChunks(filamat.readBytes())
+            val refl = chunks["MAT_REFL"]
+            assertNotNull("$name.filamat missing MAT_REFL chunk", refl)
+            assertEquals("$name.filamat MAT_REFL chunk must be 1 byte", 1, refl!!.size)
+            if (name in ssrLitMaterials) {
+                seenLit += name
+                assertEquals(
+                    "$name.filamat must encode MAT_REFL=0x01 (ReflectionMode::SCREEN_SPACE)",
+                    0x01.toByte(),
+                    refl[0],
+                )
+            } else {
+                unlitCount++
+                assertEquals(
+                    "$name.filamat (non-lit) must preserve MAT_REFL=0x00 (ReflectionMode::DEFAULT)",
+                    0x00.toByte(),
+                    refl[0],
+                )
+            }
+        }
+        assertEquals("All five SSR lit .filamat bundles must exist", ssrLitMaterials, seenLit)
+        assertTrue("Expected non-lit .filamat assets to be verified", unlitCount >= 15)
+    }
+
+    @Test
+    fun allMaterialSourcesKeepSsrVariantUnfiltered() {
+        val dir = materialsDir()
+        val matFiles = dir.listFiles { file -> file.isFile && file.extension == "mat" }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        assertTrue("Expected .mat shader sources under $dir", matFiles.size >= 25)
+
+        val seenNames = mutableSetOf<String>()
+        for (matFile in matFiles) {
+            val name = matFile.nameWithoutExtension
+            seenNames += name
+            val parsed = MatFileParser.parse(mat(matFile.name))
+            assertFalse(
+                "$name.mat must not include 'ssr' in variantFilter (Filament 1.82.0 requests Variant::SSR 0x39 when SSR is enabled; issue #2012)",
+                parsed.variantFilter.any { it.equals("ssr", ignoreCase = true) },
+            )
+            val filterMask = MobileMaterialCompiler.mapVariantFilterMask(parsed.variantFilter)
+            assertEquals(
+                "$name.mat MobileMaterialCompiler variantFilter mask must not set UserVariantFilterBit.SSR",
+                0,
+                filterMask and Material.UserVariantFilterBit.SSR,
+            )
+        }
+        assertTrue("sky.mat must be audited", "sky" in seenNames)
+    }
+
+    @Test
+    fun allCompiledFilamatBundlesIncludeSsrVariantForRuntimeSsrToggle() {
+        val assetDir = assetsMaterialsDir()
+        val filamatFiles = assetDir.listFiles { file -> file.isFile && file.extension == "filamat" }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        assertTrue("Expected compiled .filamat assets under $assetDir", filamatFiles.size >= 25)
+
+        val seenNames = mutableSetOf<String>()
+        for (filamat in filamatFiles) {
+            val name = filamat.nameWithoutExtension
+            seenNames += name
+            val chunks = parseFilamatChunks(filamat.readBytes())
+
+            val vflt = chunks["MAT_VFLT"]
+            assertNotNull("$name.filamat missing MAT_VFLT chunk", vflt)
+            assertEquals("$name.filamat MAT_VFLT chunk must be 4 bytes", 4, vflt!!.size)
+            val variantFilterMask = ByteBuffer.wrap(vflt).order(ByteOrder.LITTLE_ENDIAN).int
+            assertEquals(
+                "$name.filamat MAT_VFLT must not filter UserVariantFilterBit.SSR (issue #2012)",
+                0,
+                variantFilterMask and Material.UserVariantFilterBit.SSR,
+            )
+
+            val spir = chunks["MAT_SPIR"]
+            assertNotNull("$name.filamat missing MAT_SPIR chunk", spir)
+            val spirBuf = ByteBuffer.wrap(spir!!).order(ByteOrder.LITTLE_ENDIAN)
+            val shaderCount = spirBuf.long.toInt()
+            assertTrue("$name.filamat MAT_SPIR must declare at least one shader", shaderCount > 0)
+            var hasFragmentSsrVariant = false
+            for (i in 0 until shaderCount) {
+                val shaderModel = spirBuf.get().toInt() and 0xFF
+                val variant = spirBuf.get().toInt() and 0xFF
+                val stage = spirBuf.get().toInt() and 0xFF
+                val dictIndex = spirBuf.int
+                assertTrue("$name.filamat invalid MAT_SPIR shaderModel=$shaderModel dictIndex=$dictIndex", shaderModel > 0 && dictIndex >= 0)
+                // Filament Variant::SSR = 0x39, ShaderStage::FRAGMENT = 1.
+                if (variant == 0x39 && stage == 1) {
+                    hasFragmentSsrVariant = true
+                }
+            }
+            assertTrue(
+                "$name.filamat MAT_SPIR must contain fragment shader variant 0x39 (SSR) to avoid prepareProgramSlow PostconditionPanic (issue #2012)",
+                hasFragmentSsrVariant,
+            )
+        }
+        assertTrue("sky.filamat must be verified", "sky" in seenNames)
+    }
+
+    @Test
+    fun mobileMaterialCompilerMapsReflectionModeStrings() {
+        assertEquals(
+            MaterialBuilder.ReflectionMode.SCREEN_SPACE,
+            MobileMaterialCompiler.mapReflectionMode("screenspace"),
+        )
+        assertEquals(
+            MaterialBuilder.ReflectionMode.SCREEN_SPACE,
+            MobileMaterialCompiler.mapReflectionMode("screen_space"),
+        )
+        assertEquals(
+            MaterialBuilder.ReflectionMode.SCREEN_SPACE,
+            MobileMaterialCompiler.mapReflectionMode("  SCREENSPACE  "),
+        )
+        assertEquals(
+            MaterialBuilder.ReflectionMode.DEFAULT,
+            MobileMaterialCompiler.mapReflectionMode("default"),
+        )
+        assertEquals(
+            MaterialBuilder.ReflectionMode.DEFAULT,
+            MobileMaterialCompiler.mapReflectionMode(""),
+        )
+        assertEquals(
+            MaterialBuilder.ReflectionMode.DEFAULT,
+            MobileMaterialCompiler.mapReflectionMode("ibl"),
+        )
+    }
+
+    @Test
+    fun allLitShadersDecodeSpotProjectorSamplesOnlyWhenFlagExceedsOnePointFive() {
+        for (spec in litShaders) {
+            val src = mat(spec.fileName)
+            assertTrue(
+                "${spec.fileName}: must guard projPlcol.rgb srgbToLinear decode with uUseProjector > 1.5",
+                src.contains("vec4 projPlcol = textureLod(materialParams_uProjMap, projTc, projLod);\n                    if (materialParams.uUseProjector > 1.5) {\n                        projPlcol.rgb = srgbToLinear(projPlcol.rgb);\n                    }"),
+            )
+            assertTrue(
+                "${spec.fileName}: must guard projAmbTex.rgb srgbToLinear decode with uUseProjector > 1.5",
+                src.contains("vec4 projAmbTex = textureLod(materialParams_uProjMap, projTc, materialParams.uProjLod);\n                    if (materialParams.uUseProjector > 1.5) {\n                        projAmbTex.rgb = srgbToLinear(projAmbTex.rgb);\n                    }"),
+            )
+        }
+    }
+
+    @Test
+    fun terrainMaterialDecodesFallbackSrgbDetailEmissiveAndProjectorOnlyWhenFlagExceedsOnePointFive() {
+        val src = mat("terrain.mat")
+        assertTrue(
+            "terrain.mat must decode detail XY sample via srgbToLinear when useDetail > 1.5",
+            src.contains("if (useDetail > 1.5) {\n            cXY = srgbToLinear(cXY);\n        }"),
+        )
+        assertTrue(
+            "terrain.mat must decode triplanar detail XZ/YZ samples via srgbToLinear when useDetail > 1.5",
+            src.contains("if (useDetail > 1.5) {\n            cXZ = srgbToLinear(cXZ);\n            cYZ = srgbToLinear(cYZ);\n        }"),
+        )
+        assertTrue(
+            "terrain.mat must decode emissive XY sample via srgbToLinear when useEmissive > 1.5",
+            src.contains("if (useEmissive > 1.5) {\n            eXY = srgbToLinear(eXY);\n        }"),
+        )
+        assertTrue(
+            "terrain.mat must decode triplanar emissive XZ/YZ samples via srgbToLinear when useEmissive > 1.5",
+            src.contains("if (useEmissive > 1.5) {\n            eXZ = srgbToLinear(eXZ);\n            eYZ = srgbToLinear(eYZ);\n        }"),
+        )
+        assertTrue(
+            "terrain.mat must decode projector diffuse sample via srgbToLinear when uUseProjector > 1.5",
+            src.contains("vec4 projPlcol = textureLod(materialParams_uProjMap, projTc, projLod);\n                    if (materialParams.uUseProjector > 1.5) {\n                        projPlcol.rgb = srgbToLinear(projPlcol.rgb);\n                    }"),
+        )
+        assertTrue(
+            "terrain.mat must decode projector ambient sample via srgbToLinear when uUseProjector > 1.5",
+            src.contains("vec4 projAmbTex = textureLod(materialParams_uProjMap, projTc, materialParams.uProjLod);\n                    if (materialParams.uUseProjector > 1.5) {\n                        projAmbTex.rgb = srgbToLinear(projAmbTex.rgb);\n                    }"),
+        )
+    }
+
+    @Test
+    fun projectorUniformStateTracksShaderSrgbDecodeAcrossUpdatesAndReplacements() {
+        val state = ProjectorUniformState<String>()
+        val projector = SpotProjector(
+            localId = 1L,
+            texture = java.util.UUID.randomUUID(),
+            origin = Vec3(0f, 0f, 5f),
+            axis = Vec3(0f, 0f, -1f),
+            right = Vec3(1f, 0f, 0f),
+            up = Vec3(0f, 1f, 0f),
+            tanHalfFov = 0.5f,
+            aspect = 1f,
+            near = 0.1f,
+            far = 10.1f,
+            range = 10f,
+            focus = 0f,
+            ambiance = 0.1f,
+            projLod = 8f,
+            colorR = 1f,
+            colorG = 1f,
+            colorB = 1f,
+            falloff = 1f,
+            size = 10f,
+            center = Vec3(0f, 0f, 0f),
+        )
+        val texA = "proj-a"
+        val texB = "proj-b"
+
+        assertEquals(
+            ProjectorUniformState.ReprojectAction.APPLY_PROJECTOR_ONLY,
+            state.updateProjector(projector, texA, requiresShaderSrgbDecode = false),
+        )
+        assertFalse(state.currentProjectorRequiresShaderSrgbDecode)
+
+        // Same projector & texture with changed decode requirement must re-apply.
+        assertEquals(
+            ProjectorUniformState.ReprojectAction.APPLY_PROJECTOR_ONLY,
+            state.updateProjector(projector, texA, requiresShaderSrgbDecode = true),
+        )
+        assertTrue(state.currentProjectorRequiresShaderSrgbDecode)
+
+        // Stationary frame with identical decode flag returns NONE.
+        assertEquals(
+            ProjectorUniformState.ReprojectAction.NONE,
+            state.updateProjector(projector, texA, requiresShaderSrgbDecode = true),
+        )
+
+        // Preview promotion / replacement updates currentProjectorRequiresShaderSrgbDecode.
+        state.onProjectorTextureReplaced(texB, replacementRequiresShaderSrgbDecode = false)
+        assertFalse(state.currentProjectorRequiresShaderSrgbDecode)
+
+        state.onProjectorTextureReplaced(texA, replacementRequiresShaderSrgbDecode = true)
+        assertTrue(state.currentProjectorRequiresShaderSrgbDecode)
+
+        // Eviction clears decode flag.
+        state.onProjectorTextureReplaced(null, replacementRequiresShaderSrgbDecode = true)
+        assertFalse(state.currentProjectorRequiresShaderSrgbDecode)
     }
 }

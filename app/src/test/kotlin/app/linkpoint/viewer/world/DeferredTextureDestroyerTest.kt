@@ -538,4 +538,67 @@ class DeferredTextureDestroyerTest {
         assertEquals(listOf(preRenderDest, postRenderDest), destroyed)
         assertEquals(0, queue.pendingCount)
     }
+
+    @Test
+    fun `aborted multi-frame prefilter staging and releaseTargets defer source and dest cubemaps safely`() {
+        val destroyed = mutableListOf<FakeTexture>()
+        val queue = newQueue(frameDelay = DeferredTextureDestroyQueue.DEFAULT_FRAME_DELAY, destroyedOrder = destroyed)
+
+        // Case 1: Prefilter aborted after mip 0..2 rendered -> both source and dest defer by 3 frames.
+        val source1 = FakeTexture(5001)
+        val dest1 = FakeTexture(5002)
+        LocalProbeTextureLifecycle.abortPrefilterStaging(
+            source = source1,
+            dest = dest1,
+            destRenderSubmitted = true,
+            retire = { val _ = queue.enqueue(it) },
+            destroyImmediately = { val _ = queue.destroyImmediately(it) },
+        )
+        assertEquals(0, source1.destroyCount)
+        assertEquals(0, dest1.destroyCount)
+        assertTrue(queue.isPendingDestroy(source1))
+        assertTrue(queue.isPendingDestroy(dest1))
+        assertEquals(2, queue.pendingCount)
+
+        // Case 2: Prefilter aborted before any prefilter mip rendered -> source defers, dest frees immediately.
+        val source2 = FakeTexture(5003)
+        val dest2 = FakeTexture(5004)
+        LocalProbeTextureLifecycle.abortPrefilterStaging(
+            source = source2,
+            dest = dest2,
+            destRenderSubmitted = false,
+            retire = { val _ = queue.enqueue(it) },
+            destroyImmediately = { val _ = queue.destroyImmediately(it) },
+        )
+        assertEquals(0, source2.destroyCount)
+        assertEquals(1, dest2.destroyCount)
+        assertTrue(queue.isPendingDestroy(source2))
+        assertFalse(queue.isPendingDestroy(dest2))
+
+        // Frames 1 and 2 keep deferred cubemaps alive; frame 3 destroys all 3 deferred textures once.
+        assertEquals(0, queue.onFrameCompleted())
+        assertEquals(0, queue.onFrameCompleted())
+        assertEquals(3, queue.onFrameCompleted())
+        assertEquals(1, source1.destroyCount)
+        assertEquals(1, dest1.destroyCount)
+        assertEquals(1, source2.destroyCount)
+        assertEquals(0, queue.pendingCount)
+
+        // Case 3: releaseTargets during active prefilter defers prefilterSource and prefilterDest too.
+        val relSource = FakeTexture(5005)
+        val relDest = FakeTexture(5006)
+        LocalProbeTextureLifecycle.releaseTargets(
+            staging = null,
+            depth = null,
+            cached = emptyList(),
+            prefilterSource = relSource,
+            prefilterDest = relDest,
+            retire = { val _ = queue.enqueue(it) },
+        )
+        assertEquals(2, queue.pendingCount)
+        assertEquals(2, queue.flushAll())
+        assertEquals(1, relSource.destroyCount)
+        assertEquals(1, relDest.destroyCount)
+        assertEquals(0, queue.flushAll())
+    }
 }

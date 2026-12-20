@@ -98,6 +98,42 @@ class ParcelPermissionsAndSyncTest {
     }
 
     @Test
+    fun parcelGroupPowerBitsMatchOfficialRolesConstants() {
+        // Official roles_constants.h GP_LAND_* bit positions; raw wire
+        // bits, not the constants under test, so a shift cannot self-pass.
+        assertEquals(1L shl 18, ParcelGroupPowers.LAND_CHANGE_IDENTITY)
+        assertEquals(1L shl 19, ParcelGroupPowers.LAND_SET_LANDING_POINT)
+        assertEquals(1L shl 20, ParcelGroupPowers.LAND_CHANGE_MEDIA)
+        assertEquals(1L shl 21, ParcelGroupPowers.LAND_EDIT)
+        assertEquals(1L shl 22, ParcelGroupPowers.LAND_OPTIONS)
+        assertEquals(1L shl 23, ParcelGroupPowers.LAND_ALLOW_EDIT_LAND)
+        assertEquals(1L shl 24, ParcelGroupPowers.LAND_ALLOW_FLY)
+        assertEquals(1L shl 25, ParcelGroupPowers.LAND_ALLOW_CREATE)
+        assertEquals(1L shl 26, ParcelGroupPowers.LAND_ALLOW_LANDMARK)
+        assertEquals(1L shl 28, ParcelGroupPowers.LAND_ALLOW_SET_HOME)
+        assertEquals(1L shl 29, ParcelGroupPowers.LAND_MANAGE_ALLOWED)
+        assertEquals(1L shl 30, ParcelGroupPowers.LAND_MANAGE_BANNED)
+        assertEquals(1L shl 31, ParcelGroupPowers.LAND_MANAGE_PASSES)
+        assertEquals(1L shl 32, ParcelGroupPowers.LAND_ADMIN)
+        assertEquals(1L shl 33, ParcelGroupPowers.LAND_RETURN_GROUP_SET)
+        assertEquals(1L shl 34, ParcelGroupPowers.LAND_RETURN_NON_GROUP)
+        assertEquals(1L shl 37, ParcelGroupPowers.SESSION_MODERATOR)
+        assertEquals(1L shl 48, ParcelGroupPowers.LAND_RETURN_GROUP_OWNED)
+        // The old shifted bits (15-17 divide/find/sale-info territory)
+        // must not read as parcel-management power.
+        val groupParcel =
+            sampleParcel(localId = 7, name = "Group HQ", ownerId = groupId, groupId = groupId)
+        for (bit in listOf(15, 16, 17, 27)) {
+            val member =
+                GroupInfo(id = groupId, name = "Builders", acceptNotices = true, powers = 1L shl bit)
+            assertFalse("bit $bit", canManageParcel(groupParcel, selfId, listOf(member)))
+        }
+        val bannedManager =
+            GroupInfo(id = groupId, name = "Builders", acceptNotices = true, powers = 1L shl 30)
+        assertTrue(canManageParcel(groupParcel, selfId, listOf(bannedManager)))
+    }
+
+    @Test
     fun canManageParcelAllowsEstateOwnerAndGodlikeSessions() {
         val visitorParcel = sampleParcel(localId = 6, name = "Tenant Parcel", ownerId = otherId)
 

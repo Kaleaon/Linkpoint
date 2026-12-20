@@ -94,6 +94,11 @@ class VoiceSessionTest {
         var micEnabled: Boolean? = null
         var micCaptureAttached: Boolean = true
 
+        @Volatile var focusSuspended: Boolean = false
+
+        @Volatile var reacquireSucceeds: Boolean = true
+        var resumeFocusCalls: Int = 0
+
         @Volatile var closed = false
         var onClose: (() -> Unit)? = null
         var restartIceCount = 0
@@ -140,6 +145,25 @@ class VoiceSessionTest {
         }
         override fun setMicrophoneEnabled(enabled: Boolean) {
             micEnabled = enabled
+        }
+        override fun resumeAudioFocus(): Boolean {
+            resumeFocusCalls++
+            if (closed) return false
+            if (reacquireSucceeds) {
+                focusSuspended = false
+                listener?.onAudioFocusSuspendedChanged(false)
+                return true
+            }
+            focusSuspended = true
+            listener?.onAudioFocusSuspendedChanged(true)
+            return false
+        }
+        fun simulateFocusSuspended(suspended: Boolean) {
+            focusSuspended = suspended
+            if (suspended) {
+                micEnabled = false
+            }
+            listener?.onAudioFocusSuspendedChanged(suspended)
         }
         override fun restartIce() {
             calls += "restartIce"
@@ -1629,14 +1653,14 @@ class VoiceSessionTest {
                 else -> HttpResponse(404, ByteArray(0))
             }
         }
-        var online = true
+        val online = AtomicBoolean(true)
         val sc = scope()
         val engine = FakeEngine()
         val controller = VoiceController(
             http = http,
             scope = sc,
             capabilities = { caps },
-            isOnline = { online },
+            isOnline = { online.get() },
             iceDisconnectGraceMs = 80,
             iceRetryBaseBackoffMs = 30,
         ).apply {
@@ -1650,7 +1674,7 @@ class VoiceSessionTest {
         assertTrue(controller.voiceContinuityActive.value)
 
         // 1. Offline ICE failure followed by region crossing preserves Multiagent pendingOfflineRecovery.
-        online = false
+        online.set(false)
         engine.peers[0].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED while offline") { it == VoiceSessionState.FAILED }
         assertTrue(controller.voiceContinuityActive.value)
@@ -1659,7 +1683,7 @@ class VoiceSessionTest {
         assertTrue(controller.voiceContinuityActive.value)
         assertEquals(1, engine.peers.size)
 
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         engine.signal.awaitCondition(what = "peer 2 recovered after crossing") { engine.peers.size == 2 }
         val _ = controller.state.awaitState(what = "CONNECTED after crossing offline recovery") {
@@ -1669,14 +1693,14 @@ class VoiceSessionTest {
 
         // 2. Region crossing followed by offline ICE failure still defers recovery and recovers when online.
         controller.onRegionEntered("https://sim/seedC")
-        online = false
+        online.set(false)
         engine.peers[1].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED while offline after crossing") {
             it == VoiceSessionState.FAILED
         }
         assertTrue(controller.voiceContinuityActive.value)
 
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         engine.signal.awaitCondition(what = "peer 3 recovered after post-crossing offline failure") {
             engine.peers.size == 3
@@ -1687,13 +1711,13 @@ class VoiceSessionTest {
         assertTrue(controller.voiceContinuityActive.value)
 
         // 3. onDisconnected clears pending Multiagent offline recovery so a later handover never rejoins.
-        online = false
+        online.set(false)
         engine.peers[2].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED before disconnect") { it == VoiceSessionState.FAILED }
         controller.onDisconnected(preserveIntent = false)
         assertFalse(controller.voiceContinuityActive.value)
 
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         delay(100)
         assertEquals("Disconnected Multiagent offline recovery must not rejoin", 3, engine.peers.size)
@@ -2022,14 +2046,14 @@ class VoiceSessionTest {
                 else -> HttpResponse(404, ByteArray(0))
             }
         }
-        var online = true
+        val online = AtomicBoolean(true)
         val sc = scope()
         val engine = FakeEngine()
         val controller = VoiceController(
             http = http,
             scope = sc,
             capabilities = { caps },
-            isOnline = { online },
+            isOnline = { online.get() },
             iceDisconnectGraceMs = 80,
             iceRetryBaseBackoffMs = 30,
         ).apply {
@@ -2058,7 +2082,7 @@ class VoiceSessionTest {
         // When offline, ICE failure does not trigger any re-provision retry.
         controller.joinLocal()
         val offlinePeerIdx = engine.peers.lastIndex
-        online = false
+        online.set(false)
         engine.peers[offlinePeerIdx].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED when offline") { it == VoiceSessionState.FAILED }
         delay(150)
@@ -2253,14 +2277,14 @@ class VoiceSessionTest {
                 else -> HttpResponse(404, ByteArray(0))
             }
         }
-        var online = true
+        val online = AtomicBoolean(true)
         val sc = scope()
         val engine = FakeEngine()
         val controller = VoiceController(
             http = http,
             scope = sc,
             capabilities = { caps },
-            isOnline = { online },
+            isOnline = { online.get() },
             iceDisconnectGraceMs = 80,
             iceRetryBaseBackoffMs = 60,
         ).apply {
@@ -2274,7 +2298,7 @@ class VoiceSessionTest {
         assertTrue(controller.voiceContinuityActive.value)
 
         // 1. IceConnectionFailed while offline: no retry scheduled, continuity stays true.
-        online = false
+        online.set(false)
         engine.peers[0].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED while offline") { it == VoiceSessionState.FAILED }
         delay(120)
@@ -2287,7 +2311,7 @@ class VoiceSessionTest {
         assertEquals(1, engine.peers.size)
 
         // Coming back online and calling onNetworkHandover() reprovisions the channel to CONNECTED.
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         engine.signal.awaitCondition(what = "peer 2 after online handover") { engine.peers.size == 2 }
         val _ = controller.state.awaitState(what = "CONNECTED after online handover") { it == VoiceSessionState.CONNECTED }
@@ -2297,23 +2321,23 @@ class VoiceSessionTest {
         engine.peers[1].iceFailed()
         // Drop offline during the 60ms retry backoff before iceRetryJob wakes up.
         delay(15)
-        online = false
+        online.set(false)
         delay(120)
         assertEquals("Retry job waking up offline must not launch joinInternal", 2, engine.peers.size)
         assertTrue(controller.voiceContinuityActive.value)
 
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         engine.signal.awaitCondition(what = "peer 3 after online handover") { engine.peers.size == 3 }
         val _ = controller.state.awaitState(what = "CONNECTED after deferred retry handover") { it == VoiceSessionState.CONNECTED }
 
         // 3. Explicit leave() clears pending offline recovery so returning online never rejoins.
-        online = false
+        online.set(false)
         engine.peers[2].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED before leave") { it == VoiceSessionState.FAILED }
         controller.leave()
         assertFalse(controller.voiceContinuityActive.value)
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         delay(100)
         assertEquals("Pending offline recovery must be cleared by leave()", 3, engine.peers.size)
@@ -2321,11 +2345,11 @@ class VoiceSessionTest {
         // 4. Region switch clears stale pending offline recovery.
         controller.joinLocal()
         assertEquals(4, engine.peers.size)
-        online = false
+        online.set(false)
         engine.peers[3].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED before region switch") { it == VoiceSessionState.FAILED }
         controller.onRegionEntered("https://sim/seed")
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         delay(100)
         assertEquals("Stale pending offline recovery must not rejoin after region switch", 4, engine.peers.size)
@@ -2763,14 +2787,14 @@ class VoiceSessionTest {
                 else -> HttpResponse(404, ByteArray(0))
             }
         }
-        var online = true
+        val online = AtomicBoolean(true)
         val sc = scope()
         val engine = FakeEngine()
         val controller = VoiceController(
             http = http,
             scope = sc,
             capabilities = { caps },
-            isOnline = { online },
+            isOnline = { online.get() },
             iceDisconnectGraceMs = 80,
             iceRetryBaseBackoffMs = 15,
         ).apply {
@@ -2788,13 +2812,13 @@ class VoiceSessionTest {
         }
 
         // Lose connectivity -> ICE fails -> recovery parked offline with continuity true.
-        online = false
+        online.set(false)
         engine.peers[0].iceFailed()
         val _ = controller.state.awaitState(what = "FAILED while offline") { it == VoiceSessionState.FAILED }
         assertTrue(controller.voiceContinuityActive.value)
 
         // Regain connectivity -> handover recovery hits 500, then 429, then succeeds on 3rd attempt.
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         engine.signal.awaitCondition(what = "4th peer created after handover transient retries") {
             engine.peers.size == 4
@@ -2815,7 +2839,7 @@ class VoiceSessionTest {
     }
 
     @Test fun offlineMidJoinFailureParksOfflineRecoveryAndRecoversOnNextHandover() = runBlocking {
-        var online = true
+        val online = AtomicBoolean(true)
         val provisionAttempt = AtomicInteger(0)
         val http = FakeHttp { url, body ->
             when {
@@ -2830,7 +2854,7 @@ class VoiceSessionTest {
 
                     2 -> {
                         // Connectivity drops mid-provision and the socket fails.
-                        online = false
+                        online.set(false)
                         throw IOException("Network is unreachable")
                     }
 
@@ -2848,7 +2872,7 @@ class VoiceSessionTest {
             http = http,
             scope = sc,
             capabilities = { caps },
-            isOnline = { online },
+            isOnline = { online.get() },
             iceDisconnectGraceMs = 80,
             iceRetryBaseBackoffMs = 15,
         ).apply {
@@ -2879,7 +2903,7 @@ class VoiceSessionTest {
         assertTrue("voiceContinuityActive must stay true while parked offline", continuityValues.all { it })
 
         // Network returns: onNetworkHandover() resumes the parked offline recovery and reconnects.
-        online = true
+        online.set(true)
         controller.onNetworkHandover()
         engine.signal.awaitCondition(what = "3rd peer created after online handover") {
             engine.peers.size == 3
@@ -3357,6 +3381,62 @@ class VoiceSessionTest {
         assertEquals(VoiceSessionState.CONNECTED, controller.state.value)
         assertEquals(2, engine.peers.size)
         assertTrue(controller.voiceContinuityActive.value)
+        sc.cancel()
+    }
+
+    @Test fun resumeAudioFocusRestoresFocusForListenOnlyAndModeratorMutedWithoutEnablingMic() = runBlocking {
+        val http = modHttp()
+        val engine = FakeEngine().apply {
+            configure = { it.micCaptureAttached = false }
+        }
+        val sc = scope()
+        val listenOnlySession = modSession(http, engine, sc)
+        // Before connecting, resumeAudioFocus returns false safely.
+        assertFalse(listenOnlySession.resumeAudioFocus())
+
+        listenOnlySession.join(VoiceChannelSpec.Local(), primary = true, availability = VoiceAvailability.WebRtc)
+        val listenOnlyPeer = engine.peers.last()
+        assertTrue(listenOnlySession.listenOnly.value)
+        assertEquals(false, listenOnlyPeer.micEnabled)
+
+        listenOnlyPeer.simulateFocusSuspended(true)
+        assertTrue(listenOnlySession.audioFocusSuspended.value)
+
+        // Denied focus keeps audioFocusSuspended true.
+        listenOnlyPeer.reacquireSucceeds = false
+        assertFalse(listenOnlySession.resumeAudioFocus())
+        assertTrue(listenOnlySession.audioFocusSuspended.value)
+        assertEquals(false, listenOnlyPeer.micEnabled)
+
+        // Granted focus clears audioFocusSuspended without enabling mic or leaving listen-only.
+        listenOnlyPeer.reacquireSucceeds = true
+        assertTrue(listenOnlySession.resumeAudioFocus())
+        assertFalse(listenOnlySession.audioFocusSuspended.value)
+        assertTrue(listenOnlySession.listenOnly.value)
+        assertEquals(false, listenOnlyPeer.micEnabled)
+        assertEquals(2, listenOnlyPeer.resumeFocusCalls)
+        listenOnlySession.leave()
+
+        // Moderator-muted session can also resume audio focus while staying muted.
+        val self = UUID(61, 62)
+        engine.configure = { it.micCaptureAttached = true }
+        val modMutedSession = modSession(http, engine, sc, local = self)
+        modMutedSession.join(VoiceChannelSpec.Local(), primary = true, availability = VoiceAvailability.WebRtc)
+        val modPeer = engine.peers.last()
+        modPeer.channel.open()
+        modPeer.channel.incoming("""{"$self":{"j":{"p":true}}}""")
+        val _ = modMutedSession.participants.awaitState(what = "self joined") { self in it }
+        modPeer.channel.incoming("""{"m":{"$self":true}}""")
+        val _ = modMutedSession.moderatorMuted.awaitState(what = "moderator muted") { it }
+        assertEquals(false, modPeer.micEnabled)
+
+        modPeer.simulateFocusSuspended(true)
+        assertTrue(modMutedSession.audioFocusSuspended.value)
+        assertTrue(modMutedSession.resumeAudioFocus())
+        assertFalse(modMutedSession.audioFocusSuspended.value)
+        assertTrue(modMutedSession.moderatorMuted.value)
+        assertEquals(false, modPeer.micEnabled)
+        modMutedSession.leave()
         sc.cancel()
     }
     companion object {

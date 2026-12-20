@@ -274,12 +274,20 @@ class AvatarSystemTest {
 
         for ((bomUuid, rawIdx) in expectedBomChannels) {
             assertEquals("BOM_UUID_TO_SLOT mismatch for face $rawIdx", rawIdx, AvatarTextureSlots.BOM_UUID_TO_SLOT[bomUuid])
+            assertTrue("Expected isBomSentinel=true for face $rawIdx", AvatarTextureSlots.isBomSentinel(bomUuid))
             val resolved = AvatarAppearanceResolver.resolveTexture(bomUuid, state, null)
             assertTrue("Expected isBom=true for face $rawIdx", resolved.isBom)
             assertFalse("Expected isInvisible=false for face $rawIdx", resolved.isInvisible)
             assertEquals("Expected bomSlot=$rawIdx", rawIdx, resolved.bomSlot)
             assertEquals("Expected resolved texture for raw ETextureIndex $rawIdx", bakedTexturesByRawIndex[rawIdx], resolved.textureId)
         }
+        assertFalse(AvatarTextureSlots.isBomSentinel(null))
+        assertFalse(AvatarTextureSlots.isBomSentinel(FaceAppearance.NULL_ID))
+        assertFalse(AvatarTextureSlots.isBomSentinel(FaceAppearance.BLANK_ID))
+        assertFalse(AvatarTextureSlots.isBomSentinel(AvatarTextureSlots.IMG_INVISIBLE))
+        assertFalse(AvatarTextureSlots.isBomSentinel(AvatarTextureSlots.IMG_TRANSPARENT))
+        assertFalse(AvatarTextureSlots.isBomSentinel(AvatarTextureSlots.IMG_DEFAULT_AVATAR))
+        assertFalse(AvatarTextureSlots.isBomSentinel(UUID.randomUUID()))
 
         // Classic fallback resolution against raw ETextureIndex face numbers (legacy OpenSim grids).
         val classicFallbacks = listOf(
@@ -793,6 +801,183 @@ class AvatarSystemTest {
             animDrivenSit.jointPosition("mPelvis").z,
             1e-3f,
         )
+    }
+
+    @Test
+    fun proceduralPelvisOffsetCrossFadesDuringEaseInAndEaseOut() {
+        val stand = AvatarRig.computePose(avatarScaleZ = AvatarRig.REST_HEIGHT, motion = AvatarMotionPose.STAND)
+        val proceduralSit = AvatarRig.computePose(avatarScaleZ = AvatarRig.REST_HEIGHT, motion = AvatarMotionPose.SIT)
+        val standZ = stand.jointPosition("mPelvis").z
+        val proceduralDeltaZ = proceduralSit.jointPosition("mPelvis").z - standZ
+        val animDeltaZ = -0.10f
+
+        val animId = UUID(0L, 42L)
+        val anim = KeyframeAnim(
+            version = 1,
+            subVersion = 0,
+            basePriority = 3,
+            duration = 2.0f,
+            emoteName = "",
+            loopInPoint = 0f,
+            loopOutPoint = 2.0f,
+            loop = true,
+            easeInDuration = 1.0f,
+            easeOutDuration = 1.0f,
+            handPose = 0,
+            joints = listOf(
+                KeyframeAnim.JointTrack(
+                    name = "mPelvis",
+                    priority = 3,
+                    rotations = emptyList(),
+                    positions = listOf(KeyframeAnim.PosKey(0f, Vec3(0f, 0f, animDeltaZ))),
+                ),
+            ),
+        )
+        val resolve: (UUID) -> KeyframeAnim? = { if (it == animId) anim else null }
+        val player = AnimationPlayer()
+        player.syncActive(listOf(animId), nowSec = 0f)
+
+        // Ease-in samples: procedural offset fades out as animation pelvis weight ramps 0 -> 1.
+        for (w in listOf(0.25f, 0.50f, 0.75f, 1.00f)) {
+            val blended = player.evaluate(nowSec = w, resolve = resolve)
+            assertEquals("ease-in positionWeight at w=$w", w, blended.positionWeights["mPelvis"] ?: 0f, 1e-4f)
+            val pose = AvatarRig.computePose(
+                avatarScaleZ = AvatarRig.REST_HEIGHT,
+                motion = AvatarMotionPose.SIT,
+                blendedPose = blended,
+            )
+            val expectedZ = standZ + proceduralDeltaZ * (1f - w) + animDeltaZ * w
+            assertEquals("ease-in pelvis Z at w=$w", expectedZ, pose.jointPosition("mPelvis").z, 1e-3f)
+        }
+
+        // Stop at t=1.0f and verify smooth ease-out back to full procedural sit offset.
+        player.syncActive(emptyList(), nowSec = 1.0f)
+        for ((dt, expectedW) in listOf(0.25f to 0.75f, 0.50f to 0.50f, 0.75f to 0.25f)) {
+            val blended = player.evaluate(nowSec = 1.0f + dt, resolve = resolve)
+            assertEquals("ease-out positionWeight at dt=$dt", expectedW, blended.positionWeights["mPelvis"] ?: 0f, 1e-4f)
+            val pose = AvatarRig.computePose(
+                avatarScaleZ = AvatarRig.REST_HEIGHT,
+                motion = AvatarMotionPose.SIT,
+                blendedPose = blended,
+            )
+            val expectedZ = standZ + proceduralDeltaZ * (1f - expectedW) + animDeltaZ * expectedW
+            assertEquals("ease-out pelvis Z at dt=$dt", expectedZ, pose.jointPosition("mPelvis").z, 1e-3f)
+        }
+
+        // Once expired past ease-out, procedural sit offset is fully restored.
+        val expired = player.evaluate(nowSec = 2.05f, resolve = resolve)
+        assertNull(expired.positionWeights["mPelvis"])
+        val restoredPose = AvatarRig.computePose(
+            avatarScaleZ = AvatarRig.REST_HEIGHT,
+            motion = AvatarMotionPose.SIT,
+            blendedPose = expired,
+        )
+        assertEquals(proceduralSit.jointPosition("mPelvis").z, restoredPose.jointPosition("mPelvis").z, 1e-4f)
+    }
+
+    @Test
+    fun proceduralPelvisOffsetHandlesRotationOnlyAndLayeredCrossFade() {
+        val stand = AvatarRig.computePose(avatarScaleZ = AvatarRig.REST_HEIGHT, motion = AvatarMotionPose.STAND)
+        val proceduralSit = AvatarRig.computePose(avatarScaleZ = AvatarRig.REST_HEIGHT, motion = AvatarMotionPose.SIT)
+        val standZ = stand.jointPosition("mPelvis").z
+
+        val rotOnlyId = UUID(0L, 43L)
+        val lowPosId = UUID(0L, 44L)
+        val highPosId = UUID(0L, 45L)
+        val anims = mapOf(
+            rotOnlyId to KeyframeAnim(
+                version = 1,
+                subVersion = 0,
+                basePriority = 3,
+                duration = 2.0f,
+                emoteName = "",
+                loopInPoint = 0f,
+                loopOutPoint = 2.0f,
+                loop = true,
+                easeInDuration = 0f,
+                easeOutDuration = 0f,
+                handPose = 0,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mPelvis",
+                        priority = 3,
+                        rotations = listOf(KeyframeAnim.RotKey(0f, Quat(0f, 0f, 0.25f, 0.9682f).normalized())),
+                        positions = emptyList(),
+                    ),
+                ),
+            ),
+            lowPosId to KeyframeAnim(
+                version = 1,
+                subVersion = 0,
+                basePriority = 2,
+                duration = 2.0f,
+                emoteName = "",
+                loopInPoint = 0f,
+                loopOutPoint = 2.0f,
+                loop = true,
+                easeInDuration = 0f,
+                easeOutDuration = 0.5f,
+                handPose = 0,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mPelvis",
+                        priority = 2,
+                        rotations = emptyList(),
+                        positions = listOf(KeyframeAnim.PosKey(0f, Vec3(0f, 0f, -0.10f))),
+                    ),
+                ),
+            ),
+            highPosId to KeyframeAnim(
+                version = 1,
+                subVersion = 0,
+                basePriority = 4,
+                duration = 2.0f,
+                emoteName = "",
+                loopInPoint = 0f,
+                loopOutPoint = 2.0f,
+                loop = true,
+                easeInDuration = 1.0f,
+                easeOutDuration = 0.5f,
+                handPose = 0,
+                joints = listOf(
+                    KeyframeAnim.JointTrack(
+                        name = "mPelvis",
+                        priority = 4,
+                        rotations = emptyList(),
+                        positions = listOf(KeyframeAnim.PosKey(0f, Vec3(0f, 0f, -0.20f))),
+                    ),
+                ),
+            ),
+        )
+        val resolve: (UUID) -> KeyframeAnim? = { anims[it] }
+
+        // Rotation-only mPelvis track leaves animPelvisPosWeight at 0f -> full procedural sit offset preserved.
+        val rotPlayer = AnimationPlayer()
+        rotPlayer.syncActive(listOf(rotOnlyId), nowSec = 0f)
+        val rotBlended = rotPlayer.evaluate(nowSec = 0.5f, resolve = resolve)
+        assertNull(rotBlended.positionWeights["mPelvis"])
+        val rotPose = AvatarRig.computePose(
+            avatarScaleZ = AvatarRig.REST_HEIGHT,
+            motion = AvatarMotionPose.SIT,
+            blendedPose = rotBlended,
+        )
+        assertEquals(proceduralSit.jointPosition("mPelvis").z, rotPose.jointPosition("mPelvis").z, 1e-4f)
+
+        // Layered pelvis position tracks: low-priority at w=1.0 + high-priority mid-ease-in at w=0.5.
+        // totalApplied sums to 1.0 (0.5 from high + 0.5 remaining from low), so procedural offset does not bleed in.
+        val layeredPlayer = AnimationPlayer()
+        layeredPlayer.syncActive(listOf(lowPosId), nowSec = 0f)
+        val _ = layeredPlayer.evaluate(nowSec = 0f, resolve = resolve)
+        layeredPlayer.syncActive(listOf(lowPosId, highPosId), nowSec = 0.5f)
+        val layeredBlended = layeredPlayer.evaluate(nowSec = 1.0f, resolve = resolve)
+        assertEquals(1f, layeredBlended.positionWeights["mPelvis"] ?: 0f, 1e-4f)
+        val layeredPose = AvatarRig.computePose(
+            avatarScaleZ = AvatarRig.REST_HEIGHT,
+            motion = AvatarMotionPose.SIT,
+            blendedPose = layeredBlended,
+        )
+        // Expected anim delta = 0.5 * (-0.20) + 0.5 * (-0.10) = -0.15m, with 0 procedural offset.
+        assertEquals(standZ - 0.15f, layeredPose.jointPosition("mPelvis").z, 1e-3f)
     }
 
     @Test
@@ -2621,5 +2806,631 @@ class AvatarSystemTest {
         val (unknownPos, unknownRot) = tiltedPelvisPose.attachmentTransform(999)
         assertEquals(Vec3.ZERO, unknownPos)
         assertEquals(Quat.IDENTITY, unknownRot)
+    }
+
+    @Test
+    fun nonAuthoritativePreviewDoesNotBlockAuthoritativeCofVersionZeroAndPreservesMonotonicGuard() {
+        val store = SceneStore()
+        val avatarId = UUID.randomUUID()
+        val bakedUpper = UUID.randomUUID()
+        val attachmentId = UUID.randomUUID()
+        val teBytes = simpleTextureEntryBytes(FaceAppearance.BLANK_ID, AvatarTextureSlots.UPPER_BAKED, bakedUpper)
+
+        // Pre-login non-authoritative preview with cofVersion = 1 must NOT mark authoritativeAppearanceReceived.
+        assertTrue(
+            store.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = ByteArray(0),
+                visualParams = byteArrayOf(128.toByte(), 64),
+                appearanceVersion = 1,
+                cofVersion = 1,
+                hoverHeight = Vec3.ZERO,
+                authoritative = false,
+            ),
+        )
+        val afterPreview = store.avatarAppearance(avatarId)!!
+        assertFalse(afterPreview.authoritativeAppearanceReceived)
+        assertEquals(1, afterPreview.cofVersion)
+
+        // Authoritative server AvatarAppearance with cofVersion = 0 (OpenSim / non-SSA) must apply.
+        assertTrue(
+            store.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = teBytes,
+                visualParams = byteArrayOf(140.toByte(), 72),
+                appearanceVersion = 0,
+                cofVersion = 0,
+                hoverHeight = Vec3(0f, 0f, 0.12f),
+                authoritative = true,
+                enforceMonotonicCofVersion = true,
+                attachments = listOf(attachmentId to 5),
+            ),
+        )
+        val afterAuthZero = store.avatarAppearance(avatarId)!!
+        assertTrue(afterAuthZero.authoritativeAppearanceReceived)
+        assertEquals(0, afterAuthZero.cofVersion)
+        assertEquals(bakedUpper, AvatarAppearanceResolver.bakedTextureFor(AvatarTextureSlots.UPPER_BAKED, afterAuthZero, null))
+        assertEquals(0.12f, afterAuthZero.hoverHeight.z, 1e-5f)
+        assertEquals(listOf(attachmentId to 5), afterAuthZero.attachments)
+
+        // Advance to authoritative cofVersion = 5.
+        assertTrue(
+            store.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = ByteArray(0),
+                visualParams = ByteArray(0),
+                appearanceVersion = 2,
+                cofVersion = 5,
+                hoverHeight = Vec3(0f, 0f, 0.15f),
+                authoritative = true,
+                enforceMonotonicCofVersion = true,
+            ),
+        )
+        assertEquals(5, store.avatarAppearance(avatarId)!!.cofVersion)
+        assertTrue(store.avatarAppearance(avatarId)!!.authoritativeAppearanceReceived)
+
+        // Non-authoritative update after authoritative state must preserve prev.cofVersion (5).
+        assertTrue(
+            store.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = ByteArray(0),
+                visualParams = byteArrayOf(155.toByte(), 80),
+                appearanceVersion = 2,
+                cofVersion = 0,
+                hoverHeight = Vec3(0f, 0f, 0.15f),
+                authoritative = false,
+            ),
+        )
+        assertEquals(5, store.avatarAppearance(avatarId)!!.cofVersion)
+        assertTrue(store.avatarAppearance(avatarId)!!.authoritativeAppearanceReceived)
+
+        // Stale authoritative packet with lower cofVersion (3 < 5) must still be rejected.
+        val revBeforeStale = store.avatarAppearance(avatarId)!!.revision
+        assertFalse(
+            store.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = ByteArray(0),
+                visualParams = byteArrayOf(10.toByte(), 10),
+                appearanceVersion = 1,
+                cofVersion = 3,
+                hoverHeight = Vec3.ZERO,
+                authoritative = true,
+                enforceMonotonicCofVersion = true,
+            ),
+        )
+        assertEquals(5, store.avatarAppearance(avatarId)!!.cofVersion)
+        assertEquals(revBeforeStale, store.avatarAppearance(avatarId)!!.revision)
+
+        // Authoritative packet with empty textures and empty visualParams still sets authoritativeAppearanceReceived.
+        val emptyAuthAvatar = UUID.randomUUID()
+        assertTrue(
+            store.applyAvatarAppearance(
+                avatarId = emptyAuthAvatar,
+                textureEntryBytes = ByteArray(0),
+                visualParams = ByteArray(0),
+                appearanceVersion = 0,
+                cofVersion = 4,
+                hoverHeight = Vec3(0f, 0f, 0.05f),
+                authoritative = true,
+                enforceMonotonicCofVersion = true,
+            ),
+        )
+        assertTrue(store.avatarAppearance(emptyAuthAvatar)!!.authoritativeAppearanceReceived)
+        assertFalse(
+            store.applyAvatarAppearance(
+                avatarId = emptyAuthAvatar,
+                textureEntryBytes = ByteArray(0),
+                visualParams = ByteArray(0),
+                appearanceVersion = 0,
+                cofVersion = 2,
+                hoverHeight = Vec3.ZERO,
+                authoritative = true,
+                enforceMonotonicCofVersion = true,
+            ),
+        )
+
+        // Clearing SceneStore resets authoritativeAppearanceReceived for a new session.
+        store.clear()
+        assertNull(store.avatarAppearance(avatarId))
+        assertTrue(
+            store.applyAvatarAppearance(
+                avatarId = avatarId,
+                textureEntryBytes = ByteArray(0),
+                visualParams = ByteArray(0),
+                appearanceVersion = 0,
+                cofVersion = 0,
+                hoverHeight = Vec3.ZERO,
+                authoritative = true,
+                enforceMonotonicCofVersion = true,
+            ),
+        )
+        assertTrue(store.avatarAppearance(avatarId)!!.authoritativeAppearanceReceived)
+
+        // AvatarAppearanceState equals/hashCode includes authoritativeAppearanceReceived.
+        val stateFalse = AvatarAppearanceState(avatarId, authoritativeAppearanceReceived = false)
+        val stateTrue = AvatarAppearanceState(avatarId, authoritativeAppearanceReceived = true)
+        assertNotEquals(stateFalse, stateTrue)
+        assertEquals(stateTrue, AvatarAppearanceState(avatarId, authoritativeAppearanceReceived = true))
+        assertEquals(stateTrue.hashCode(), AvatarAppearanceState(avatarId, authoritativeAppearanceReceived = true).hashCode())
+    }
+
+    @Test
+    fun extractPelvisOffsetIsDeterministicClampsAndIgnoresInvalidValues() {
+        val identity = floatArrayOf(
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f,
+        )
+        fun skinWith(pelvisOffset: Float?, alt: List<FloatArray>? = null) = LlMesh.MeshSkin(
+            jointNames = listOf("mPelvis"),
+            bindShape = identity,
+            inverseBind = listOf(identity),
+            altInverseBind = alt,
+            pelvisOffset = pelvisOffset,
+        )
+
+        val sNull = skinWith(null)
+        val sZero = skinWith(0f)
+        val sNegZero = skinWith(-0f)
+        val sNaN = skinWith(Float.NaN)
+        val sPosInf = skinWith(Float.POSITIVE_INFINITY)
+        val sNegInf = skinWith(Float.NEGATIVE_INFINITY)
+        val sA = skinWith(0.12f)
+        val sB = skinWith(0.24f)
+        val sHigh = skinWith(5.5f)
+        val sLow = skinWith(-4.2f)
+        val sAltOnly = skinWith(null, alt = listOf(identity))
+
+        // hasSkeletonOverrides predicate
+        assertFalse(sNull.hasSkeletonOverrides)
+        assertFalse(sZero.hasSkeletonOverrides)
+        assertFalse(sNegZero.hasSkeletonOverrides)
+        assertFalse(sNaN.hasSkeletonOverrides)
+        assertFalse(sPosInf.hasSkeletonOverrides)
+        assertFalse(sNegInf.hasSkeletonOverrides)
+        assertTrue(sA.hasSkeletonOverrides)
+        assertTrue(sAltOnly.hasSkeletonOverrides)
+
+        // Ignoring invalid/zero/null values
+        assertEquals(0f, AvatarRig.extractPelvisOffset(listOf(sNull, sZero, sNegZero, sNaN, sPosInf, sNegInf)), 1e-6f)
+        assertEquals(0.12f, AvatarRig.extractPelvisOffset(listOf(sNull, sA, sZero, sNaN, sPosInf)), 1e-6f)
+
+        // Clamping to [-3.0f, 3.0f]
+        assertEquals(3.0f, AvatarRig.extractPelvisOffset(listOf(sHigh)), 1e-6f)
+        assertEquals(-3.0f, AvatarRig.extractPelvisOffset(listOf(sLow)), 1e-6f)
+        assertEquals(3.0f, AvatarRig.extractPelvisOffset(sHigh), 1e-6f)
+        assertEquals(-3.0f, AvatarRig.extractPelvisOffset(sLow), 1e-6f)
+
+        // Order-independent averaging
+        val ab = AvatarRig.extractPelvisOffset(listOf(sA, sB))
+        val ba = AvatarRig.extractPelvisOffset(listOf(sB, sA))
+        assertEquals(0.18f, ab, 1e-6f)
+        assertEquals(ab, ba, 0f)
+    }
+
+    @Test
+    fun pelvisOffsetAlignsMultiPartMeshesAndRigidAttachmentsInUnscaledMeters() {
+        val restPose = AvatarRig.computePose(AvatarRig.REST_HEIGHT, motion = AvatarMotionPose.STAND)
+        val mPelvisWorld = restPose.jointMatrix("mPelvis")!!
+        val mHeadWorld = restPose.jointMatrix("mHead")!!
+        val identity = floatArrayOf(
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f,
+        )
+        fun translationInverseBind(worldMat: FloatArray): FloatArray = floatArrayOf(
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            -worldMat[12], -worldMat[13], -worldMat[14], 1f,
+        )
+
+        val heelsSkin = LlMesh.MeshSkin(
+            jointNames = listOf("mPelvis", "mHead"),
+            bindShape = identity,
+            inverseBind = listOf(translationInverseBind(mPelvisWorld), translationInverseBind(mHeadWorld)),
+            altInverseBind = null,
+            pelvisOffset = 0.12f,
+        )
+        val headSkin = LlMesh.MeshSkin(
+            jointNames = listOf("mPelvis", "mHead"),
+            bindShape = identity,
+            inverseBind = listOf(translationInverseBind(mPelvisWorld), translationInverseBind(mHeadWorld)),
+            altInverseBind = null,
+            pelvisOffset = null,
+        )
+
+        val aggregatedOffset = AvatarRig.extractPelvisOffset(listOf(heelsSkin, headSkin))
+        assertEquals(0.12f, aggregatedOffset, 1e-6f)
+
+        val basePose = AvatarRig.computePose(AvatarRig.REST_HEIGHT, motion = AvatarMotionPose.STAND)
+        val liftedPose = AvatarRig.computePose(
+            AvatarRig.REST_HEIGHT,
+            motion = AvatarMotionPose.STAND,
+            pelvisOffsetZ = aggregatedOffset,
+        )
+
+        // Both meshes share the exact same Z shift in palette, paletteInto, and skinFace.
+        val heelsBasePalette = MeshSkinner.palette(heelsSkin, basePose)
+        val heelsLiftedPalette = MeshSkinner.palette(heelsSkin, liftedPose)
+        val headLiftedPalette = MeshSkinner.palette(headSkin, liftedPose)
+        val heelsFlat = MeshSkinner.paletteInto(heelsSkin, liftedPose)
+        val headFlat = MeshSkinner.paletteInto(headSkin, liftedPose)
+
+        for (j in heelsSkin.jointNames.indices) {
+            assertEquals(heelsBasePalette[j][14] + 0.12f, heelsLiftedPalette[j][14], 1e-5f)
+            assertEquals(heelsLiftedPalette[j][14], headLiftedPalette[j][14], 1e-6f)
+            assertEquals(heelsFlat[j * 16 + 14], headFlat[j * 16 + 14], 1e-6f)
+        }
+
+        // Unrigged/fallback vertices in skinFace also receive the shared shift without double-applying.
+        val probeFace = MeshFace(
+            faceIndex = 0,
+            positions = floatArrayOf(0f, 0f, 0f),
+            normals = floatArrayOf(0f, 0f, 1f),
+            uvs = floatArrayOf(0f, 0f),
+            indices = intArrayOf(0, 0, 0),
+            skinJoints = null,
+            skinWeights = null,
+        )
+        val baseSkinned = MeshSkinner.skinFace(probeFace, heelsSkin, basePose)
+        val heelsSkinned = MeshSkinner.skinFace(probeFace, heelsSkin, liftedPose)
+        val headSkinned = MeshSkinner.skinFace(probeFace, headSkin, liftedPose)
+        assertEquals(baseSkinned.positions[2] + 0.12f, heelsSkinned.positions[2], 1e-5f)
+        assertEquals(heelsSkinned.positions[2], headSkinned.positions[2], 1e-6f)
+
+        // Rigid attachments (pointId 2 = Skull) shift by the same unscaled 0.12f meters.
+        val baseAttach = basePose.attachmentTransform(2)
+        val liftedAttach = liftedPose.attachmentTransform(2)
+        assertEquals(baseAttach.first.z + 0.12f, liftedAttach.first.z, 1e-5f)
+
+        // Tall (2.4f) and short (1.2f) avatars shift pelvisZ and eyeOffsetZ by exact unscaled 0.10f meters.
+        for (scaleZ in listOf(2.4f, 1.2f)) {
+            val baseScaledPose = AvatarRig.computePose(scaleZ, motion = AvatarMotionPose.STAND)
+            val shiftedScaledPose = AvatarRig.computePose(scaleZ, motion = AvatarMotionPose.STAND, pelvisOffsetZ = 0.10f)
+            assertEquals(
+                "scaleZ=$scaleZ pose.pelvisZ must shift by unscaled 0.10m",
+                baseScaledPose.pelvisZ + 0.10f,
+                shiftedScaledPose.pelvisZ,
+                1e-5f,
+            )
+
+            val baseEyeZ = AvatarRig.eyeOffsetZ(scaleZ, motion = AvatarMotionPose.STAND)
+            val shiftedEyeZ = AvatarRig.eyeOffsetZ(scaleZ, motion = AvatarMotionPose.STAND, pelvisOffsetZ = 0.10f)
+            assertEquals(
+                "scaleZ=$scaleZ eyeOffsetZ must shift by unscaled 0.10m",
+                baseEyeZ + 0.10f,
+                shiftedEyeZ,
+                1e-5f,
+            )
+        }
+    }
+
+    @Test
+    fun resolveFaceAndSecondaryTextureFiltersAllBomSentinelsForUnownedObjectsAndPreservesOwnedAttachments() {
+        assertEquals(11, AvatarTextureSlots.BOM_CHANNELS.size)
+
+        val avatarId = UUID.randomUUID()
+        val bakedBySlot = AvatarTextureSlots.BOM_CHANNELS.associate { it.bakedSlot to UUID.randomUUID() }
+        val ownerTextures = TextureEntry(
+            default = face(FaceAppearance.BLANK_ID),
+            faces = bakedBySlot.mapValues { (_, texId) -> face(texId) },
+        )
+        val ownerAppearance = AvatarAppearanceState(
+            avatarId = avatarId,
+            textures = ownerTextures,
+            authoritativeTexturesReceived = true,
+        )
+
+        // 1. All 11 official BoM sentinels on unowned objects resolve to null with isBom=false, isInvisible=false.
+        for (channel in AvatarTextureSlots.BOM_CHANNELS) {
+            val unownedBase = AvatarAppearanceResolver.resolveFaceTexture(
+                id = channel.sentinelUuid,
+                hasOwnerAvatar = false,
+                state = ownerAppearance,
+                avatarObjectTextures = ownerTextures,
+            )
+            assertNull("Unowned ${channel.label} BoM base sentinel must resolve to null", unownedBase.textureId)
+            assertFalse("Unowned ${channel.label} BoM base sentinel must keep isBom=false", unownedBase.isBom)
+            assertFalse("Unowned ${channel.label} BoM base sentinel must keep isInvisible=false", unownedBase.isInvisible)
+            assertNull("Unowned ${channel.label} BoM base sentinel must have bomSlot=null", unownedBase.bomSlot)
+
+            val unownedSecondary = AvatarAppearanceResolver.resolveSecondaryTexture(
+                id = channel.sentinelUuid,
+                hasOwnerAvatar = false,
+                state = ownerAppearance,
+                avatarObjectTextures = ownerTextures,
+            )
+            assertNull("Unowned ${channel.label} BoM secondary sentinel must resolve to null", unownedSecondary)
+
+            // Preserving isBom=false ensures AlphaResolver still hides fully transparent unowned faces normally.
+            assertTrue(
+                "Unowned face with filtered ${channel.label} sentinel must keep standard transparent-face hiding",
+                AlphaResolver.shouldHideTransparentFace(
+                    hud = false,
+                    isInvisibleTexture = unownedBase.isInvisible,
+                    faceAlpha = 1f,
+                    isBom = unownedBase.isBom,
+                    textureFullyTransparent = true,
+                ),
+            )
+
+            // 2. Owned avatar attachments still resolve all 11 BoM sentinels to the owner's baked texture with isBom=true.
+            val ownedBase = AvatarAppearanceResolver.resolveFaceTexture(
+                id = channel.sentinelUuid,
+                hasOwnerAvatar = true,
+                state = ownerAppearance,
+                avatarObjectTextures = ownerTextures,
+            )
+            assertEquals("Owned ${channel.label} BoM base sentinel must map to baked texture", bakedBySlot[channel.bakedSlot], ownedBase.textureId)
+            assertTrue("Owned ${channel.label} BoM base sentinel must set isBom=true", ownedBase.isBom)
+            assertFalse("Owned ${channel.label} BoM base sentinel must not be invisible", ownedBase.isInvisible)
+            assertEquals(channel.bakedSlot, ownedBase.bomSlot)
+
+            val ownedSecondary = AvatarAppearanceResolver.resolveSecondaryTexture(
+                id = channel.sentinelUuid,
+                hasOwnerAvatar = true,
+                state = ownerAppearance,
+                avatarObjectTextures = ownerTextures,
+            )
+            assertEquals("Owned ${channel.label} BoM secondary sentinel must map to baked texture", bakedBySlot[channel.bakedSlot], ownedSecondary)
+        }
+
+        // 3. Invisible and transparent built-in textures resolve to null with isInvisible=true, isBom=false.
+        for (invisibleId in listOf(AvatarTextureSlots.IMG_INVISIBLE, AvatarTextureSlots.IMG_TRANSPARENT)) {
+            val resolved = AvatarAppearanceResolver.resolveFaceTexture(invisibleId, hasOwnerAvatar = false)
+            assertNull(resolved.textureId)
+            assertFalse(resolved.isBom)
+            assertTrue(resolved.isInvisible)
+            assertNull(AvatarAppearanceResolver.resolveSecondaryTexture(invisibleId, hasOwnerAvatar = false))
+        }
+
+        // 4. Null, NULL_ID, and BLANK_ID resolve to null with isBom=false, isInvisible=false.
+        for (unsetId in listOf(null, FaceAppearance.NULL_ID, FaceAppearance.BLANK_ID)) {
+            val resolved = AvatarAppearanceResolver.resolveFaceTexture(unsetId, hasOwnerAvatar = false)
+            assertNull(resolved.textureId)
+            assertFalse(resolved.isBom)
+            assertFalse(resolved.isInvisible)
+            assertNull(AvatarAppearanceResolver.resolveSecondaryTexture(unsetId, hasOwnerAvatar = false))
+        }
+
+        // 5. Regular texture UUIDs and synthetic media UUIDs pass through unchanged when unowned.
+        val regularTexId = UUID.randomUUID()
+        val syntheticMediaId = UUID.randomUUID()
+        for (passThroughId in listOf(regularTexId, syntheticMediaId)) {
+            val resolved = AvatarAppearanceResolver.resolveFaceTexture(passThroughId, hasOwnerAvatar = false)
+            assertEquals(passThroughId, resolved.textureId)
+            assertFalse(resolved.isBom)
+            assertFalse(resolved.isInvisible)
+            assertEquals(passThroughId, AvatarAppearanceResolver.resolveSecondaryTexture(passThroughId, hasOwnerAvatar = false))
+        }
+    }
+
+    @Test
+    fun eyeOffsetZMatchesLegacyValuesWhenUnmorphedAndUnoverridden() {
+        val cases = listOf(
+            Triple(AvatarRig.REST_HEIGHT, 0f, 0f),
+            Triple(2.4f, 0.15f, 0.10f),
+            Triple(1.2f, -0.25f, -0.08f),
+            Triple(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY),
+        )
+        for ((scaleZ, hoverZ, pelvisOffsetZ) in cases) {
+            val clampedH = if (scaleZ.isFinite() && scaleZ > 0.2f) scaleZ.coerceIn(0.6f, 4.0f) else AvatarRig.REST_HEIGHT
+            val hScale = clampedH / AvatarRig.REST_HEIGHT
+            val clampedHover = if (hoverZ.isFinite()) hoverZ.coerceIn(-2f, 2f) else 0f
+            val clampedPelvis = if (pelvisOffsetZ.isFinite()) pelvisOffsetZ.coerceIn(-3f, 3f) else 0f
+            val baseStand = -0.5f * clampedH + AvatarRig.SOLE_TO_PELVIS * hScale + clampedHover + clampedPelvis +
+                AvatarRig.PELVIS_TO_EYE * hScale
+
+            assertEquals(
+                baseStand,
+                AvatarRig.eyeOffsetZ(scaleZ, hoverZ, AvatarMotionPose.STAND, pelvisOffsetZ),
+                1e-6f,
+            )
+            assertEquals(
+                baseStand - 0.30f * hScale,
+                AvatarRig.eyeOffsetZ(scaleZ, hoverZ, AvatarMotionPose.SIT, pelvisOffsetZ),
+                1e-6f,
+            )
+            assertEquals(
+                baseStand - 0.32f * hScale,
+                AvatarRig.eyeOffsetZ(scaleZ, hoverZ, AvatarMotionPose.CROUCH, pelvisOffsetZ),
+                1e-6f,
+            )
+            assertEquals(
+                baseStand - 0.58f * hScale,
+                AvatarRig.eyeOffsetZ(scaleZ, hoverZ, AvatarMotionPose.SIT_GROUND, pelvisOffsetZ),
+                1e-6f,
+            )
+        }
+    }
+
+    @Test
+    fun eyeOffsetZMatchesComputePoseEyeMidpointUnderVisualParamsMorphsAcrossPostures() {
+        val baseVp = VisualParams.defaultParams()
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val legSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_LEG_LENGTH }
+        val torsoSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_TORSO_LENGTH }
+        val neckSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_NECK_LENGTH }
+        val headSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEAD_SIZE }
+
+        val petiteMorph = VisualParams.decode(
+            VisualParams.writeSlider(
+                VisualParams.writeSlider(baseVp, heightSpec, 0.0f),
+                legSpec,
+                0.0f,
+            ),
+        )
+        val longLegsMorph = VisualParams.decode(
+            VisualParams.writeSlider(
+                VisualParams.writeSlider(baseVp, heightSpec, 0.85f),
+                legSpec,
+                1.0f,
+            ),
+        )
+        val longUpperBodyMorph = VisualParams.decode(
+            VisualParams.writeSlider(
+                VisualParams.writeSlider(
+                    VisualParams.writeSlider(baseVp, torsoSpec, 1.0f),
+                    neckSpec,
+                    1.0f,
+                ),
+                headSpec,
+                1.0f,
+            ),
+        )
+
+        val morphCases = listOf(
+            Triple("petite", 1.35f, petiteMorph),
+            Triple("long-legs", 2.15f, longLegsMorph),
+            Triple("long-torso-neck-head", 1.95f, longUpperBodyMorph),
+        )
+        val postures = listOf(
+            AvatarMotionPose.STAND,
+            AvatarMotionPose.SIT,
+            AvatarMotionPose.CROUCH,
+            AvatarMotionPose.SIT_GROUND,
+        )
+        val workspace = AvatarPoseWorkspace()
+
+        for ((label, scaleZ, morph) in morphCases) {
+            assertTrue("$label morph must be VisualParams-driven", morph.hasVisualParams)
+            val hoverZ = 0.07f
+            val pelvisOffsetZ = 0.05f
+
+            // STAND matches AvatarRig.computePose directly at phaseSeconds = 0f.
+            val standPose = AvatarRig.computePose(
+                avatarScaleZ = scaleZ,
+                hoverZ = hoverZ,
+                motion = AvatarMotionPose.STAND,
+                phaseSeconds = 0f,
+                shapeMorph = morph,
+                pelvisOffsetZ = pelvisOffsetZ,
+            )
+            val standPoseEyeMidZ = 0.5f * (standPose.jointPosition("mEyeLeft").z + standPose.jointPosition("mEyeRight").z)
+            val standEyeOffsetZ = AvatarRig.eyeOffsetZ(
+                avatarScaleZ = scaleZ,
+                hoverZ = hoverZ,
+                motion = AvatarMotionPose.STAND,
+                pelvisOffsetZ = pelvisOffsetZ,
+                shapeMorph = morph,
+            )
+            assertEquals("$label STAND eyeOffsetZ must match computePose eye midpoint", standPoseEyeMidZ, standEyeOffsetZ, 1e-4f)
+
+            // All static postures match computePoseInto with identity rotations (isolating morphed chain + posture drop).
+            for (motion in postures) {
+                val staticPose = AvatarRig.computePoseInto(
+                    workspace = workspace,
+                    avatarScaleZ = scaleZ,
+                    hoverZ = hoverZ,
+                    motion = motion,
+                    phaseSeconds = 0f,
+                    shapeMorph = morph,
+                    proceduralRotations = emptyMap(),
+                    pelvisOffsetZ = pelvisOffsetZ,
+                )
+                val expectedMidZ = 0.5f * (staticPose.jointPosition("mEyeLeft").z + staticPose.jointPosition("mEyeRight").z)
+                val actualEyeZ = AvatarRig.eyeOffsetZ(
+                    avatarScaleZ = scaleZ,
+                    hoverZ = hoverZ,
+                    motion = motion,
+                    pelvisOffsetZ = pelvisOffsetZ,
+                    shapeMorph = morph,
+                )
+                assertEquals("$label $motion eyeOffsetZ must match morphed skeleton eye midpoint", expectedMidZ, actualEyeZ, 1e-4f)
+            }
+
+            // Transient locomotion motions must not add bobbing to camera eye height.
+            for (locomotion in listOf(
+                AvatarMotionPose.WALK,
+                AvatarMotionPose.RUN,
+                AvatarMotionPose.FLY,
+                AvatarMotionPose.HOVER,
+                AvatarMotionPose.FALL,
+                AvatarMotionPose.JUMP,
+            )) {
+                assertEquals(
+                    "$label $locomotion must remain steady at STAND eye height",
+                    standEyeOffsetZ,
+                    AvatarRig.eyeOffsetZ(
+                        avatarScaleZ = scaleZ,
+                        hoverZ = hoverZ,
+                        motion = locomotion,
+                        pelvisOffsetZ = pelvisOffsetZ,
+                        shapeMorph = morph,
+                    ),
+                    1e-6f,
+                )
+            }
+        }
+
+        // Verify petite and long-upper-body actually diverge from unmorphed scalar scaling.
+        assertTrue(
+            "Petite VisualParams morph must lower eye height relative to unmorphed scalar height",
+            AvatarRig.eyeOffsetZ(1.90f, shapeMorph = petiteMorph) < AvatarRig.eyeOffsetZ(1.90f) - 0.05f,
+        )
+        assertTrue(
+            "Elongated torso/neck/head morph must raise eye height relative to unmorphed scalar height",
+            AvatarRig.eyeOffsetZ(1.90f, shapeMorph = longUpperBodyMorph) > AvatarRig.eyeOffsetZ(1.90f) + 0.03f,
+        )
+    }
+
+    @Test
+    fun eyeOffsetZMatchesComputePoseWithIndexedJointPosOverridesAndCombinedMorphs() {
+        val baseVp = VisualParams.defaultParams()
+        val heightSpec = VisualParams.EDITABLE_SLIDERS.first { it.paramIndex == VisualParams.IDX_HEIGHT }
+        val morph = VisualParams.decode(VisualParams.writeSlider(baseVp, heightSpec, 0.25f))
+
+        val overridesMap = mapOf(
+            "mHipLeft" to Vec3(0.034f, 0.127f, -0.06f),
+            "mHipRight" to Vec3(0.034f, -0.127f, -0.06f),
+            "mKneeLeft" to Vec3(-0.001f, -0.046f, -0.35f),
+            "mKneeRight" to Vec3(-0.001f, 0.046f, -0.35f),
+            "mTorso" to Vec3(0f, 0f, 0.14f),
+            "mNeck" to Vec3(-0.010f, 0f, 0.31f),
+            "mHead" to Vec3(0f, 0f, 0.12f),
+            "mEyeLeft" to Vec3(0.098f, 0.036f, 0.11f),
+            "mEyeRight" to Vec3(0.098f, -0.036f, 0.07f),
+        )
+        val indexedOverrides = IndexedJointPosOverrides.fromMap(overridesMap)
+        val workspace = AvatarPoseWorkspace()
+
+        for (activeMorph in listOf(null, morph)) {
+            for (motion in listOf(
+                AvatarMotionPose.STAND,
+                AvatarMotionPose.SIT,
+                AvatarMotionPose.CROUCH,
+                AvatarMotionPose.SIT_GROUND,
+            )) {
+                val pose = AvatarRig.computePoseInto(
+                    workspace = workspace,
+                    avatarScaleZ = 1.75f,
+                    hoverZ = 0.04f,
+                    motion = motion,
+                    phaseSeconds = 0f,
+                    shapeMorph = activeMorph,
+                    proceduralRotations = emptyMap(),
+                    indexedJointPosOverrides = indexedOverrides,
+                    pelvisOffsetZ = 0.06f,
+                )
+                val expectedMidZ = 0.5f * (pose.jointPosition("mEyeLeft").z + pose.jointPosition("mEyeRight").z)
+                val actualEyeZ = AvatarRig.eyeOffsetZ(
+                    avatarScaleZ = 1.75f,
+                    hoverZ = 0.04f,
+                    motion = motion,
+                    pelvisOffsetZ = 0.06f,
+                    shapeMorph = activeMorph,
+                    indexedJointPosOverrides = indexedOverrides,
+                )
+                assertEquals(
+                    "morph=${activeMorph != null} $motion eyeOffsetZ must match overridden computePose eye midpoint",
+                    expectedMidZ,
+                    actualEyeZ,
+                    1e-4f,
+                )
+            }
+        }
     }
 }

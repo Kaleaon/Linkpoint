@@ -4,6 +4,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.TestNetwork
+import app.linkpoint.core.TestSignal
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.awaitState
 import app.linkpoint.core.login.Grid
@@ -102,6 +103,9 @@ class AndroidConnectivityObserverAndHandoverTest {
 
     private class FakeWakeLockHandle : WakeLockHandle {
         private var held = false
+
+        /** Signalled after every acquire/release so tests can await lock state event-driven. */
+        val changed = TestSignal()
         val acquireCalls = AtomicInteger(0)
         val releaseCalls = AtomicInteger(0)
         val maxConcurrentAcquires = AtomicInteger(0)
@@ -115,12 +119,14 @@ class AndroidConnectivityObserverAndHandoverTest {
             val _ = acquireCalls.incrementAndGet()
             val depth = activeDepth.incrementAndGet()
             val _ = maxConcurrentAcquires.accumulateAndGet(depth, ::maxOf)
+            changed.signal()
         }
 
         override fun release() {
             held = false
             val _ = releaseCalls.incrementAndGet()
             val _ = activeDepth.decrementAndGet()
+            changed.signal()
         }
     }
 
@@ -1245,7 +1251,23 @@ class AndroidConnectivityObserverAndHandoverTest {
                 )
                 assertEquals(1, voiceHandovers.get())
                 assertEquals(1, parcelReconnects.get())
-                assertFalse(handoverLocks.isWakeLockHeld)
+                // secondHandoverCompleted fires inside withWakeLock (onParcelAudioReconnect runs
+                // before the lock's finally-release), so wait for the coordinator thread to exit
+                // the block and release before asserting. Event-driven: the fake signals after
+                // every acquire/release, and isWakeLockHeld reads the handle's held state
+                // directly, so the release signal re-evaluates the predicate with the lock
+                // already dropped (or it is already false on the first evaluation).
+                handoverWake.changed.awaitCondition(
+                    timeoutMs = 2_000L,
+                    what = "handover wake lock release",
+                ) { !handoverLocks.isWakeLockHeld }
+                assertFalse(
+                    "Wake lock must be released after handover " +
+                        "(acquire=${handoverWake.acquireCalls.get()}, " +
+                        "release=${handoverWake.releaseCalls.get()}, " +
+                        "reasons=${handoverLocks.activeWakeLockReasons})",
+                    handoverLocks.isWakeLockHeld,
+                )
                 assertEquals(handoverWake.acquireCalls.get(), handoverWake.releaseCalls.get())
             } finally {
                 handoverCoordinator.stop()

@@ -2,6 +2,7 @@ package app.linkpoint.viewer.world
 
 import app.linkpoint.core.env.DynamicSH
 import app.linkpoint.core.scene.AlphaMode
+import app.linkpoint.core.scene.AlphaResolver
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.LegacyAlphaMode
 import app.linkpoint.core.scene.LegacyMaterial
@@ -235,6 +236,51 @@ class LitMaterialTest {
     }
 
     @Test
+    fun resolveMirrorColorLinearizesSrgbTintsClampsBoundsAndFixesOpaqueAlpha() {
+        // Mid-grey 0.5 sRGB decodes to ~0.2140 linear; alpha is always 1f for opaque prim_mirror.
+        val midGrey = LitMaterial.resolveMirrorColor(
+            app(color = floatArrayOf(0.5f, 0.5f, 0.5f, 0.25f)),
+        )
+        assertEquals(0.21404114f, midGrey[0], 1e-6f)
+        assertEquals(0.21404114f, midGrey[1], 1e-6f)
+        assertEquals(0.21404114f, midGrey[2], 1e-6f)
+        assertEquals(1f, midGrey[3], 1e-6f)
+
+        // Dark tints and low-end linear segment boundary decode accurately; zero face alpha still yields 1f.
+        val darkTint = LitMaterial.resolveMirrorColor(
+            app(color = floatArrayOf(0.2f, 0.04045f, 0.0f, 0.0f)),
+        )
+        assertEquals(DynamicSH.srgbToLinear(0.2).toFloat(), darkTint[0], 1e-6f)
+        assertEquals((0.04045 / 12.92).toFloat(), darkTint[1], 1e-6f)
+        assertEquals(0.0f, darkTint[2], 1e-6f)
+        assertEquals(1.0f, darkTint[3], 1e-6f)
+
+        // Pure white and black remain exact.
+        val white = LitMaterial.resolveMirrorColor(app(color = floatArrayOf(1f, 1f, 1f, 1f)))
+        assertEquals(1f, white[0], 1e-6f)
+        assertEquals(1f, white[1], 1e-6f)
+        assertEquals(1f, white[2], 1e-6f)
+        assertEquals(1f, white[3], 1e-6f)
+
+        val black = LitMaterial.resolveMirrorColor(app(color = floatArrayOf(0f, 0f, 0f, 0f)))
+        assertEquals(0f, black[0], 1e-6f)
+        assertEquals(0f, black[1], 1e-6f)
+        assertEquals(0f, black[2], 1e-6f)
+        assertEquals(1f, black[3], 1e-6f)
+
+        // Out-of-range RGB values clamp to 0..1 without NaN or overshoot.
+        val clamped = LitMaterial.resolveMirrorColor(
+            app(color = floatArrayOf(-0.25f, 1.5f, -1.0f, 0.5f)),
+        )
+        assertEquals(0f, clamped[0], 1e-6f)
+        assertFalse(clamped[0].isNaN())
+        assertEquals(1f, clamped[1], 1e-6f)
+        assertEquals(0f, clamped[2], 1e-6f)
+        assertFalse(clamped[2].isNaN())
+        assertEquals(1f, clamped[3], 1e-6f)
+    }
+
+    @Test
     fun resolveLitColorLinearizesSrgbFaceTintsAndPreservesLinearBaseColor() {
         val defaultResolved = ResolvedPbr.resolve(null, null)
 
@@ -402,6 +448,7 @@ class LitMaterialTest {
         assertEquals(legacyNorm, fromLegacy.textures[TextureSlot.NORMAL])
         assertEquals(legacyNormXform, fromLegacy.transforms[TextureSlot.NORMAL])
         assertEquals(legacyNorm, resolveEffectiveNormalTextureId(pbr = null, legacyMaterial = legacy))
+        assertNull(resolveEffectiveNormalTextureId(pbr = null, legacyMaterial = legacy, hud = true))
         assertTrue(resolveDiffuseAlphaEmissiveMask(pbr = null, legacyMaterial = legacy, hud = false))
         assertFalse(resolveDiffuseAlphaEmissiveMask(pbr = null, legacyMaterial = legacy, hud = true))
         assertTrue(resolveLegacyNormalUv(pbr = null, legacyMaterial = legacy, hud = false))
@@ -417,6 +464,90 @@ class LitMaterialTest {
         assertNull(resolveEffectiveNormalTextureId(pbr = explicitGltf, legacyMaterial = legacy))
         assertFalse(resolveDiffuseAlphaEmissiveMask(pbr = explicitGltf, legacyMaterial = legacy, hud = false))
         assertFalse(resolveLegacyNormalUv(pbr = explicitGltf, legacyMaterial = legacy, hud = false))
+    }
+
+    @Test
+    fun hudFacesWithLegacyMaterialsUseUnlitAlphaRoutingWithoutLegacyNormalOrSpecularMaps() {
+        val legacyNorm = UUID.fromString("aaaaaaaa-1111-2222-3333-444444444444")
+        val legacySpec = UUID.fromString("bbbbbbbb-1111-2222-3333-444444444444")
+        val legacyMask = LegacyMaterial(
+            diffuseAlphaMode = LegacyAlphaMode.MASK,
+            alphaMaskCutoff = 128,
+            normMap = legacyNorm,
+            specMap = legacySpec,
+            specExp = 200,
+            envIntensity = 128,
+        )
+        val legacyNone = legacyMask.copy(diffuseAlphaMode = LegacyAlphaMode.NONE)
+        val legacyEmissive = legacyMask.copy(diffuseAlphaMode = LegacyAlphaMode.EMISSIVE)
+
+        // Legacy normal and specular maps are skipped on HUD faces, and effective PBR stays matte fallback.
+        assertNull(resolveEffectiveNormalTextureId(pbr = null, legacyMaterial = legacyMask, hud = true))
+        assertNull(resolveEffectiveMrOrSpecTextureId(pbr = null, legacyMaterial = legacyMask, hud = true))
+        assertFalse(resolveLegacySpecularMode(pbr = null, legacyMaterial = legacyMask, hud = true))
+        assertFalse(resolveDiffuseAlphaEmissiveMask(pbr = null, legacyMaterial = legacyEmissive, hud = true))
+        assertFalse(resolveLegacyNormalUv(pbr = null, legacyMaterial = legacyMask, hud = true))
+        assertEquals(
+            LitMaterial.LEGACY_PRIM_PBR,
+            resolveEffectiveFacePbr(pbr = null, legacyMaterial = legacyMask, hud = true),
+        )
+
+        // Legacy HUD alpha modes route strictly to Filament's unlit HUD shader permutations.
+        val opaqueResolved = AlphaResolver.resolve(
+            hud = true,
+            faceAlpha = 1f,
+            textureHasAlpha = true,
+            legacyAlphaMode = legacyNone.diffuseAlphaMode,
+        )
+        assertEquals(
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_OPAQUE,
+            WorldRenderOptimization.selectFilamentFaceShader(
+                resolvedAlpha = opaqueResolved,
+                fullbright = false,
+                glow = 0f,
+                hud = true,
+                allowLitBlend = true,
+                allowLit = true,
+            ),
+        )
+
+        val maskResolved = AlphaResolver.resolve(
+            hud = true,
+            faceAlpha = 1f,
+            textureHasAlpha = true,
+            legacyAlphaMode = legacyMask.diffuseAlphaMode,
+            legacyAlphaCutoff = legacyMask.normalizedAlphaCutoff,
+        )
+        assertEquals(
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_MASK,
+            WorldRenderOptimization.selectFilamentFaceShader(
+                resolvedAlpha = maskResolved,
+                fullbright = false,
+                glow = 0f,
+                hud = true,
+                allowLitBlend = true,
+                allowLit = true,
+            ),
+        )
+        assertEquals(128f / 255f, maskResolved.alphaCutoff, 1e-6f)
+
+        val emissiveResolved = AlphaResolver.resolve(
+            hud = true,
+            faceAlpha = 1f,
+            textureHasAlpha = true,
+            legacyAlphaMode = legacyEmissive.diffuseAlphaMode,
+        )
+        assertEquals(
+            WorldRenderOptimization.FilamentFaceShader.UNLIT_OPAQUE,
+            WorldRenderOptimization.selectFilamentFaceShader(
+                resolvedAlpha = emissiveResolved,
+                fullbright = false,
+                glow = 0f,
+                hud = true,
+                allowLitBlend = true,
+                allowLit = true,
+            ),
+        )
     }
 
     @Test
@@ -558,7 +689,8 @@ class LitMaterialTest {
             assertTrue("$name: normal XY scaling precedes normalize(n)", normIdx > scaleIdx)
             assertTrue(
                 "$name: occlusion mixes with uOcclusionStrength",
-                src.contains("material.ambientOcclusion = mix(1.0, mr.r, materialParams.uOcclusionStrength);"),
+                src.contains("material.ambientOcclusion = mix(1.0, packedOcc, materialParams.uOcclusionStrength);") &&
+                    src.contains("material.ambientOcclusion = mix(1.0, occSample, materialParams.uOcclusionStrength);"),
             )
         }
     }
@@ -644,13 +776,156 @@ class LitMaterialTest {
     }
 
     @Test
-    fun litShadersReuseMetallicRoughnessSlotForLegacySpecularWithinSixSamplerBudget() {
+    fun litMaterialKeyFactoriesDifferOnlyInMaskedBlendedAndCutoff() {
+        val face = FaceAppearance(
+            textureId = UUID(1, 2),
+            color = floatArrayOf(0.2f, 0.4f, 0.6f, 0.8f),
+            repeatU = 2.5f,
+            repeatV = 3.5f,
+            glow = 0.35f,
+            offsetU = 0.15f,
+            offsetV = -0.25f,
+            rotation = 0.75f,
+        )
+        val legacySpec = LegacyMaterial(
+            specColorR = 0.9f,
+            specColorG = 0.7f,
+            specColorB = 0.5f,
+            specExp = 192,
+            envIntensity = 80,
+        )
+        val pbr = ResolvedPbr.resolve(null, null).copy(
+            roughness = 0.33f,
+            metallic = 0.77f,
+            baseColor = floatArrayOf(0.11f, 0.22f, 0.33f, 0.44f),
+            emissive = floatArrayOf(0.55f, 0.66f, 0.77f),
+            doubleSided = true,
+            normalScale = 0.6f,
+            occlusionStrength = 0.45f,
+            emissiveStrength = 2.5f,
+            legacySpecular = legacySpec.toDielectricPbr().legacySpecular,
+        )
+        val khrBase = TextureTransform(offsetU = 0.1f, offsetV = 0.2f, scaleU = 1.5f, scaleV = 2.5f, rotation = 0.3f)
+        val khrNormal = TextureTransform(offsetU = 0.3f, offsetV = 0.4f, scaleU = 2.0f, scaleV = 3.0f, rotation = 0.6f)
+        val khrMr = TextureTransform(offsetU = 0.5f, offsetV = 0.6f, scaleU = 2.5f, scaleV = 3.5f, rotation = 0.9f)
+        val khrEmissive = TextureTransform(offsetU = 0.7f, offsetV = 0.8f, scaleU = 3.0f, scaleV = 4.0f, rotation = 1.2f)
+        val khrOcclusion = TextureTransform(offsetU = 0.2f, offsetV = 0.3f, scaleU = 1.2f, scaleV = 1.8f, rotation = 0.4f)
+
+        val opaque = LitMaterialKey.ofOpaque(
+            app = face,
+            textureNative = 11L,
+            resolved = pbr,
+            khrBase = khrBase,
+            normalNative = 22L,
+            khrNormal = khrNormal,
+            mrNative = 33L,
+            khrMr = khrMr,
+            emissiveNative = 44L,
+            khrEmissive = khrEmissive,
+            emissiveMask = true,
+            legacyNormalUv = true,
+            normalMapIsRg8 = true,
+            baseTextureRequiresShaderSrgbDecode = true,
+            emissiveTextureRequiresShaderSrgbDecode = true,
+            isolationKey = 99L,
+            occlusionNative = 55L,
+            khrOcclusion = khrOcclusion,
+        )
+        val masked = LitMaterialKey.ofMasked(
+            app = face,
+            textureNative = 11L,
+            resolved = pbr,
+            khrBase = khrBase,
+            normalNative = 22L,
+            khrNormal = khrNormal,
+            mrNative = 33L,
+            khrMr = khrMr,
+            emissiveNative = 44L,
+            khrEmissive = khrEmissive,
+            cutoff = 0.42f,
+            emissiveMask = true,
+            legacyNormalUv = true,
+            normalMapIsRg8 = true,
+            baseTextureRequiresShaderSrgbDecode = true,
+            emissiveTextureRequiresShaderSrgbDecode = true,
+            isolationKey = 99L,
+            occlusionNative = 55L,
+            khrOcclusion = khrOcclusion,
+        )
+        val blend = LitMaterialKey.ofBlend(
+            app = face,
+            textureNative = 11L,
+            resolved = pbr,
+            khrBase = khrBase,
+            normalNative = 22L,
+            khrNormal = khrNormal,
+            mrNative = 33L,
+            khrMr = khrMr,
+            emissiveNative = 44L,
+            khrEmissive = khrEmissive,
+            emissiveMask = true,
+            legacyNormalUv = true,
+            normalMapIsRg8 = true,
+            baseTextureRequiresShaderSrgbDecode = true,
+            emissiveTextureRequiresShaderSrgbDecode = true,
+            isolationKey = 99L,
+            occlusionNative = 55L,
+            khrOcclusion = khrOcclusion,
+        )
+
+        assertFalse(opaque.masked)
+        assertFalse(opaque.blended)
+        assertEquals(0f, opaque.cutoff, 0f)
+        assertTrue(opaque.legacySpecularMode)
+        assertTrue(opaque.baseTextureRequiresShaderSrgbDecode)
+        assertTrue(opaque.emissiveTextureRequiresShaderSrgbDecode)
+        assertEquals(55L, opaque.occlusionNative)
+        assertEquals(khrOcclusion, opaque.khrOcclusion)
+
+        assertTrue(masked.masked)
+        assertFalse(masked.blended)
+        assertEquals(0.42f, masked.cutoff, 0f)
+
+        assertFalse(blend.masked)
+        assertTrue(blend.blended)
+        assertEquals(0f, blend.cutoff, 0f)
+
+        assertEquals(opaque, masked.copy(masked = false, cutoff = 0f))
+        assertEquals(opaque, blend.copy(blended = false))
+
+        // Short arrays and null legacySpecular fallbacks remain identical across all three factories.
+        val shortFace = app(color = floatArrayOf(0.25f))
+        val shortPbr = ResolvedPbr.resolve(null, null).copy(
+            baseColor = floatArrayOf(),
+            emissive = floatArrayOf(0.5f),
+            legacySpecular = null,
+        )
+        val xform = TextureTransform()
+        val shortOpaque = LitMaterialKey.ofOpaque(shortFace, 1L, shortPbr, xform, 2L, xform, 3L, xform, 4L, xform)
+        val shortMasked = LitMaterialKey.ofMasked(shortFace, 1L, shortPbr, xform, 2L, xform, 3L, xform, 4L, xform, cutoff = 0.6f)
+        val shortBlend = LitMaterialKey.ofBlend(shortFace, 1L, shortPbr, xform, 2L, xform, 3L, xform, 4L, xform)
+
+        assertEquals(0.25f, shortOpaque.colorR, 0f)
+        assertEquals(1f, shortOpaque.colorG, 0f)
+        assertEquals(1f, shortOpaque.baseColorR, 0f)
+        assertEquals(0.5f, shortOpaque.emissiveR, 0f)
+        assertEquals(0f, shortOpaque.emissiveG, 0f)
+        assertFalse(shortOpaque.legacySpecularMode)
+        assertEquals(1f, shortOpaque.specColorR, 0f)
+        assertEquals(0f, shortOpaque.specExp, 0f)
+        assertEquals(0f, shortOpaque.envIntensity, 0f)
+        assertEquals(shortOpaque, shortMasked.copy(masked = false, cutoff = 0f))
+        assertEquals(shortOpaque, shortBlend.copy(blended = false))
+    }
+
+    @Test
+    fun litShadersReuseMetallicRoughnessSlotForLegacySpecularWithinSevenSamplerBudget() {
         val samplerRegex = Regex("""type\s*:\s*sampler2d\b""")
         for (name in listOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat")) {
             val src = mat(name)
             val samplerCount = samplerRegex.findAll(src).count()
-            assertTrue("$name must stay at <= 6 sampler2d parameters (found $samplerCount)", samplerCount <= 6)
-            assertEquals("$name expected exactly 6 sampler2d parameters", 6, samplerCount)
+            assertTrue("$name must stay within <= 10 sampler2d FL1 budget (found $samplerCount)", samplerCount <= 10)
+            assertEquals("$name expected exactly 7 sampler2d parameters", 7, samplerCount)
 
             assertTrue("$name: uLegacySpecularMode uniform", src.contains("{ type : float,  name : uLegacySpecularMode }"))
             assertTrue("$name: uSpecColor uniform", src.contains("{ type : float3, name : uSpecColor }"))
@@ -686,13 +961,139 @@ class LitMaterialTest {
     }
 
     @Test
+    fun resolveOcclusionModeSelectsNonePackedOrmOrSeparate() {
+        val id = TextureTransform()
+        val scaled = TextureTransform(scaleU = 2f, scaleV = 2f)
+
+        // No occlusion texture -> NONE.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_NONE,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = false,
+                occlusionStrength = 1f,
+                mrNative = 10L,
+                khrMr = id,
+                occlusionNative = 0L,
+                khrOcclusion = id,
+            ),
+            0f,
+        )
+
+        // Zero strength -> NONE.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_NONE,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = false,
+                occlusionStrength = 0f,
+                mrNative = 10L,
+                khrMr = id,
+                occlusionNative = 10L,
+                khrOcclusion = id,
+            ),
+            0f,
+        )
+
+        // Legacy specular disables glTF occlusion -> NONE.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_NONE,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = true,
+                occlusionStrength = 1f,
+                mrNative = 10L,
+                khrMr = id,
+                occlusionNative = 10L,
+                khrOcclusion = id,
+            ),
+            0f,
+        )
+
+        // Packed ORM (same texture handle and transform) -> PACKED_ORM.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_PACKED_ORM,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = false,
+                occlusionStrength = 0.8f,
+                mrNative = 10L,
+                khrMr = scaled,
+                occlusionNative = 10L,
+                khrOcclusion = scaled,
+            ),
+            0f,
+        )
+
+        // Same texture handle but different transform -> SEPARATE.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_SEPARATE,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = false,
+                occlusionStrength = 0.8f,
+                mrNative = 10L,
+                khrMr = id,
+                occlusionNative = 10L,
+                khrOcclusion = scaled,
+            ),
+            0f,
+        )
+
+        // Distinct occlusion texture handle -> SEPARATE.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_SEPARATE,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = false,
+                occlusionStrength = 1f,
+                mrNative = 10L,
+                khrMr = id,
+                occlusionNative = 20L,
+                khrOcclusion = id,
+            ),
+            0f,
+        )
+
+        // Standalone occlusion texture (mrNative == 0L) -> SEPARATE.
+        assertEquals(
+            LitMaterial.OCCLUSION_MODE_SEPARATE,
+            LitMaterial.resolveOcclusionMode(
+                hasLegacySpecular = false,
+                occlusionStrength = 1f,
+                mrNative = 0L,
+                khrMr = id,
+                occlusionNative = 20L,
+                khrOcclusion = id,
+            ),
+            0f,
+        )
+    }
+
+    @Test
+    fun litMaterialKeysSeparateOcclusionTextureAndTransformAcrossVariants() {
+        val face = app()
+        val id = TextureTransform()
+        val altXf = TextureTransform(offsetU = 0.25f, scaleU = 2f, scaleV = 2f)
+        val pbr = ResolvedPbr.resolve(null, null).copy(occlusionStrength = 0.9f)
+
+        val oBase = LitMaterialKey.ofOpaque(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 5L, khrOcclusion = id)
+        assertNotEquals(oBase, LitMaterialKey.ofOpaque(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 6L, khrOcclusion = id))
+        assertNotEquals(oBase, LitMaterialKey.ofOpaque(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 5L, khrOcclusion = altXf))
+
+        val mBase = LitMaterialKey.ofMasked(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 5L, khrOcclusion = id, cutoff = 0.5f)
+        assertNotEquals(mBase, LitMaterialKey.ofMasked(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 6L, khrOcclusion = id, cutoff = 0.5f))
+        assertNotEquals(mBase, LitMaterialKey.ofMasked(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 5L, khrOcclusion = altXf, cutoff = 0.5f))
+
+        val bBase = LitMaterialKey.ofBlend(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 5L, khrOcclusion = id)
+        assertNotEquals(bBase, LitMaterialKey.ofBlend(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 6L, khrOcclusion = id))
+        assertNotEquals(bBase, LitMaterialKey.ofBlend(face, 1L, pbr, id, 2L, id, 3L, id, 4L, id, occlusionNative = 5L, khrOcclusion = altXf))
+    }
+
+    @Test
     fun allLitMaterialsEnableSpecularAaBentNormalAoAndPreservePostLightingBlending() {
         val expectedPostLightingBlending = mapOf(
             "prim_lit.mat" to "transparent",
             "prim_lit_mask.mat" to "transparent",
             "prim_lit_blend.mat" to "add",
+            "prim_lit_blend_2pass.mat" to "add",
             "terrain.mat" to "transparent",
             "prim_mirror.mat" to "add",
+            "water_lit.mat" to null,
         )
 
         for ((name, expectedPostBlend) in expectedPostLightingBlending) {

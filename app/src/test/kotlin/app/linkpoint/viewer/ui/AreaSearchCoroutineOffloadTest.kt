@@ -324,7 +324,7 @@ class AreaSearchCoroutineOffloadTest {
             "RadarScreen must not run redundant sortedBy { it.distanceMeters }",
             radarSection.contains(".sortedBy { it.distanceMeters }"),
         )
-        val radarPlotSection = peopleSrc.substringAfter("val radarPlot:").take(400)
+        val radarPlotSection = peopleSrc.substringAfter("private fun RadarPlotPanel(").take(1500)
         assertTrue(
             "radarPlot must keep local smooth agentPosition.collectAsState()",
             radarPlotSection.contains("host.session.agentPosition.collectAsState()"),
@@ -371,7 +371,7 @@ class AreaSearchCoroutineOffloadTest {
         )
         assertTrue(
             "AreaSearchPanel must preserve Inspect Nearest button",
-            areaSearchSrc.contains("Text(\"Inspect Nearest\")"),
+            areaSearchSrc.contains("Text(stringResource(R.string.world_area_search_inspect_nearest))"),
         )
 
         // 3. AddBlockDialog (BlockedListScreen.kt)

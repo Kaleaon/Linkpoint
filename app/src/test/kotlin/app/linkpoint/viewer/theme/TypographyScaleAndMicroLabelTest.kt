@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.theme
 
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.linkpoint.viewer.ui.components.shouldScrollSegmentedSubViewBar
@@ -8,6 +9,7 @@ import app.linkpoint.viewer.ui.shouldCollapseHeaderActions
 import app.linkpoint.viewer.ui.shouldScrollCompactNavBar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -59,6 +61,42 @@ class TypographyScaleAndMicroLabelTest {
             assertEquals(pack.displayFontFamily, defaultType.headlineMedium.fontFamily)
             assertEquals(pack.bodyFontFamily, defaultType.bodyMedium.fontFamily)
         }
+    }
+
+    @Test
+    fun flagshipPacksPreserveDistinctBundledOflFontsUnderDefaultAndLargeType() {
+        val flagshipExpectations = listOf(
+            Triple(LayoutPacks.LCARS, PackFontRegistry.ANTONIO, PackFontRegistry.NUNITO_SANS),
+            Triple(LayoutPacks.RULE_RAIL, PackFontRegistry.JOST, PackFontRegistry.JOST),
+            Triple(LayoutPacks.PRESS, PackFontRegistry.JOST, PackFontRegistry.SOURCE_SERIF_4),
+            Triple(LayoutPacks.PIP_BOY, PackFontRegistry.SHARE_TECH_MONO, PackFontRegistry.SHARE_TECH_MONO),
+            Triple(LayoutPacks.TERMINAL, PackFontRegistry.JETBRAINS_MONO, PackFontRegistry.JETBRAINS_MONO),
+        )
+
+        for ((pack, expectedDisplay, expectedBody) in flagshipExpectations) {
+            assertEquals("${pack.key} displayFontFamily", expectedDisplay, pack.displayFontFamily)
+            assertEquals("${pack.key} bodyFontFamily", expectedBody, pack.bodyFontFamily)
+            assertNotEquals(FontFamily.SansSerif, pack.displayFontFamily)
+            assertNotEquals(FontFamily.Monospace, pack.displayFontFamily)
+            assertNotEquals(FontFamily.Serif, pack.bodyFontFamily)
+            assertNotEquals(FontFamily.SansSerif, pack.bodyFontFamily)
+            assertNotEquals(FontFamily.Monospace, pack.bodyFontFamily)
+
+            val defaultType = LayoutPacks.typographyFor(pack, largeTypeEnabled = false)
+            val largeType = LayoutPacks.typographyFor(pack, largeTypeEnabled = true)
+            assertEquals(expectedDisplay, defaultType.displayLarge.fontFamily)
+            assertEquals(expectedDisplay, largeType.displayLarge.fontFamily)
+            assertEquals(expectedDisplay, largeType.titleLarge.fontFamily)
+            assertEquals(expectedBody, defaultType.bodyLarge.fontFamily)
+            assertEquals(expectedBody, largeType.bodyLarge.fontFamily)
+            assertEquals(expectedBody, largeType.labelSmall.fontFamily)
+        }
+
+        // Expressive pairs stay distinct from one another (e.g. Pip-Boy vs Terminal, LCARS vs Art Deco).
+        assertNotEquals(LayoutPacks.PIP_BOY.displayFontFamily, LayoutPacks.TERMINAL.displayFontFamily)
+        assertNotEquals(LayoutPacks.LCARS.displayFontFamily, LayoutPacks.RULE_RAIL.displayFontFamily)
+        assertNotEquals(LayoutPacks.LCARS.displayFontFamily, LayoutPacks.LCARS.bodyFontFamily)
+        assertNotEquals(LayoutPacks.PRESS.displayFontFamily, LayoutPacks.PRESS.bodyFontFamily)
     }
 
     @Test

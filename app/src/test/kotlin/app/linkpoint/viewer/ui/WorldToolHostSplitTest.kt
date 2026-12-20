@@ -11,7 +11,9 @@ import java.io.File
  * Behavioral and source-contract tests for splitting [ActiveWorldTool] panels into:
  * - Non-modal bottom-docked live-viewport host (no scrim, live 3D orbiting, interactive 3-detent drag handle)
  * - Flat single-layer [ModalBottomSheet] host (`ThemedToolPanel(embeddedInSheet = true)`)
- * - Responsive `scrollableBody = true` drawers without fixed `420.dp..460.dp` caps
+ * - Responsive drawers without fixed `420.dp..460.dp` caps (`scrollableBody = true` for outer-scrolling
+ *   drawers, and an inner scrollable `phototools_tab_body` in `PhototoolsDrawer` to pin its header tabs
+ *   and capture bar)
  * - Consistent `ThemedToolPanel` chrome, viewport-proportional height caps, chevron icons, and
  *   `imePadding()` + `navigationBarsPadding()` across all tool/media/places/camera/action sheets
  */
@@ -38,7 +40,9 @@ class WorldToolHostSplitTest {
             ActiveWorldTool.EEP_EDITOR,
             ActiveWorldTool.POSER,
             ActiveWorldTool.PLACES,
+            ActiveWorldTool.ANIMATION_EXPLORER,
             ActiveWorldTool.BUILD_STUDIO,
+            ActiveWorldTool.SCRIPT_DEBUG,
         )
         val modalTools = setOf(
             ActiveWorldTool.TOOLS_MENU,
@@ -46,6 +50,7 @@ class WorldToolHostSplitTest {
             ActiveWorldTool.RLVA_AUDIT,
             ActiveWorldTool.LOVENSE_CONTROL,
             ActiveWorldTool.AVATAR_HEALTH,
+            ActiveWorldTool.GRIEF_GUARD_TRAY,
         )
 
         assertEquals(WorldToolPresentationMode.NONE, ActiveWorldTool.NONE.presentationMode)
@@ -174,7 +179,14 @@ class WorldToolHostSplitTest {
         val dockedBlock = worldSrc
             .substringAfter("if (dockedViewportHostActive) {")
             .substringBefore("sharedMediaTarget?.let")
-        assertTrue("Docked host must apply navigationBarsPadding()", dockedBlock.contains(".navigationBarsPadding()"))
+        // ThemedDockedSheetSurface applies safeBottomBarPadding() internally when
+        // applyNavigationBarsPadding is true (ThemedBottomSheet.kt); a raw
+        // .navigationBarsPadding() here would double-apply and violate the
+        // UiSemanticTokenGuardrailTest safe-area ratchet (empty allowlist).
+        assertTrue(
+            "Docked host must apply navigation-bar padding via ThemedDockedSheetSurface",
+            dockedBlock.contains("applyNavigationBarsPadding = true"),
+        )
         assertTrue("Docked host must apply imePadding()", dockedBlock.contains(".imePadding()"))
         assertFalse("Docked host must not wrap in ModalBottomSheet", dockedBlock.contains("ModalBottomSheet("))
         assertTrue("Docked host must expose interactive drag handle", dockedBlock.contains("testTag(\"world_docked_drag_handle\")"))
@@ -196,13 +208,19 @@ class WorldToolHostSplitTest {
         val modalBlock = worldSrc
             .substringAfter(modalGate)
             .substringBefore("// Persistent 3D local chat bar")
-        assertTrue("Modal tool host must apply navigationBarsPadding()", modalBlock.contains(".navigationBarsPadding()"))
-        assertTrue("Modal tool host must apply imePadding()", modalBlock.contains(".imePadding()"))
-        assertTrue(
-            "TOOLS_MENU must use ThemedToolPanel with embeddedInSheet = true",
-            modalBlock.contains("ThemedToolPanel(") && modalBlock.contains("embeddedInSheet = true"),
+        assertFalse(
+            "Modal tool host must not redundantly re-apply navigationBarsPadding()",
+            modalBlock.contains(".navigationBarsPadding()"),
         )
-        for (tool in listOf("TOOLS_MENU", "VOICE_MIXER", "RLVA_AUDIT", "LOVENSE_CONTROL", "AVATAR_HEALTH")) {
+        assertFalse(
+            "Modal tool host must not redundantly re-apply imePadding()",
+            modalBlock.contains(".imePadding()"),
+        )
+        assertTrue(
+            "TOOLS_MENU must delegate titled chrome to ThemedBottomSheet with closeTestTag",
+            modalBlock.contains("world_tools_close_button") && modalBlock.contains("headerFocusRequester = activeDrawerFocusRequester"),
+        )
+        for (tool in listOf("TOOLS_MENU", "VOICE_MIXER", "RLVA_AUDIT", "LOVENSE_CONTROL", "AVATAR_HEALTH", "GRIEF_GUARD_TRAY")) {
             assertTrue("Modal host must route ActiveWorldTool.$tool", modalBlock.contains("ActiveWorldTool.$tool"))
         }
         for (dockedTool in listOf("QUICK_PREFS", "AO")) {
@@ -227,16 +245,22 @@ class WorldToolHostSplitTest {
         val sheetFn = bodyShapeSrc.substringAfter("fun BodyShapeStudioSheet(")
         assertTrue("BodyShapeStudioSheet must accept embeddedInSheet", sheetFn.contains("embeddedInSheet: Boolean = false"))
         assertTrue("BodyShapeStudioSheet must delegate to ThemedToolPanel", sheetFn.contains("ThemedToolPanel("))
-        assertTrue("BodyShapeStudioSheet must preserve shape_sheet_toggle", sheetFn.contains("testTag(\"shape_sheet_toggle\")"))
+        assertTrue("BodyShapeStudioSheet must preserve shape_sheet_toggle", sheetFn.contains("testTag = \"shape_sheet_toggle\""))
         assertTrue("BodyShapeStudioSheet must preserve shape_sheet_close", sheetFn.contains("closeTestTag = \"shape_sheet_close\""))
         assertFalse("BodyShapeStudioSheet must not duplicate outer Surface", sheetFn.contains("Surface("))
 
         val sharedMediaSrc = readAppSource("app/linkpoint/viewer/ui/SharedMediaSheet.kt")
         val mediaModal = sharedMediaSrc.substringAfter("ThemedBottomSheet(").substringBefore("// Multi-face selector")
-        assertTrue("SharedMediaSheet must apply navigationBarsPadding()", mediaModal.contains(".navigationBarsPadding()"))
-        assertTrue("SharedMediaSheet must apply imePadding()", mediaModal.contains(".imePadding()"))
-        assertTrue("SharedMediaSheet must align header with ThemedToolPanel", mediaModal.contains("ThemedToolPanel("))
-        assertTrue("SharedMediaSheet must pass embeddedInSheet = true", mediaModal.contains("embeddedInSheet = true"))
+        assertFalse(
+            "SharedMediaSheet must not redundantly re-apply navigationBarsPadding()",
+            mediaModal.contains(".navigationBarsPadding()"),
+        )
+        assertFalse(
+            "SharedMediaSheet must not redundantly re-apply imePadding()",
+            mediaModal.contains(".imePadding()"),
+        )
+        assertTrue("SharedMediaSheet must delegate title to ThemedBottomSheet", mediaModal.contains("title = displayName"))
+        assertTrue("SharedMediaSheet must pass scrollableBody = true", mediaModal.contains("scrollableBody = true"))
         assertTrue("SharedMediaSheet must preserve shared_media_close tag", mediaModal.contains("closeTestTag = \"shared_media_close\""))
 
         val placesSrc = readAppSource("app/linkpoint/viewer/ui/PlacesDrawer.kt")
@@ -250,7 +274,7 @@ class WorldToolHostSplitTest {
         assertTrue("WorldActionSheet must apply heightIn(max = maxSheetHeight)", actionSheetSrc.contains(".heightIn(max = maxSheetHeight)"))
 
         val eepSrc = readAppSource("app/linkpoint/viewer/ui/EepEditorDialog.kt")
-        assertTrue("EepEditorDialog must use ExpandLess and ExpandMore chevrons", eepSrc.contains("Icons.Filled.ExpandLess") && eepSrc.contains("Icons.Filled.ExpandMore"))
+        assertTrue("EepEditorDialog must delegate collapse chevron to ThemedToolPanelCollapseButton", eepSrc.contains("ThemedToolPanelCollapseButton("))
         assertFalse("EepEditorDialog must not use Visibility or VisibilityOff peek icons", eepSrc.contains("Icons.Filled.Visibility"))
 
         val systemDialogSrc = readAppSource("app/linkpoint/viewer/ui/SystemDialogSheetHost.kt")
@@ -264,23 +288,51 @@ class WorldToolHostSplitTest {
 
     @Test
     fun allSixFormerlyCappedDrawersEnableScrollableBodyAndRemoveFixedHeightCaps() {
-        val cappedDrawers = listOf(
+        val outerScrollDrawers = listOf(
             "app/linkpoint/viewer/ui/QuickPrefsDrawer.kt" to "440.dp",
             "app/linkpoint/viewer/ui/WorldAoDrawer.kt" to "430.dp",
-            "app/linkpoint/viewer/ui/PhototoolsDrawer.kt" to "440.dp",
             "app/linkpoint/viewer/ui/PoserDrawer.kt" to "460.dp",
             "app/linkpoint/viewer/ui/BuildStudioSheet.kt" to "420.dp",
             "app/linkpoint/viewer/ui/EepEditorDialog.kt" to "420.dp",
         )
+        val phototoolsPath = "app/linkpoint/viewer/ui/PhototoolsDrawer.kt"
+        val allDrawers = outerScrollDrawers + (phototoolsPath to "440.dp")
 
-        for ((path, oldCap) in cappedDrawers) {
+        for ((path, oldCap) in allDrawers) {
             val src = readAppSource(path)
-            assertTrue("$path must enable scrollableBody = true", src.contains("scrollableBody = true"))
-            assertTrue("$path must accept embeddedInSheet: Boolean = false", src.contains("embeddedInSheet: Boolean = false"))
-            assertFalse(
-                "$path must not hardcode heightIn(max = $oldCap)",
-                src.contains("heightIn(max = $oldCap)"),
-            )
+            val requiredTokens = if (path == phototoolsPath) {
+                listOf(
+                    "embeddedInSheet: Boolean = false",
+                    "scrollableBody = false",
+                    ".weight(1f, fill = false)",
+                    ".verticalScroll(tabScrollState)",
+                    "testTag(\"phototools_tab_body\")",
+                    "testTag(\"phototools_pinned_capture_bar\")",
+                )
+            } else {
+                listOf(
+                    "embeddedInSheet: Boolean = false",
+                    "scrollableBody = true",
+                )
+            }
+            for (token in requiredTokens) {
+                assertTrue("$path must contain '$token'", src.contains(token))
+            }
+            val forbiddenTokens = if (path == phototoolsPath) {
+                listOf("heightIn(max = $oldCap)", "scrollableBody = true")
+            } else {
+                listOf("heightIn(max = $oldCap)")
+            }
+            for (token in forbiddenTokens) {
+                assertFalse("$path must not contain '$token'", src.contains(token))
+            }
+            if (path == phototoolsPath) {
+                val tabBodyBlock = extractBalancedBraceBlock(src, "testTag(\"phototools_tab_body\")")
+                assertFalse(
+                    "$phototoolsPath must keep phototools_pinned_capture_bar outside the scrolling phototools_tab_body column",
+                    tabBodyBlock.contains("phototools_pinned_capture_bar"),
+                )
+            }
         }
     }
 
@@ -315,7 +367,7 @@ class WorldToolHostSplitTest {
     fun anyOverlayOpenGatesOnlyModalSheetsAndExcludesDockedViewportPanels() {
         val worldSrc = readAppSource("app/linkpoint/viewer/ui/WorldScreen.kt")
         val anyOverlayBlock = worldSrc
-            .substringAfter("val anyOverlayOpen =")
+            .substringAfter("val anyOverlayOpen: Boolean get() =")
             .substringBefore("val viewportHoldsFocus")
 
         assertTrue(
